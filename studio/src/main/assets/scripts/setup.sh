@@ -92,6 +92,11 @@ components)
         rm -rf /opt/soda /opt/$SODA_VERSION-*
         tar xJf soda.tar.xz -C /opt && mv /opt/$SODA_VERSION-* /opt/soda && rm soda.tar.xz
     fi
+    if [ "$SD_ENGINE" = box64 ] && [ -d /opt/soda/lib/wine/i386-unix ]; then
+        # This box64 has no 32-bit x86 support (box32): Wine would try to start its 32-bit side
+        # and box64 crashes on the failed exec. Without i386-unix Wine runs 64-bit only.
+        mv /opt/soda/lib/wine/i386-unix /opt/soda/lib/wine/i386-unix.off
+    fi
     if [ "$SD_ENGINE" = fex ] && [ -d /opt/studio-droid/fex ]; then
         # FEX built from a newer release than the one bundled with Soda (see the app's notes).
         cp /opt/studio-droid/fex/*.dll /opt/soda/lib/wine/aarch64-windows/

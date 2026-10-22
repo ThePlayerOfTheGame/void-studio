@@ -42,6 +42,10 @@ for uid in (d for d in os.listdir(root) if d.isdigit()) if os.path.isdir(root) e
         json.dump(data, open(path, 'w'))
         print('[studio-droid] enabled Studio as MCP server for user', uid)
 PY
+    # box64 0.4.4's JIT mistranslates something below Studio's image base (Wine's x86_64 unix
+    # libraries live there): Studio's heap gets corrupted and it dies in Qt5Core within 15 s.
+    # Interpreting that range lets Studio start; only for Studio, everything else stays fast.
+    [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     say "starting $(basename "$dir")"
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"
@@ -51,6 +55,7 @@ link)
     # hand it to Studio the way Windows would, as an argument to RobloxStudioBeta.exe.
     dir=$(studio_dir)
     [ -n "$dir" ] || exit 1
+    [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     cd "$dir" && $WINE RobloxStudioBeta.exe "$2"
     exit 0
     ;;
