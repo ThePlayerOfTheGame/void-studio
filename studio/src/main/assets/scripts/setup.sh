@@ -28,6 +28,15 @@ pacman_prepare() {
     sed -i -e 's/^DownloadUser/#DownloadUser/' -e 's/^CheckSpace/#CheckSpace/' \
            -e 's/^#DisableSandbox/DisableSandbox/' /etc/pacman.conf
     [ -f /etc/pacman.d/mirrorlist ] && sed -i 's/^#Server = https:\/\/geo/Server = https:\/\/geo/' /etc/pacman.d/mirrorlist
+    if [ "$SD_ARCH" = aarch64 ]; then
+        # mirror.archlinuxarm.org redirects every request to some mirror, and they lag differently:
+        # an index from one names packages another doesn't have (404). Use fixed HTTPS mirrors.
+        printf 'Server = https://fl.us.mirror.archlinuxarm.org/$arch/$repo\nServer = https://ca.us.mirror.archlinuxarm.org/$arch/$repo\n' > /etc/pacman.d/mirrorlist
+        # The ALARM image is a full system: its kernel and firmware (~400 MB to upgrade) are never
+        # used in the app, and their install hooks cannot run under PRoot.
+        old=$(pacman -Qq linux-aarch64 mkinitcpio $(pacman -Qq | grep '^linux-firmware') 2>/dev/null)
+        [ -n "$old" ] && pacman -Rdd --noconfirm $old
+    fi
     rm -f /etc/resolv.conf
     printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf
     if [ ! -d /etc/pacman.d/gnupg ]; then
@@ -49,7 +58,7 @@ packages)
             printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
         for l in glibc $LIBS; do extra="$extra lib32-$l"; done
     fi
-    pacman -Syu --noconfirm --needed $LIBS $extra
+    pacman -Syyu --noconfirm --needed $LIBS $extra
     if [ "$SD_ENGINE" = box64 ]; then
         # x86_64 libraries for box64, installed from Arch's x86_64 repositories into their own root.
         say "installing x86_64 libraries for box64"
