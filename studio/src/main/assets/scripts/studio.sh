@@ -49,7 +49,7 @@ PY
 
 # The touch layout plugin (scripts/StudioDroidTouch.luau): written into the prefix's Plugins folder on
 # every start with the installed Studio's Foundation tokens (read by WebStudio's studiotheme.py) and this
-# screen's scale (Android dp per Studio GUI unit). Off until turned on from Studio's Plugins tab.
+# screen's scale (Android dp per Studio GUI unit). Studio's Plugins tab > Touch UI turns it on or off.
 install_touch() {
     local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
     local src=/opt/studio-droid/scripts/StudioDroidTouch.luau

@@ -3,7 +3,9 @@
 Studio Droid Touch: a touch layout for Roblox Studio on a phone, drawn by Studio itself.
 
 A user plugin (installed by the app into the prefix's Plugins folder) that lays a touch UI over Studio's
-3D view: tools, undo, run, an Explorer / Properties / Insert sheet and camera pads, all sized for fingers.
+3D view, laid out like WebStudio's phone layout: a tab bar (a rail in landscape) switches between the
+View (the 3D view with the tools, camera pads and the selection) and full-size Explorer, Properties,
+Insert and Output tabs. The Plugins tab's Touch UI button turns it on or off (remembered).
 It talks to Studio directly (Selection, ChangeHistoryService, ReflectionService), so nothing goes through
 the MCP server, a web page or screenshots.
 
@@ -17,7 +19,7 @@ execute_luau) for testing; then the ribbon tools and opening scripts are unavail
 ]]
 
 local TOKENS = --[[SD_TOKENS]] nil
-local UI_SCALE = --[[SD_UISCALE]] nil
+local UI_SCALE = --[[SD_UISCALE]] nil   -- Android dp per Studio GUI unit
 
 local CoreGui = game:GetService("CoreGui")
 local Selection = game:GetService("Selection")
@@ -26,7 +28,6 @@ local StudioService = game:GetService("StudioService")
 local ReflectionService = game:GetService("ReflectionService")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
 
 local plugin = plugin -- nil when run outside a plugin
 local NAME = "StudioDroidTouch"
@@ -79,7 +80,8 @@ local ICONS = {
 	focus = "Navigation/%s/Standard/ZoomTo", zoomIn = "Navigation/%s/Standard/ZoomIn", zoomOut = "Navigation/%s/Standard/ZoomOut",
 	close = "Navigation/%s/Standard/CloseWidget", more = "Navigation/%s/Standard/More", group = "Utility/%s/Standard/Group",
 	right = "Navigation/%s/Standard/ArrowRight", down = "Navigation/%s/Standard/ArrowDown", stop = "GenerativeAI/%s/Standard/StopGray",
-	pan = "Cursors/%s/Standard/PanCamera",
+	pan = "Cursors/%s/Standard/PanCamera", view = "InsertableObjects/%s/Standard/Part",
+	output = "WidgetIcons/%s/Standard/Output",
 }
 local function iconUrl(name)
 	return "rbxasset://studio_svg_textures/Shared/" .. ICONS[name]:format(themeName) .. "@2x.png"
@@ -200,16 +202,20 @@ local gui = make("ScreenGui", { Name = NAME, IgnoreGuiInset = true, ZIndexBehavi
 local scaler = make("UIScale")
 local root = make("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = gui }, { scaler })
 
--- Sizes are in Android dp. UI_SCALE = dp in Studio GUI units (density / Studio's DPI scale); narrow
--- views shrink so the 360 dp layout still fits.
+-- Sizes are in Android dp. UI_SCALE = GUI units per dp (density / Studio's DPI scale). A view too small
+-- for the layout (portrait needs 340 dp across, landscape 330 dp down) shrinks it just enough.
+local relayout -- forward
+local landscape = false
 local function rescale()
 	local abs = gui.AbsoluteSize
 	if abs.X < 1 then return end
+	landscape = abs.X > abs.Y * 1.15
 	local s = UI_SCALE or 1
-	s = math.min(s, abs.X / 360, abs.Y / 560)
-	s = math.max(s, 0.5)
+	if landscape then s = math.min(s, abs.Y / 330, abs.X / 520) else s = math.min(s, abs.X / 340, abs.Y / 480) end
+	s = math.max(s, 0.55)
 	scaler.Scale = s
 	root.Size = UDim2.fromScale(1 / s, 1 / s)
+	if relayout then relayout() end
 end
 
 ---------------------------------------------------------------- toast
@@ -335,17 +341,12 @@ runBtn = button({ label = "Run", order = 4, size = UDim2.fromOffset(84, 40), rad
 		drawRun()
 	end })
 runBtn.Parent = topBar
-local exitBtn = button({ icon = "close", order = 5, onTap = function()
-	if plugin then plugin:SetSetting("enabled", false) end
-	_G.__sdTouch()
-end })
-exitBtn.Parent = topBar
 
----------------------------------------------------------------- bottom bar
-local bottomBar = make("Frame", { Name = "BottomBar", Active = true, AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -8),
-	Size = UDim2.new(1, -16, 0, 64), Parent = root }, { corner(22), padding(0, 8, 0, 8), row(4, Enum.HorizontalAlignment.Center) })
-paint(bottomBar, "BackgroundColor3", "nav")
-stroke("strokeMuted").Parent = bottomBar
+---------------------------------------------------------------- tools (View tab)
+local toolPill = make("Frame", { Name = "Tools", Active = true, Size = UDim2.fromOffset(0, 56), AutomaticSize = Enum.AutomaticSize.X,
+	Parent = root }, { corner(28), padding(0, 6), row(2) })
+paint(toolPill, "BackgroundColor3", "nav")
+stroke("strokeMuted").Parent = toolPill
 
 local toolButtons = {}
 local TOOLS = { { "select", Enum.RibbonTool.Select }, { "move", Enum.RibbonTool.Move }, { "scale", Enum.RibbonTool.Scale },
@@ -366,23 +367,49 @@ local function selectTool(name)
 	for n, b in toolButtons do setActive(b, n == name) end
 end
 for k, t in TOOLS do
-	local b = button({ icon = t[1], order = k, onTap = function() selectTool(t[1]) end })
-	b.Parent = bottomBar
+	local b = button({ icon = t[1], order = k, size = UDim2.fromOffset(44, 44), radius = 22, onTap = function() selectTool(t[1]) end })
+	b.Parent = toolPill
 	toolButtons[t[1]] = b
 end
-paint(make("Frame", { Size = UDim2.fromOffset(1, 28), LayoutOrder = 10, BorderSizePixel = 0, Parent = bottomBar }), "BackgroundColor3", "stroke")
 
-local sheetButtons = {}
-local openSheet -- forward
-
-for k, name in { "explorer", "properties", "insert" } do
-	local b = button({ icon = name, order = 10 + k, onTap = function() openSheet(name) end })
-	b.Parent = bottomBar
-	sheetButtons[name] = b
+---------------------------------------------------------------- tab bar (bottom in portrait, a rail in landscape)
+local TABS = { { "view", "View" }, { "explorer", "Explorer" }, { "properties", "Properties" }, { "insert", "Insert" },
+	{ "output", "Output" } }
+local nav = make("Frame", { Name = "Tabs", Active = true, Parent = root }, { corner(24) })
+paint(nav, "BackgroundColor3", "nav")
+stroke("strokeMuted").Parent = nav
+local navList = make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder,
+	HorizontalAlignment = Enum.HorizontalAlignment.Center, VerticalAlignment = Enum.VerticalAlignment.Center, Parent = nav })
+local tabButtons = {}
+local setTab -- forward
+for k, t in TABS do
+	-- Foundation navigation item: the active one gets a pill behind its icon.
+	local b = make("TextButton", { AutoButtonColor = false, Text = "", BackgroundTransparency = 1, LayoutOrder = k,
+		Size = UDim2.fromOffset(64, 60), Parent = nav })
+	b.Activated:Connect(function() if tapped() then setTab(t[1]) end end)
+	local pill = make("Frame", { Name = "Pill", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 4),
+		Size = UDim2.fromOffset(52, 30), BackgroundTransparency = 1, Parent = b }, { corner(15) })
+	local img = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(22, 22), AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5), Parent = pill })
+	paint(img, "Image", t[1])
+	local l = text({ text = t[2], size = 12, weight = W.SemiBold, color = "text3", align = Enum.TextXAlignment.Center,
+		frame = UDim2.new(1, 0, 0, 16) })
+	l.AnchorPoint = Vector2.new(0.5, 1)
+	l.Position = UDim2.new(0.5, 0, 1, -4)
+	l.Parent = b
+	tabButtons[t[1]] = { button = b, pill = pill, label = l }
+end
+local function drawTabs(currentName)
+	for name, t in tabButtons do
+		local on = name == currentName
+		t.pill.BackgroundColor3 = T.btn[1]
+		t.pill.BackgroundTransparency = on and T.btn[2] or 1
+		t.label.TextColor3 = (on and T.text or T.text3)[1]
+	end
 end
 
 ---------------------------------------------------------------- selection chip and camera pads
-local chip = make("Frame", { Name = "Selection", Active = true, AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 8, 1, -80),
+local chip = make("Frame", { Name = "Selection", Active = true, AnchorPoint = Vector2.new(0, 1),
 	Size = UDim2.fromOffset(0, 48), AutomaticSize = Enum.AutomaticSize.X, Visible = false, Parent = root },
 	{ corner(24), padding(0, 4, 0, 14), row(2) })
 paint(chip, "BackgroundColor3", "bg2")
@@ -432,7 +459,7 @@ local function classIcon(img, className)
 end
 
 -- Camera: zoom buttons and two drag pads (orbit, pan) on the right edge.
-local camPad = make("Frame", { Name = "Camera", AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -8, 1, -80),
+local camPad = make("Frame", { Name = "Camera", AnchorPoint = Vector2.new(1, 1),
 	Size = UDim2.fromOffset(56, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = root }, { column(8) })
 local function padButton(icon, order, onTap)
 	local b = button({ icon = icon, order = order, size = UDim2.fromOffset(56, 56), radius = 28, bg = "overMedia", onTap = onTap })
@@ -500,8 +527,7 @@ on(UIS.InputEnded, function(input)
 end)
 
 ---------------------------------------------------------------- sheet
-local sheet = make("Frame", { Name = "Sheet", Active = true, AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -80),
-	Size = UDim2.new(1, -16, 0.62, -80), Visible = false, ZIndex = 5, Parent = root }, { corner(20) })
+local sheet = make("Frame", { Name = "Panel", Active = true, Visible = false, ZIndex = 5, Parent = root }, { corner(20) })
 paint(sheet, "BackgroundColor3", "bg1")
 stroke("stroke").Parent = sheet
 local sheetHead = make("Frame", { Size = UDim2.new(1, 0, 0, 56), BackgroundTransparency = 1, Parent = sheet },
@@ -511,7 +537,6 @@ sheetTitle.Parent = sheetHead
 fill().Parent = sheetTitle
 local sheetTools = make("Frame", { Size = UDim2.fromOffset(0, 48), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
 	LayoutOrder = 2, Parent = sheetHead }, { row(2) })
-button({ icon = "close", order = 3, onTap = function() openSheet(nil) end }).Parent = sheetHead
 local body = make("ScrollingFrame", { Active = true, Position = UDim2.fromOffset(0, 56), Size = UDim2.new(1, 0, 1, -56), BackgroundTransparency = 1,
 	BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
 	ScrollingDirection = Enum.ScrollingDirection.Y, ElasticBehavior = Enum.ElasticBehavior.Never, Parent = sheet },
@@ -589,7 +614,15 @@ local function explorerRow(i, depth, order)
 	if i.Name ~= i.ClassName then
 		local c = text({ text = i.ClassName, size = 13, order = 4, color = "text3" })
 		c.Parent = r
+		fill().Parent = c
 	end
+	local props = make("ImageButton", { BackgroundTransparency = 1, Size = UDim2.fromOffset(36, 36), LayoutOrder = 9,
+		AutoButtonColor = false, Visible = sel, Parent = r })
+	paint(props, "Image", "properties")
+	props.Activated:Connect(function()
+		if tapped() then Selection:Set({ i }); setTab("properties") end
+	end)
+	if i.Name == i.ClassName then fill().Parent = n end
 	local function toggle()
 		if kids then
 			expanded[i] = not expanded[i] or nil
@@ -901,32 +934,117 @@ local function renderInsert()
 	end
 end
 
----------------------------------------------------------------- sheet switching
+---------------------------------------------------------------- output
+local LogService = game:GetService("LogService")
+local MONO = Font.fromEnum(Enum.Font.RobotoMono)
+local logLines = {} -- { text, kind } kept while the plugin runs (Studio's history covers what came before)
+local LOG_MAX = 300
+local function logKind(t)
+	if t == Enum.MessageType.MessageError then return "alert" end
+	if t == Enum.MessageType.MessageWarning then return "warning" end
+	if t == Enum.MessageType.MessageInfo then return "link" end
+	return "text2"
+end
+pcall(function()
+	for _, m in LogService:GetLogHistory() do table.insert(logLines, { m.message, logKind(m.messageType) }) end
+end)
+local outputRow -- forward
+local function renderOutput()
+	sheetTitle.Text = "Output"
+	local clear = button({ label = "Clear", size = UDim2.fromOffset(64, 36), radius = 18, onTap = function()
+		table.clear(logLines)
+		rerender()
+	end })
+	clear.BackgroundTransparency = T.btn[2]
+	clear.Parent = sheetTools
+	local first = math.max(1, #logLines - LOG_MAX + 1)
+	for k = first, #logLines do outputRow(logLines[k], k) end
+	if #logLines == 0 then
+		text({ text = "Nothing printed yet.", color = "text3", size = 15, frame = UDim2.new(1, 0, 0, 44) }).Parent = body
+	end
+	task.defer(function() body.CanvasPosition = Vector2.new(0, 1e6) end)
+end
+function outputRow(line, order)
+	local l = text({ text = line[1], size = 13, color = line[2], frame = UDim2.new(1, 0, 0, 0) })
+	l.FontFace = MONO
+	l.AutomaticSize = Enum.AutomaticSize.Y
+	l.TextWrapped = true
+	l.TextTruncate = Enum.TextTruncate.None
+	l.LayoutOrder = order
+	make("UIPadding", { PaddingTop = UDim.new(0, 3), PaddingBottom = UDim.new(0, 3), PaddingLeft = UDim.new(0, 6), Parent = l })
+	l.Parent = body
+end
+on(LogService.MessageOut, function(message, t)
+	table.insert(logLines, { message, logKind(t) })
+	if #logLines > LOG_MAX * 2 then for _ = 1, LOG_MAX do table.remove(logLines, 1) end end
+	if current == "output" then rerender() end
+end)
+
+---------------------------------------------------------------- tabs
 function renderSheet()
 	clearBody()
 	if current == "explorer" then renderExplorer()
 	elseif current == "properties" then renderProperties()
 	elseif current == "insert" then renderInsert()
+	elseif current == "output" then renderOutput()
 	end
 end
-function openSheet(name)
-	if current == name then name = nil end
+local drawSelection -- forward
+function setTab(name)
+	if name == "view" then name = nil end
+	if name ~= current then body.CanvasPosition = Vector2.zero end
 	current = name
 	enumPicker = nil
-	for n, b in sheetButtons do setActive(b, n == name) end
+	drawTabs(name or "view")
 	sheet.Visible = name ~= nil
+	-- the View tab's own controls only show on the View tab
 	camPad.Visible = name == nil
-	body.CanvasPosition = Vector2.zero
+	toolPill.Visible = name == nil
 	renderSheet()
-	if name then
-		sheet.Position = UDim2.new(0.5, 0, 1, 40)
-		TweenService:Create(sheet, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
-			{ Position = UDim2.new(0.5, 0, 1, -80) }):Play()
+	drawSelection()
+end
+
+-- Places everything for the current size: portrait has the tab bar at the bottom, landscape a rail on
+-- the left; a tab's panel takes the whole area between the bars (at most 560 dp wide in landscape, so
+-- the 3D view stays in sight beside it).
+local M, TOP, BAR, RAIL = 8, 52, 68, 76
+function relayout()
+	local size = root.AbsoluteSize / scaler.Scale
+	local w, h = size.X, size.Y
+	local left, bottom -- the content area's left edge and bottom edge
+	if landscape then
+		nav.Position = UDim2.fromOffset(M, M)
+		nav.Size = UDim2.new(0, RAIL, 1, -2 * M)
+		navList.FillDirection = Enum.FillDirection.Vertical
+		left, bottom = M + RAIL + M, h - M
+	else
+		nav.Position = UDim2.new(0, M, 1, -(M + BAR))
+		nav.Size = UDim2.new(1, -2 * M, 0, BAR)
+		navList.FillDirection = Enum.FillDirection.Horizontal
+		left, bottom = M, h - M - BAR - M
 	end
+	for _, t in tabButtons do
+		t.button.Size = landscape and UDim2.fromOffset(RAIL - 8, 60) or UDim2.new(1 / #TABS, -2, 1, -8)
+	end
+	topBar.Position = UDim2.fromOffset(left, M)
+	topBar.Size = UDim2.new(1, -(left + M), 0, TOP)
+	local top = M + TOP + M
+	sheet.Position = UDim2.fromOffset(left, top)
+	sheet.Size = UDim2.fromOffset(landscape and math.min(w - left - M, 560) or w - left - M, bottom - top)
+	-- View tab: tools centred at the bottom, the selection above them on the left, camera pads on the right
+	toolPill.AnchorPoint = Vector2.new(0.5, 1)
+	toolPill.Position = UDim2.fromOffset(left + (w - left - M) / 2, bottom)
+	chip.Position = UDim2.fromOffset(left, bottom - 56 - M)
+	camPad.Position = UDim2.fromOffset(w - M, bottom - (landscape and 0 or 56 + M))
+	-- short landscape views: zoom buttons only beside the drag pads
+	camPad:FindFirstChildWhichIsA("UIListLayout").FillDirection = landscape and h < 380 and Enum.FillDirection.Horizontal
+		or Enum.FillDirection.Vertical
+	camPad.Size = UDim2.fromOffset(56, 0)
+	camPad.AutomaticSize = landscape and h < 380 and Enum.AutomaticSize.XY or Enum.AutomaticSize.Y
 end
 
 ---------------------------------------------------------------- selection
-local function drawSelection()
+function drawSelection()
 	local list = selected()
 	chip.Visible = #list > 0 and current == nil
 	if #list > 0 then
@@ -949,7 +1067,7 @@ local function retheme()
 		if p[1].Parent or p[1] == gui then applyPaint(p) end
 	end
 	for n, b in toolButtons do setActive(b, n == currentTool) end
-	for n, b in sheetButtons do setActive(b, n == current) end
+	drawTabs(current or "view")
 	drawRun()
 	if current then renderSheet() end
 end
@@ -970,31 +1088,27 @@ _G.__sdTouch = unmount
 local function mount()
 	gui.Parent = CoreGui
 	rescale()
+	setTab(current or "view")
 	drawRun()
-	drawSelection()
 	for n, b in toolButtons do setActive(b, n == currentTool) end
 end
 
+
 if plugin then
 	local toolbar = plugin:CreateToolbar("Studio Droid")
-	local toggle = toolbar:CreateButton("Touch UI", "Touch layout for phones", "rbxasset://studio_svg_textures/Shared/WidgetIcons/Dark/Standard/Explorer@2x.png")
+	local toggle = toolbar:CreateButton("Touch UI", "Touch layout for phones",
+		"rbxasset://studio_svg_textures/Shared/WidgetIcons/Dark/Standard/Explorer@2x.png")
 	toggle.ClickableWhenViewportHidden = true
-	local enabled = plugin:GetSetting("enabled") == true
 	local function set(v)
-		enabled = v
 		plugin:SetSetting("enabled", v)
 		toggle:SetActive(v)
-		if v then
-			if not gui.Parent then mount() end
-		else
-			gui.Parent = nil
-		end
+		if v and not gui.Parent then mount()
+		elseif not v and gui.Parent then gui.Parent = nil end
 	end
-	toggle.Click:Connect(function() set(not enabled) end)
-	-- the exit button in the top bar turns the layout off until the toolbar button turns it on again
+	toggle.Click:Connect(function() set(not gui.Parent) end)
 	_G.__sdTouch = function() set(false) end
 	plugin.Unloading:Connect(unmount)
-	set(enabled)
+	set(plugin:GetSetting("enabled") == true)
 else
 	mount()
 	return "mounted " .. tostring(gui.AbsoluteSize) .. " scale " .. scaler.Scale

@@ -168,3 +168,14 @@ so it needs no MCP, WebView, web server or screenshots. Off by default; Plugins 
   ribbon tools, opening scripts, Run/Stop.
 - Space: with Studio's panels open the 3D view is only 296 x 1104 units in portrait; the layout shrinks to
   fit, but the intended use is Studio's window placed so the 3D view fills the screen (studiowin place).
+- 2026-10-22 evening: the plugin now lays out like WebStudio's phone layout: tabs (View, Explorer,
+  Properties, Insert, Output; a bottom bar in portrait, a rail in landscape), each window a full tab; the
+  View tab keeps the tool pill, camera pads and selection chip. Scale = real dp (UI_SCALE), reduced only
+  when the 3D view is under 340 dp across (portrait) or 330 dp down (landscape), never below 0.55. The
+  Touch UI toolbar button's state is remembered (plugin setting).
+- Tried and dropped: making Studio's 3D view cover the screen by moving the window so its panels hang off
+  screen. Wine (Soda) places a child's Direct3D surface (vulkan client window, under a 1x1 holder) on the
+  screen and does not follow a top-level move to negative coordinates (the ribbon surface stayed at x=0
+  while the window went to x=-105), and caps framed windows at the screen size (a WS_POPUP style lifts
+  that). So the touch UI gets the 3D view Studio's own layout leaves; closing Studio's side panels
+  (Toolbox, Explorer, Properties...) gives it the full width.
