@@ -54,8 +54,13 @@ link)
     cd "$dir" && $WINE RobloxStudioBeta.exe "$2"
     exit 0
     ;;
+align)
+    # Mobile mode: put Studio's 3D view under the touch editor's view box.
+    # Args: box x y w h and the overlay's size, in Android pixels (scaled here to X pixels).
+    exec python3 /opt/studio-droid/scripts/align.py "${@:2}"
+    ;;
 *)
-    echo "usage: studio.sh install | run [file|link] | link URI" >&2
+    echo "usage: studio.sh install | run [file|link] | link URI | align X Y W H VIEW_W VIEW_H" >&2
     exit 2
     ;;
 esac

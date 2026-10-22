@@ -41,14 +41,17 @@ final class Runtime {
             dir.mkdirs();
             String abi = arch().equals("aarch64") ? "arm64-v8a" : "x86_64";
             for (String name : ctx.getAssets().list("bin/" + abi)) {
-                File out = new File(dir, name);
+                // Write a new file and rename it over the old one: the old one may be running
+                // (Studio's PRoot), and overwriting a running program fails with "text file busy".
+                File out = new File(dir, name), part = new File(dir, name + ".part");
                 try (java.io.InputStream in = ctx.getAssets().open("bin/" + abi + "/" + name);
-                     java.io.OutputStream os = new java.io.FileOutputStream(out)) {
+                     java.io.OutputStream os = new java.io.FileOutputStream(part)) {
                     byte[] buf = new byte[1 << 16];
                     for (int n; (n = in.read(buf)) > 0; )
                         os.write(buf, 0, n);
                 }
-                android.system.Os.chmod(out.getPath(), 0700);
+                android.system.Os.chmod(part.getPath(), 0700);
+                android.system.Os.rename(part.getPath(), out.getPath());
             }
             java.nio.file.Files.write(stamp.toPath(), apk.getBytes());
         } catch (Exception e) {

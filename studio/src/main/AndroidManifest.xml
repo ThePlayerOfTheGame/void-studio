@@ -42,11 +42,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".MobileActivity"
-            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|screenLayout|smallestScreenSize"
-            android:theme="@android:style/Theme.Material.NoActionBar"
-            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".XServerService"

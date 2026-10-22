@@ -89,6 +89,12 @@ import java.util.TreeSet;
 @Keep @SuppressLint("ApplySharedPref")
 @SuppressWarnings({"deprecation", "unused"})
 public class MainActivity extends AppCompatActivity {
+    /**
+     * Studio Droid: the host app can lay its own views over the display (its touch editor). Called
+     * with the activity and the root FrameLayout at the end of onCreate and on every new intent.
+     */
+    public static java.util.function.BiConsumer<MainActivity, FrameLayout> overlayHook;
+
     public static final String ACTION_STOP = "com.termux.x11.ACTION_STOP";
     public static final String ACTION_CUSTOM = "com.termux.x11.ACTION_CUSTOM";
 
@@ -406,6 +412,13 @@ public class MainActivity extends AppCompatActivity {
         }
 
         findViewById(android.R.id.content).addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> makeSureHelpersAreVisibleAndInScreenBounds());
+        if (overlayHook != null)
+            overlayHook.accept(this, (FrameLayout) ((ViewGroup) findViewById(android.R.id.content)).getChildAt(0));
+    }
+
+    /** The view that turns touches into X input (what overlays forward the display's touches to). */
+    public View getInputView() {
+        return (View) getLorieView().getParent();
     }
 
     @Override
@@ -413,6 +426,8 @@ public class MainActivity extends AppCompatActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         relaunchAsTaggedIfNeeded(intent, false);
+        if (overlayHook != null && frm != null)
+            overlayHook.accept(this, (FrameLayout) ((ViewGroup) findViewById(android.R.id.content)).getChildAt(0));
     }
 
     @Override

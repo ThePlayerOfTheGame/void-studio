@@ -107,6 +107,7 @@ public class RuntimeService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        MobileOverlay.install();
         watchLinks();
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Roblox Studio", NotificationManager.IMPORTANCE_LOW));

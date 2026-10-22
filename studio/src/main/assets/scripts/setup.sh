@@ -49,7 +49,7 @@ case "$1" in
 packages)
     pacman_prepare
     say "installing system libraries"
-    extra="python curl xz"
+    extra="python curl xz xdotool xorg-xwininfo xorg-xdpyinfo"
     if [ "$SD_ARCH" = x86_64 ]; then
         extra="$extra vulkan-swrast"
         # Soda runs 32-bit Windows programs (WebView2's setup is one; without it Studio has no

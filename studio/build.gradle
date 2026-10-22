@@ -20,8 +20,8 @@ android {
         // which the bundled Wine runtime needs.
         //noinspection ExpiredTargetSdkVersion
         targetSdkVersion 28
-        versionCode 11
-        versionName "0.1.10"
+        versionCode 13
+        versionName "0.2.1"
     }
 
     buildFeatures.buildConfig true
@@ -55,4 +55,6 @@ androidComponents {
 dependencies {
     implementation project(':lorie')
     implementation 'com.github.luben:zstd-jni:1.5.7-22@aar'
+    // Lorie's display activity is an AppCompatActivity; same version lorie already brings in.
+    implementation 'androidx.appcompat:appcompat:1.1.0'
 }

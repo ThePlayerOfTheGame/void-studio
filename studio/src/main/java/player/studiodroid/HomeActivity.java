@@ -26,6 +26,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        MobileOverlay.install();
         int pad = (int) (16 * getResources().getDisplayMetrics().density);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -85,6 +86,7 @@ public class HomeActivity extends Activity {
     }
 
     private void openDesktop() {
+        MobileOverlay.enabled = false;
         service(RuntimeService.ACTION_STUDIO);
         startActivity(new Intent(this, com.termux.x11.MainActivity.class));
     }
@@ -92,7 +94,8 @@ public class HomeActivity extends Activity {
     private void openMobile() {
         service(RuntimeService.ACTION_STUDIO);
         service(RuntimeService.ACTION_WEBSTUDIO);
-        startActivity(new Intent(this, MobileActivity.class));
+        MobileOverlay.enabled = true;
+        startActivity(new Intent(this, com.termux.x11.MainActivity.class));
     }
 
     private final Runnable tick = new Runnable() {
