@@ -21,6 +21,24 @@ run)
     [ -n "$dir" ] || { say "Roblox Studio is not installed yet"; exit 1; }
     arg=$2
     case "$arg" in /*) arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;; esac
+    # The touch editor talks to Studio through Studio's own MCP server, which is off until the
+    # signed-in user enables it (Assistant > Settings > MCP Servers). Do that for every account that
+    # has signed in here; it takes effect on this start, so the first sign-in needs one restart.
+    python3 - "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox" <<'PY'
+import json, os, sys
+root = sys.argv[1]
+for uid in (d for d in os.listdir(root) if d.isdigit()) if os.path.isdir(root) else ():
+    path = os.path.join(root, 'AssistantSettings', uid + '.json')
+    try:
+        data = json.load(open(path))
+    except (OSError, ValueError):
+        data = {}
+    if data.get('mcp-server', {}).get('enabled') is not True:
+        data.setdefault('mcp-server', {})['enabled'] = True
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        json.dump(data, open(path, 'w'))
+        print('[studio-droid] enabled Studio as MCP server for user', uid)
+PY
     say "starting $(basename "$dir")"
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"

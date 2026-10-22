@@ -6,19 +6,19 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.Gravity;
 import android.view.WindowManager;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
+import android.webkit.JavascriptInterface;
 import android.widget.FrameLayout;
 
 /**
  * Mobile mode: the touch editor (WebStudio, served by the app on 127.0.0.1:8790) driving the Studio that
- * runs in the background. The button in the corner switches to the full Studio window (desktop mode).
+ * runs in the background. The page's More menu switches to the full Studio window (desktop mode) through
+ * the StudioDroid bridge.
  */
 public class MobileActivity extends Activity {
     private static final String URL = "http://127.0.0.1:8790/";
@@ -42,17 +42,28 @@ public class MobileActivity extends Activity {
                 if (request.isForMainFrame())
                     handler.postDelayed(() -> view.loadUrl(URL), 1500);
             }
-        });
-        frame.addView(web);
 
-        Button desktop = new Button(this);
-        desktop.setText("Desktop");
-        desktop.setAllCaps(false);
-        desktop.setAlpha(0.8f);
-        desktop.setOnClickListener(v -> startActivity(new Intent(this, com.termux.x11.MainActivity.class)));
-        frame.addView(desktop, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END));
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                // Anything but the app's own server opens in the browser, never in this bridged view.
+                if ("127.0.0.1".equals(request.getUrl().getHost()))
+                    return false;
+                startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl()));
+                return true;
+            }
+        });
+        // Only the app's own page is ever loaded here (127.0.0.1), so the bridge is not exposed elsewhere.
+        web.addJavascriptInterface(new Bridge(), "StudioDroid");
+        frame.addView(web);
         setContentView(frame);
         web.loadUrl(URL);
+    }
+
+    final class Bridge {
+        @JavascriptInterface
+        public void openDesktop() {
+            startActivity(new Intent(MobileActivity.this, com.termux.x11.MainActivity.class));
+        }
     }
 
     @Override
