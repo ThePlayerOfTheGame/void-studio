@@ -93,7 +93,6 @@ public class HomeActivity extends Activity {
 
     private void openMobile() {
         service(RuntimeService.ACTION_STUDIO);
-        service(RuntimeService.ACTION_WEBSTUDIO);
         MobileOverlay.enabled = true;
         startActivity(new Intent(this, com.termux.x11.MainActivity.class));
     }

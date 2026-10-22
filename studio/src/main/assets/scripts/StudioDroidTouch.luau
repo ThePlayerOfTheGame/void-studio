@@ -5,7 +5,8 @@ Studio Droid Touch: a touch layout for Roblox Studio on a phone, drawn by Studio
 A user plugin (installed by the app into the prefix's Plugins folder) that lays a touch UI over Studio's
 3D view, laid out like WebStudio's phone layout: a tab bar (a rail in landscape) switches between the
 View (the 3D view with the tools, camera pads and the selection) and full-size Explorer, Properties,
-Insert and Output tabs. The Plugins tab's Touch UI button turns it on or off (remembered).
+Insert and Output tabs. It is on in the app's mobile mode (where the 3D view is all that shows and covers
+most of the display, SD_DISPLAY); otherwise the Plugins tab's Touch UI button turns it on or off.
 It talks to Studio directly (Selection, ChangeHistoryService, ReflectionService), so nothing goes through
 the MCP server, a web page or screenshots.
 
@@ -20,6 +21,8 @@ execute_luau) for testing; then the ribbon tools and opening scripts are unavail
 
 local TOKENS = --[[SD_TOKENS]] nil
 local UI_SCALE = --[[SD_UISCALE]] nil   -- Android dp per Studio GUI unit
+local DISPLAY = --[[SD_DISPLAY]] nil    -- { width, height } of the phone's display in pixels
+local DPI = --[[SD_DPI]] nil            -- Studio's DPI (a GUI unit is DPI / 96 pixels)
 
 local CoreGui = game:GetService("CoreGui")
 local Selection = game:GetService("Selection")
@@ -202,6 +205,13 @@ local gui = make("ScreenGui", { Name = NAME, IgnoreGuiInset = true, ZIndexBehavi
 local scaler = make("UIScale")
 local root = make("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = gui }, { scaler })
 
+-- Mobile mode: the 3D view covers most of the display (in desktop mode Studio's panels take two thirds).
+local function fullScreen()
+	if not (DISPLAY and DPI) or DISPLAY[1] == 0 then return false end
+	local px = workspace.CurrentCamera.ViewportSize * (DPI / 96)
+	return px.X * px.Y >= 0.6 * DISPLAY[1] * DISPLAY[2]
+end
+
 -- Sizes are in Android dp. UI_SCALE = GUI units per dp (density / Studio's DPI scale). A view too small
 -- for the layout (portrait needs 340 dp across, landscape 330 dp down) shrinks it just enough.
 local relayout -- forward
@@ -318,6 +328,8 @@ stroke("strokeMuted").Parent = topBar
 
 button({ icon = "undo", order = 1, onTap = function() CHS:Undo() end }).Parent = topBar
 button({ icon = "redo", order = 2, onTap = function() CHS:Redo() end }).Parent = topBar
+-- In mobile mode the app's Desktop button sits over the top right corner.
+local appGap = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 1), LayoutOrder = 9, Parent = topBar })
 local title = text({ text = game.Name, weight = W.Bold, size = 17, order = 3, frame = UDim2.new(0, 0, 1, 0) })
 title.Parent = topBar
 fill().Parent = title
@@ -1028,6 +1040,7 @@ function relayout()
 	end
 	topBar.Position = UDim2.fromOffset(left, M)
 	topBar.Size = UDim2.new(1, -(left + M), 0, TOP)
+	appGap.Size = UDim2.fromOffset(fullScreen() and 100 or 0, 1)
 	local top = M + TOP + M
 	sheet.Position = UDim2.fromOffset(left, top)
 	sheet.Size = UDim2.fromOffset(landscape and math.min(w - left - M, 560) or w - left - M, bottom - top)
@@ -1099,16 +1112,24 @@ if plugin then
 	local toggle = toolbar:CreateButton("Touch UI", "Touch layout for phones",
 		"rbxasset://studio_svg_textures/Shared/WidgetIcons/Dark/Standard/Explorer@2x.png")
 	toggle.ClickableWhenViewportHidden = true
-	local function set(v)
-		plugin:SetSetting("enabled", v)
-		toggle:SetActive(v)
-		if v and not gui.Parent then mount()
-		elseif not v and gui.Parent then gui.Parent = nil end
+	-- Shown in mobile mode, and wherever the button turned it on (remembered).
+	local wanted = plugin:GetSetting("enabled") == true
+	local function update()
+		local show = wanted or fullScreen()
+		toggle:SetActive(show)
+		if show and not gui.Parent then mount()
+		elseif not show and gui.Parent then gui.Parent = nil end
+		if gui.Parent then relayout() end
 	end
-	toggle.Click:Connect(function() set(not gui.Parent) end)
-	_G.__sdTouch = function() set(false) end
+	toggle.Click:Connect(function()
+		wanted = not gui.Parent
+		plugin:SetSetting("enabled", wanted)
+		update()
+	end)
+	on(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), update)
+	_G.__sdTouch = function() wanted = false; update() end
 	plugin.Unloading:Connect(unmount)
-	set(plugin:GetSetting("enabled") == true)
+	update()
 else
 	mount()
 	return "mounted " .. tostring(gui.AbsoluteSize) .. " scale " .. scaler.Scale

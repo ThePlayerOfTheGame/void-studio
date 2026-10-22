@@ -65,6 +65,13 @@ final class Runtime {
      * distance (420 dpi phone -> 144 DPI, 150%). The X server reports the same DPI, since Wine scales
      * windows by the ratio between the display's DPI and Windows' DPI when they differ.
      */
+    /** The display's full size in pixels (system bars included). */
+    static android.graphics.Point realSize(Context ctx) {
+        android.graphics.Point p = new android.graphics.Point();
+        ((android.view.WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealSize(p);
+        return p;
+    }
+
     static int studioDpi(Context ctx) {
         int density = ctx.getResources().getDisplayMetrics().densityDpi;
         return Math.max(96, Math.min(240, Math.round(96f * density / 160 * 0.6f / 24) * 24));
@@ -100,6 +107,7 @@ final class Runtime {
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
+                "SD_DISPLAY_W=" + realSize(ctx).x, "SD_DISPLAY_H=" + realSize(ctx).y,
                 "/bin/bash", "/opt/studio-droid/scripts/" + script));
         cmd.addAll(Arrays.asList(args));
 

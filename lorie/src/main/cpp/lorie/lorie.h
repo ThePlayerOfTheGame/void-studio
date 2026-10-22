@@ -290,6 +290,10 @@ struct Renderer {
     volatile int viewportX = 0, viewportY = 0, viewportW = 0, viewportH = 0, expectedW = 0, expectedH = 0;
     volatile int hiddenBottom = 0;
     volatile int zoomPercent = 100;
+    // A fixed part of the X screen drawn over the whole surface, pixel for pixel (Studio Droid's mobile
+    // mode shows only Studio's 3D view). Zero width = off.
+    volatile int cropX = 0, cropY = 0, cropW = 0, cropH = 0;
+    volatile int cropDstX = 0, cropDstY = 0, cropDstW = 0, cropDstH = 0; // where on the surface; zero = all of it
     // Source point a pinch wants kept at a given viewport fraction. Negative sourceX = no pinch.
     volatile float pinchAnchorSourceX = -1.f, pinchAnchorSourceY = -1.f;
     volatile float pinchAnchorFracX = 0.5f, pinchAnchorFracY = 0.5f;
@@ -354,6 +358,7 @@ struct Renderer {
     void setWindow(JNIEnv* env, jobject jsfc);
     void setViewport(int x, int y, int w, int h, int ew, int eh, int hidden);
     void setZoom(int percent);
+    void setCrop(int x, int y, int w, int h, int dx, int dy, int dw, int dh);
     void setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY);
     void clearZoomAnchor();
     void setFollowCursorPan(bool enabled);

@@ -4,6 +4,7 @@
  *   studiowin fill              maximize it (with no window manager Wine maximizes to the screen)
  *   studiowin place X Y W H     put its outer rectangle there (mobile mode)
  *   studiowin close             close it like its close button (Studio asks about unsaved work)
+ *   studiowin view              print its rectangle and its 3D view's (Windows coordinates)
  *   studiowin list              print every top-level window (for debugging)
  *
  * The app has no X window manager, and Wine does not pass resizes made from the X side to the
@@ -80,6 +81,24 @@ static BOOL CALLBACK visibility(HWND hwnd, LPARAM unused)
     return TRUE;
 }
 
+/* The largest visible child window: Studio's 3D view (its only big native child; the panels are drawn
+   inside Studio's window by Qt). */
+static HWND view;
+static LONG view_area;
+static BOOL CALLBACK largest_child(HWND hwnd, LPARAM unused)
+{
+    (void)unused;
+    RECT r;
+    if (!IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &r))
+        return TRUE;
+    LONG area = (r.right - r.left) * (r.bottom - r.top);
+    if (area > view_area) {
+        view = hwnd;
+        view_area = area;
+    }
+    return TRUE;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -113,19 +132,30 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "fill")) {
         /* Not SW_MAXIMIZE: Wine leaves maximizing to the X window manager (there is none here), so
-           the X window would keep its old size. Give the window the screen's rectangle instead,
-           its frame just outside the screen like a maximized window's. */
+           the X window would keep its old size. Give the window the screen's rectangle instead, its
+           frame and title bar just outside the screen. With the title bar on screen Wine put the X
+           window at the client area's top (y = 39) but placed Studio's Direct3D surfaces (the 3D view)
+           without that offset, so touches landed 39 pixels below what they hit on screen. */
         MONITORINFO mi = { sizeof(mi) };
         GetMonitorInfoW(MonitorFromWindow(best, MONITOR_DEFAULTTONEAREST), &mi);
         RECT want = mi.rcMonitor, r;
-        AdjustWindowRectEx(&want, GetWindowLongW(best, GWL_STYLE) & ~WS_CAPTION | WS_BORDER, FALSE,
-                           GetWindowLongW(best, GWL_EXSTYLE));
+        AdjustWindowRectEx(&want, GetWindowLongW(best, GWL_STYLE), FALSE, GetWindowLongW(best, GWL_EXSTYLE));
         GetWindowRect(best, &r);
         if (IsZoomed(best))
             ShowWindow(best, SW_RESTORE);
         if (!EqualRect(&r, &want))
             SetWindowPos(best, NULL, want.left, want.top, want.right - want.left, want.bottom - want.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
+    } else if (!strcmp(argv[1], "view")) {
+        /* "WX WY WW WH VX VY VW VH": the main window's and the 3D view's rectangles on the Windows side. */
+        EnumChildWindows(best, largest_child, 0);
+        RECT w, v = {0};
+        GetWindowRect(best, &w);
+        if (view)
+            GetWindowRect(view, &v);
+        printf("%ld %ld %ld %ld %ld %ld %ld %ld\n", w.left, w.top, w.right - w.left, w.bottom - w.top,
+               v.left, v.top, v.right - v.left, v.bottom - v.top);
+        return view ? 0 : 1;
     } else if (!strcmp(argv[1], "close")) {
         /* Like clicking the close button: Studio asks about unsaved changes, then exits. */
         PostMessageW(best, WM_CLOSE, 0, 0);

@@ -687,6 +687,15 @@ void Renderer::setZoom(int percent) {
     });
 }
 
+void Renderer::setCrop(int x, int y, int w, int h, int dx, int dy, int dw, int dh) {
+    withStateLock({
+        cropX = x; cropY = y; cropW = w; cropH = h;
+        cropDstX = dx; cropDstY = dy; cropDstW = dw; cropDstH = dh;
+        reportedViewportX = reportedViewportY = reportedViewportW = reportedViewportH = -1;
+        reportedSourceLeft = reportedSourceTop = reportedSourceWidth = reportedSourceHeight = -1.f;
+    });
+}
+
 void Renderer::setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY) {
     withStateLock({
         pinchAnchorSourceX = sourceX;
@@ -1030,6 +1039,22 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
                        : (sourceHeight < (float) expectedH ? panSourceTop : 0.f);
     }
     float sourceLeft = panSourceLeft, sourceTop = panSourceTop;
+
+    // A crop replaces all of the above: that rectangle of the X screen over the given part of the
+    // surface (the whole surface if none). The
+    // reported source rectangle is the crop, so touches map into it.
+    if (cropW > 0 && cropH > 0 && cropX >= 0 && cropY >= 0 &&
+        cropX + cropW <= desc->width && cropY + cropH <= desc->height) {
+        bool dst = cropDstW > 0 && cropDstH > 0;
+        renderViewportX = dst ? cropDstX : 0;
+        renderViewportY = dst ? cropDstY : 0;
+        renderViewportW = dst ? cropDstW : surfaceW;
+        renderViewportH = dst ? cropDstH : surfaceH;
+        sourceLeft = (float) cropX;
+        sourceTop = (float) cropY;
+        sourceWidth = logicalSourceWidth = (float) cropW;
+        sourceHeight = logicalSourceHeight = (float) cropH;
+    }
 
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, surfaceW, surfaceH);

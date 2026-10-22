@@ -432,6 +432,11 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                 if (!r || r->destroyed) return;
                 r->renderer.setZoom(percent);
             }},
+            {"setRendererCrop", "(JIIIIIIII)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint x, jint y, jint w, jint h, jint dx, jint dy, jint dw, jint dh) {
+                auto* r = (LorieViewResources*) ptr;
+                if (!r || r->destroyed) return;
+                r->renderer.setCrop(x, y, w, h, dx, dy, dw, dh);
+            }},
             {"setZoomAnchor", "(JFFFF)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jfloat sourceX, jfloat sourceY, jfloat fracX, jfloat fracY) {
                 auto* r = (LorieViewResources*) ptr;
                 if (!r || r->destroyed) return;

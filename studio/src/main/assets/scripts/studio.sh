@@ -49,7 +49,8 @@ PY
 
 # The touch layout plugin (scripts/StudioDroidTouch.luau): written into the prefix's Plugins folder on
 # every start with the installed Studio's Foundation tokens (read by WebStudio's studiotheme.py) and this
-# screen's scale (Android dp per Studio GUI unit). Studio's Plugins tab > Touch UI turns it on or off.
+# screen's scale (Android dp per Studio GUI unit) and size. It turns itself on in mobile mode (the 3D view
+# then covers the display); Studio's Plugins tab > Touch UI turns it on or off otherwise.
 install_touch() {
     local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
     local src=/opt/studio-droid/scripts/StudioDroidTouch.luau
@@ -58,12 +59,14 @@ install_touch() {
     mkdir -p "$dir"
     { (cd /opt/webstudio 2>/dev/null && WEBSTUDIO_PLATFORM=android WEBSTUDIO_PREFIX="$WINEPREFIX" \
         python3 studiotheme.py --plugin "$src" app) || cat "$src"; } \
-        | sed "s/--\[\[SD_UISCALE\]\] nil/$scale/" > "$dir/StudioDroidTouch.lua.part" \
+        | sed -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
+              -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" > "$dir/StudioDroidTouch.lua.part" \
         && mv "$dir/StudioDroidTouch.lua.part" "$dir/StudioDroidTouch.lua"
 }
 
 # Desktop mode: keep Studio's main window filling the screen (see fill.py).
 start_fill() {
+    rm -f /tmp/studio-droid-crop   # mobile mode's crop is worked out again for this Studio
     # Same Wine hidden-window cleanup as the desktop bottle, adapted for X without a WM.
     # The watcher has its own singleton lock and waits before hiding transient windows.
     python3 /opt/studio-droid/scripts/hide-stray-windows.py --watch $WINE >/dev/null 2>&1 &

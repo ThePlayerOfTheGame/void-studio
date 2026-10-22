@@ -709,6 +709,16 @@ public class LorieView extends SurfaceView implements InputStub {
     @FastNative private native void sendWindowChange(long ptr, int width, int height, int framerate, String name);
     @FastNative private native void setViewport(long ptr, int x, int y, int width, int height, int expectedWidth, int expectedHeight, int hiddenBottom);
     @FastNative private native void setRendererZoom(long ptr, int percent);
+    @FastNative private native void setRendererCrop(long ptr, int x, int y, int width, int height, int dx, int dy, int dw, int dh);
+
+    /**
+     * Shows only this rectangle of the X screen, drawn over {@code dst} (view pixels; the part of the view
+     * not covered by bars) pixel for pixel when the sizes match; width 0 = the whole screen as usual.
+     */
+    public void setCrop(int x, int y, int width, int height, Rect dst) {
+        if (mNativeContext != 0)
+            setRendererCrop(mNativeContext, x, y, width, height, dst.left, dst.top, dst.width(), dst.height());
+    }
     @FastNative private native void setZoomAnchor(long ptr, float sourceX, float sourceY, float fracX, float fracY);
     @FastNative private native void clearZoomAnchor(long ptr);
     @FastNative private native void setFollowCursorPan(long ptr, boolean enabled);

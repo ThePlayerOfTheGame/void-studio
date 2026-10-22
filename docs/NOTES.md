@@ -179,3 +179,32 @@ so it needs no MCP, WebView, web server or screenshots. Off by default; Plugins 
   while the window went to x=-105), and caps framed windows at the screen size (a WS_POPUP style lifts
   that). So the touch UI gets the 3D view Studio's own layout leaves; closing Studio's side panels
   (Toolbox, Explorer, Properties...) gives it the full width.
+
+## Mobile mode: only Studio's 3D view (0.2.29)
+
+Mobile mode shows nothing but Studio's 3D view, edge to edge and pixel for pixel, with the touch layout
+plugin inside it. Studio itself is unchanged and fills its X screen as in desktop mode; the X screen is
+made larger than the phone and the display shows only the 3D view's part of it:
+
+- The app writes `mobile W H` to /tmp/studio-droid-mode (the view minus the extra-keys bar,
+  LorieView.getAvailableRect; it is rewritten on every layout change, so rotation and the bar re-fit).
+- fill.py keeps Studio's window on the screen, finds the 3D view (the largest viewable classless
+  Direct3D surface; Wine puts those under a 1x1 holder in screen coordinates, not inside Studio's window),
+  lowers any surface stacked over its top edge (Studio's 60 px document tab bar overlaps it), and works
+  out the X screen size at which the 3D view is W x H (Studio shares extra room with its docks, the X
+  server rounds widths down to 8 and Studio sizes the view in ~17 px steps, so a view up to 24 px larger
+  is accepted and requests aim 12 px over). It reports `screen SW SH` and `crop X Y W H` (or `crop off`
+  while a Studio dialog, a classed window of at least 200x90, is up) in /tmp/studio-droid-crop.
+- The app sets that size as Termux:X11's custom resolution and calls LorieView.setCrop: the renderer
+  (renderer.cpp, Renderer::setCrop) draws that rectangle over the available area and reports it as the
+  source rectangle, so touches map through it like pinch zoom.
+- studiowin fill now puts Studio's title bar above the screen. With it on screen Wine put the X window at
+  the client area (y = 39) but Studio's Direct3D surfaces without that offset: touches landed 39 px below
+  what they hit on screen (in desktop mode too).
+- Guards: a crop file is deleted when mobile mode starts and when Studio starts; mobile mode starts from
+  the native resolution; a window or surface reaching past the screen (Studio's window is at least 960 px
+  wide) first gets a screen big enough for it.
+
+Verified on emulator-5554: start page and Baseplate cropped exactly (1080 x 2205 with the keys bar off,
+1080 x 2008 with it), touches land on what they show, AutoRecovery dialog lifts the crop, desktop <->
+mobile switching, landscape (2268 x 943, the plugin's rail layout). Mobile mode no longer starts WebStudio.
