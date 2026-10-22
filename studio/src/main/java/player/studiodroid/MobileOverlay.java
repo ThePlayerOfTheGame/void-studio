@@ -53,13 +53,16 @@ final class MobileOverlay {
         }
         if (pill != null)
             root.removeView(pill);
-        if (overlay != null) {
-            overlay.setVisibility(View.VISIBLE);
-            return;
+        if (overlay == null) {
+            overlay = new Overlay(activity, activity.getInputView());
+            overlay.setTag(OVERLAY);
+            root.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
         }
-        Overlay web = new Overlay(activity, activity.getInputView());
-        web.setTag(OVERLAY);
-        root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        // Above everything the display draws, Termux:X11's extra-keys bar included (the touch editor
+        // has its own controls); Termux:X11 shows and hides that bar itself, so cover it, don't hide it.
+        overlay.setVisibility(View.VISIBLE);
+        overlay.setElevation(1000f);
+        overlay.bringToFront();
     }
 
     /** In desktop mode, a small button brings the touch editor back. */

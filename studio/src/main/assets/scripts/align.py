@@ -15,7 +15,7 @@ def run(*cmd):
 
 
 def screen():
-    w, h = re.search(r'dimensions:\s+(\d+)x(\d+)', run('xdpyinfo'))[1:3]
+    w, h = re.search(r'dimensions:\s+(\d+)x(\d+)', run('xdpyinfo')).groups()
     return int(w), int(h)
 
 
