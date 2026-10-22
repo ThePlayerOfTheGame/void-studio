@@ -1,0 +1,98 @@
+# Studio Droid — notes
+
+Roblox Studio as an Android app: Soda Wine inside a PRoot Linux userland, drawn by an embedded
+Termux:X11 server, with two ways to use it — the full Studio window (desktop mode) and the
+WebStudio touch editor (mobile mode).
+
+## How it fits together
+
+| Layer | What | Where it comes from |
+|---|---|---|
+| Display | Termux:X11 `lorie` X server, started by the app in a child process (`app_process`) | built into the APK (GPL-3) |
+| Linux userland | Arch Linux x86_64 bootstrap 2026.10.01 / Arch Linux ARM, run through PRoot (no root) | downloaded on first run, checksum-checked |
+| Wine | Soda 11.0-10 (Bottles' Proton-based Wine, same as the desktop bottle) | Bottles' GitHub release, SHA-256 pinned |
+| Direct3D | DXVK 2.3.1 (the version the desktop bottle settled on) | DXVK's GitHub release, SHA-256 pinned |
+| x86 on ARM | box64 0.4.4 (FEX-2610 arm64ec kept as an option) | built for the app, `rootfs-extra-aarch64.tgz` |
+| GPU on Adreno | Mesa 26.2.5 Turnip with the kgsl backend | built for the app |
+| Roblox Studio | Roblox's own `RobloxStudioInstaller.exe` | downloaded from `setup.rbxcdn.com` on the device |
+| Touch editor | WebStudio, `android` branch (`WEBSTUDIO_PLATFORM=android`), 127.0.0.1 only | bundled `webstudio.tgz` |
+
+Everything lives in the app's private directory (`/data/data/player.studiodroid/files`):
+`rootfs/` (Linux, Wine, the Wine prefix with Studio in `rootfs/root/prefix`), `bin/` (PRoot),
+`tmp/` (X socket), `logs/`, `downloads/`.
+
+## Bundling Studio vs. bring-your-own-installer
+
+Roblox's Terms of Use (version effective November 1, 2026, "Restrictions of Use"):
+
+> Users may not (a) lease, lend, sell, redistribute, or sublicense any part of the Services;
+> (b) copy, modify, distribute, publicly perform or display, reverse engineer, disassemble, modify,
+> or create derivative works of the Services or related or implemented technology; …
+
+"Services" covers Roblox's applications, Studio included. Shipping an APK with Studio inside
+would be redistribution, so the app never contains Studio: it downloads Roblox's own installer
+from Roblox's CDN on the user's device, the user signs in under Roblox's terms, and Studio's
+files are not modified (the app only writes Studio's own settings files, e.g. turning on
+"Enable Studio as MCP server"). This is the model Vinegar (the long-standing open-source
+Linux launcher for Studio) uses. Not legal advice; if this were published, ask Roblox.
+
+Other licences if the APK is ever shared: Termux:X11 is GPL-3 (so is this app, source must be
+offered), PRoot GPL-2, talloc LGPL-3, box64/Mesa/FEX/DXVK MIT/zlib; Soda (Wine) is LGPL and is
+downloaded, not bundled. Microsoft's WebView2 is installed by Roblox's installer, not by the app.
+Don't use Roblox's logo as the app icon (trademark); "for Roblox Studio" in text is descriptive.
+
+## Keeping the sign-in through updates
+
+Studio keeps its sign-in in Wine's Credential Manager, i.e. the prefix's `user.reg`
+(`RobloxStudioAuth.ROBLOSECURITY<userid>`, an access token, cookies). It survives:
+
+- **Studio's own updates** — new `Versions/version-*` folders, registry untouched; the app always
+  starts the newest version.
+- **App updates** — Android keeps app data when the new APK has the same signature. Every build is
+  signed with one key (`/mnt/storage/Android/keys/studio-droid.jks`, outside git). Losing that key
+  means the next version must be installed after an uninstall, which deletes the sign-in.
+  Verified on the emulator: 0.1.0 → 0.1.6 in place, `user.reg` byte-identical.
+- **Wine (Soda) updates** — Wine updates a prefix in place (`wineboot -u`); the registry stays.
+  Setup never recreates an existing prefix; "Repair setup" only adds what is missing.
+
+It does not survive: uninstalling, "Clear storage" in Android settings, or a different signing key.
+`android:allowBackup="false"`, so the tokens are not copied into Google backups.
+
+## Uninstall
+
+Nothing is written outside the app's private directory (no shared storage, no other apps), so
+Android's uninstall removes all of it: verified on the emulator — 4.2 GB of app data, 4.18 GB freed,
+no PRoot/Wine/X processes left, nothing in shared storage. One thing an uninstall cannot do is sign
+out on Roblox's side: the session stays valid until it expires. Sign out in Studio first if that
+matters (a "Sign out and remove" button could do this later).
+
+## Studio updates and the mobile GUI
+
+Studio updates itself; nothing in the app pins a Studio version. What a Studio update can break:
+
+- **Studio's own MCP tools** (`StudioMCP.exe`: `execute_luau`, captures, input) — WebStudio's
+  bridge depends on them. These are Roblox's public AI-assistant interface and change slowly.
+- **Engine APIs WebStudio's bridge uses** (ReflectionService, ScriptEditorService, CaptureService,
+  StudioDeviceSimulatorService): public, deprecated slowly. Explorer and Properties are built from
+  ReflectionService at run time, so new classes and properties show up without changes.
+- **Wine compatibility**: a Studio that needs a newer Windows feature can need a newer Soda; that
+  is a pinned version bump in `setup.sh`.
+
+The "mobile GUI as a theme" question: Studio's themes are colours only. The new UI's ribbon,
+Explorer and Properties are Luau built-in plugins (`BuiltInPlugins/*.rbxm`), replaced on every
+update, so editing them would not last. What lasts: a saved docking layout, user plugins, and
+a touch layer outside Studio — which is what mobile mode is.
+
+## Known problems (2026-10-22)
+
+- **Phone (POCO F1, SD845, Android 11, kernel 4.9, 39-bit address space):**
+  FEX arm64ec — Soda's bundled FEX crashes in a new thread (access violation in ntdll, then an
+  endless unwind); FEX-2610 hangs at the same installer step. box64 0.4.4 runs the installer, and
+  Studio starts only with the JIT off below `0x140000000` (`BOX64_NODYNAREC`, set in env.sh); with
+  the JIT everywhere Studio's heap is corrupted within 15 s (crash in Qt5Core). Studio inside the
+  app on the phone is untested (the phone was locked); the chroot test lost its X connection under
+  Xvfb, which the app's own X server does not share.
+- **Memory:** Studio + WebView2 needed more than a 4 GB emulator (Android's low-memory killer took
+  the app). The phone has 5.5 GB.
+- **Emulator graphics** use Mesa's software Vulkan (lavapipe); a gfxstream driver would use the PC's
+  GPU.
