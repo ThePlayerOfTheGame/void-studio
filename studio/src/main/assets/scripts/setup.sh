@@ -10,6 +10,11 @@ SODA_X86_64_URL=https://github.com/bottlesdevs/wine/releases/download/$SODA_VERS
 SODA_X86_64_SHA=14633fabd180d308d2c1ebcb84a16f36d0484dded5809c64f8a7c93e654d7296
 SODA_AARCH64_URL=https://github.com/bottlesdevs/wine/releases/download/$SODA_VERSION/$SODA_VERSION-aarch64.tar.xz
 SODA_AARCH64_SHA=c277585a98989ea05c8f76f0f6f907ee718c7f5a90e222f302eaff8aa5fe50c1
+# Microsoft's Fixed Version WebView2 runtime (x64, all 64-bit): Studio's sign-in page needs WebView2,
+# and the usual installer is a 32-bit program, which Wine under box64 cannot run here.
+WEBVIEW2_VERSION=155.0.4283.62
+WEBVIEW2_URL=https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/232cf50b-3980-4531-afbb-779f446d7de1/Microsoft.WebView2.FixedVersionRuntime.$WEBVIEW2_VERSION.x64.cab
+WEBVIEW2_SHA=cf54aa717a0ebd05b40e87620724583cb6eb0a5b8b64764cc11e42822f68bf6c
 DXVK_URL=https://github.com/doitsujin/dxvk/releases/download/v2.3.1/dxvk-2.3.1.tar.gz
 DXVK_SHA=c51416d873ced17a6a52d1fb288f887148e9ab7841f25233b6aae24853956d2c
 
@@ -130,6 +135,16 @@ components)
         fi
     } > /tmp/studio-droid.reg
     $WINE regedit /S /tmp/studio-droid.reg
+    if [ "$SD_ENGINE" != native ] && [ ! -f "$WINEPREFIX/drive_c/webview2/$WEBVIEW2_VERSION/msedgewebview2.exe" ]; then
+        fetch "$WEBVIEW2_URL" "$WEBVIEW2_SHA" webview2.cab
+        say "unpacking WebView2 $WEBVIEW2_VERSION"
+        rm -rf "$WEBVIEW2_VERSION.tmp" && mkdir "$WEBVIEW2_VERSION.tmp"
+        bsdtar -xf webview2.cab -C "$WEBVIEW2_VERSION.tmp" && rm webview2.cab
+        mkdir -p "$WINEPREFIX/drive_c/webview2"
+        rm -rf "$WINEPREFIX/drive_c/webview2/$WEBVIEW2_VERSION"
+        mv "$WEBVIEW2_VERSION.tmp"/Microsoft.WebView2.FixedVersionRuntime.* "$WINEPREFIX/drive_c/webview2/$WEBVIEW2_VERSION"
+        rm -rf "$WEBVIEW2_VERSION.tmp"
+    fi
     $WINESERVER -w 2>/dev/null || true
     say "components done"
     ;;

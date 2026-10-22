@@ -12,6 +12,11 @@ export SteamGameId=robloxstudio
 # Studio's sign-in page is WebView2 (Edge). Its GPU process dies on software or translated
 # Direct3D here ("WebView2 process ended unexpectedly"), so let it draw on the CPU.
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS---disable-gpu}"
+# Where setup put Microsoft's Fixed Version WebView2 (on ARM, where its usual 32-bit installer
+# cannot run): WebView2's loader uses this folder instead of an installed runtime.
+for d in "$WINEPREFIX"/drive_c/webview2/*/msedgewebview2.exe; do
+    [ -f "$d" ] && export WEBVIEW2_BROWSER_EXECUTABLE_FOLDER="C:\\webview2\\$(basename "$(dirname "$d")")"
+done
 
 case "$SD_ENGINE" in
     box64)

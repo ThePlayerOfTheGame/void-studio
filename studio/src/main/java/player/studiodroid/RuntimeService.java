@@ -234,7 +234,15 @@ public class RuntimeService extends Service {
     static boolean webView2Installed(File root) {
         File dir = new File(root, "root/prefix/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application");
         String[] versions = dir.list();
-        return versions != null && versions.length > 0;
+        if (versions != null && versions.length > 0)
+            return true;
+        // Microsoft's Fixed Version runtime, unpacked by setup where the installer cannot run (ARM).
+        File[] fixed = new File(root, "root/prefix/drive_c/webview2").listFiles();
+        if (fixed != null)
+            for (File f : fixed)
+                if (new File(f, "msedgewebview2.exe").exists())
+                    return true;
+        return false;
     }
 
     /** Scripts and the touch editor ship inside the APK; refresh them in the rootfs on every start. */
