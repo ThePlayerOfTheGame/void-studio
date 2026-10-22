@@ -43,7 +43,7 @@ PY
 
 # Desktop mode: keep Studio's main window filling the screen (see fill.py).
 start_fill() {
-    pgrep -f '[f]ill.py' >/dev/null || python3 /opt/studio-droid/scripts/fill.py >/dev/null 2>&1 &
+    pgrep -f '[f]ill.py' >/dev/null || python3 /opt/studio-droid/scripts/fill.py $WINE >/dev/null 2>&1 &
 }
 
 case "$1" in

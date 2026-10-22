@@ -2,7 +2,7 @@
 
 The X screen follows the phone's display (it changes size when the phone rotates), and there is no
 window manager to maximize anything, so this checks every second and resizes Studio's main window when
-it no longer matches. It only acts while the app says desktop mode is on (/tmp/studio-droid-mode);
+it no longer matches (through studiowin.exe, on the Windows side). It only acts while the app says desktop mode is on (/tmp/studio-droid-mode);
 in mobile mode align.py places the window instead. Exits when Studio has gone.
 """
 import re
@@ -11,6 +11,7 @@ import sys
 import time
 
 MODE = '/tmp/studio-droid-mode'
+WINE = sys.argv[1:] or ['/opt/soda/bin/wine']   # the app's Wine command (box64 on ARM)
 
 
 def run(*cmd):
@@ -57,6 +58,7 @@ def studio_running():
 
 def main():
     seen = time.monotonic()
+    tried, last = 0.0, None
     while True:
         time.sleep(1)
         if studio_running():
@@ -69,9 +71,12 @@ def main():
         if not size or not win:
             continue
         g = geometry(win)
-        if g and g != (0, 0, size[0], size[1]):
-            run('xdotool', 'windowmove', win, '0', '0')
-            run('xdotool', 'windowsize', win, str(size[0]), str(size[1]))
+        # Ask once for every new window or screen size, and again whenever the X side disagrees.
+        if ((win, size) != last or (g and g != (0, 0, size[0], size[1]))) and time.monotonic() - tried > 3:
+            last = (win, size)
+            # Maximize from the Windows side: an X-side resize leaves Studio drawing at its old size.
+            tried = time.monotonic()
+            run(*WINE, '/opt/studio-droid/scripts/studiowin.exe', 'fill')
 
 
 sys.exit(main())
