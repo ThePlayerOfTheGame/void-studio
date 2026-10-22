@@ -141,7 +141,7 @@ public class RuntimeService extends Service {
                 try {
                     setup(out);
                     out.println("[studio-droid] setup finished");
-                } catch (Exception e) {
+                } catch (Throwable e) {  // Errors too: a crash here would take the whole app down
                     out.println("[studio-droid] setup failed: " + e);
                     Log.e(TAG, "setup failed", e);
                 }
@@ -299,7 +299,9 @@ public class RuntimeService extends Service {
         c.setConnectTimeout(30000);
         c.setReadTimeout(60000);
         try (InputStream in = c.getInputStream()) {
-            return new String(in.readAllBytes()).trim();
+            java.io.ByteArrayOutputStream text = new java.io.ByteArrayOutputStream();
+            copy(in, text);  // InputStream.readAllBytes() needs Android 13
+            return text.toString().trim();
         } finally {
             c.disconnect();
         }
