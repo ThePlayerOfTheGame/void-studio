@@ -1,0 +1,37 @@
+apply plugin: 'com.android.application'
+apply from: '../lorie/version.gradle'
+
+android {
+    namespace 'player.studiodroid'
+    compileSdkVersion 34
+    ndkVersion termuxX11NdkVersion
+    defaultConfig {
+        applicationId "player.studiodroid"
+        minSdkVersion 26
+        // 28 keeps exec() from the app's own files allowed (W^X applies from 29),
+        // which the bundled Wine runtime needs.
+        //noinspection ExpiredTargetSdkVersion
+        targetSdkVersion 28
+        versionCode 1
+        versionName "0.1.0"
+    }
+
+    buildFeatures.buildConfig true
+    compileOptions.sourceCompatibility JavaVersion.VERSION_1_9
+    compileOptions.targetCompatibility JavaVersion.VERSION_1_9
+    buildTypes.debug {
+        minifyEnabled false
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.each { output ->
+            output.outputFileName.set("studio-droid-${variant.buildType}.apk")
+        }
+    }
+}
+
+dependencies {
+    implementation project(':lorie')
+}

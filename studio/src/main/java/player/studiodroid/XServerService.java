@@ -1,0 +1,127 @@
+package player.studiodroid;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.os.Build;
+import android.os.IBinder;
+import android.util.Log;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.Map;
+
+/**
+ * Keeps the embedded Termux:X11 server running in a child process of this app.
+ *
+ * The server is lorie's CmdEntryPoint started through app_process with this APK as its class
+ * path, the same way the `termux-x11` command starts it, but as this app's own uid and SELinux
+ * domain, so the display activity can talk to it over binder.
+ */
+public class XServerService extends Service {
+    private static final String TAG = "StudioDroid";
+    private static final String CHANNEL = "xserver";
+    static final String DISPLAY = ":0";
+
+    private Process server;
+
+    /** Directory used as the server's TMPDIR: the socket is $TMPDIR/.X11-unix/X0. */
+    static File tmpDir(android.content.Context ctx) {
+        File dir = new File(ctx.getFilesDir(), "tmp");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        return dir;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Display server", NotificationManager.IMPORTANCE_LOW));
+        Notification n = new Notification.Builder(this, CHANNEL)
+                .setContentTitle(getString(R.string.lorie_app_name))
+                .setContentText("Display server running")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
+                .build();
+        startForeground(1, n);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        startServer();
+        return START_STICKY;
+    }
+
+    /** Keyboard layouts for the server (xkeyboard-config), unpacked from assets once per version. */
+    private File xkbDir() throws IOException {
+        File dir = new File(getFilesDir(), "xkb");
+        File stamp = new File(dir, ".version");
+        String version = String.valueOf(BuildConfig.VERSION_CODE);
+        if (stamp.exists() && version.equals(new String(java.nio.file.Files.readAllBytes(stamp.toPath()))))
+            return dir;
+        try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(getAssets().open("xkb.zip"))) {
+            java.util.zip.ZipEntry e;
+            byte[] buf = new byte[65536];
+            while ((e = zip.getNextEntry()) != null) {
+                File out = new File(dir, e.getName());
+                //noinspection ResultOfMethodCallIgnored
+                out.getParentFile().mkdirs();
+                try (java.io.FileOutputStream os = new java.io.FileOutputStream(out)) {
+                    for (int n; (n = zip.read(buf)) > 0; )
+                        os.write(buf, 0, n);
+                }
+            }
+        }
+        java.nio.file.Files.write(stamp.toPath(), version.getBytes());
+        return dir;
+    }
+
+    private synchronized void startServer() {
+        if (server != null && server.isAlive())
+            return;
+        File xkb;
+        try {
+            xkb = xkbDir();
+        } catch (IOException e) {
+            Log.e(TAG, "Failed to unpack keyboard layouts", e);
+            return;
+        }
+        File tmp = tmpDir(this);
+        // A stale socket or lock from a killed server makes the new one refuse to start.
+        new File(tmp, ".X11-unix/X0").delete();
+        new File(tmp, ".X0-lock").delete();
+
+        String apk = getApplicationInfo().sourceDir;
+        ProcessBuilder pb = new ProcessBuilder("/system/bin/app_process",
+                "-Xnoimage-dex2oat", "-Djava.class.path=" + apk, "/system/bin",
+                "com.termux.x11.CmdEntryPoint", DISPLAY, "-ac", "-legacy-drawing");
+        Map<String, String> env = pb.environment();
+        env.put("TMPDIR", tmp.getAbsolutePath());
+        env.put("XKB_CONFIG_ROOT", xkb.getAbsolutePath());
+        env.put("CLASSPATH", apk);
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(new File(getFilesDir(), "xserver.log"));
+        try {
+            server = pb.start();
+            Log.i(TAG, "X server started, TMPDIR=" + tmp);
+        } catch (IOException e) {
+            Log.e(TAG, "Failed to start the X server", e);
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        if (server != null)
+            server.destroy();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+}

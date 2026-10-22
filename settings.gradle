@@ -1,4 +1,6 @@
-include ':shell-loader:stub'
-include ':shell-loader'
+// Studio Droid: lorie (Termux:X11) embedded in our own host app. Termux's companion
+// shell-loader is not needed; only its API stub, which lorie compiles against.
+include ':stub'
+project(':stub').projectDir = file('shell-loader/stub')
 include ':lorie'
-include ':lorie-app'
+include ':studio'
