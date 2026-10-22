@@ -98,7 +98,7 @@ public class XServerService extends Service {
         String apk = getApplicationInfo().sourceDir;
         ProcessBuilder pb = new ProcessBuilder("/system/bin/app_process",
                 "-Xnoimage-dex2oat", "-Djava.class.path=" + apk, "/system/bin",
-                "com.termux.x11.CmdEntryPoint", DISPLAY, "-ac", "-legacy-drawing");
+                "com.termux.x11.CmdEntryPoint", DISPLAY, "-ac", "-legacy-drawing", "-audit", "4");
         Map<String, String> env = pb.environment();
         env.put("TMPDIR", tmp.getAbsolutePath());
         env.put("XKB_CONFIG_ROOT", xkb.getAbsolutePath());

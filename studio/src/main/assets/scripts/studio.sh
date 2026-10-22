@@ -23,6 +23,24 @@ set_dpi() {
     say "UI scale: $dpi DPI"
 }
 
+# Studio's flag overrides (ClientSettings/ClientAppSettings.json in the version folder, merged, so
+# other overrides survive). Roblox A/B-tests the sign-in screen: installs outside the rollout get a
+# WebView2 dialog, which keeps dying here; inside it they get the built-in page with QR quick
+# sign-in. Put every install in the rollout. Studio updates into a new folder: done on every start.
+set_flags() {
+    python3 - "$1/ClientSettings/ClientAppSettings.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+try:
+    flags = json.load(open(path))
+except (OSError, ValueError):
+    flags = {}
+flags['FIntStudioLoginPageRolloutPercent4'] = 100
+os.makedirs(os.path.dirname(path), exist_ok=True)
+json.dump(flags, open(path, 'w'), indent=1)
+PY
+}
+
 # Desktop mode: keep Studio's main window filling the screen (see fill.py).
 start_fill() {
     pgrep -f '[f]ill.py' >/dev/null || python3 /opt/studio-droid/scripts/fill.py >/dev/null 2>&1 &
@@ -67,6 +85,7 @@ PY
     # Interpreting that range lets Studio start; only for Studio, everything else stays fast.
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     set_dpi
+    set_flags "$dir"
     start_fill
     say "starting $(basename "$dir")"
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
