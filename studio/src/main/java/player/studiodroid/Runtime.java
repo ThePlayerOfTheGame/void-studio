@@ -99,6 +99,7 @@ final class Runtime {
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
                 "SD_DPI=" + studioDpi(ctx),
+                "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
                 "/bin/bash", "/opt/studio-droid/scripts/" + script));
         cmd.addAll(Arrays.asList(args));
 

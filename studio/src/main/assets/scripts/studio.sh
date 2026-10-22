@@ -47,6 +47,21 @@ json.dump(flags, open(path, 'w'), indent=1)
 PY
 }
 
+# The touch layout plugin (scripts/StudioDroidTouch.luau): written into the prefix's Plugins folder on
+# every start with the installed Studio's Foundation tokens (read by WebStudio's studiotheme.py) and this
+# screen's scale (Android dp per Studio GUI unit). Off until turned on from Studio's Plugins tab.
+install_touch() {
+    local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
+    local src=/opt/studio-droid/scripts/StudioDroidTouch.luau
+    local scale
+    scale=$(python3 -c "print(round(${SD_DENSITY:-160} / 160 / (${SD_DPI:-96} / 96), 3))")
+    mkdir -p "$dir"
+    { (cd /opt/webstudio 2>/dev/null && WEBSTUDIO_PLATFORM=android WEBSTUDIO_PREFIX="$WINEPREFIX" \
+        python3 studiotheme.py --plugin "$src" app) || cat "$src"; } \
+        | sed "s/--\[\[SD_UISCALE\]\] nil/$scale/" > "$dir/StudioDroidTouch.lua.part" \
+        && mv "$dir/StudioDroidTouch.lua.part" "$dir/StudioDroidTouch.lua"
+}
+
 # Desktop mode: keep Studio's main window filling the screen (see fill.py).
 start_fill() {
     # Same Wine hidden-window cleanup as the desktop bottle, adapted for X without a WM.
@@ -95,6 +110,7 @@ PY
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     set_dpi
     set_flags "$dir"
+    install_touch
     start_fill
     say "starting $(basename "$dir")"
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}

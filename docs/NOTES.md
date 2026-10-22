@@ -137,3 +137,34 @@ Both install/run launch the watcher with the configured Wine command (including 
 Verified live on emulator-5554: the three squares and the stale 600 x 195 blank dialog vanished;
 Place1 and Studio PID 21782 stayed running, with the viewport and editor panels visible.
 Version 0.2.18 APK is built; installation is deferred while the user's place is open.
+
+## Touch layout as a Studio plugin (experiment, 2026-10-22)
+
+`scripts/StudioDroidTouch.luau` is a user plugin that draws a touch UI over Studio's 3D view (CoreGui):
+top bar (undo, redo, place, Run, exit), bottom bar (Select/Move/Scale/Rotate via
+`plugin:SelectRibbonTool`, Explorer, Properties, Insert), a selection chip (focus, duplicate, delete),
+camera pads (zoom, orbit and pan drags) and a bottom sheet for Explorer / Properties / Insert. It uses
+Studio's APIs directly (Selection, ChangeHistoryService, ReflectionService, StudioService class icons),
+so it needs no MCP, WebView, web server or screenshots. Off by default; Plugins tab > Touch UI toggles it.
+
+- Look: Foundation's Default theme tokens. User plugins cannot `require` CorePackages (it is nil at plugin
+  level), so `studio.sh install_touch` runs WebStudio's `studiotheme.py --plugin` to write the installed
+  Studio's tokens into the plugin, and the UI scale (Android dp per Studio GUI unit = density/160 ÷
+  SD_DPI/96, 1.75 on a 420 dpi screen). Studio's theme (Dark/Light) is followed live; icons are Studio's
+  own `rbxasset://studio_svg_textures/...` files.
+- Studio loads local plugins only at startup (a new file in Plugins is ignored until a restart).
+- Touch arrives as a mouse: GUI buttons get Activated; UserInputService InputBegan/Changed/Ended work in
+  the edit datamodel, so lists drag-scroll and the pads drag. Frames must be Active or taps on their empty
+  parts reach the 3D view (and change the selection).
+- One Studio GUI unit = 1.5 px at 144 DPI. In X coordinates the 3D view's GUI origin was (386.5, 244.5) in
+  that session (UserInputService:GetMouseLocation after an xdotool move is the reliable calibration).
+- Camera.Focus sits ~2 studs in front of the lens in edit mode, so the pads pivot on the selection's
+  centre or a raycast from the view centre, fixed for the whole drag.
+- MCP's execute_luau runs inside a ChangeHistory recording: calling it between Undo and Redo empties the
+  redo stack (a test artefact, not a plugin bug).
+- Verified on the emulator through MCP (the same file without `plugin`): Explorer (select, expand,
+  drag-scroll without stray taps), Properties (toggle, enum picker, text fields), Insert, Delete,
+  Undo/Redo, orbit/zoom, Light theme. Not yet verified: running as a real plugin (needs a Studio restart),
+  ribbon tools, opening scripts, Run/Stop.
+- Space: with Studio's panels open the 3D view is only 296 x 1104 units in portrait; the layout shrinks to
+  fit, but the intended use is Studio's window placed so the 3D view fills the screen (studiowin place).
