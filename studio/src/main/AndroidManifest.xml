@@ -10,14 +10,14 @@
         android:roundIcon="@mipmap/lorie_ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/LorieAppTheme"
-        android:extractNativeLibs="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:hardwareAccelerated="true">
 
-        <!-- The launcher entry is ours: it starts the X server first, then shows the display. -->
+        <!-- The launcher entry is ours: setup, then Studio in desktop or mobile mode. -->
         <activity
-            android:name=".StudioActivity"
+            android:name=".HomeActivity"
             android:exported="true"
-            android:theme="@android:style/Theme.NoDisplay">
+            android:theme="@android:style/Theme.Material.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -28,8 +28,17 @@
             <intent-filter tools:node="removeAll" />
         </activity>
 
+        <activity
+            android:name=".MobileActivity"
+            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|screenLayout|smallestScreenSize"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".XServerService"
+            android:exported="false" />
+        <service
+            android:name=".RuntimeService"
             android:exported="false" />
     </application>
 </manifest>

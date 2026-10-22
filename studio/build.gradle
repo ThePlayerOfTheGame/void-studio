@@ -3,7 +3,7 @@ apply from: '../lorie/version.gradle'
 
 android {
     namespace 'player.studiodroid'
-    compileSdkVersion 34
+    compileSdkVersion 37
     ndkVersion termuxX11NdkVersion
     defaultConfig {
         applicationId "player.studiodroid"
@@ -34,4 +34,5 @@ androidComponents {
 
 dependencies {
     implementation project(':lorie')
+    implementation 'com.github.luben:zstd-jni:1.5.7-22@aar'
 }

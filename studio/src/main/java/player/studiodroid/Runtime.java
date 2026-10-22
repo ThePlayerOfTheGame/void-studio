@@ -1,0 +1,100 @@
+package player.studiodroid;
+
+import android.content.Context;
+import android.os.Build;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+
+/** Where the Linux runtime lives inside the app, and how commands are started in it through PRoot. */
+final class Runtime {
+    // Note: java.lang.Runtime is shadowed in this package; use its full name if ever needed.
+    private Runtime() {}
+
+    static String arch() {
+        return Build.SUPPORTED_ABIS[0].startsWith("arm64") ? "aarch64" : "x86_64";
+    }
+
+    /** How x86 Windows code runs: natively on x86_64, translated by box64 (or FEX) on ARM. */
+    static String engine(Context ctx) {
+        String chosen = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getString("engine", null);
+        if (chosen != null)
+            return chosen;
+        return arch().equals("x86_64") ? "native" : "box64";
+    }
+
+    /**
+     * PRoot and its libraries, copied from the APK's assets into the app's files (where a targetSdk 28
+     * app may execute them) whenever the APK changes.
+     */
+    static synchronized File bin(Context ctx) {
+        File dir = new File(ctx.getFilesDir(), "bin");
+        File stamp = new File(dir, ".apk");
+        String apk = String.valueOf(new File(ctx.getApplicationInfo().sourceDir).lastModified());
+        try {
+            if (stamp.exists() && apk.equals(new String(java.nio.file.Files.readAllBytes(stamp.toPath()))))
+                return dir;
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            String abi = arch().equals("aarch64") ? "arm64-v8a" : "x86_64";
+            for (String name : ctx.getAssets().list("bin/" + abi)) {
+                File out = new File(dir, name);
+                try (java.io.InputStream in = ctx.getAssets().open("bin/" + abi + "/" + name);
+                     java.io.OutputStream os = new java.io.FileOutputStream(out)) {
+                    byte[] buf = new byte[1 << 16];
+                    for (int n; (n = in.read(buf)) > 0; )
+                        os.write(buf, 0, n);
+                }
+                android.system.Os.chmod(out.getPath(), 0700);
+            }
+            java.nio.file.Files.write(stamp.toPath(), apk.getBytes());
+        } catch (Exception e) {
+            throw new RuntimeException("cannot install PRoot", e);
+        }
+        return dir;
+    }
+
+    static File rootfs(Context ctx) {
+        return new File(ctx.getFilesDir(), "rootfs");
+    }
+
+    static File logFile(Context ctx, String name) {
+        File dir = new File(ctx.getFilesDir(), "logs");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        return new File(dir, name + ".log");
+    }
+
+    /**
+     * A process running `bash /opt/studio-droid/scripts/SCRIPT ARGS...` inside the rootfs.
+     * fakeRoot makes PRoot report uid 0 (pacman needs it); everything else runs as the app's user.
+     */
+    static ProcessBuilder script(Context ctx, boolean fakeRoot, String script, String... args) {
+        String lib = bin(ctx).getAbsolutePath();
+        File tmp = XServerService.tmpDir(ctx);
+        List<String> cmd = new ArrayList<>(Arrays.asList(lib + "/libproot.so", "--kill-on-exit"));
+        if (fakeRoot)
+            cmd.add("-0");
+        cmd.addAll(Arrays.asList("-r", rootfs(ctx).getAbsolutePath(), "-w", "/root",
+                "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", tmp.getAbsolutePath() + ":/tmp",
+                "-b", "/system", "-b", "/vendor"));
+        if (new File("/apex").isDirectory())
+            cmd.addAll(Arrays.asList("-b", "/apex"));
+        cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
+                "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
+                "/bin/bash", "/opt/studio-droid/scripts/" + script));
+        cmd.addAll(Arrays.asList(args));
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        Map<String, String> env = pb.environment();
+        env.put("PROOT_TMP_DIR", tmp.getAbsolutePath());
+        env.put("PROOT_LOADER", lib + "/libproot_loader.so");
+        env.put("LD_LIBRARY_PATH", lib);
+        env.put("TMPDIR", tmp.getAbsolutePath());
+        pb.redirectErrorStream(true);
+        return pb;
+    }
+}
