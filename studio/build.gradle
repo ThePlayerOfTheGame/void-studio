@@ -1,6 +1,14 @@
 apply plugin: 'com.android.application'
 apply from: '../lorie/version.gradle'
 
+// One signing key for every build: Android only updates an app in place (keeping its data, and with
+// it the Wine prefix and the Studio sign-in) when the new APK has the same signature. The key stays
+// outside the repository; STUDIO_DROID_SIGNING points at its properties file.
+def signingProps = new Properties()
+def signingFile = file(System.getenv('STUDIO_DROID_SIGNING') ?: '/mnt/storage/Android/keys/studio-droid.properties')
+if (signingFile.exists())
+    signingFile.withInputStream { signingProps.load(it) }
+
 android {
     namespace 'player.studiodroid'
     compileSdkVersion 37
@@ -12,13 +20,25 @@ android {
         // which the bundled Wine runtime needs.
         //noinspection ExpiredTargetSdkVersion
         targetSdkVersion 28
-        versionCode 1
-        versionName "0.1.0"
+        versionCode 7
+        versionName "0.1.6"
     }
 
     buildFeatures.buildConfig true
     compileOptions.sourceCompatibility JavaVersion.VERSION_1_9
     compileOptions.targetCompatibility JavaVersion.VERSION_1_9
+    if (signingProps.storeFile) {
+        signingConfigs {
+            studio {
+                storeFile file(signingProps.storeFile)
+                storePassword signingProps.storePassword
+                keyAlias signingProps.keyAlias
+                keyPassword signingProps.keyPassword
+            }
+        }
+        buildTypes.debug.signingConfig signingConfigs.studio
+        buildTypes.release.signingConfig signingConfigs.studio
+    }
     buildTypes.debug {
         minifyEnabled false
     }

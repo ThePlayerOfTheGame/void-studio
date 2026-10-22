@@ -33,6 +33,7 @@ public class RuntimeService extends Service {
     static final String ACTION_SETUP = "setup";        // runtime + Studio install
     static final String ACTION_STUDIO = "studio";      // start Studio (if not running)
     static final String ACTION_WEBSTUDIO = "webstudio"; // start the touch editor server
+    static final String ACTION_LINK = "link";            // pass a roblox-studio(-auth): link to Studio
     private static final String TAG = "StudioDroid";
     private static final String CHANNEL = "runtime";
 
@@ -57,9 +58,51 @@ public class RuntimeService extends Service {
         return new File(Runtime.rootfs(ctx), "opt/studio-droid/.ready").exists();
     }
 
+    /** Links Studio asks to open (xdg-open in the rootfs drops them here) go to Android's browser. */
+    private android.os.FileObserver linkWatcher;
+
+    private void watchLinks() {
+        File dir = new File(XServerService.tmpDir(this), "studio-droid-open");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        linkWatcher = new android.os.FileObserver(dir, android.os.FileObserver.MOVED_TO) {
+            @Override
+            public void onEvent(int event, String name) {
+                if (name == null || !name.endsWith(".url"))
+                    return;
+                File f = new File(dir, name);
+                try {
+                    String url = new String(java.nio.file.Files.readAllBytes(f.toPath())).trim();
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                    if (url.startsWith("https://") || url.startsWith("http://"))
+                        startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    else if (url.startsWith("roblox-studio"))
+                        passLink(url);
+                } catch (Exception e) {
+                    Log.e(TAG, "cannot open link", e);
+                }
+            }
+        };
+        linkWatcher.startWatching();
+    }
+
+    private void passLink(String uri) {
+        if (uri == null || !(uri.startsWith("roblox-studio:") || uri.startsWith("roblox-studio-auth:")) || !ready(this))
+            return;
+        try {
+            Runtime.script(this, false, "studio.sh", "link", uri)
+                    .redirectOutput(Runtime.logFile(this, "link")).start();
+        } catch (IOException e) {
+            Log.e(TAG, "cannot pass link to Studio", e);
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        watchLinks();
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Roblox Studio", NotificationManager.IMPORTANCE_LOW));
         startForeground(2, new Notification.Builder(this, CHANNEL)
@@ -79,6 +122,8 @@ public class RuntimeService extends Service {
             startStudio(intent.getStringExtra("arg"));
         else if (ACTION_WEBSTUDIO.equals(action))
             startWebStudio();
+        else if (ACTION_LINK.equals(action))
+            passLink(intent.getStringExtra("uri"));
         return START_NOT_STICKY;
     }
 
@@ -133,11 +178,18 @@ public class RuntimeService extends Service {
             marker.createNewFile();
         }
         installAssets(root);
+        if (Runtime.arch().equals("aarch64")) {
+            // box64, Turnip (kgsl) and FEX parts built for this app; not in any distro repository.
+            out.println("[studio-droid] unpacking box64, Turnip and FEX");
+            try (InputStream in = new GZIPInputStream(getAssets().open("rootfs-extra-aarch64.tgz"))) {
+                new TarExtractor(root, 0).extract(in, null);
+            }
+        }
         run(out, true, "setup.sh", "packages");
         run(out, false, "setup.sh", "components");
         //noinspection ResultOfMethodCallIgnored
         new File(root, "opt/studio-droid/.ready").createNewFile();
-        if (!studioInstalled(root)) {
+        if (!studioInstalled(root) || !webView2Installed(root)) {
             out.println("[studio-droid] installing Roblox Studio with Roblox's installer");
             // The installer opens its own window and then starts Studio: keep the display up.
             startActivity(new Intent(this, com.termux.x11.MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -156,6 +208,13 @@ public class RuntimeService extends Service {
                 if (new File(v, "RobloxStudioBeta.exe").exists())
                     return true;
         return false;
+    }
+
+    /** Studio's sign-in page needs the WebView2 runtime, which Roblox's installer sets up (and redoes). */
+    static boolean webView2Installed(File root) {
+        File dir = new File(root, "root/prefix/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application");
+        String[] versions = dir.list();
+        return versions != null && versions.length > 0;
     }
 
     /** Scripts and the touch editor ship inside the APK; refresh them in the rootfs on every start. */

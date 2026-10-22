@@ -92,6 +92,9 @@ final class Runtime {
         Map<String, String> env = pb.environment();
         env.put("PROOT_TMP_DIR", tmp.getAbsolutePath());
         env.put("PROOT_LOADER", lib + "/libproot_loader.so");
+        // 32-bit x86 programs (Wine's WoW64 side, e.g. WebView2's setup) need PRoot's 32-bit loader.
+        if (new File(lib, "libproot_loader32.so").exists())
+            env.put("PROOT_LOADER_32", lib + "/libproot_loader32.so");
         env.put("LD_LIBRARY_PATH", lib);
         env.put("TMPDIR", tmp.getAbsolutePath());
         pb.redirectErrorStream(true);

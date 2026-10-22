@@ -9,12 +9,19 @@ export WINEPREFIX=/root/prefix WINEARCH=win64 WINEDEBUG=${WINEDEBUG:--all}
 export WINEESYNC=0 WINEFSYNC=0 WINENTSYNC=0
 # Proton-based Soda names windows steam_app_<id> when this is set (and warns without it).
 export SteamGameId=robloxstudio
+# Studio's sign-in page is WebView2 (Edge). Its GPU process dies on software or translated
+# Direct3D here ("WebView2 process ended unexpectedly"), so let it draw on the CPU.
+export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS---disable-gpu}"
 
 case "$SD_ENGINE" in
     box64)
         # x86_64 Wine run by box64; x86_64 libraries box64 cannot wrap come from a foreign-arch sysroot.
         export BOX64_LD_LIBRARY_PATH=/opt/x86_64/usr/lib:/opt/soda/lib/wine/x86_64-unix
         export BOX64_PATH=/opt/soda/bin BOX64_NOBANNER=1 BOX64_LOG=${BOX64_LOG:-0}
+        # box64 0.4.4's JIT mistranslates something below Studio's image base (Wine's x86_64 unix
+        # libraries live there): Studio's heap gets corrupted and it dies in Qt5Core within 15 s.
+        # Interpreting that range only (not the whole process) lets Studio start in about 20 s.
+        export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
         WINE="box64 /opt/soda/bin/wine"
         WINESERVER="box64 /opt/soda/bin/wineserver"
         ;;

@@ -12,7 +12,7 @@ while read -r abi deb sha; do
     bsdtar -xOf "$work/p.deb" 'data.tar.*' | bsdtar -xf - -C "$work/x"
     usr=$work/x/data/data/com.termux/files/usr
     mkdir -p "$out/$abi"
-    [ -f "$usr/bin/proot" ] && cp "$usr/bin/proot" "$out/$abi/libproot.so" && cp "$usr/libexec/proot/loader" "$out/$abi/libproot_loader.so"
+    [ -f "$usr/bin/proot" ] && cp "$usr/bin/proot" "$out/$abi/libproot.so" && cp "$usr/libexec/proot/loader" "$out/$abi/libproot_loader.so" && { [ ! -f "$usr/libexec/proot/loader32" ] || cp "$usr/libexec/proot/loader32" "$out/$abi/libproot_loader32.so"; }
     [ -f "$usr/lib/libtalloc.so.2.5.0" ] && cp "$usr/lib/libtalloc.so.2.5.0" "$out/$abi/libtalloc.so"
     [ -f "$usr/lib/libandroid-shmem.so" ] && cp "$usr/lib/libandroid-shmem.so" "$out/$abi/libandroid-shmem.so"
 done <<'LIST'

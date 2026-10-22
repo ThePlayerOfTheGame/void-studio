@@ -41,7 +41,14 @@ packages)
     pacman_prepare
     say "installing system libraries"
     extra="python curl xz"
-    [ "$SD_ARCH" = x86_64 ] && extra="$extra vulkan-swrast"
+    if [ "$SD_ARCH" = x86_64 ]; then
+        extra="$extra vulkan-swrast"
+        # Soda runs 32-bit Windows programs (WebView2's setup is one; without it Studio has no
+        # sign-in page) through 32-bit unix libraries, which Arch keeps in its multilib repository.
+        grep -q '^\[multilib\]' /etc/pacman.conf ||
+            printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+        for l in glibc $LIBS; do extra="$extra lib32-$l"; done
+    fi
     pacman -Syu --noconfirm --needed $LIBS $extra
     if [ "$SD_ENGINE" = box64 ]; then
         # x86_64 libraries for box64, installed from Arch's x86_64 repositories into their own root.
@@ -60,6 +67,8 @@ CONF
         pacman-key --populate archlinux
         pacman --config /etc/pacman-x86_64.conf --root /opt/x86_64 --noscriptlet -Sy --noconfirm --needed glibc $LIBS
     fi
+    # Links Studio opens (sign-in via browser) go to Android's browser through the app.
+    install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open
     say "packages done"
     ;;
 components)
@@ -87,10 +96,20 @@ components)
         say "creating the Wine prefix (this takes a minute or two)"
         $WINE wineboot -i
     fi
+    # A prefix made while 32-bit programs could not run (PRoot without its 32-bit loader) has an
+    # empty syswow64; rebuild its Windows files in place, keeping the registry and the sign-in.
+    if [ "$SD_ARCH" = x86_64 ] && [ "$(ls "$WINEPREFIX/drive_c/windows/syswow64" 2>/dev/null | wc -l)" -lt 100 ]; then
+        say "repairing the Wine prefix's 32-bit side"
+        rm -f "$WINEPREFIX/.update-timestamp"
+        $WINE wineboot -u
+    fi
+    # Both halves of DXVK, and "native,builtin": 32-bit programs (WebView2's setup among them) must
+    # still find a d3d11/dxgi, or they fail with STATUS_DLL_NOT_FOUND and Studio has no sign-in page.
     cp /opt/dxvk/x64/*.dll "$WINEPREFIX/drive_c/windows/system32/"
+    [ -d "$WINEPREFIX/drive_c/windows/syswow64" ] && cp /opt/dxvk/x32/*.dll "$WINEPREFIX/drive_c/windows/syswow64/"
     {
         printf 'REGEDIT4\n\n[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\n'
-        for d in d3d11 d3d10core dxgi d3d9; do printf '"%s"="native"\n' $d; done
+        for d in d3d11 d3d10core dxgi d3d9; do printf '"%s"="native,builtin"\n' $d; done
         if [ "$SD_ENGINE" = fex ]; then
             printf '\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Wow64\\amd64]\n@="libarm64ecfex.dll"\n'
             printf '\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Wow64\\x86]\n@="libwow64fex.dll"\n'

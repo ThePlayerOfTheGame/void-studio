@@ -28,6 +28,20 @@
             <intent-filter tools:node="removeAll" />
         </activity>
 
+        <!-- Roblox's own links: after a browser sign-in the site opens roblox-studio-auth:. -->
+        <activity
+            android:name=".LinkActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="roblox-studio" />
+                <data android:scheme="roblox-studio-auth" />
+            </intent-filter>
+        </activity>
+
         <activity
             android:name=".MobileActivity"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden|screenLayout|smallestScreenSize"

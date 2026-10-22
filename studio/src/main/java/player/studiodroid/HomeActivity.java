@@ -61,6 +61,12 @@ public class HomeActivity extends Activity {
         box.addView(scroll, lp);
         setContentView(box);
 
+        // Studio is a mouse program: a tap should click where the finger is (Termux:X11's default is
+        // a trackpad, where taps click at the cursor). Only the first run; the user can change it.
+        android.content.SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+        if (!prefs.contains("touchMode"))
+            prefs.edit().putString("touchMode", "2").apply();
+
         startForegroundService(new Intent(this, XServerService.class));
     }
 
@@ -105,7 +111,8 @@ public class HomeActivity extends Activity {
                 : !ready ? "Not set up yet. This downloads about 1 GB."
                 : !installed ? "Runtime ready. Roblox Studio is not installed yet."
                 : RuntimeService.studioRunning() ? "Roblox Studio is running." : "Ready.");
-        setup.setEnabled(!busy && !(ready && installed));
+        setup.setEnabled(!busy);
+        setup.setText(ready && installed ? "Repair setup" : "Set up and install Roblox Studio");
         desktop.setEnabled(ready && installed);
         mobile.setEnabled(ready && installed);
         log.setText(tail(Runtime.logFile(this, busy || !installed ? "setup" : "studio"), 6000));

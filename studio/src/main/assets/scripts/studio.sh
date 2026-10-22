@@ -7,6 +7,9 @@
 
 INSTALLER_URL=https://setup.rbxcdn.com/RobloxStudioInstaller.exe
 
+# Web links Studio opens go to Android's browser (see xdg-open); keep it current after app updates.
+install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open 2>/dev/null
+
 case "$1" in
 install)
     mkdir -p /opt/downloads && cd /opt/downloads
@@ -43,8 +46,16 @@ PY
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"
     ;;
+link)
+    # A roblox-studio: or roblox-studio-auth: link from Android (e.g. the browser after signing in):
+    # hand it to Studio the way Windows would, as an argument to RobloxStudioBeta.exe.
+    dir=$(studio_dir)
+    [ -n "$dir" ] || exit 1
+    cd "$dir" && $WINE RobloxStudioBeta.exe "$2"
+    exit 0
+    ;;
 *)
-    echo "usage: studio.sh install | run [file|link]" >&2
+    echo "usage: studio.sh install | run [file|link] | link URI" >&2
     exit 2
     ;;
 esac
