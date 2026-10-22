@@ -41,7 +41,12 @@ public class RuntimeService extends Service {
     private static final String ARCH_X86_64_URL =
             "https://archive.archlinux.org/iso/2026.10.01/archlinux-bootstrap-2026.10.01-x86_64.tar.zst";
     private static final String ARCH_X86_64_SHA = "0c9c97b7a58a8a023c9e07f84cb307a9e8006e65d8fc4c17b83ddc8010b45c10";
-    private static final String ALARM_URL = "https://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz";
+    // os.archlinuxarm.org's certificate does not name that host and archlinuxarm.org redirects to
+    // plain-HTTP mirrors, so use mirrors that serve HTTPS (each checked against its own .md5).
+    private static final String[] ALARM_URLS = {
+            "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+            "https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+    };
 
     private static Thread setupThread;
     private static Process studio, webstudio;
@@ -148,6 +153,7 @@ public class RuntimeService extends Service {
     }
 
     private void setup(PrintStream out) throws Exception {
+        out.println("[studio-droid] setup started (" + Runtime.arch() + ", " + Runtime.engine(this) + ")");
         File root = Runtime.rootfs(this);
         File marker = new File(root, "opt/studio-droid/.rootfs");
         startForegroundService(new Intent(this, XServerService.class));
@@ -159,8 +165,21 @@ public class RuntimeService extends Service {
             File archive = new File(dl, x86 ? "rootfs.tar.zst" : "rootfs.tar.gz");
             if (x86)
                 download(ARCH_X86_64_URL, archive, ARCH_X86_64_SHA, "SHA-256", out);
-            else
-                download(ALARM_URL, archive, fetchText(ALARM_URL + ".md5").split("\\s+")[0], "MD5", out);
+            else {
+                Exception last = null;
+                for (String url : ALARM_URLS) {
+                    try {
+                        download(url, archive, fetchText(url + ".md5").split("\\s+")[0], "MD5", out);
+                        last = null;
+                        break;
+                    } catch (Exception e) {
+                        out.println("[studio-droid] " + url + " failed: " + e.getMessage());
+                        last = e;
+                    }
+                }
+                if (last != null)
+                    throw last;
+            }
             out.println("[studio-droid] unpacking the Linux runtime");
             try (InputStream raw = new BufferedInputStream(new FileInputStream(archive), 1 << 16);
                  InputStream in = x86 ? new ZstdInputStream(raw) : new GZIPInputStream(raw, 1 << 16)) {
@@ -277,6 +296,8 @@ public class RuntimeService extends Service {
 
     private static String fetchText(String url) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(30000);
+        c.setReadTimeout(60000);
         try (InputStream in = c.getInputStream()) {
             return new String(in.readAllBytes()).trim();
         } finally {
@@ -289,6 +310,8 @@ public class RuntimeService extends Service {
         MessageDigest md = MessageDigest.getInstance(algorithm);
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setInstanceFollowRedirects(true);
+        c.setConnectTimeout(30000);
+        c.setReadTimeout(60000);
         long total = c.getContentLengthLong(), got = 0, shown = 0;
         try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(to)) {
             byte[] buf = new byte[1 << 16];
