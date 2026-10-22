@@ -10,11 +10,31 @@ INSTALLER_URL=https://setup.rbxcdn.com/RobloxStudioInstaller.exe
 # Web links Studio opens go to Android's browser (see xdg-open); keep it current after app updates.
 install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open 2>/dev/null
 
+# Studio's UI scale follows Windows' DPI. Derive it from Android's own scale (SD_DENSITY / 160):
+# 60% of it reads like a desktop app held at phone distance (a 420 dpi phone -> 144 DPI, 150%).
+# STUDIO_DPI overrides. Applied before Studio starts; Wine reads it when the session starts.
+set_dpi() {
+    local dpi=$STUDIO_DPI
+    if [ -z "$dpi" ]; then
+        dpi=$(python3 -c "print(max(96, min(240, round(96 * ${SD_DENSITY:-160} / 160 * 0.6 / 24) * 24)))")
+    fi
+    printf 'REGEDIT4\n\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n"LogPixels"=dword:%08x\n\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]\n"LogPixels"=dword:%08x\n' "$dpi" "$dpi" > /tmp/studio-droid-dpi.reg
+    $WINE regedit /S /tmp/studio-droid-dpi.reg
+    say "UI scale: $dpi DPI"
+}
+
+# Desktop mode: keep Studio's main window filling the screen (see fill.py).
+start_fill() {
+    pgrep -f '[f]ill.py' >/dev/null || python3 /opt/studio-droid/scripts/fill.py >/dev/null 2>&1 &
+}
+
 case "$1" in
 install)
     mkdir -p /opt/downloads && cd /opt/downloads
     say "downloading RobloxStudioInstaller.exe from Roblox"
     curl -fL --retry 3 -o RobloxStudioInstaller.exe "$INSTALLER_URL" || exit 1
+    set_dpi
+    start_fill
     say "running Roblox's installer"
     $WINE RobloxStudioInstaller.exe
     say "installer exited ($?)"
@@ -46,6 +66,8 @@ PY
     # libraries live there): Studio's heap gets corrupted and it dies in Qt5Core within 15 s.
     # Interpreting that range lets Studio start; only for Studio, everything else stays fast.
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
+    set_dpi
+    start_fill
     say "starting $(basename "$dir")"
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"

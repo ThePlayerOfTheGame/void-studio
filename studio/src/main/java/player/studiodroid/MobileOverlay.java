@@ -44,6 +44,7 @@ final class MobileOverlay {
 
     private static void attach(MainActivity activity, FrameLayout root) {
         View overlay = root.findViewWithTag(OVERLAY), pill = root.findViewWithTag(PILL);
+        applyMode(activity);
         if (!enabled) {
             if (overlay != null)
                 overlay.setVisibility(View.GONE);
@@ -63,6 +64,22 @@ final class MobileOverlay {
         overlay.setVisibility(View.VISIBLE);
         overlay.setElevation(1000f);
         overlay.bringToFront();
+    }
+
+    /**
+     * Desktop mode is landscape with Studio's window filling the screen (fill.py in the rootfs keeps it
+     * so); mobile mode follows the phone (the touch editor is laid out for portrait). Termux:X11 applies
+     * its orientation setting as soon as it changes.
+     */
+    private static void applyMode(MainActivity activity) {
+        android.preference.PreferenceManager.getDefaultSharedPreferences(activity).edit()
+                .putString("forceOrientation", enabled ? "auto" : "landscape").apply();
+        try {
+            java.nio.file.Files.write(new java.io.File(XServerService.tmpDir(activity), "studio-droid-mode").toPath(),
+                    (enabled ? "mobile" : "desktop").getBytes());
+        } catch (IOException e) {
+            Log.e(TAG, "cannot record the display mode", e);
+        }
     }
 
     /** In desktop mode, a small button brings the touch editor back. */
