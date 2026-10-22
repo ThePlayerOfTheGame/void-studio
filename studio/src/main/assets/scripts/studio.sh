@@ -10,15 +10,21 @@ INSTALLER_URL=https://setup.rbxcdn.com/RobloxStudioInstaller.exe
 # Web links Studio opens go to Android's browser (see xdg-open); keep it current after app updates.
 install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open 2>/dev/null
 
-# Studio's UI scale follows Windows' DPI. Derive it from Android's own scale (SD_DENSITY / 160):
-# 60% of it reads like a desktop app held at phone distance (a 420 dpi phone -> 144 DPI, 150%).
-# STUDIO_DPI overrides. Applied before Studio starts; Wine reads it when the session starts.
+# Studio's UI scale follows Windows' DPI: the app passes SD_DPI (see Runtime.studioDpi), the same DPI
+# the X server reports; if the two differ Wine scales every window by their ratio.
+# Applied before Studio starts; Wine reads it when the session starts.
 set_dpi() {
-    local dpi=$STUDIO_DPI
-    if [ -z "$dpi" ]; then
-        dpi=$(python3 -c "print(max(96, min(240, round(96 * ${SD_DENSITY:-160} / 160 * 0.6 / 24) * 24)))")
-    fi
+    local dpi=${SD_DPI:-96}
     printf 'REGEDIT4\n\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n"LogPixels"=dword:%08x\n\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]\n"LogPixels"=dword:%08x\n' "$dpi" "$dpi" > /tmp/studio-droid-dpi.reg
+    # Soda enables Proton's mode emulation by default. On a resizable Android display it
+    # retains stale virtual dimensions and overflows Wine's fractional DPI calculation.
+    # In this Wine tree EmulateModelist is inverted: Y selects the actual X mode list.
+    cat >> /tmp/studio-droid-dpi.reg <<'REG'
+
+[HKEY_CURRENT_USER\Software\Wine\X11 Driver]
+"EmulateModeset"="N"
+"EmulateModelist"="Y"
+REG
     $WINE regedit /S /tmp/studio-droid-dpi.reg
     say "UI scale: $dpi DPI"
 }
@@ -43,6 +49,9 @@ PY
 
 # Desktop mode: keep Studio's main window filling the screen (see fill.py).
 start_fill() {
+    # Same Wine hidden-window cleanup as the desktop bottle, adapted for X without a WM.
+    # The watcher has its own singleton lock and waits before hiding transient windows.
+    python3 /opt/studio-droid/scripts/hide-stray-windows.py --watch $WINE >/dev/null 2>&1 &
     pgrep -f '[f]ill.py' >/dev/null || python3 /opt/studio-droid/scripts/fill.py $WINE >/dev/null 2>&1 &
 }
 
@@ -98,6 +107,11 @@ link)
     [ -n "$dir" ] || exit 1
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     cd "$dir" && $WINE RobloxStudioBeta.exe "$2"
+    exit 0
+    ;;
+close)
+    # Close Studio like its close button (it asks about unsaved changes first).
+    $WINE /opt/studio-droid/scripts/studiowin.exe close
     exit 0
     ;;
 align)

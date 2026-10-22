@@ -67,13 +67,13 @@ final class MobileOverlay {
     }
 
     /**
-     * Desktop mode is landscape with Studio's window filling the screen (fill.py in the rootfs keeps it
-     * so); mobile mode follows the phone (the touch editor is laid out for portrait). Termux:X11 applies
+     * Desktop mode remembers portrait or landscape, with fill.py fitting Studio to the screen;
+     * mobile mode follows the phone (the touch editor is laid out for portrait). Termux:X11 applies
      * its orientation setting as soon as it changes.
      */
     private static void applyMode(MainActivity activity) {
         android.preference.PreferenceManager.getDefaultSharedPreferences(activity).edit()
-                .putString("forceOrientation", enabled ? "auto" : "landscape").apply();
+                .putString("forceOrientation", enabled ? "auto" : desktopOrientation(activity)).apply();
         try {
             java.nio.file.Files.write(new java.io.File(XServerService.tmpDir(activity), "studio-droid-mode").toPath(),
                     (enabled ? "mobile" : "desktop").getBytes());
@@ -82,18 +82,44 @@ final class MobileOverlay {
         }
     }
 
-    /** In desktop mode, a small button brings the touch editor back. */
+    /** Desktop mode's orientation, landscape unless the user rotated it (remembered). */
+    private static String desktopOrientation(Context ctx) {
+        return ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getString("desktopOrientation", "landscape");
+    }
+
+    /**
+     * In desktop mode, two small buttons: rotate (landscape and portrait; a tall dialog's buttons can
+     * be out of reach in landscape) and back to the touch editor.
+     */
     private static void addPill(MainActivity activity, FrameLayout root) {
-        Button pill = new Button(activity);
+        android.widget.LinearLayout pill = new android.widget.LinearLayout(activity);
         pill.setTag(PILL);
-        pill.setText("Mobile");
-        pill.setAllCaps(false);
         pill.setAlpha(0.75f);
-        pill.setOnClickListener(v -> {
+
+        Button rotate = new Button(activity);
+        rotate.setAllCaps(false);
+        rotate.setText(desktopOrientation(activity).equals("portrait") ? "Landscape" : "Portrait");
+        rotate.setOnClickListener(v -> {
+            String next = desktopOrientation(activity).equals("portrait") ? "landscape" : "portrait";
+            activity.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit()
+                    .putString("desktopOrientation", next).apply();
+            rotate.setText(next.equals("portrait") ? "Landscape" : "Portrait");
+            applyMode(activity);    // Termux:X11 rotates the display
+            // RandR reports the new mode; fill.py fits the existing Studio window.
+
+        });
+
+        Button mobile = new Button(activity);
+        mobile.setAllCaps(false);
+        mobile.setText("Mobile");
+        mobile.setOnClickListener(v -> {
             enabled = true;
             activity.startService(new Intent(activity, RuntimeService.class).setAction(RuntimeService.ACTION_WEBSTUDIO));
             attach(activity, root);
         });
+
+        pill.addView(rotate);
+        pill.addView(mobile);
         root.addView(pill, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
     }
 

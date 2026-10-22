@@ -60,6 +60,16 @@ final class Runtime {
         return dir;
     }
 
+    /**
+     * Studio's UI scale as a DPI: 60% of Android's own scale reads like a desktop app held at phone
+     * distance (420 dpi phone -> 144 DPI, 150%). The X server reports the same DPI, since Wine scales
+     * windows by the ratio between the display's DPI and Windows' DPI when they differ.
+     */
+    static int studioDpi(Context ctx) {
+        int density = ctx.getResources().getDisplayMetrics().densityDpi;
+        return Math.max(96, Math.min(240, Math.round(96f * density / 160 * 0.6f / 24) * 24));
+    }
+
     static File rootfs(Context ctx) {
         return new File(ctx.getFilesDir(), "rootfs");
     }
@@ -88,7 +98,7 @@ final class Runtime {
             cmd.addAll(Arrays.asList("-b", "/apex"));
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
-                "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
+                "SD_DPI=" + studioDpi(ctx),
                 "/bin/bash", "/opt/studio-droid/scripts/" + script));
         cmd.addAll(Arrays.asList(args));
 

@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Withdraw stale Studio X windows using authoritative Win32 visibility.
+
+Wine sometimes leaves hidden windows mapped, including tool squares and closed dialogs.
+A persistent studiowin helper reports Wine X ids and IsWindowVisible twice per second.
+Only mapped Studio windows confirmed hidden for 1.5 seconds are withdrawn. Missing or
+stale helper output leaves windows untouched. Enumerate root children without a WM.
+Run --watch [WINE COMMAND...] to monitor, or -n [WINE COMMAND...] to inspect once.
+"""
+import ctypes
+import fcntl
+import os
+import sys
+import time
+import subprocess
+import threading
+
+os.environ.setdefault('DISPLAY', ':0')
+X = ctypes.CDLL('libX11.so.6')
+X.XOpenDisplay.restype = ctypes.c_void_p
+X.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+X.XInternAtom.restype = ctypes.c_ulong
+X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+X.XDefaultRootWindow.restype = ctypes.c_ulong
+X.XWithdrawWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+X.XFree.argtypes = [ctypes.c_void_p]
+X.XDefaultScreen.argtypes = [ctypes.c_void_p]
+X.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+X.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint)]
+
+class Attributes(ctypes.Structure):
+    _fields_ = [(n, t) for n, t in (
+        ('x', ctypes.c_int), ('y', ctypes.c_int), ('width', ctypes.c_int), ('height', ctypes.c_int),
+        ('border_width', ctypes.c_int), ('depth', ctypes.c_int), ('visual', ctypes.c_void_p),
+        ('root', ctypes.c_ulong), ('klass', ctypes.c_int), ('bit_gravity', ctypes.c_int),
+        ('win_gravity', ctypes.c_int), ('backing_store', ctypes.c_int),
+        ('backing_planes', ctypes.c_ulong), ('backing_pixel', ctypes.c_ulong),
+        ('save_under', ctypes.c_int), ('colormap', ctypes.c_ulong), ('map_installed', ctypes.c_int),
+        ('map_state', ctypes.c_int), ('all_event_masks', ctypes.c_long),
+        ('your_event_mask', ctypes.c_long), ('do_not_propagate_mask', ctypes.c_long),
+        ('override_redirect', ctypes.c_int), ('screen', ctypes.c_void_p))]
+X.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(Attributes)]
+
+def root_children(display):
+    # Android embeds X without a window manager, so _NET_CLIENT_LIST is absent.
+    root, parent, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_uint()
+    children = ctypes.POINTER(ctypes.c_ulong)()
+    if not X.XQueryTree(display, X.XDefaultRootWindow(display), ctypes.byref(root),
+                        ctypes.byref(parent), ctypes.byref(children), ctypes.byref(count)):
+        return []
+    result = list(children[:count.value]) if children else []
+    if children:
+        X.XFree(children)
+    return result
+
+# Windows vanish between calls; Xlib's default error handler would exit.
+ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda d, e: 0)
+X.XSetErrorHandler(ERROR_HANDLER)
+CLASSES = ('steam_proton', 'steam_app_robloxstudio')
+X.XGetWindowProperty.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+    ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+
+
+def prop(display, window, name):
+    """Return a 32-bit format property as a list of integers (empty if unset)."""
+    kind, fmt = ctypes.c_ulong(), ctypes.c_int()
+    count, left, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+    X.XGetWindowProperty(display, window, X.XInternAtom(display, name, 0), 0, 4096, 0, 0,
+                         ctypes.byref(kind), ctypes.byref(fmt), ctypes.byref(count),
+                         ctypes.byref(left), ctypes.byref(data))
+    if not data.value:
+        return []
+    values = list(ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[:count.value]) if fmt.value == 32 else []
+    X.XFree(data)
+    return values
+
+
+def text_prop(display, window, name):
+    kind, fmt = ctypes.c_ulong(), ctypes.c_int()
+    count, left, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+    X.XGetWindowProperty(display, window, X.XInternAtom(display, name, 0), 0, 256, 0, 0,
+                         ctypes.byref(kind), ctypes.byref(fmt), ctypes.byref(count),
+                         ctypes.byref(left), ctypes.byref(data))
+    if not data.value:
+        return ''
+    value = ctypes.string_at(data, count.value).decode(errors='replace') if fmt.value == 8 else ''
+    X.XFree(data)
+    return value
+
+
+# Each immutable snapshot is replaced by the reader thread in one assignment.
+visibility_snapshot = (0.0, {})
+
+def read_visibility(process):
+    global visibility_snapshot
+    for line in process.stdout:
+        if not line.startswith('windows'):
+            continue
+        try:
+            values = dict((int(item.split(':')[0], 16), bool(int(item.split(':')[1])))
+                          for item in line.split()[1:])
+        except (ValueError, IndexError):
+            continue
+        visibility_snapshot = (time.monotonic(), values)
+
+def scan(display):
+    """Return (Studio windows, strays among them); both are lists of X window ids."""
+    studio, strays = [], []
+    for window in root_children(display):
+        style = prop(display, window, b'_WINE_HWND_STYLE')
+        if not style or text_prop(display, window, b'WM_CLASS').split('\0')[0] not in CLASSES:
+            continue  # Not a Studio window.
+        studio.append(window)
+        attrs = Attributes()
+        mapped = X.XGetWindowAttributes(display, window, ctypes.byref(attrs)) and attrs.map_state == 2
+        observed, visible = visibility_snapshot
+        # Require a fresh Windows snapshot, including this exact Wine X id. Missing/stale data
+        # never hides anything. The X style property alone can remain visible after WM hide.
+        hidden = time.monotonic() - observed < 2 and visible.get(window) is False
+        if mapped and hidden:
+            strays.append(window)  # Windows hides it, X still shows it.
+    return studio, strays
+
+
+def watch(display):
+    runtime = os.environ.get('XDG_RUNTIME_DIR', '/tmp')
+    lock = open(os.path.join(runtime, 'roblox-studio-stray-watch.lock'), 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0  # Another watcher already covers every Studio window.
+    wine = sys.argv[sys.argv.index('--watch') + 1:] or ['/opt/soda/bin/wine']
+    process = subprocess.Popen(wine + ['/opt/studio-droid/scripts/studiowin.exe', 'visibility-watch'],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    threading.Thread(target=read_visibility, args=(process,), daemon=True).start()
+    since = {}  # A window being shown is briefly "hidden" too: wait before acting.
+    idle_until = time.monotonic() + 180  # Studio takes a while to open its first window.
+    while time.monotonic() < idle_until and process.poll() is None:
+        studio, strays = scan(display)
+        now = time.monotonic()
+        if studio:
+            idle_until = now + 60
+        since = {window: since.get(window, now) for window in strays}
+        for window, first in since.items():
+            if now - first >= 1.5:
+                X.XWithdrawWindow(display, window, X.XDefaultScreen(display))
+        X.XSync(display, 0)
+        time.sleep(0.5)
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    return 0
+
+
+def main():
+    dry = '-n' in sys.argv[1:]
+    display = ctypes.c_void_p(X.XOpenDisplay(None))
+    if not display.value:
+        print('Cannot open the X display (set DISPLAY and XAUTHORITY).', file=sys.stderr)
+        return 1
+    if '--watch' in sys.argv[1:]:
+        return watch(display)
+    wine = [arg for arg in sys.argv[1:] if arg != '-n'] or ['/opt/soda/bin/wine']
+    result = subprocess.run(wine + ['/opt/studio-droid/scripts/studiowin.exe', 'visibility'],
+                            stdout=subprocess.PIPE, text=True, timeout=10, check=True)
+    # Reuse the stream reader for one complete authoritative snapshot.
+    import io
+    class Snapshot:
+        stdout = io.StringIO(result.stdout)
+    read_visibility(Snapshot())
+    strays = scan(display)[1]
+    for window in strays:
+        print(('Stray ' if dry else 'Withdrew ') + hex(window) + ' style=' + str(prop(display, window, b'_WINE_HWND_STYLE')), flush=True)
+        if not dry:
+            X.XWithdrawWindow(display, window, X.XDefaultScreen(display))
+    X.XSync(display, 0)
+    if not strays:
+        print('No stray windows.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

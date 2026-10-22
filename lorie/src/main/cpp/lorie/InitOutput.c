@@ -394,6 +394,22 @@ int ddxProcessArgument(unused int argc, unused char *argv[], unused int i) {
     return 0;
 }
 
+static RRModePtr lorieCvt(int width, int height, int framerate);
+
+/*
+ * Studio Droid: offer the screen's mode (preferred) and the same size turned sideways. Wine treats
+ * a display with a single mode as fixed and emulates modes on it: after the screen changed size it
+ * kept the old size as the current mode, scaled onto the new one, which broke window placement and
+ * overflowed its DPI maths. With a real mode list it follows the screen's actual current mode.
+ */
+static Bool lorieSetModes(RROutputPtr output, RRModePtr mode, int framerate) {
+    RRModePtr modes[2] = { mode, NULL };
+    int count = 1;
+    if (mode->mode.width != mode->mode.height && (modes[1] = lorieCvt(mode->mode.height, mode->mode.width, framerate)))
+        count = 2;
+    return RROutputSetModes(output, modes, count, 1);
+}
+
 static RRModePtr lorieCvt(int width, int height, int framerate) {
     struct libxcvt_mode_info *info;
     char name[128];
@@ -769,7 +785,7 @@ static Bool lorieRandRInit(ScreenPtr pScreen) {
         || !(output = RROutputCreate(pScreen, pvfb->root.name, sizeof(pvfb->root.name), NULL))
         || (output->nameLength = strlen(output->name), FalseNoop())
         || !RROutputSetClones(output, NULL, 0)
-        || !RROutputSetModes(output, &mode, 1, 0)
+        || !lorieSetModes(output, mode, pvfb->root.framerate)
         || !RROutputSetCrtcs(output, &crtc, 1)
         || !RROutputSetConnection(output, RR_Connected)
         || !RRCrtcNotify(crtc, mode, 0, 0, RR_Rotate_0, NULL, 1, &output))
@@ -856,8 +872,8 @@ void lorieConfigureNotify(int width, int height, int framerate, size_t name_size
         CARD32 mmWidth, mmHeight;
         RRModePtr mode = lorieCvt(width, height, framerate);
         mmWidth = ((double) (mode->mode.width)) * 25.4 / monitorResolution;
-        mmHeight = ((double) (mode->mode.width)) * 25.4 / monitorResolution;
-        RROutputSetModes(output, &mode, 1, 0);
+        mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;
+        lorieSetModes(output, mode, framerate);
         RRCrtcNotify(RRFirstEnabledCrtc(pScreen), mode, 0, 0, RR_Rotate_0, NULL, 1, &output);
         RRScreenSizeSet(pScreen, mode->mode.width, mode->mode.height, mmWidth, mmHeight);
 

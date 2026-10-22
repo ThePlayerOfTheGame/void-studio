@@ -96,3 +96,44 @@ a touch layer outside Studio — which is what mobile mode is.
   the app). The phone has 5.5 GB.
 - **Emulator graphics** use Mesa's software Vulkan (lavapipe); a gfxstream driver would use the PC's
   GPU.
+
+
+## Portrait rotation (0.2.17, 2026-10-22)
+
+Desktop mode has a Portrait/Landscape button next to Mobile and remembers the choice.
+Rotation resizes the existing Studio process; it does not close or restart the editor.
+The X server reports the same DPI as Wine, supplies a preferred native mode and its
+transposed alternative, and computes physical height from pixel height.
+
+Soda's Proton-derived mode emulation must be disabled in HKCU\Software\Wine\X11 Driver:
+EmulateModeset=N and EmulateModelist=Y. The latter is intentionally inverted in this
+Wine source (dlls/win32u/sysparams.c). Otherwise Wine retains stale virtual dimensions
+and monitor_get_dpi asserts after rotation. studio.sh applies these settings at startup.
+The Windows helper uses per-monitor DPI awareness and resizes via Windows APIs.
+
+Validation: offline debug build passed, shell syntax and git diff whitespace checks passed.
+Installed 0.2.17 on emulator-5554 as an in-place update. Portrait -> landscape -> portrait
+kept the same Studio PID (21782), preserved the signed-in account, and produced no DPI
+assertion. The welcome dialog fully fit in portrait, and tapping Back to Home dismissed it.
+The emulator was left in portrait. This build has not been installed or tested on the phone.
+An earlier restart-on-rotation experiment caused Android LOW_MEMORY termination; that
+restart action was removed. Removed only the earlier disposable root/ptest Wine prefix
+(521 MB) to make room for the APK update; root/prefix with Studio and credentials remains.
+
+
+## Floating square workaround (0.2.18)
+
+Adapted the working bottle's stray-window cleanup for the embedded X server. Studio leaves
+hidden Win32 windows mapped in X: three tool squares (150 x 150 at 150% DPI), plus a closed
+dialog with a stale WS_VISIBLE bit in _WINE_HWND_STYLE. The latter defeats X-only detection.
+
+studiowin.exe visibility-watch emits authoritative IsWindowVisible snapshots and the Wine
+__wine_x11_whole_window X ids twice per second. hide-stray-windows.py enumerates root children
+(no window manager or _NET_CLIENT_LIST), matches Wine class and exact X id, requires a fresh
+snapshot and 1.5 seconds continuously hidden, then withdraws only mapped hidden windows.
+Missing or stale helper data never hides anything. A file lock prevents duplicate watchers.
+Both install/run launch the watcher with the configured Wine command (including box64).
+
+Verified live on emulator-5554: the three squares and the stale 600 x 195 blank dialog vanished;
+Place1 and Studio PID 21782 stayed running, with the viewport and editor panels visible.
+Version 0.2.18 APK is built; installation is deferred while the user's place is open.
