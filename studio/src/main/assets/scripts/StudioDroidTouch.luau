@@ -3,20 +3,20 @@
 Studio Droid Touch: a touch layout for Roblox Studio on a phone, drawn by Studio itself.
 
 A user plugin (installed by the app into the prefix's Plugins folder) that lays a touch UI over Studio's
-3D view, laid out like WebStudio's phone layout: a tab bar (a rail in landscape) switches between the
-View (the 3D view with the tools, camera pads and the selection) and full-size Explorer, Properties,
-Insert and Output tabs. It is on in the app's mobile mode (where the 3D view is all that shows and covers
-most of the display, SD_DISPLAY); otherwise the Plugins tab's Touch UI button turns it on or off.
+3D view, made to look and work like WebStudio's phone layout: a dark top bar (place, play, undo, redo),
+a navigation bar at the bottom (a rail in landscape) switching between the View (the 3D view with the
+tools, camera pads and the selection) and full-size Explorer, Properties, Insert and Output panels. It is
+on in the app's mobile mode (where the 3D view is all that shows and covers most of the display,
+SD_DISPLAY); otherwise the Plugins tab's Touch UI button turns it on or off.
+
 It talks to Studio directly (Selection, ChangeHistoryService, ReflectionService), so nothing goes through
-the MCP server, a web page or screenshots.
+the MCP server, a web page or screenshots. Its look comes from Roblox's Foundation design tokens (Studio's
+own UI system), dark like WebStudio. User plugins cannot require Studio's CorePackages, so the app reads
+the tokens from the installed Studio and writes them in below (SD_TOKENS), with the screen's density
+(SD_UISCALE). Icons are Studio's own (rbxasset://), and the class icons come from StudioService.
 
-Its look comes from Roblox's Foundation design tokens (Studio's own UI system). User plugins cannot
-require Studio's CorePackages, so the app reads the tokens from the installed Studio and writes them in
-below (SD_TOKENS), with the screen's density (SD_UISCALE). Icons are Studio's own (rbxasset://), and the
-class icons come from StudioService, so both follow Studio's theme and updates.
-
-The file also runs without a `plugin` (pasted into Studio's command bar or sent through MCP's
-execute_luau) for testing; then the ribbon tools and opening scripts are unavailable.
+The file also runs without a `plugin` (sent through MCP's execute_luau) for testing; then the ribbon
+tools and opening scripts are unavailable.
 ]]
 
 local TOKENS = --[[SD_TOKENS]] nil
@@ -31,6 +31,7 @@ local StudioService = game:GetService("StudioService")
 local ReflectionService = game:GetService("ReflectionService")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local LogService = game:GetService("LogService")
 
 local plugin = plugin -- nil when run outside a plugin
 local NAME = "StudioDroidTouch"
@@ -41,78 +42,56 @@ if RunService:IsRunning() and not RunService:IsEdit() then
 end
 
 ---------------------------------------------------------------- theme
--- Fallback: Foundation's Default theme values (used only if the app did not write the tokens in).
-local FALLBACK = {
-	Dark = { bg0 = { Color3.fromRGB(18, 18, 21), 0 }, bg1 = { Color3.fromRGB(25, 26, 31), 0 }, bg2 = { Color3.fromRGB(32, 34, 39), 0 },
-		bg3 = { Color3.fromRGB(39, 41, 48), 0 }, nav = { Color3.fromRGB(18, 18, 21), 0 }, scrim = { Color3.fromRGB(10, 10, 14), 0.25 },
-		shadow = { Color3.fromRGB(0, 0, 0), 0.5 }, text = { Color3.fromRGB(247, 247, 248), 0 }, text2 = { Color3.fromRGB(213, 215, 221), 0 },
-		text3 = { Color3.fromRGB(188, 190, 200), 0 }, link = { Color3.fromRGB(82, 139, 255), 0 }, stroke = { Color3.fromRGB(208, 217, 251), 0.88 },
-		strokeMuted = { Color3.fromRGB(208, 217, 251), 0.92 }, hover = { Color3.fromRGB(208, 217, 251), 0.92 }, press = { Color3.fromRGB(208, 217, 251), 0.88 },
-		btn = { Color3.fromRGB(208, 217, 251), 0.88 }, btnText = { Color3.fromRGB(247, 247, 248), 0 }, emph = { Color3.fromRGB(51, 95, 255), 0 },
-		emphText = { Color3.fromRGB(247, 247, 248), 0 }, soft = { Color3.fromRGB(51, 95, 255), 0.6 }, success = { Color3.fromRGB(57, 197, 130), 0 },
-		warning = { Color3.fromRGB(242, 186, 42), 0 }, alert = { Color3.fromRGB(223, 40, 31), 0 }, overMedia = { Color3.fromRGB(25, 26, 31), 0.08 },
-		radiusS = 4, radiusM = 8, radiusL = 16, input = 40, inputS = 32, icon = 20 },
-	Light = { bg0 = { Color3.fromRGB(255, 255, 255), 0 }, bg1 = { Color3.fromRGB(247, 247, 248), 0 }, bg2 = { Color3.fromRGB(255, 255, 255), 0 },
-		bg3 = { Color3.fromRGB(247, 247, 248), 0 }, nav = { Color3.fromRGB(255, 255, 255), 0 }, scrim = { Color3.fromRGB(10, 10, 14), 0.5 },
-		shadow = { Color3.fromRGB(0, 0, 0), 0.5 }, text = { Color3.fromRGB(32, 34, 39), 0 }, text2 = { Color3.fromRGB(73, 77, 90), 0 },
-		text3 = { Color3.fromRGB(106, 111, 129), 0 }, link = { Color3.fromRGB(20, 70, 255), 0 }, stroke = { Color3.fromRGB(27, 37, 75), 0.88 },
-		strokeMuted = { Color3.fromRGB(27, 37, 75), 0.92 }, hover = { Color3.fromRGB(27, 37, 75), 0.92 }, press = { Color3.fromRGB(27, 37, 75), 0.88 },
-		btn = { Color3.fromRGB(27, 37, 75), 0.88 }, btnText = { Color3.fromRGB(32, 34, 39), 0 }, emph = { Color3.fromRGB(51, 95, 255), 0 },
-		emphText = { Color3.fromRGB(247, 247, 248), 0 }, soft = { Color3.fromRGB(51, 95, 255), 0.7 }, success = { Color3.fromRGB(57, 197, 130), 0 },
-		warning = { Color3.fromRGB(242, 186, 42), 0 }, alert = { Color3.fromRGB(223, 40, 31), 0 }, overMedia = { Color3.fromRGB(247, 247, 248), 0.08 },
-		radiusS = 4, radiusM = 8, radiusL = 16, input = 40, inputS = 32, icon = 20 },
-}
-TOKENS = TOKENS or FALLBACK
+-- Fallback: Foundation's Default dark theme (used only if the app did not write the tokens in).
+local FALLBACK_DARK = { bg0 = { Color3.fromRGB(18, 18, 21), 0 }, bg1 = { Color3.fromRGB(25, 26, 31), 0 },
+	bg2 = { Color3.fromRGB(32, 34, 39), 0 }, bg3 = { Color3.fromRGB(39, 41, 48), 0 }, nav = { Color3.fromRGB(18, 18, 21), 0 },
+	scrim = { Color3.fromRGB(10, 10, 14), 0.25 }, shadow = { Color3.fromRGB(0, 0, 0), 0.5 },
+	text = { Color3.fromRGB(247, 247, 248), 0 }, text2 = { Color3.fromRGB(213, 215, 221), 0 },
+	text3 = { Color3.fromRGB(188, 190, 200), 0 }, link = { Color3.fromRGB(82, 139, 255), 0 },
+	stroke = { Color3.fromRGB(208, 217, 251), 0.88 }, strokeMuted = { Color3.fromRGB(208, 217, 251), 0.92 },
+	hover = { Color3.fromRGB(208, 217, 251), 0.92 }, press = { Color3.fromRGB(208, 217, 251), 0.88 },
+	btn = { Color3.fromRGB(208, 217, 251), 0.88 }, btnText = { Color3.fromRGB(247, 247, 248), 0 },
+	emph = { Color3.fromRGB(51, 95, 255), 0 }, emphText = { Color3.fromRGB(247, 247, 248), 0 },
+	soft = { Color3.fromRGB(51, 95, 255), 0.6 }, success = { Color3.fromRGB(57, 197, 130), 0 },
+	warning = { Color3.fromRGB(242, 186, 42), 0 }, alert = { Color3.fromRGB(223, 40, 31), 0 },
+	overMedia = { Color3.fromRGB(25, 26, 31), 0.08 } }
+
+-- Dark like WebStudio, whatever Studio's own theme. A few colours WebStudio mixes from the tokens.
+local T = table.clone((TOKENS and TOKENS.Dark) or FALLBACK_DARK)
+for k, v in FALLBACK_DARK do
+	if T[k] == nil then T[k] = v end
+end
+T.dim = { T.text3[1]:Lerp(T.bg1[1], 0.42), 0 }                -- WebStudio --text-3
+T.wash = { T.bg1[1]:Lerp(T.emph[1], 0.22), 0 }                -- selected row
+T.wash2 = { T.bg1[1]:Lerp(T.emph[1], 0.34), 0 }               -- selected row, focused list
+T.pad = { Color3.fromRGB(29, 32, 39), 0.4 }                   -- controls over the 3D view
+T.padLine = { Color3.fromRGB(255, 255, 255), 0.8 }
+T.play = { Color3.fromRGB(255, 176, 46), 0 }                  -- play test (Studio's amber)
+T.playInk = { Color3.fromRGB(42, 26, 0), 0 }
 
 local FONT = "rbxasset://fonts/families/BuilderSans.json"
+local MONO = "rbxasset://fonts/families/BuilderMono.json"
 local W = Enum.FontWeight
 
-local function studioTheme()
-	local ok, name = pcall(function() return settings().Studio.Theme.Name end)
-	return (ok and name == "Light") and "Light" or "Dark"
-end
-local themeName = studioTheme()
-local T = TOKENS[themeName] or FALLBACK[themeName]
-
--- Studio's icons, from its content folder; the theme picks the Dark or Light variant.
+-- Studio's icons, from its content folder (dark variants, white glyphs).
 local ICONS = {
-	select = "DraggerTools/%s/Standard/Select", move = "DraggerTools/%s/Standard/Move", scale = "DraggerTools/%s/Standard/Scale",
-	rotate = "InsertableObjects/%s/Standard/Rotate", undo = "Clipboard/%s/Standard/Undo", redo = "Clipboard/%s/Standard/Redo",
-	duplicate = "Clipboard/%s/Standard/Duplicate", explorer = "WidgetIcons/%s/Standard/Explorer",
-	properties = "WidgetIcons/%s/Standard/Properties", insert = "WidgetIcons/%s/Standard/InsertObject",
-	focus = "Navigation/%s/Standard/ZoomTo", zoomIn = "Navigation/%s/Standard/ZoomIn", zoomOut = "Navigation/%s/Standard/ZoomOut",
-	close = "Navigation/%s/Standard/CloseWidget", more = "Navigation/%s/Standard/More", group = "Utility/%s/Standard/Group",
-	right = "Navigation/%s/Standard/ArrowRight", down = "Navigation/%s/Standard/ArrowDown", stop = "GenerativeAI/%s/Standard/StopGray",
-	pan = "Cursors/%s/Standard/PanCamera", view = "InsertableObjects/%s/Standard/Part",
-	output = "WidgetIcons/%s/Standard/Output",
+	select = "Shared/DraggerTools/Dark/Standard/Select", move = "Shared/DraggerTools/Dark/Standard/Move",
+	scale = "Shared/DraggerTools/Dark/Standard/Scale", rotate = "Shared/InsertableObjects/Dark/Standard/Rotate",
+	undo = "Shared/Clipboard/Dark/Standard/Undo", redo = "Shared/Clipboard/Dark/Standard/Redo",
+	duplicate = "Shared/Clipboard/Dark/Standard/Duplicate", explorer = "Shared/WidgetIcons/Dark/Standard/Explorer",
+	properties = "Shared/WidgetIcons/Dark/Standard/Properties", insert = "Shared/WidgetIcons/Dark/Standard/InsertObject",
+	focus = "Shared/Navigation/Dark/Standard/ZoomTo", zoomIn = "Shared/Navigation/Dark/Standard/ZoomIn",
+	zoomOut = "Shared/Navigation/Dark/Standard/ZoomOut", close = "Shared/Navigation/Dark/Standard/CloseWidget",
+	right = "Shared/Navigation/Dark/Standard/ArrowRight", down = "Shared/Navigation/Dark/Standard/ArrowDown",
+	stop = "Shared/GenerativeAI/Dark/Standard/StopGray", pan = "Shared/Cursors/Dark/Standard/PanCamera",
+	view = "Shared/InsertableObjects/Dark/Standard/Part", output = "Shared/WidgetIcons/Dark/Standard/Output",
+	search = "Lua/DeveloperFramework/Dark/Standard/Search", more = "Shared/Navigation/Dark/Standard/More",
 }
 local function iconUrl(name)
-	return "rbxasset://studio_svg_textures/Shared/" .. ICONS[name]:format(themeName) .. "@2x.png"
+	return "rbxasset://studio_svg_textures/" .. ICONS[name] .. "@2x.png"
 end
 
 ---------------------------------------------------------------- tiny UI kit
-local painted = {} -- { instance, property, token } re-applied when Studio's theme changes
-local TRANSPARENCY = { BackgroundColor3 = "BackgroundTransparency", TextColor3 = "TextTransparency",
-	ImageColor3 = "ImageTransparency", Color = "Transparency", PlaceholderColor3 = false }
-
-local function applyPaint(p)
-	local inst, prop, key = p[1], p[2], p[3]
-	if prop == "Image" then
-		inst.Image = iconUrl(key)
-		return
-	end
-	local c = T[key]
-	inst[prop] = c[1]
-	local tp = TRANSPARENCY[prop]
-	if tp then inst[tp] = c[2] end
-end
-local function paint(inst, prop, key)
-	local p = { inst, prop, key }
-	table.insert(painted, p)
-	applyPaint(p)
-	return inst
-end
-
 local function make(class, props, children)
 	local inst = Instance.new(class)
 	local parent
@@ -121,6 +100,11 @@ local function make(class, props, children)
 	end
 	for _, c in children or {} do c.Parent = inst end
 	if parent then inst.Parent = parent end
+	return inst
+end
+-- Colours come in pairs (Color3, transparency); set both.
+local function bg(inst, key)
+	inst.BackgroundColor3, inst.BackgroundTransparency = T[key][1], T[key][2]
 	return inst
 end
 local function corner(r) return make("UICorner", { CornerRadius = UDim.new(0, r) }) end
@@ -137,65 +121,88 @@ local function column(gap)
 	return make("UIListLayout", { FillDirection = Enum.FillDirection.Vertical, Padding = UDim.new(0, gap or 0),
 		SortOrder = Enum.SortOrder.LayoutOrder })
 end
-local function stroke(key)
-	return paint(make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1 }), "Color", key)
+local function stroke(key, thickness)
+	return make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = thickness or 1,
+		Color = T[key][1], Transparency = T[key][2] })
 end
 local function fill() return make("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill }) end
+-- A 1-point separator line along one edge of a frame.
+local function edge(parent, side, key)
+	local f = make("Frame", { BorderSizePixel = 0, ZIndex = 2, Parent = parent })
+	bg(f, key or "strokeMuted")
+	if side == "bottom" then f.AnchorPoint, f.Position, f.Size = Vector2.new(0, 1), UDim2.fromScale(0, 1), UDim2.new(1, 0, 0, 1)
+	elseif side == "top" then f.Size = UDim2.new(1, 0, 0, 1)
+	elseif side == "right" then f.AnchorPoint, f.Position, f.Size = Vector2.new(1, 0), UDim2.fromScale(1, 0), UDim2.new(0, 1, 1, 0)
+	end
+	return f
+end
 local function text(props)
-	local t = make("TextLabel", { BackgroundTransparency = 1, FontFace = Font.new(FONT, props.weight or W.Regular),
-		TextSize = props.size or 15, TextXAlignment = props.align or Enum.TextXAlignment.Left,
+	local t = make("TextLabel", { BackgroundTransparency = 1, FontFace = Font.new(props.mono and MONO or FONT, props.weight or W.Regular),
+		TextSize = props.size or 14.5, TextXAlignment = props.align or Enum.TextXAlignment.Left,
 		TextTruncate = Enum.TextTruncate.AtEnd, Size = props.frame or UDim2.new(0, 0, 1, 0),
 		AutomaticSize = props.frame and Enum.AutomaticSize.None or Enum.AutomaticSize.X, Text = props.text or "",
-		LayoutOrder = props.order or 0 })
-	paint(t, "TextColor3", props.color or "text")
+		LayoutOrder = props.order or 0, TextColor3 = T[props.color or "text2"][1] })
 	return t
+end
+local function icon(name, size, color)
+	return make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(size or 20, size or 20), Image = iconUrl(name),
+		ImageColor3 = T[color or "text2"][1] })
 end
 
 -- Taps vs. drags: touches reach Studio as a mouse, so lists scroll by dragging them ourselves. A button
 -- ignores its click when the finger moved more than a few points since it went down.
 local dragMovedAt = 0
 local function tapped() return os.clock() - dragMovedAt > 0.25 end
-
-local function button(props)
-	local b = make("TextButton", { AutoButtonColor = false, Text = "", Size = props.size or UDim2.fromOffset(48, 48),
-		LayoutOrder = props.order or 0, BackgroundTransparency = 1 })
-	corner(props.radius or 14).Parent = b
-	paint(b, "BackgroundColor3", props.bg or "btn")
-	if not props.bg then b.BackgroundTransparency = 1 end
-	if props.icon then
-		local img = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(props.iconSize or 24, props.iconSize or 24),
-			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Parent = b })
-		paint(img, "Image", props.icon)
-		if props.tint then paint(img, "ImageColor3", props.tint) end
-		b:SetAttribute("icon", props.icon)
-	end
-	if props.label then
-		local l = text({ text = props.label, weight = W.SemiBold, size = props.textSize or 15, color = props.color or "text",
-			align = Enum.TextXAlignment.Center, frame = UDim2.fromScale(1, 1) })
-		l.Parent = b
-	end
-	if props.onTap then
-		b.Activated:Connect(function()
-			if tapped() then props.onTap(b) end
-		end)
-	end
+local function onTap(b, fn)
+	b.Activated:Connect(function() if tapped() then fn(b) end end)
 	return b
 end
 
-local function setActive(b, on, key)
-	-- An "on" button gets the standard action fill (Foundation's selected look); off is transparent.
+-- WebStudio's icon button: borderless, the icon in a muted colour, a soft fill when on.
+local function iconButton(name, props)
+	props = props or {}
+	local b = make("TextButton", { AutoButtonColor = false, Text = "", Size = props.size or UDim2.fromOffset(40, 40),
+		LayoutOrder = props.order or 0, BackgroundTransparency = 1 }, { corner(props.radius or 8) })
+	local img = icon(name, props.iconSize or 20, props.color or "text2")
+	img.AnchorPoint, img.Position, img.Parent = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), b
+	b:SetAttribute("icon", name)
+	if props.onTap then onTap(b, props.onTap) end
+	return b
+end
+local function setOn(b, on, key)
 	local c = T[key or "btn"]
 	b.BackgroundColor3 = c[1]
 	b.BackgroundTransparency = on and c[2] or 1
-	b:SetAttribute("on", on)
+end
+-- WebStudio's filled button (Foundation "standard" action).
+local function pillButton(label, props)
+	props = props or {}
+	local b = make("TextButton", { AutoButtonColor = false, Text = label, FontFace = Font.new(FONT, W.SemiBold), TextSize = props.size or 14.5,
+		TextColor3 = T[props.color or "text"][1], Size = props.frame or UDim2.fromOffset(0, 36), AutomaticSize = props.frame and Enum.AutomaticSize.None or Enum.AutomaticSize.X,
+		LayoutOrder = props.order or 0 }, { corner(props.radius or 8), padding(0, 14) })
+	bg(b, props.bg or "btn")
+	if props.onTap then onTap(b, props.onTap) end
+	return b
+end
+-- WebStudio's input: dark well, thin border, rounded.
+local function field(props)
+	local box = make("TextBox", { ClearTextOnFocus = false, Text = props.text or "", PlaceholderText = props.placeholder or "",
+		TextSize = props.size or 14.5, FontFace = Font.new(props.mono and MONO or FONT, W.Regular), TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, Size = props.frame or UDim2.new(1, 0, 0, 38), LayoutOrder = props.order or 0,
+		TextColor3 = T.text[1], PlaceholderColor3 = T.dim[1] }, { corner(8), padding(0, 10, 0, props.icon and 34 or 10) })
+	bg(box, props.bg or "bg0")
+	if props.border ~= false then stroke("stroke").Parent = box end
+	if props.icon then
+		local img = icon(props.icon, 16, "dim")
+		img.AnchorPoint, img.Position, img.Parent = Vector2.new(0, 0.5), UDim2.new(0, -24, 0.5, 0), box
+	end
+	return box
 end
 
 ---------------------------------------------------------------- root
 local old = CoreGui:FindFirstChild(NAME)
 if old then old:Destroy() end
 if _G.__sdTouch then pcall(_G.__sdTouch) end
-local probe = CoreGui:FindFirstChild("SDP2")
-if probe then probe:Destroy() end
 
 local conns = {}
 local function on(signal, fn) local c = signal:Connect(fn); table.insert(conns, c); return c end
@@ -228,19 +235,23 @@ local function rescale()
 	if relayout then relayout() end
 end
 
----------------------------------------------------------------- toast
-local toast = make("TextLabel", { Name = "Toast", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 72),
-	AutomaticSize = Enum.AutomaticSize.XY, BackgroundTransparency = 0, TextSize = 15, FontFace = Font.new(FONT, W.Medium),
-	Visible = false, ZIndex = 20, TextWrapped = true, Parent = root }, { corner(12), padding(10, 14) })
-paint(toast, "BackgroundColor3", "bg3")
-paint(toast, "TextColor3", "text")
+---------------------------------------------------------------- toast (WebStudio's: a dot in the message's colour)
+local toast = make("Frame", { Name = "Toast", AnchorPoint = Vector2.new(0.5, 1), AutomaticSize = Enum.AutomaticSize.XY,
+	Visible = false, ZIndex = 20, Parent = root }, { corner(8), padding(10, 14, 10, 12), row(10) })
+bg(toast, "bg3")
+stroke("stroke").Parent = toast
+local toastDot = make("Frame", { Size = UDim2.fromOffset(8, 8), ZIndex = 21, Parent = toast }, { corner(4) })
+local toastText = text({ text = "", color = "text", order = 1 })
+toastText.ZIndex, toastText.TextWrapped, toastText.Parent = 21, true, toast
+make("UISizeConstraint", { MaxSize = Vector2.new(300, 200), Parent = toastText })
 local toastSeq = 0
-local function say(message)
+local function say(message, kind)
 	toastSeq += 1
 	local n = toastSeq
-	toast.Text = message
+	toastText.Text = message
+	toastDot.BackgroundColor3 = T[kind == "ok" and "success" or kind == "info" and "emph" or "alert"][1]
 	toast.Visible = true
-	task.delay(2.5, function() if toastSeq == n then toast.Visible = false end end)
+	task.delay(2.8, function() if toastSeq == n then toast.Visible = false end end)
 end
 
 ---------------------------------------------------------------- changes
@@ -256,11 +267,29 @@ end
 
 ---------------------------------------------------------------- camera
 local function cam() return workspace.CurrentCamera end
+local function selected() return Selection:Get() end
+local function boundsOf(list)
+	local lo, hi
+	for _, i in list do
+		local cf, size
+		if i:IsA("BasePart") then cf, size = i.CFrame, i.Size
+		elseif i:IsA("Model") then cf, size = i:GetBoundingBox()
+		end
+		if cf then
+			local h = size / 2
+			for _, s in { Vector3.new(1, 1, 1), Vector3.new(-1, -1, -1) } do
+				local p = cf.Position + s * Vector3.new(math.abs(h.X), math.abs(h.Y), math.abs(h.Z))
+				lo = lo and lo:Min(p) or p
+				hi = hi and hi:Max(p) or p
+			end
+		end
+	end
+	return lo, hi
+end
 -- Studio keeps Camera.Focus just in front of the lens in edit mode, so the pads choose their own pivot
 -- (as Studio's orbit does): the selection's centre, else what the middle of the view looks at.
-local boundsOf -- forward
 local function viewPivot()
-	local lo, hi = boundsOf(Selection:Get())
+	local lo, hi = boundsOf(selected())
 	if lo then return (lo + hi) / 2 end
 	local c = cam()
 	local hit = workspace:Raycast(c.CFrame.Position, c.CFrame.LookVector * 2000)
@@ -292,74 +321,72 @@ local function zoom(factor)
 	c.CFrame = c.CFrame.Rotation + (pivot + offset)
 	c.Focus = CFrame.new(pivot)
 end
-function boundsOf(list)
-	local lo, hi
-	for _, i in list do
-		local cf, size
-		if i:IsA("BasePart") then cf, size = i.CFrame, i.Size
-		elseif i:IsA("Model") then cf, size = i:GetBoundingBox()
-		end
-		if cf then
-			local h = size / 2
-			for _, s in { Vector3.new(1, 1, 1), Vector3.new(-1, -1, -1) } do
-				local p = cf.Position + s * Vector3.new(math.abs(h.X), math.abs(h.Y), math.abs(h.Z))
-				lo = lo and lo:Min(p) or p
-				hi = hi and hi:Max(p) or p
-			end
-		end
-	end
-	return lo, hi
-end
 local function focusSelection()
-	local lo, hi = boundsOf(Selection:Get())
-	if not lo then say("Select a part or model to look at it") return end
+	local lo, hi = boundsOf(selected())
+	if not lo then say("Select a part or model to look at it", "info") return end
 	local center, radius = (lo + hi) / 2, math.max((hi - lo).Magnitude / 2, 1)
 	local c = cam()
-	local dir = -c.CFrame.LookVector
-	c.CFrame = CFrame.lookAt(center + dir * radius * 2.6, center)
+	c.CFrame = CFrame.lookAt(center - c.CFrame.LookVector * radius * 2.6, center)
 	c.Focus = CFrame.new(center)
 end
 
----------------------------------------------------------------- top bar
-local topBar = make("Frame", { Name = "TopBar", Active = true, Position = UDim2.fromOffset(8, 8), Size = UDim2.new(1, -16, 0, 52), Parent = root },
-	{ corner(26), padding(0, 6, 0, 6), row(2) })
-paint(topBar, "BackgroundColor3", "nav")
-stroke("strokeMuted").Parent = topBar
+---------------------------------------------------------------- top bar (WebStudio's: place, play, undo, redo)
+local TOP, BAR, RAIL = 56, 64, 76
+local topBarFrame = make("Frame", { Name = "TopBar", Active = true, BorderSizePixel = 0, Parent = root })
+bg(topBarFrame, "nav")
+edge(topBarFrame, "bottom", "strokeMuted")   -- separators live outside list layouts, which would place them
+local topBar = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = topBarFrame }, { padding(0, 8, 0, 10), row(4) })
 
-button({ icon = "undo", order = 1, onTap = function() CHS:Undo() end }).Parent = topBar
-button({ icon = "redo", order = 2, onTap = function() CHS:Redo() end }).Parent = topBar
+local place = make("TextButton", { AutoButtonColor = false, Text = "", BackgroundTransparency = 1, Size = UDim2.new(0, 0, 0, 40),
+	LayoutOrder = 1, Parent = topBar }, { corner(8), padding(0, 10), row(8), fill() })
+local led = make("Frame", { Size = UDim2.fromOffset(8, 8), Parent = place }, { corner(4) })
+bg(led, "success")
+local ring = stroke("success", 3)
+ring.Transparency, ring.Parent = 0.82, led
+local title = text({ text = game.Name, weight = W.Bold, size = 16, color = "text", order = 1 })
+title.Parent = place
+make("UISizeConstraint", { MaxSize = Vector2.new(170, 40), Parent = title })
+local chev = icon("down", 14, "dim")
+chev.LayoutOrder, chev.Parent = 2, place
+onTap(place, function() say(game.Name .. (game.PlaceId ~= 0 and ("  ·  place " .. game.PlaceId) or "  ·  not published"), "info") end)
+
+-- Play: WebStudio's round play button; amber with a stop square while the simulation runs.
+local playBtn = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(52, 40), LayoutOrder = 2,
+	Parent = topBar }, { corner(20) })
+local playIcon = icon("right", 18, "success")
+playIcon.AnchorPoint, playIcon.Position, playIcon.Parent = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), playBtn
+local function drawPlay()
+	local running = RunService:IsRunning()
+	bg(playBtn, running and "play" or "btn")
+	playIcon.Image = iconUrl(running and "stop" or "right")
+	playIcon.ImageColor3 = (running and T.playInk or T.success)[1]
+	led.BackgroundColor3 = (running and T.play or T.success)[1]
+	ring.Color = led.BackgroundColor3
+end
+onTap(playBtn, function()
+	local ok, err = pcall(function()
+		if RunService:IsRunning() then RunService:Stop() else RunService:Run() end
+	end)
+	if not ok then say(tostring(err)) end
+	task.wait(0.2)
+	drawPlay()
+end)
+iconButton("undo", { order = 3, onTap = function() CHS:Undo() end }).Parent = topBar
+iconButton("redo", { order = 4, onTap = function() CHS:Redo() end }).Parent = topBar
 -- In mobile mode the app's Desktop button sits over the top right corner.
 local appGap = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 1), LayoutOrder = 9, Parent = topBar })
-local title = text({ text = game.Name, weight = W.Bold, size = 17, order = 3, frame = UDim2.new(0, 0, 1, 0) })
-title.Parent = topBar
-fill().Parent = title
-make("UIPadding", { PaddingLeft = UDim.new(0, 8), Parent = title })
 
-local runBtn
-local function drawRun()
-	local running = RunService:IsRunning()
-	runBtn:FindFirstChildWhichIsA("TextLabel").Text = running and "Stop" or "Run"
-	local key = running and "alert" or "emph"
-	runBtn.BackgroundColor3 = T[key][1]
-	runBtn.BackgroundTransparency = 0
+---------------------------------------------------------------- View tab: tools, selection, camera (WebStudio's game pad look)
+local function padFrame(props)
+	local f = make(props.class or "Frame", { Active = true, Size = props.size or UDim2.fromOffset(0, 52), AutomaticSize = props.auto,
+		Parent = root }, { corner(props.radius or 26) })
+	bg(f, "pad")
+	stroke("padLine", 1.5).Parent = f
+	return f
 end
-runBtn = button({ label = "Run", order = 4, size = UDim2.fromOffset(84, 40), radius = 20, bg = "emph", color = "emphText",
-	onTap = function()
-		local ok, err = pcall(function()
-			if RunService:IsRunning() then RunService:Stop() else RunService:Run() end
-		end)
-		if not ok then say(tostring(err)) end
-		task.wait(0.2)
-		drawRun()
-	end })
-runBtn.Parent = topBar
-
----------------------------------------------------------------- tools (View tab)
-local toolPill = make("Frame", { Name = "Tools", Active = true, Size = UDim2.fromOffset(0, 56), AutomaticSize = Enum.AutomaticSize.X,
-	Parent = root }, { corner(28), padding(0, 6), row(2) })
-paint(toolPill, "BackgroundColor3", "nav")
-stroke("strokeMuted").Parent = toolPill
-
+local toolPill = padFrame({ size = UDim2.fromOffset(0, 52), auto = Enum.AutomaticSize.X })
+padding(0, 6).Parent = toolPill
+row(2).Parent = toolPill
 local toolButtons = {}
 local TOOLS = { { "select", Enum.RibbonTool.Select }, { "move", Enum.RibbonTool.Move }, { "scale", Enum.RibbonTool.Scale },
 	{ "rotate", Enum.RibbonTool.Rotate } }
@@ -371,68 +398,30 @@ local function selectTool(name)
 				local ok, err = pcall(function() plugin:SelectRibbonTool(t[2], UDim2.new()) end)
 				if not ok then say(tostring(err)) return end
 			else
-				say("Tools need the plugin (this is a test run)")
+				say("Tools need the plugin (this is a test run)", "info")
 			end
 		end
 	end
 	currentTool = name
-	for n, b in toolButtons do setActive(b, n == name) end
+	for n, b in toolButtons do setOn(b, n == name, "padLine") end
 end
 for k, t in TOOLS do
-	local b = button({ icon = t[1], order = k, size = UDim2.fromOffset(44, 44), radius = 22, onTap = function() selectTool(t[1]) end })
+	local b = iconButton(t[1], { order = k, size = UDim2.fromOffset(42, 42), radius = 21, color = "text", iconSize = 22,
+		onTap = function() selectTool(t[1]) end })
 	b.Parent = toolPill
 	toolButtons[t[1]] = b
 end
 
----------------------------------------------------------------- tab bar (bottom in portrait, a rail in landscape)
-local TABS = { { "view", "View" }, { "explorer", "Explorer" }, { "properties", "Properties" }, { "insert", "Insert" },
-	{ "output", "Output" } }
-local nav = make("Frame", { Name = "Tabs", Active = true, Parent = root }, { corner(24) })
-paint(nav, "BackgroundColor3", "nav")
-stroke("strokeMuted").Parent = nav
-local navList = make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder,
-	HorizontalAlignment = Enum.HorizontalAlignment.Center, VerticalAlignment = Enum.VerticalAlignment.Center, Parent = nav })
-local tabButtons = {}
-local setTab -- forward
-for k, t in TABS do
-	-- Foundation navigation item: the active one gets a pill behind its icon.
-	local b = make("TextButton", { AutoButtonColor = false, Text = "", BackgroundTransparency = 1, LayoutOrder = k,
-		Size = UDim2.fromOffset(64, 60), Parent = nav })
-	b.Activated:Connect(function() if tapped() then setTab(t[1]) end end)
-	local pill = make("Frame", { Name = "Pill", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 4),
-		Size = UDim2.fromOffset(52, 30), BackgroundTransparency = 1, Parent = b }, { corner(15) })
-	local img = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(22, 22), AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5), Parent = pill })
-	paint(img, "Image", t[1])
-	local l = text({ text = t[2], size = 12, weight = W.SemiBold, color = "text3", align = Enum.TextXAlignment.Center,
-		frame = UDim2.new(1, 0, 0, 16) })
-	l.AnchorPoint = Vector2.new(0.5, 1)
-	l.Position = UDim2.new(0.5, 0, 1, -4)
-	l.Parent = b
-	tabButtons[t[1]] = { button = b, pill = pill, label = l }
-end
-local function drawTabs(currentName)
-	for name, t in tabButtons do
-		local on = name == currentName
-		t.pill.BackgroundColor3 = T.btn[1]
-		t.pill.BackgroundTransparency = on and T.btn[2] or 1
-		t.label.TextColor3 = (on and T.text or T.text3)[1]
-	end
-end
-
----------------------------------------------------------------- selection chip and camera pads
-local chip = make("Frame", { Name = "Selection", Active = true, AnchorPoint = Vector2.new(0, 1),
-	Size = UDim2.fromOffset(0, 48), AutomaticSize = Enum.AutomaticSize.X, Visible = false, Parent = root },
-	{ corner(24), padding(0, 4, 0, 14), row(2) })
-paint(chip, "BackgroundColor3", "bg2")
-stroke("stroke").Parent = chip
-local chipIcon = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(20, 20), LayoutOrder = 1, Parent = chip })
-local chipName = text({ text = "", weight = W.SemiBold, size = 15, order = 2 })
+local chip = padFrame({ size = UDim2.fromOffset(0, 48), auto = Enum.AutomaticSize.X, radius = 24 })
+chip.AnchorPoint, chip.Visible = Vector2.new(0, 1), false
+padding(0, 4, 0, 14).Parent = chip
+row(2).Parent = chip
+local chipIcon = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(18, 18), LayoutOrder = 1, Parent = chip })
+local chipName = text({ text = "", weight = W.SemiBold, color = "text", order = 2 })
 chipName.Parent = chip
-make("UISizeConstraint", { MaxSize = Vector2.new(150, 48), Parent = chipName })
-make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 6), Parent = chipName })
+make("UISizeConstraint", { MaxSize = Vector2.new(140, 48), Parent = chipName })
+make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 4), Parent = chipName })
 
-local function selected() return Selection:Get() end
 local function deleteSelection()
 	local list = selected()
 	if #list == 0 then return end
@@ -456,10 +445,12 @@ local function duplicateSelection()
 	end)
 	if #out > 0 then Selection:Set(out) end
 end
-
-button({ icon = "focus", order = 3, size = UDim2.fromOffset(40, 40), radius = 20, onTap = focusSelection }).Parent = chip
-button({ icon = "duplicate", order = 4, size = UDim2.fromOffset(40, 40), radius = 20, onTap = duplicateSelection }).Parent = chip
-button({ label = "Delete", order = 5, size = UDim2.fromOffset(64, 40), radius = 20, color = "alert", onTap = deleteSelection }).Parent = chip
+iconButton("focus", { order = 3, radius = 20, color = "text", onTap = focusSelection }).Parent = chip
+iconButton("duplicate", { order = 4, radius = 20, color = "text", onTap = duplicateSelection }).Parent = chip
+local del = make("TextButton", { AutoButtonColor = false, Text = "Delete", FontFace = Font.new(FONT, W.SemiBold), TextSize = 14,
+	TextColor3 = T.alert[1]:Lerp(Color3.new(1, 1, 1), 0.25), BackgroundTransparency = 1, Size = UDim2.fromOffset(62, 40), LayoutOrder = 5,
+	Parent = chip }, { corner(20) })
+onTap(del, deleteSelection)
 
 local function classIcon(img, className)
 	local ok, info = pcall(function() return StudioService:GetClassIcon(className) end)
@@ -470,14 +461,17 @@ local function classIcon(img, className)
 	end
 end
 
--- Camera: zoom buttons and two drag pads (orbit, pan) on the right edge.
-local camPad = make("Frame", { Name = "Camera", AnchorPoint = Vector2.new(1, 1),
-	Size = UDim2.fromOffset(56, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = root }, { column(8) })
-local function padButton(icon, order, onTap)
-	local b = button({ icon = icon, order = order, size = UDim2.fromOffset(56, 56), radius = 28, bg = "overMedia", onTap = onTap })
-	b.BackgroundTransparency = T.overMedia[2]
-	stroke("stroke").Parent = b
-	b.Parent = camPad
+local camPad = make("Frame", { Name = "Camera", AnchorPoint = Vector2.new(1, 1), BackgroundTransparency = 1,
+	Size = UDim2.fromOffset(52, 0), AutomaticSize = Enum.AutomaticSize.Y, Parent = root }, { column(10) })
+local camList = camPad:FindFirstChildWhichIsA("UIListLayout")
+local function padButton(name, order, fn)
+	local b = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(52, 52), LayoutOrder = order, Parent = camPad },
+		{ corner(26) })
+	bg(b, "pad")
+	stroke("padLine", 1.5).Parent = b
+	local img = icon(name, 22, "text")
+	img.AnchorPoint, img.Position, img.Parent = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), b
+	if fn then onTap(b, fn) end
 	return b
 end
 padButton("zoomIn", 1, function() zoom(0.75) end)
@@ -487,9 +481,17 @@ local panPad = padButton("pan", 4)
 
 ---------------------------------------------------------------- dragging (lists and camera pads)
 local scrollers = {}
-local drag -- { kind, target, start, last, canvas, moved }
+local drag -- { kind, target, start, last, canvas, moved, pivot }
+local function shown(gobj)
+	local a = gobj
+	while a and a ~= gui do
+		if a:IsA("GuiObject") and not a.Visible then return false end
+		a = a.Parent
+	end
+	return a == gui
+end
 local function inside(gobj, p)
-	if not gobj.Visible or not gobj:IsDescendantOf(gui) then return false end
+	if not shown(gobj) then return false end
 	local a, s = gobj.AbsolutePosition, gobj.AbsoluteSize
 	return p.X >= a.X and p.Y >= a.Y and p.X <= a.X + s.X and p.Y <= a.Y + s.Y
 end
@@ -501,10 +503,7 @@ on(UIS.InputBegan, function(input)
 	elseif inside(panPad, p) then drag = { kind = "pan", last = p, start = p, pivot = viewPivot() }
 	else
 		for sf in scrollers do
-			local visible = sf.Visible
-			local a = sf
-			while visible and a and a ~= gui do visible = a.Visible; a = a.Parent end
-			if visible and inside(sf, p) then
+			if inside(sf, p) then
 				drag = { kind = "scroll", target = sf, start = p, canvas = sf.CanvasPosition }
 				break
 			end
@@ -538,44 +537,51 @@ on(UIS.InputEnded, function(input)
 	end
 end)
 
----------------------------------------------------------------- sheet
-local sheet = make("Frame", { Name = "Panel", Active = true, Visible = false, ZIndex = 5, Parent = root }, { corner(20) })
-paint(sheet, "BackgroundColor3", "bg1")
-stroke("stroke").Parent = sheet
-local sheetHead = make("Frame", { Size = UDim2.new(1, 0, 0, 56), BackgroundTransparency = 1, Parent = sheet },
-	{ padding(0, 6, 0, 18), row(4) })
-local sheetTitle = text({ text = "", weight = W.Bold, size = 18, order = 1 })
-sheetTitle.Parent = sheetHead
-fill().Parent = sheetTitle
-local sheetTools = make("Frame", { Size = UDim2.fromOffset(0, 48), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
-	LayoutOrder = 2, Parent = sheetHead }, { row(2) })
-local body = make("ScrollingFrame", { Active = true, Position = UDim2.fromOffset(0, 56), Size = UDim2.new(1, 0, 1, -56), BackgroundTransparency = 1,
-	BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-	ScrollingDirection = Enum.ScrollingDirection.Y, ElasticBehavior = Enum.ElasticBehavior.Never, Parent = sheet },
-	{ column(0), padding(0, 8, 12, 8) })
-paint(body, "ScrollBarImageColor3", "text3")
+---------------------------------------------------------------- panels (WebStudio's side panels, one per tab)
+local panel = make("Frame", { Name = "Panel", Active = true, BorderSizePixel = 0, Visible = false, ZIndex = 1, Parent = root })
+bg(panel, "bg1")
+local panelEdge = edge(panel, "right", "strokeMuted")
+local head = make("Frame", { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, Parent = panel }, { padding(0, 6, 0, 16), row(2) })
+local panelTitle = text({ text = "", weight = W.Bold, size = 15.5, color = "text", order = 1 })
+panelTitle.Parent = head
+fill().Parent = panelTitle
+local panelTools = make("Frame", { Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
+	LayoutOrder = 2, Parent = head }, { row(0) })
+-- Fixed controls under the header (filters); then the scrolling list.
+local subhead = make("Frame", { Position = UDim2.fromOffset(0, 48), Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, Parent = panel },
+	{ padding(0, 12, 0, 12) })
+local body = make("ScrollingFrame", { Active = true, Position = UDim2.fromOffset(0, 48), Size = UDim2.new(1, 0, 1, -48), BackgroundTransparency = 1,
+	BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = T.dim[1], CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y, ElasticBehavior = Enum.ElasticBehavior.Never,
+	Parent = panel }, { column(0), padding(2, 6, 14, 6) })
 scrollers[body] = true
+-- Header and filter heights; the list starts below them.
+local function setSubhead(h)
+	subhead.Size = UDim2.new(1, 0, 0, h)
+	body.Position = UDim2.fromOffset(0, 48 + h)
+	body.Size = UDim2.new(1, 0, 1, -(48 + h))
+end
 
-local current -- name of the open sheet
-local renderSheet -- forward
-local sheetConns = {}
-local function clearBody()
-	for _, c in sheetConns do c:Disconnect() end
-	table.clear(sheetConns)
+local current -- name of the open panel (nil = View)
+local renderPanel -- forward
+local panelConns = {}
+local function clearPanel(keepSubhead)
+	for _, c in panelConns do c:Disconnect() end
+	table.clear(panelConns)
 	for _, c in body:GetChildren() do
 		if c:IsA("GuiObject") then c:Destroy() end
 	end
-	for _, c in sheetTools:GetChildren() do
+	for _, c in panelTools:GetChildren() do
 		if c:IsA("GuiObject") then c:Destroy() end
 	end
-	-- forget the painted parts of what was just destroyed
-	local keep = {}
-	for _, p in painted do
-		if p[1]:IsDescendantOf(gui) then table.insert(keep, p) end
+	if not keepSubhead then
+		for _, c in subhead:GetChildren() do
+			if c:IsA("GuiObject") then c:Destroy() end
+		end
+		setSubhead(0)
 	end
-	painted = keep
 end
-local function watch(signal, fn) table.insert(sheetConns, signal:Connect(fn)) end
+local function watch(signal, fn) table.insert(panelConns, signal:Connect(fn)) end
 
 local rerenderQueued = false
 local function rerender()
@@ -583,8 +589,21 @@ local function rerender()
 	rerenderQueued = true
 	task.delay(0.12, function()
 		rerenderQueued = false
-		if current then renderSheet() end
+		if current then renderPanel(true) end
 	end)
+end
+-- A filter field kept across re-renders (re-creating it would drop the keyboard).
+local filters = {}
+local function filterField(key, placeholder)
+	local f = filters[key]
+	if not (f and f.Parent == subhead) then
+		f = field({ placeholder = placeholder, icon = "search", frame = UDim2.new(1, 0, 0, 38) })
+		f.Parent = subhead
+		f:GetPropertyChangedSignal("Text"):Connect(function() rerender() end)
+		filters[key] = f
+	end
+	setSubhead(46)
+	return f.Text:lower()
 end
 
 ---------------------------------------------------------------- explorer
@@ -594,6 +613,7 @@ local SERVICES = { "Workspace", "Players", "Lighting", "MaterialService", "Repli
 local expanded = setmetatable({}, { __mode = "k" })
 expanded[workspace] = true
 local lastTap = { inst = nil, at = 0 }
+local setTab -- forward
 
 local function isScript(i) return i:IsA("LuaSourceContainer") end
 local function openScript(i)
@@ -601,49 +621,45 @@ local function openScript(i)
 		local ok, err = pcall(function() plugin:OpenScript(i) end)
 		if not ok then say(tostring(err)) end
 	else
-		say("Opening scripts needs the plugin")
+		say("Opening scripts needs the plugin", "info")
 	end
 end
 
-local function explorerRow(i, depth, order)
+local function explorerRow(i, depth, order, match)
 	local sel = table.find(selected(), i) ~= nil
-	local r = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.new(1, 0, 0, 44), LayoutOrder = order,
-		BackgroundTransparency = 1, Parent = body }, { corner(10), padding(0, 8, 0, 4 + depth * 18), row(6) })
-	if sel then
-		r.BackgroundColor3 = T.soft[1]
-		r.BackgroundTransparency = T.soft[2]
-	end
+	local r = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.new(1, 0, 0, 40), LayoutOrder = order,
+		BackgroundTransparency = 1, Parent = body }, { corner(4), padding(0, 4, 0, 4 + depth * 16), row(6) })
+	if sel then bg(r, "wash") end
 	local kids = #i:GetChildren() > 0
-	local tw = make("ImageButton", { BackgroundTransparency = 1, Size = UDim2.fromOffset(28, 28), LayoutOrder = 1, Parent = r,
-		ImageTransparency = kids and 0.2 or 1, AutoButtonColor = false })
-	paint(tw, "Image", expanded[i] and "down" or "right")
-	paint(tw, "ImageColor3", "text3")
-	tw.ImageTransparency = kids and 0.1 or 1
-	local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(20, 20), LayoutOrder = 2, Parent = r })
+	local tw = make("ImageButton", { BackgroundTransparency = 1, Size = UDim2.fromOffset(24, 24), LayoutOrder = 1, Parent = r,
+		Image = iconUrl(expanded[i] and "down" or "right"), ImageColor3 = T.dim[1], ImageTransparency = kids and 0 or 1,
+		AutoButtonColor = false }, { padding(4) })
+	local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(18, 18), LayoutOrder = 2, Parent = r })
 	classIcon(ic, i.ClassName)
-	local n = text({ text = i.Name, weight = sel and W.SemiBold or W.Regular, size = 16, order = 3, color = sel and "text" or "text2" })
+	local n = text({ text = i.Name, weight = sel and W.SemiBold or W.Regular, size = 14.5, order = 3, color = sel and "text" or "text2" })
+	if match then n.RichText = true; n.Text = match end
 	n.Parent = r
+	local fillTarget = n
 	if i.Name ~= i.ClassName then
-		local c = text({ text = i.ClassName, size = 13, order = 4, color = "text3" })
+		local c = text({ text = i.ClassName, size = 12, order = 4, color = "dim" })
 		c.Parent = r
-		fill().Parent = c
+		fillTarget = c
 	end
-	local props = make("ImageButton", { BackgroundTransparency = 1, Size = UDim2.fromOffset(36, 36), LayoutOrder = 9,
-		AutoButtonColor = false, Visible = sel, Parent = r })
-	paint(props, "Image", "properties")
-	props.Activated:Connect(function()
-		if tapped() then Selection:Set({ i }); setTab("properties") end
-	end)
-	if i.Name == i.ClassName then fill().Parent = n end
+	fill().Parent = fillTarget
+	-- WebStudio's row actions, on the selected row: its properties.
+	if sel then
+		local props = iconButton("properties", { order = 9, size = UDim2.fromOffset(34, 34), radius = 4, iconSize = 18 })
+		props.Parent = r
+		onTap(props, function() setTab("properties") end)
+	end
 	local function toggle()
 		if kids then
 			expanded[i] = not expanded[i] or nil
 			rerender()
 		end
 	end
-	tw.Activated:Connect(function() if tapped() then toggle() end end)
-	r.Activated:Connect(function()
-		if not tapped() then return end
+	onTap(tw, toggle)
+	onTap(r, function()
 		local now = os.clock()
 		if lastTap.inst == i and now - lastTap.at < 0.45 then
 			lastTap.inst = nil
@@ -655,30 +671,63 @@ local function explorerRow(i, depth, order)
 	end)
 end
 
+local function escape(s) return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")) end
 local function renderExplorer()
-	sheetTitle.Text = "Explorer"
+	panelTitle.Text = "Explorer"
+	iconButton("insert", { onTap = function() setTab("insert") end }).Parent = panelTools
+	iconButton("focus", { order = 1, onTap = function() setTab(nil); focusSelection() end }).Parent = panelTools
+	local q = filterField("explorer", "Filter open folders")
+	-- With a filter: loaded rows that match, and the rows on the way to them (as WebStudio does).
+	local keep
+	if q ~= "" then
+		keep = {}
+		local function scan(i)
+			if i.Name:lower():find(q, 1, true) then
+				local a = i
+				while a and a ~= game do keep[a] = true; a = a.Parent end
+			end
+			if expanded[i] then for _, c in i:GetChildren() do scan(c) end end
+		end
+		for _, name in SERVICES do
+			local ok, svc = pcall(game.GetService, game, name)
+			if ok and svc then scan(svc) end
+		end
+	end
 	local order, count = 0, 0
 	local function walk(i, depth)
-		if count > 300 then return end
+		if count > 300 or (keep and not keep[i]) then return end
 		order += 1
 		count += 1
-		explorerRow(i, depth, order)
-		if expanded[i] then
-			watch(i.ChildAdded, rerender)
-			watch(i.ChildRemoved, rerender)
-			local kids = i:GetChildren()
-			table.sort(kids, function(a, b)
-				if a.ClassName ~= b.ClassName then
-					return a.ClassName < b.ClassName
-				end
-				return a.Name < b.Name
-			end)
-			for _, c in kids do walk(c, depth + 1) end
+		local match
+		if q ~= "" then
+			local at = i.Name:lower():find(q, 1, true)
+			if at then
+				local a, b, c = i.Name:sub(1, at - 1), i.Name:sub(at, at + #q - 1), i.Name:sub(at + #q)
+				match = escape(a) .. ('<font color="#%s"><b>%s</b></font>'):format(T.link[1]:ToHex(), escape(b)) .. escape(c)
+			end
+		end
+		explorerRow(i, depth, order, match)
+		if expanded[i] or keep then
+			if expanded[i] then
+				watch(i.ChildAdded, rerender)
+				watch(i.ChildRemoved, rerender)
+			end
+			if expanded[i] then
+				local kids = i:GetChildren()
+				table.sort(kids, function(a, b)
+					if a.ClassName ~= b.ClassName then return a.ClassName < b.ClassName end
+					return a.Name < b.Name
+				end)
+				for _, c in kids do walk(c, depth + 1) end
+			end
 		end
 	end
 	for _, name in SERVICES do
 		local ok, svc = pcall(game.GetService, game, name)
 		if ok and svc then walk(svc, 0) end
+	end
+	if count == 0 then
+		text({ text = "Nothing open matches.", color = "dim", frame = UDim2.new(1, 0, 0, 44) }).Parent = body
 	end
 end
 
@@ -739,7 +788,7 @@ local EDITABLE = { string = true, number = true, boolean = true, Vector3 = true,
 
 local HIDDEN = { Parent = true, CFrame = true, PivotOffset = true, Rotation = true, ClassName = true,
 	ExtentsCFrame = true, ExtentsSize = true }
-local ALSO = { Color = true, BrickColor = false }
+local ALSO = { Color = true }
 local propCache = {}
 local function classProps(class)
 	if propCache[class] then return propCache[class] end
@@ -750,8 +799,8 @@ local function classProps(class)
 			local permits, display, ty = d.Permits or {}, d.Display or {}, d.Type or {}
 			-- What Studio's Properties panel shows: saved properties, plus derived Transform values
 			-- (Position, Orientation). Engine-only ones (LocalTransparencyModifier...) stay out.
-			local shown = d.Serialized == true or display.Category == "Transform" or ALSO[d.Name]
-			if permits.Read ~= nil and shown and display.DeprecationMessage == nil and not HIDDEN[d.Name] then
+			local visible = d.Serialized == true or display.Category == "Transform" or ALSO[d.Name]
+			if permits.Read ~= nil and visible and display.DeprecationMessage == nil and not HIDDEN[d.Name] then
 				table.insert(list, { name = d.Name, cat = display.Category or "Data", ty = ty.ScriptType, enum = ty.EnumType,
 					write = permits.Write ~= nil or d.Serialized == true })
 			end
@@ -763,12 +812,12 @@ local function classProps(class)
 end
 local CATS = { "Data", "Appearance", "Transform", "Pivot", "Behavior", "Part", "Collision", "Text", "Image" }
 local shutCats = { Behavior = true, Pivot = true }
-local enumPicker -- { inst, prop } while choosing an enum value
+local enumPicker -- { inst, prop, enum } while choosing an enum value
 
 local function propRow(i, d, order)
-	local r = make("Frame", { Active = true, Size = UDim2.new(1, 0, 0, 44), LayoutOrder = order, BackgroundTransparency = 1, Parent = body },
-		{ padding(0, 10, 0, 14) })
-	local label = text({ text = d.name, size = 15, color = "text3", frame = UDim2.new(0.42, -8, 1, 0) })
+	local r = make("Frame", { Active = true, Size = UDim2.new(1, 0, 0, 40), LayoutOrder = order, BackgroundTransparency = 1, Parent = body },
+		{ padding(0, 4, 0, 18) })
+	local label = text({ text = d.name, size = 13.5, color = "dim", frame = UDim2.new(0.42, -8, 1, 0) })
 	label.Parent = r
 	local slot = make("Frame", { Position = UDim2.fromScale(0.42, 0), Size = UDim2.new(0.58, 0, 1, 0), BackgroundTransparency = 1, Parent = r },
 		{ row(8) })
@@ -776,87 +825,114 @@ local function propRow(i, d, order)
 	if not ok then return end
 	local editable = d.write and EDITABLE[d.ty or ""]
 	if d.ty == "boolean" and editable then
-		local track = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(44, 26), Parent = slot }, { corner(13) })
-		local knob = make("Frame", { Size = UDim2.fromOffset(20, 20), AnchorPoint = Vector2.new(0, 0.5),
-			Position = UDim2.new(0, v and 21 or 3, 0.5, 0), Parent = track }, { corner(10) })
-		local c = v and T.emph or T.btn
-		track.BackgroundColor3, track.BackgroundTransparency = c[1], c[2]
-		knob.BackgroundColor3 = v and T.emphText[1] or T.text2[1]
-		track.Activated:Connect(function()
-			if tapped() then record("Set " .. d.name, function() i[d.name] = not i[d.name] end) end
-		end)
+		-- WebStudio's checkbox (accent-coloured).
+		local box = make("TextButton", { AutoButtonColor = false, Text = v and "✓" or "", FontFace = Font.new(FONT, W.Bold), TextSize = 14,
+			TextColor3 = T.emphText[1], Size = UDim2.fromOffset(20, 20), Parent = slot }, { corner(4) })
+		if v then bg(box, "emph") else
+			bg(box, "bg0")
+			stroke("stroke", 1.5).Parent = box
+		end
+		local hit = make("TextButton", { Text = "", BackgroundTransparency = 1, Size = UDim2.fromOffset(44, 40), Position = UDim2.fromOffset(-12, -10),
+			Parent = box })
+		onTap(hit, function() record("Set " .. d.name, function() i[d.name] = not i[d.name] end) end)
 	elseif d.ty == "EnumItem" and editable then
-		local b = button({ label = enc(v), size = UDim2.new(1, 0, 0, 36), radius = 10, bg = "btn", textSize = 15,
-			onTap = function()
-				enumPicker = { inst = i, prop = d.name, enum = d.enum }
-				renderSheet()
-			end })
-		b.BackgroundTransparency = T.btn[2]
-		b:FindFirstChildWhichIsA("TextLabel").TextXAlignment = Enum.TextXAlignment.Left
-		padding(0, 12).Parent = b
-		local chev = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(16, 16), AnchorPoint = Vector2.new(1, 0.5),
-			Position = UDim2.new(1, -10, 0.5, 0), Parent = b })
-		paint(chev, "Image", "down")
-		paint(chev, "ImageColor3", "text3")
-		b.Parent = slot
+		-- WebStudio's select: a filled control with a chevron.
+		local b = make("TextButton", { AutoButtonColor = false, Text = enc(v), FontFace = Font.new(FONT, W.Medium), TextSize = 14,
+			TextColor3 = T.text[1], TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+			Size = UDim2.new(1, 0, 0, 32), Parent = slot }, { corner(8), padding(0, 28, 0, 10) })
+		bg(b, "btn")
+		local c = icon("down", 14, "dim")
+		c.AnchorPoint, c.Position, c.Parent = Vector2.new(1, 0.5), UDim2.new(1, 20, 0.5, 0), b
+		onTap(b, function()
+			enumPicker = { inst = i, prop = d.name, enum = d.enum }
+			renderPanel()
+		end)
 	elseif editable then
 		if d.ty == "Color3" then
-			make("Frame", { Size = UDim2.fromOffset(22, 22), BackgroundColor3 = v, Parent = slot }, { corner(6) })
+			make("Frame", { Size = UDim2.fromOffset(20, 20), BackgroundColor3 = v, Parent = slot }, { corner(5), stroke("stroke") })
 		end
-		local box = make("TextBox", { Size = UDim2.new(1, d.ty == "Color3" and -30 or 0, 0, 36), ClearTextOnFocus = false,
-			Text = enc(v), TextSize = 15, FontFace = Font.new(FONT, W.Medium), TextXAlignment = Enum.TextXAlignment.Left,
-			TextTruncate = Enum.TextTruncate.AtEnd, Parent = slot }, { corner(10), padding(0, 10) })
-		paint(box, "BackgroundColor3", "bg0")
-		paint(box, "TextColor3", "text")
-		stroke("stroke").Parent = box
-		box.FocusLost:Connect(function(enter)
+		-- WebStudio's value fields: plain text until touched.
+		local box = field({ text = enc(v), size = 14, bg = "bg1", border = false, frame = UDim2.new(1, d.ty == "Color3" and -28 or 0, 0, 34) })
+		box.TextColor3 = T.text[1]
+		box.Parent = slot
+		local line = stroke("emph")
+		line.Enabled, line.Parent = false, box
+		box.Focused:Connect(function() line.Enabled = true; bg(box, "bg0") end)
+		box.FocusLost:Connect(function()
+			line.Enabled = false
+			bg(box, "bg1")
 			if box.Text == enc(v) then return end
 			local okDec, value = pcall(dec, box.Text, d.ty)
 			if not okDec then say(tostring(value)); box.Text = enc(v); return end
 			record("Set " .. d.name, function() i[d.name] = value end)
 		end)
 	else
-		local l = text({ text = enc(v), size = 15, color = "text2", frame = UDim2.fromScale(1, 1) })
+		local l = text({ text = enc(v), size = 13.5, mono = true, color = "dim", frame = UDim2.fromScale(1, 1) })
+		make("UIPadding", { PaddingLeft = UDim.new(0, 10), Parent = l })
 		l.Parent = slot
 	end
 end
 
 local function renderEnumPicker()
 	local p = enumPicker
-	sheetTitle.Text = p.prop
+	panelTitle.Text = p.prop
+	iconButton("close", { onTap = function() enumPicker = nil; renderPanel() end }).Parent = panelTools
 	local currentValue = p.inst[p.prop]
 	for k, item in (Enum :: any)[p.enum]:GetEnumItems() do
-		local b = button({ label = item.Name, size = UDim2.new(1, 0, 0, 44), radius = 10, order = k, textSize = 16,
-			color = item == currentValue and "text" or "text2",
-			onTap = function()
-				record("Set " .. p.prop, function() p.inst[p.prop] = item end)
-				enumPicker = nil
-				renderSheet()
-			end })
-		b:FindFirstChildWhichIsA("TextLabel").TextXAlignment = Enum.TextXAlignment.Left
-		padding(0, 14).Parent = b
-		if item == currentValue then setActive(b, true, "soft") end
-		b.Parent = body
+		local b = make("TextButton", { AutoButtonColor = false, Text = item.Name, FontFace = Font.new(FONT, item == currentValue and W.SemiBold or W.Regular),
+			TextSize = 15, TextColor3 = T[item == currentValue and "text" or "text2"][1], TextXAlignment = Enum.TextXAlignment.Left,
+			Size = UDim2.new(1, 0, 0, 44), LayoutOrder = k, BackgroundTransparency = 1, Parent = body }, { corner(8), padding(0, 14) })
+		if item == currentValue then bg(b, "wash") end
+		onTap(b, function()
+			record("Set " .. p.prop, function() p.inst[p.prop] = item end)
+			enumPicker = nil
+			renderPanel()
+		end)
 	end
 end
 
 local function renderProperties()
 	local i = selected()[1]
 	if enumPicker then return renderEnumPicker() end
+	panelTitle.Text = "Properties"
 	if not i then
-		sheetTitle.Text = "Properties"
-		text({ text = "Select something to see its properties.", color = "text3", size = 15, frame = UDim2.new(1, 0, 0, 44) }).Parent = body
+		text({ text = "Select an instance to see and change its properties.", color = "dim", frame = UDim2.new(1, 0, 0, 44) }).Parent = body
+		padding(0, 8, 0, 8).Parent = body:FindFirstChildWhichIsA("TextLabel")
 		return
 	end
-	sheetTitle.Text = i.Name
+	-- WebStudio's title block: class icon, name, class and path.
+	if not subhead:FindFirstChild("Title") then
+		for _, c in subhead:GetChildren() do if c:IsA("GuiObject") then c:Destroy() end end
+	end
+	local titleRow = subhead:FindFirstChild("Title") or make("Frame", { Name = "Title", Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1,
+		Parent = subhead }, { row(10) })
+	for _, c in titleRow:GetChildren() do if c:IsA("GuiObject") then c:Destroy() end end
+	local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(22, 22), Parent = titleRow })
+	classIcon(ic, i.ClassName)
+	local words = make("Frame", { Size = UDim2.new(1, -32, 0, 40), BackgroundTransparency = 1, LayoutOrder = 1, Parent = titleRow }, { column(1) })
+	text({ text = i.Name, weight = W.Bold, size = 16, color = "text", frame = UDim2.new(1, 0, 0, 20) }).Parent = words
+	local sub = text({ text = i.ClassName .. "  " .. i:GetFullName(), size = 11.5, mono = true, color = "dim", frame = UDim2.new(1, 0, 0, 16) })
+	sub.LayoutOrder, sub.Parent = 1, words
+	local f = filters.properties
+	if not (f and f.Parent == subhead) then
+		f = field({ placeholder = "Filter properties", icon = "search", frame = UDim2.new(1, 0, 0, 38) })
+		f.Position, f.Parent = UDim2.fromOffset(0, 48), subhead
+		f:GetPropertyChangedSignal("Text"):Connect(function() rerender() end)
+		filters.properties = f
+	end
+	setSubhead(94)
+	local q = f.Text:lower()
+
 	watch(i.Changed, function()
-		local f = UIS:GetFocusedTextBox()
-		if not (f and f:IsDescendantOf(body)) then rerender() end
+		local focused = UIS:GetFocusedTextBox()
+		if not (focused and focused:IsDescendantOf(panel)) then rerender() end
 	end)
 	local groups = {}
 	for _, d in classProps(i.ClassName) do
-		groups[d.cat] = groups[d.cat] or {}
-		table.insert(groups[d.cat], d)
+		if q == "" or d.name:lower():find(q, 1, true) then
+			groups[d.cat] = groups[d.cat] or {}
+			table.insert(groups[d.cat], d)
+		end
 	end
 	local cats = {}
 	for c in groups do table.insert(cats, c) end
@@ -868,20 +944,30 @@ local function renderProperties()
 	local order = 0
 	for _, cat in cats do
 		order += 1
-		local head = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.new(1, 0, 0, 40), LayoutOrder = order,
-			BackgroundTransparency = 1, Parent = body }, { padding(0, 8, 0, 6), row(6) })
-		local tw = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(20, 20), Parent = head })
-		paint(tw, "Image", shutCats[cat] and "right" or "down")
-		paint(tw, "ImageColor3", "text3")
-		text({ text = cat, weight = W.Bold, size = 15, order = 1 }).Parent = head
-		head.Activated:Connect(function()
-			if tapped() then shutCats[cat] = not shutCats[cat] or nil; rerender() end
-		end)
-		if not shutCats[cat] then
+		-- WebStudio's category row: a divider, a chevron, the name in bold.
+		local shut = shutCats[cat] and q == ""
+		local h = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.new(1, 0, 0, 40), LayoutOrder = order,
+			BackgroundTransparency = 1, Parent = body })
+		edge(h, "top", "strokeMuted")
+		local hrow = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = h }, { padding(0, 8, 0, 6), row(6) })
+		icon(shut and "right" or "down", 14, "dim").Parent = hrow
+		text({ text = cat, weight = W.Bold, size = 13.5, color = "text", order = 1 }).Parent = hrow
+		onTap(h, function() shutCats[cat] = not shutCats[cat] or nil; rerender() end)
+		if not shut then
 			for _, d in groups[cat] do
 				order += 1
 				propRow(i, d, order)
 			end
+		end
+	end
+	local tags = i:GetTags()
+	if #tags > 0 then
+		order += 1
+		local chips = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order,
+			BackgroundTransparency = 1, Parent = body }, { padding(6, 8, 12, 18),
+			make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Wraps = true, Padding = UDim.new(0, 4) }) })
+		for _, t in tags do
+			pillButton(t, { size = 12.5, frame = nil, radius = 99 }).Parent = chips
 		end
 	end
 end
@@ -919,37 +1005,39 @@ local function insert(class)
 	end)
 	if made and made.Parent then
 		Selection:Set({ made })
-		say("Inserted " .. class .. " into " .. made.Parent.Name)
+		say("Inserted " .. class .. " into " .. made.Parent.Name, "ok")
 	end
 end
 local function renderInsert()
-	sheetTitle.Text = "Insert"
-	local grid = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = body },
-		{ make("UIGridLayout", { CellSize = UDim2.new(0.25, -6, 0, 84), CellPadding = UDim2.fromOffset(8, 8),
+	panelTitle.Text = "Insert"
+	local q = filterField("insert", "Find an object to insert")
+	local into = selected()[1]
+	text({ text = "Into the selection, or where it usually goes" .. (into and (" (" .. into.Name .. " selected)") or ""),
+		size = 12.5, color = "dim", frame = UDim2.new(1, 0, 0, 28) }).Parent = body
+	body:FindFirstChildWhichIsA("TextLabel").LayoutOrder = 0
+	padding(0, 8, 0, 8).Parent = body:FindFirstChildWhichIsA("TextLabel")
+	local grid = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1,
+		Parent = body }, { padding(4, 4, 0, 4), make("UIGridLayout", { CellSize = UDim2.new(1 / 3, -6, 0, 76), CellPadding = UDim2.fromOffset(8, 8),
 			SortOrder = Enum.SortOrder.LayoutOrder }) })
 	for k, class in INSERTS do
-		local b = button({ size = UDim2.fromOffset(80, 84), radius = 14, order = k, bg = "bg2", onTap = function() insert(class) end })
-		b.BackgroundTransparency = T.bg2[2]
-		stroke("strokeMuted").Parent = b
-		local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(28, 28), AnchorPoint = Vector2.new(0.5, 0),
-			Position = UDim2.new(0.5, 0, 0, 14), Parent = b })
-		classIcon(ic, class)
-		local l = text({ text = class, size = 13, weight = W.Medium, color = "text2", align = Enum.TextXAlignment.Center,
-			frame = UDim2.new(1, -8, 0, 30) })
-		l.AnchorPoint = Vector2.new(0.5, 1)
-		l.Position = UDim2.new(0.5, 0, 1, -8)
-		l.Size = UDim2.new(1, -8, 0, 18)
-		l.TextScaled = true -- long class names shrink instead of breaking mid-word
-		make("UITextSizeConstraint", { MaxTextSize = 13, MinTextSize = 8, Parent = l })
-		l.Parent = b
-		b.Parent = grid
+		if q == "" or class:lower():find(q, 1, true) then
+			local b = make("TextButton", { AutoButtonColor = false, Text = "", LayoutOrder = k, Parent = grid }, { corner(8), stroke("strokeMuted") })
+			bg(b, "bg2")
+			local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(24, 24), AnchorPoint = Vector2.new(0.5, 0),
+				Position = UDim2.new(0.5, 0, 0, 14), Parent = b })
+			classIcon(ic, class)
+			local l = text({ text = class, size = 12.5, weight = W.Medium, color = "text2", align = Enum.TextXAlignment.Center,
+				frame = UDim2.new(1, -8, 0, 16) })
+			l.AnchorPoint, l.Position, l.TextScaled = Vector2.new(0.5, 1), UDim2.new(0.5, 0, 1, -10), true
+			make("UITextSizeConstraint", { MaxTextSize = 12.5, MinTextSize = 8, Parent = l })
+			l.Parent = b
+			onTap(b, function() insert(class) end)
+		end
 	end
 end
 
----------------------------------------------------------------- output
-local LogService = game:GetService("LogService")
-local MONO = Font.fromEnum(Enum.Font.RobotoMono)
-local logLines = {} -- { text, kind } kept while the plugin runs (Studio's history covers what came before)
+---------------------------------------------------------------- output (WebStudio's log: muted text, coloured errors)
+local logLines = {} -- { text, kind } (Studio's history first, then what comes in while the plugin runs)
 local LOG_MAX = 300
 local function logKind(t)
 	if t == Enum.MessageType.MessageError then return "alert" end
@@ -960,31 +1048,23 @@ end
 pcall(function()
 	for _, m in LogService:GetLogHistory() do table.insert(logLines, { m.message, logKind(m.messageType) }) end
 end)
-local outputRow -- forward
 local function renderOutput()
-	sheetTitle.Text = "Output"
-	local clear = button({ label = "Clear", size = UDim2.fromOffset(64, 36), radius = 18, onTap = function()
-		table.clear(logLines)
-		rerender()
-	end })
-	clear.BackgroundTransparency = T.btn[2]
-	clear.Parent = sheetTools
+	panelTitle.Text = "Output"
+	iconButton("close", { onTap = function() table.clear(logLines); rerender() end }).Parent = panelTools
 	local first = math.max(1, #logLines - LOG_MAX + 1)
-	for k = first, #logLines do outputRow(logLines[k], k) end
+	for k = first, #logLines do
+		local line = logLines[k]
+		local l = text({ text = line[1], size = 12, mono = true, color = line[2], frame = UDim2.new(1, 0, 0, 0) })
+		l.AutomaticSize, l.TextWrapped, l.TextTruncate, l.LayoutOrder = Enum.AutomaticSize.Y, true, Enum.TextTruncate.None, k
+		if line[2] == "alert" then l.TextColor3 = T.alert[1]:Lerp(Color3.new(1, 1, 1), 0.3) end
+		make("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2), PaddingLeft = UDim.new(0, 10),
+			PaddingRight = UDim.new(0, 8), Parent = l })
+		l.Parent = body
+	end
 	if #logLines == 0 then
-		text({ text = "Nothing printed yet.", color = "text3", size = 15, frame = UDim2.new(1, 0, 0, 44) }).Parent = body
+		text({ text = "Nothing printed yet.", color = "dim", frame = UDim2.new(1, 0, 0, 44) }).Parent = body
 	end
 	task.defer(function() body.CanvasPosition = Vector2.new(0, 1e6) end)
-end
-function outputRow(line, order)
-	local l = text({ text = line[1], size = 13, color = line[2], frame = UDim2.new(1, 0, 0, 0) })
-	l.FontFace = MONO
-	l.AutomaticSize = Enum.AutomaticSize.Y
-	l.TextWrapped = true
-	l.TextTruncate = Enum.TextTruncate.None
-	l.LayoutOrder = order
-	make("UIPadding", { PaddingTop = UDim.new(0, 3), PaddingBottom = UDim.new(0, 3), PaddingLeft = UDim.new(0, 6), Parent = l })
-	l.Parent = body
 end
 on(LogService.MessageOut, function(message, t)
 	table.insert(logLines, { message, logKind(t) })
@@ -992,9 +1072,39 @@ on(LogService.MessageOut, function(message, t)
 	if current == "output" then rerender() end
 end)
 
+---------------------------------------------------------------- navigation (WebStudio's bottom bar; a rail in landscape)
+local TABS = { { "view", "View" }, { "explorer", "Explorer" }, { "properties", "Properties" }, { "insert", "Insert" },
+	{ "output", "Output" } }
+local nav = make("Frame", { Name = "Tabs", Active = true, BorderSizePixel = 0, Parent = root })
+bg(nav, "nav")
+local navEdge = edge(nav, "top", "strokeMuted")
+local navItems = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = nav })
+local navList = make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center,
+	VerticalAlignment = Enum.VerticalAlignment.Center, Parent = navItems })
+local tabButtons = {}
+for k, t in TABS do
+	local b = make("TextButton", { AutoButtonColor = false, Text = "", BackgroundTransparency = 1, LayoutOrder = k, Parent = navItems })
+	onTap(b, function() setTab(t[1]) end)
+	local pill = make("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 6), Size = UDim2.fromOffset(52, 30),
+		BackgroundTransparency = 1, Parent = b }, { corner(15) })
+	local img = icon(t[1], 21, "dim")
+	img.AnchorPoint, img.Position, img.Parent = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), pill
+	local l = text({ text = t[2], size = 11.5, weight = W.SemiBold, color = "dim", align = Enum.TextXAlignment.Center, frame = UDim2.new(1, 0, 0, 16) })
+	l.AnchorPoint, l.Position, l.Parent = Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 39), b
+	tabButtons[t[1]] = { button = b, pill = pill, img = img, label = l }
+end
+local function drawTabs(name)
+	for n, t in tabButtons do
+		local isOn = n == name
+		setOn(t.pill, isOn, "btn")
+		t.img.ImageColor3 = (isOn and T.text or T.dim)[1]
+		t.label.TextColor3 = (isOn and T.text or T.dim)[1]
+	end
+end
+
 ---------------------------------------------------------------- tabs
-function renderSheet()
-	clearBody()
+function renderPanel(again)
+	clearPanel(again)
 	if current == "explorer" then renderExplorer()
 	elseif current == "properties" then renderProperties()
 	elseif current == "insert" then renderInsert()
@@ -1004,56 +1114,59 @@ end
 local drawSelection -- forward
 function setTab(name)
 	if name == "view" then name = nil end
-	if name ~= current then body.CanvasPosition = Vector2.zero end
+	local changed = name ~= current
 	current = name
 	enumPicker = nil
 	drawTabs(name or "view")
-	sheet.Visible = name ~= nil
-	-- the View tab's own controls only show on the View tab
+	panel.Visible = name ~= nil
+	-- the View tab's own controls only show on the View tab (WebStudio shows the panels instead of the view)
 	camPad.Visible = name == nil
 	toolPill.Visible = name == nil
-	renderSheet()
+	if changed then
+		body.CanvasPosition = Vector2.zero
+		clearPanel(false)
+	end
+	renderPanel(not changed)
 	drawSelection()
 end
 
--- Places everything for the current size: portrait has the tab bar at the bottom, landscape a rail on
--- the left; a tab's panel takes the whole area between the bars (at most 560 dp wide in landscape, so
+-- Places everything for the current size: portrait has the navigation bar along the bottom, landscape a
+-- rail on the left; a panel takes the whole area between the bars (at most 480 dp wide in landscape, so
 -- the 3D view stays in sight beside it).
-local M, TOP, BAR, RAIL = 8, 52, 68, 76
 function relayout()
 	local size = root.AbsoluteSize / scaler.Scale
 	local w, h = size.X, size.Y
-	local left, bottom -- the content area's left edge and bottom edge
+	local left, bottom
 	if landscape then
-		nav.Position = UDim2.fromOffset(M, M)
-		nav.Size = UDim2.new(0, RAIL, 1, -2 * M)
+		nav.Position, nav.Size = UDim2.fromOffset(0, 0), UDim2.new(0, RAIL, 1, 0)
 		navList.FillDirection = Enum.FillDirection.Vertical
-		left, bottom = M + RAIL + M, h - M
+		navEdge.AnchorPoint, navEdge.Position, navEdge.Size = Vector2.new(1, 0), UDim2.fromScale(1, 0), UDim2.new(0, 1, 1, 0)
+		left, bottom = RAIL, h
 	else
-		nav.Position = UDim2.new(0, M, 1, -(M + BAR))
-		nav.Size = UDim2.new(1, -2 * M, 0, BAR)
+		nav.Position, nav.Size = UDim2.new(0, 0, 1, -BAR), UDim2.new(1, 0, 0, BAR)
 		navList.FillDirection = Enum.FillDirection.Horizontal
-		left, bottom = M, h - M - BAR - M
+		navEdge.AnchorPoint, navEdge.Position, navEdge.Size = Vector2.zero, UDim2.fromScale(0, 0), UDim2.new(1, 0, 0, 1)
+		left, bottom = 0, h - BAR
 	end
 	for _, t in tabButtons do
-		t.button.Size = landscape and UDim2.fromOffset(RAIL - 8, 60) or UDim2.new(1 / #TABS, -2, 1, -8)
+		t.button.Size = landscape and UDim2.fromOffset(RAIL, 64) or UDim2.new(1 / #TABS, 0, 1, 0)
 	end
-	topBar.Position = UDim2.fromOffset(left, M)
-	topBar.Size = UDim2.new(1, -(left + M), 0, TOP)
-	appGap.Size = UDim2.fromOffset(fullScreen() and 100 or 0, 1)
-	local top = M + TOP + M
-	sheet.Position = UDim2.fromOffset(left, top)
-	sheet.Size = UDim2.fromOffset(landscape and math.min(w - left - M, 560) or w - left - M, bottom - top)
+	topBarFrame.Position = UDim2.fromOffset(left, 0)
+	topBarFrame.Size = UDim2.new(1, -left, 0, TOP)
+	appGap.Size = UDim2.fromOffset(fullScreen() and 96 or 0, 1)
+	panel.Position = UDim2.fromOffset(left, TOP)
+	local pw = landscape and math.min(w - left, 480) or w - left
+	panel.Size = UDim2.fromOffset(pw, bottom - TOP)
+	panelEdge.Visible = landscape and pw < w - left
 	-- View tab: tools centred at the bottom, the selection above them on the left, camera pads on the right
 	toolPill.AnchorPoint = Vector2.new(0.5, 1)
-	toolPill.Position = UDim2.fromOffset(left + (w - left - M) / 2, bottom)
-	chip.Position = UDim2.fromOffset(left, bottom - 56 - M)
-	camPad.Position = UDim2.fromOffset(w - M, bottom - (landscape and 0 or 56 + M))
-	-- short landscape views: zoom buttons only beside the drag pads
-	camPad:FindFirstChildWhichIsA("UIListLayout").FillDirection = landscape and h < 380 and Enum.FillDirection.Horizontal
-		or Enum.FillDirection.Vertical
-	camPad.Size = UDim2.fromOffset(56, 0)
-	camPad.AutomaticSize = landscape and h < 380 and Enum.AutomaticSize.XY or Enum.AutomaticSize.Y
+	toolPill.Position = UDim2.fromOffset(left + (w - left) / 2, bottom - 12)
+	chip.Position = UDim2.fromOffset(left + 12, bottom - 12 - 52 - 10)
+	local short = landscape and h < 420
+	camList.FillDirection = short and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical
+	camPad.AutomaticSize = short and Enum.AutomaticSize.XY or Enum.AutomaticSize.Y
+	camPad.Position = UDim2.fromOffset(w - 12, bottom - 12 - (short and 0 or 52 + 10))
+	toast.Position = UDim2.new(0, left + (w - left) / 2, 0, bottom - 80)
 end
 
 ---------------------------------------------------------------- selection
@@ -1065,34 +1178,21 @@ function drawSelection()
 		chipName.Text = #list == 1 and i.Name or (#list .. " selected")
 		classIcon(chipIcon, i.ClassName)
 	end
-	if current == "explorer" or current == "properties" then
+end
+on(Selection.SelectionChanged, function()
+	drawSelection()
+	if current == "explorer" or current == "properties" or current == "insert" then
 		enumPicker = nil
 		rerender()
 	end
-end
-on(Selection.SelectionChanged, drawSelection)
-
----------------------------------------------------------------- theme changes, size
-local function retheme()
-	themeName = studioTheme()
-	T = TOKENS[themeName] or FALLBACK[themeName]
-	for _, p in painted do
-		if p[1].Parent or p[1] == gui then applyPaint(p) end
-	end
-	for n, b in toolButtons do setActive(b, n == currentTool) end
-	drawTabs(current or "view")
-	drawRun()
-	if current then renderSheet() end
-end
-pcall(function() on(settings().Studio.ThemeChanged, retheme) end)
+end)
 on(gui:GetPropertyChangedSignal("AbsoluteSize"), rescale)
-on(RunService.Heartbeat, function() end) -- keeps the connection list non-empty for teardown symmetry
 
 ---------------------------------------------------------------- mount / unmount
 local function unmount()
 	for _, c in conns do c:Disconnect() end
 	table.clear(conns)
-	for _, c in sheetConns do c:Disconnect() end
+	for _, c in panelConns do c:Disconnect() end
 	gui:Destroy()
 	_G.__sdTouch = nil
 end
@@ -1102,14 +1202,13 @@ local function mount()
 	gui.Parent = CoreGui
 	rescale()
 	setTab(current or "view")
-	drawRun()
-	for n, b in toolButtons do setActive(b, n == currentTool) end
+	drawPlay()
+	for n, b in toolButtons do setOn(b, n == currentTool, "padLine") end
 end
-
 
 if plugin then
 	local toolbar = plugin:CreateToolbar("Studio Droid")
-	local toggle = toolbar:CreateButton("Touch UI", "Touch layout for phones",
+	local toggle = toolbar:CreateButton("Touch UI", "Touch layout for phones (on by itself in the app's mobile mode)",
 		"rbxasset://studio_svg_textures/Shared/WidgetIcons/Dark/Standard/Explorer@2x.png")
 	toggle.ClickableWhenViewportHidden = true
 	-- Shown in mobile mode, and wherever the button turned it on (remembered).
