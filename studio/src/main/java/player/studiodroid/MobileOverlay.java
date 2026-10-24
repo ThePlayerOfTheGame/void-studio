@@ -39,6 +39,8 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Desktop and mobile mode on the display.
@@ -130,6 +132,10 @@ final class MobileOverlay {
     private static boolean chromeClient = true, chromePaused, touchDirect;
 
     private static final Handler handler = new Handler(Looper.getMainLooper());
+    private static final ExecutorService cameraInput = Executors.newSingleThreadExecutor();
+    private static final Object cameraInputLock = new Object();
+    private static double pendingCameraZoom;
+    private static boolean sendingCameraZoom;
     private static FileObserver cropWatch;
     private static View.OnLayoutChangeListener sizeWatch;
     private static Runnable pendingLayout;
@@ -191,7 +197,9 @@ final class MobileOverlay {
     }
 
     static void install() {
-        MainActivity.cameraPinchMode = () -> enabled && !signingIn && !playReady && uiReady;
+        MainActivity.cameraPinchMode = () -> enabled && !signingIn && !playReady && !playStarting
+                && uiReady && "view".equals(chromeTab) && chromeTool == null;
+        MainActivity.cameraZoomHook = MobileOverlay::sendCameraZoom;
         MainActivity.overlayHook = MobileOverlay::attach;
     }
 
@@ -815,6 +823,45 @@ final class MobileOverlay {
         } catch (IOException e) {
             Log.e(TAG, "cannot send " + command, e);
         }
+    }
+
+    /** A separate, coalesced input channel: a pinch must not overwrite Play/tool commands. */
+    private static void sendCameraZoom(MainActivity activity, float delta) {
+        if (!Float.isFinite(delta) || !MainActivity.cameraPinchMode.getAsBoolean()) return;
+        synchronized (cameraInputLock) {
+            pendingCameraZoom += delta;
+            if (sendingCameraZoom) return;
+            sendingCameraZoom = true;
+        }
+        cameraInput.execute(() -> {
+            while (true) {
+                double amount;
+                synchronized (cameraInputLock) {
+                    amount = pendingCameraZoom;
+                    pendingCameraZoom = 0;
+                    if (amount == 0) {
+                        sendingCameraZoom = false;
+                        return;
+                    }
+                }
+                HttpURLConnection conn = null;
+                try {
+                    byte[] body = Double.toString(amount).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    conn = (HttpURLConnection) new URL("http://127.0.0.1:8791/camera/zoom").openConnection();
+                    conn.setConnectTimeout(300);
+                    conn.setReadTimeout(300);
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(body.length);
+                    try (OutputStream out = conn.getOutputStream()) { out.write(body); }
+                    if (conn.getResponseCode() != 204) throw new IOException("zoom rejected");
+                } catch (IOException e) {
+                    Log.w(TAG, "camera zoom unavailable", e);
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+        });
     }
 
     private static int dp(Context ctx, float v) {

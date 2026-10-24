@@ -318,8 +318,11 @@ class MobileFit:
             report_page(size, 'crop off', page, ui)
 
 
+CAMERA_ZOOM = 0.0
+
+
 class ModeHandler(BaseHTTPRequestHandler):
-    """Read-only loopback mode flag for the local plugin. No game data or commands are exposed."""
+    """Loopback display state, plugin commands and accumulated editor-camera input."""
     def do_GET(self):
         if self.path == '/plugincmd':
             cmd = read_command()
@@ -327,7 +330,9 @@ class ModeHandler(BaseHTTPRequestHandler):
                 clear_command()
             else:
                 cmd = ''
-            body = (cmd + '\n').encode()
+            global CAMERA_ZOOM
+            zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
+            body = (cmd + '\nzoom %.9f\n' % zoom).encode()
         elif self.path == '/mode':
             body = (mode() + '\n').encode()
         else:
@@ -342,6 +347,28 @@ class ModeHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def do_POST(self):
+        global CAMERA_ZOOM
+        if self.path != '/camera/zoom':
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 64:
+                raise ValueError('invalid length')
+            delta = float(self.rfile.read(length))
+            if not math.isfinite(delta) or abs(delta) > 4:
+                raise ValueError('invalid zoom')
+        except (ValueError, OSError):
+            self.send_error(400)
+            return
+        # HTTPServer dispatches one request at a time. Retain every increment until
+        # the plugin polls, independently of the single pending toolbar command.
+        CAMERA_ZOOM = max(-4.0, min(4.0, CAMERA_ZOOM + delta))
+        self.send_response(204)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
     def log_message(self, *_):
         pass

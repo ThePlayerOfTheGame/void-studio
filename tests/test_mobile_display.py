@@ -8,7 +8,7 @@ import types
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'studio/src/main/assets/scripts/fill.py'
 spec = importlib.util.spec_from_file_location('mobile_fill', SCRIPT)
@@ -151,6 +151,34 @@ class MobileDisplayTests(unittest.TestCase):
                     server.shutdown()
                     server.server_close()
                     thread.join()
+
+    def test_camera_zoom_accumulates_without_overwriting_toolbar_commands(self):
+        with patch.object(fill, 'CAMERA_ZOOM', 0.0), \
+                patch.object(fill, 'read_command', lambda: 'tool:move'), \
+                patch.object(fill, 'clear_command') as clear:
+            server = fill.HTTPServer(('127.0.0.1', 0), fill.ModeHandler)
+            thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = 'http://127.0.0.1:%d' % server.server_port
+            try:
+                for amount in (0.1, 0.2, -0.05):
+                    request = Request(url + '/camera/zoom', data=str(amount).encode(), method='POST')
+                    with urlopen(request, timeout=2) as response:
+                        self.assertEqual(response.status, 204)
+                clear.assert_not_called()
+                with urlopen(url + '/plugincmd', timeout=2) as response:
+                    self.assertEqual(response.read(), b'tool:move\nzoom 0.250000000\n')
+                with urlopen(url + '/plugincmd', timeout=2) as response:
+                    self.assertIn(b'zoom 0.000000000', response.read())
+                for invalid in (b'nan', b'inf', b'5', b'', b'x' * 65):
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(Request(url + '/camera/zoom', data=invalid, method='POST'), timeout=2)
+                    self.assertEqual(error.exception.code, 400)
+                    error.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
 
 
 if __name__ == '__main__':

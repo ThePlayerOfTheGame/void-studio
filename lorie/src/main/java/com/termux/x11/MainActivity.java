@@ -95,6 +95,7 @@ public class MainActivity extends AppCompatActivity {
      */
     public static java.util.function.BiConsumer<MainActivity, FrameLayout> overlayHook;
     public static java.util.function.BooleanSupplier cameraPinchMode;
+    public static java.util.function.BiConsumer<MainActivity, Float> cameraZoomHook;
 
     public static final String ACTION_STOP = "com.termux.x11.ACTION_STOP";
     public static final String ACTION_CUSTOM = "com.termux.x11.ACTION_CUSTOM";

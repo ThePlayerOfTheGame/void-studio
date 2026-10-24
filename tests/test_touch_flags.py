@@ -17,10 +17,29 @@ class TouchFlagTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / 'flags.c'
             exe = Path(folder) / 'flags'
-            source.write_text('''
+            source.write_text(r'''
 #include <assert.h>
 #include "touch_flags.h"
 int main(void) {
+    assert(!studio_touch_consumed(-1, 1));
+    assert(!studio_touch_consumed(0, 0));
+    assert(studio_touch_consumed(0, 1));
+    assert(studio_touch_mouse_mode("") == 1);
+    assert(studio_touch_mouse_mode("flags=on\n") == 1);
+    assert(studio_touch_mouse_mode("mouse=off\nflags=on\n") == 0);
+    assert(studio_touch_mouse_mode("mouse=window") == 1);
+    assert(studio_touch_mouse_mode("mouse=global") == 2);
+    assert(studio_touch_mouse_mode("mouse=sync") == 3);
+    /* A message may be peeked repeatedly before it is consumed. Only the removal
+     * advances pairing state; otherwise the real press was discarded as a duplicate. */
+    for (int i = 0; i < 3; i++) {
+        if (studio_touch_consumed(0, 0))
+            studio_mouse_duplicate(1, 0x300, 0x0201, 100);
+    }
+    assert(studio_mouse_duplicate(1, 0x300, 0x0201, 100) == 0);
+    assert(studio_mouse_duplicate(1, 0x300, 0x0201, 101) == 1);
+    assert(studio_mouse_duplicate(1, 0x300, 0x0202, 200) == 0);
+    assert(studio_mouse_duplicate(1, 0x300, 0x0202, 201) == 1);
     assert(studio_touch_flags(0x247, 0x2006) == 0x2002);
     assert(studio_touch_flags(0x24a, 0x2006) == 0x2002);
     assert(studio_touch_flags(0x247, 0x0016) == 0x0002);

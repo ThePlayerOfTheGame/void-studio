@@ -145,6 +145,8 @@ public class TouchInputHandler {
      * is performing a drag operation.
      */
     private boolean mIsDragging;
+    /** Edit-mode camera pinch owns the rest of the gesture after cancelling raw contacts. */
+    private boolean mDirectCameraZoom, mDirectCameraPinch;
     private static DisplayManager mDisplayManager;
     private static int mDisplayRotation;
     private static final DisplayManager.DisplayListener mDisplayListener = new DisplayManager.DisplayListener() {
@@ -358,7 +360,25 @@ public class TouchInputHandler {
             // passing it to the gesture detectors.  This allows the input strategy to react to the
             // event or save the payload for use in recreating the gesture remotely.
             if (mInputStrategy instanceof InputStrategyInterface.NullInputStrategy) {
-                mInjector.sendTouchEvent(event, mRenderData);
+                int action = event.getActionMasked();
+                boolean cameraZoom = MainActivity.cameraPinchMode != null
+                        && MainActivity.cameraPinchMode.getAsBoolean();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    mDirectCameraPinch = false;
+                    mDirectCameraZoom = cameraZoom;
+                }
+                if (!cameraZoom || !cameraPinchPointsAllowed(event))
+                    mDirectCameraZoom = false;
+                // Direct touch used to return before the scale detector, so the editor's
+                // pinch-to-wheel path was unreachable. Play still receives only raw contacts.
+                if (mDirectCameraZoom || mDirectCameraPinch)
+                    mZoomer.onTouchEvent(event);
+                if (!mDirectCameraPinch)
+                    mInjector.sendTouchEvent(event, mRenderData);
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    mDirectCameraZoom = false;
+                    mDirectCameraPinch = false;
+                }
                 // Raw contacts belong entirely to the client. Mouse tap/long-press detectors
                 // also warp the cursor, even with a NullInputStrategy, moving the primary
                 // emulated mouse out from under a held touch and fighting in-game gestures.
@@ -439,6 +459,26 @@ public class TouchInputHandler {
 
     public void cancelTouchInputs() {
         mInjector.cancelTouches();
+        if (mDirectCameraZoom || mDirectCameraPinch) {
+            MotionEvent cancel = MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, 0, 0, 0);
+            mZoomer.onTouchEvent(cancel);
+            cancel.recycle();
+        }
+        mDirectCameraZoom = mDirectCameraPinch = false;
+    }
+
+    private boolean cameraPinchPointsAllowed(MotionEvent event) {
+        Rect viewport = mActivity.getLorieView().getInputViewport();
+        // The editor's fixed movement stick is 88dp, inset 16dp at bottom left.
+        // Stick + look must remain independent touches rather than becoming a zoom.
+        float stickEdge = 112 * mActivity.getResources().getDisplayMetrics().density;
+        for (int p = 0; p < event.getPointerCount(); p++) {
+            float x = event.getX(p), y = event.getY(p);
+            if (!viewport.contains((int) x, (int) y)
+                    || (x < viewport.left + stickEdge && y > viewport.bottom - stickEdge))
+                return false;
+        }
+        return true;
     }
 
     private static boolean hasPointerCapture(View view) {
@@ -751,13 +791,21 @@ public class TouchInputHandler {
          */
         @Override
         public boolean onScale(ScaleGestureDetector detector) {
+            if (mInputStrategy instanceof InputStrategyInterface.NullInputStrategy && !mDirectCameraZoom)
+                return false;
             if (MainActivity.cameraPinchMode != null && MainActivity.cameraPinchMode.getAsBoolean()) {
                 // Send camera dolly input to Studio, keeping the displayed UI at its fitted size.
                 mPinchTracking = false;
+                float delta = (float) Math.log(detector.getScaleFactor());
+                if (!Float.isFinite(delta)) return false;
+                if (MainActivity.cameraZoomHook != null) {
+                    MainActivity.cameraZoomHook.accept(mActivity, delta);
+                    return true;
+                }
                 PointF focus = mRenderData.mapScreenPoint(detector.getFocusX(), detector.getFocusY());
                 if (mRenderData.setCursorPosition(focus.x, focus.y))
                     mInjector.sendCursorMove((int) focus.x, (int) focus.y, false);
-                mInjector.sendMouseWheelEvent(0, (float) (-Math.log(detector.getScaleFactor()) * 600));
+                mInjector.sendMouseWheelEvent(0, -delta * 600);
                 return true;
             }
             if (!mSwipePinchDetector.isPinching()) {
@@ -805,6 +853,13 @@ public class TouchInputHandler {
         /** Called when the user starts to zoom. Always accepts so onScale() can decide. */
         @Override
         public boolean onScaleBegin(ScaleGestureDetector detector) {
+            if (mInputStrategy instanceof InputStrategyInterface.NullInputStrategy) {
+                if (!mDirectCameraZoom) return false;
+                // End both raw contacts exactly once. Never resurrect the remaining finger
+                // when the pinch ends; consume through the final lift/cancel instead.
+                mInjector.cancelTouches();
+                mDirectCameraPinch = true;
+            }
             return true;
         }
 

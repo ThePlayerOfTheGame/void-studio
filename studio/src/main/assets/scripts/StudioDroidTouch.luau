@@ -59,6 +59,11 @@ if not RunService:IsEdit() then
 		-- Observe the actual client input path, rather than assuming that XInput2 contacts
 		-- arriving at Wine are necessarily delivered as independent Roblox touches.
 		local fingers, peak, traceCount = {}, 0, 0
+		local inputIds, nextInputId = setmetatable({}, { __mode = "k" }), 0
+		local function inputId(input)
+			if not inputIds[input] then nextInputId += 1; inputIds[input] = nextInputId end
+			return inputIds[input]
+		end
 		UIS.TouchStarted:Connect(function(input)
 			fingers[input] = true
 			local count = 0
@@ -67,14 +72,24 @@ if not RunService:IsEdit() then
 				peak = count
 				print("[StudioDroid] touch contacts " .. peak)
 			end
+			if traceCount < 32 then
+				print(string.format("[StudioDroid] touch begin #%d %.0f,%.0f held=%d state=%s",
+					inputId(input), input.Position.X, input.Position.Y, count, tostring(input.UserInputState)))
+			end
 		end)
 		UIS.TouchEnded:Connect(function(input)
 			fingers[input] = nil
-			if traceCount < 12 then
+			if traceCount < 32 then
 				traceCount += 1
 				local count = 0
 				for _ in fingers do count += 1 end
 				print("[StudioDroid] touch released; remaining " .. count)
+				local remaining = {}
+				for finger in fingers do
+					table.insert(remaining, inputId(finger) .. ":" .. tostring(finger.UserInputState))
+				end
+				print(string.format("[StudioDroid] touch end #%d %.0f,%.0f held=%d [%s]",
+					inputId(input), input.Position.X, input.Position.Y, count, table.concat(remaining, ",")))
 			end
 		end)
 		print("[StudioDroid] play input touch=" .. tostring(UIS.TouchEnabled))
@@ -632,6 +647,7 @@ local fileMenu = make("ScrollingFrame", { Name = "FileMenu", Visible = false, Ac
 	{ corner(10), padding(8, 8, 8, 8), column(3) })
 bg(fileMenu, "bg2")
 stroke("stroke").Parent = fileMenu
+on(fileMenu:GetPropertyChangedSignal("Visible"), function() if relayout then relayout() end end)
 local function fileAction(action, message)
 	fileMenu.Visible = false
 	if action then print("[StudioDroid] " .. action) end
@@ -880,7 +896,7 @@ end)
 -- An active GUI surface consumes viewport clicks before Studio's selection tool sees them.
 -- It occupies only the camera area; the tool row and tabs remain independently clickable.
 local stickHeld = false
-local cameraPinchScale = nil
+local cameraZoomPending = 0
 cameraSurface = make("TextButton", { Name = "CameraNavigation", Text = "", AutoButtonColor = false,
 	BackgroundTransparency = 1, Active = true, Visible = false, ZIndex = 1, Parent = root })
 on(cameraSurface.InputBegan, function(input)
@@ -893,7 +909,6 @@ on(cameraSurface.InputBegan, function(input)
 end)
 on(UIS.InputChanged, function(input)
 	if testing or not RunService:IsEdit() then cameraDrag = nil; return end
-	if cameraPinchScale then return end
 	if not cameraDrag then return end
 	if cameraDrag.input then
 		if input ~= cameraDrag.input then return end
@@ -949,7 +964,7 @@ end
 hideCameraControls = function()
 	cameraSurface.Visible, stick.Visible = false, false
 	cameraDrag = nil
-	cameraPinchScale = nil
+	cameraZoomPending = 0
 	drag = nil
 	releaseStick()
 end
@@ -971,37 +986,22 @@ on(UIS.InputEnded, function(input)
 	if stickHeld and (input == stickTouch or
 		(not stickTouch and input.UserInputType == Enum.UserInputType.MouseButton1)) then releaseStick() end
 end)
--- Pinch belongs to the editor camera, not the Android renderer. Exclude the
--- movement stick so stick + look remains two independent controls, not a pinch.
-on(UIS.TouchPinch, function(positions, scale, velocity, state)
-	if state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
-		cameraPinchScale = nil
-		return
-	end
-	if testing or not RunService:IsEdit() or not appMobile or currentTool ~= nil
-		or current ~= nil or stickHeld or not cameraSurface.Visible then
-		cameraPinchScale = nil
-		return
-	end
-	for _, p in positions do
-		if not inside(cameraSurface, p) or inside(stick, p) then return end
-	end
-	if scale <= 0 then return end
-	local previous = cameraPinchScale
-	cameraPinchScale = scale
-	cameraDrag = nil
-	if previous and previous > 0 then
-		local c = cam()
-		local distance = math.max((c.Focus.Position - c.CFrame.Position).Magnitude, 10)
-		local amount = math.clamp(math.log(scale / previous), -0.25, 0.25) * distance
-		local delta = c.CFrame.LookVector * amount
-		c.CFrame += delta
-		c.Focus += delta
-	end
-end)
-on(UIS.WindowFocusReleased, function() releaseStick(); cameraDrag = nil; cameraPinchScale = nil end)
+-- Android recognizes edit pinches and sends wheel dolly input to cameraSurface.
+-- Do not also consume TouchPinch here: the same gesture must never zoom twice.
+on(UIS.WindowFocusReleased, function() releaseStick(); cameraDrag = nil end)
 on(RunService.RenderStepped, function(dt)
 	if testing or not RunService:IsEdit() then hideCameraControls(); return end
+	if cameraSurface.Visible and gui.Enabled and math.abs(cameraZoomPending) > 0.00001 then
+		local amount = cameraZoomPending * (1 - math.exp(-math.min(dt, 0.1) * 18))
+		cameraZoomPending -= amount
+		local c = cam()
+		local distance = math.max((c.Focus.Position - c.CFrame.Position).Magnitude, 10)
+		local step = c.CFrame.LookVector * distance * amount
+		c.CFrame += step
+		c.Focus += step
+	elseif not cameraSurface.Visible or not gui.Enabled then
+		cameraZoomPending = 0
+	end
 	if not stick.Visible or not gui.Enabled then releaseStick(); return end
 	if stickAxis.Magnitude > 0 then
 		local c = cam()
@@ -1582,11 +1582,13 @@ function relayout()
 	-- View controls live in the top bar; keep the remaining overlays limited to selection feedback and toast.
 	toolPill.AnchorPoint, toolPill.Position = Vector2.zero, UDim2.fromOffset(0, 0)
 	-- Top left, not over the thumbstick: the selection's name and its Duplicate/Delete actions.
-	chip.Position = UDim2.fromOffset(left + 12, top + 8)
+	local fileTop = top + 16
+	local selectionTop = fileMenu.Visible and fileTop + fileMenu.Size.Y.Offset + 8 or top + 24
+	chip.Position = UDim2.fromOffset(left + 12, selectionTop)
 	camList.FillDirection = Enum.FillDirection.Horizontal
 	camPad.AutomaticSize, camPad.AnchorPoint, camPad.Position = Enum.AutomaticSize.X, Vector2.zero, UDim2.fromOffset(0, 0)
 	camPad.Visible = not appMobile and current == nil
-	fileMenu.Position = UDim2.fromOffset(left + 2.5, top + 2.5)
+	fileMenu.Position = UDim2.fromOffset(left + 2.5, fileTop)
 	colorMenu.Position = UDim2.fromOffset(math.max(left + 8, w - 230), TOP + 8)
 	insertMenu.Position = UDim2.fromOffset(math.max(left + 8, w - 236), TOP + 8)
 	modeMenu.Position = UDim2.fromOffset(math.max(left + 8, w - 146), TOP + 8)
@@ -1716,6 +1718,11 @@ if plugin then
 		while alive do
 			local ok, body = pcall(function() return http:GetAsync("http://127.0.0.1:8791/plugincmd", true) end)
 			local cmd = ok and (string.match(body, "^[^\r\n]*") or "") or ""
+			local zoomInput = ok and tonumber(body:match("\nzoom ([^\r\n]+)")) or nil
+			if zoomInput and zoomInput == zoomInput and math.abs(zoomInput) <= 4
+				and not testing and RunService:IsEdit() and cameraSurface.Visible then
+				cameraZoomPending += zoomInput
+			end
 			-- One failing command must not stop this loop: an undo outside the change history, or a
 			-- play rejected mid-transition, used to end the task and leave every later tap ignored
 			-- (play stopped responding until the place was reloaded).

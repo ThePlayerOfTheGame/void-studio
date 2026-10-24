@@ -4,7 +4,10 @@
  *
  * Z:\tmp\studiotouch.conf selects how the compatibility mouse button is paired, so the modes can
  * be compared in one session: "mouse=off" delivers Wine's stream untouched, "mouse=global" pairs
- * over the whole process, anything else (or no file) pairs per window.
+ * over the whole process, "mouse=window" pairs per window, "mouse=sync" adds
+ * releases. Pairs presses per window, only when consumed (PM_REMOVE).
+ * "touch=native" is experimental: it turns Wine pointer messages into WM_TOUCH, but
+ * Roblox's game client does not consume them, so Play keeps the mouse path.
  */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -15,8 +18,8 @@ static HINSTANCE module;
 static struct { DWORD pid, tid; HHOOK hook; } attached[64];
 static unsigned count;
 
-static int mouse_mode = 0; /* balance Wine's extra press with a release; the modes are documented in touch_flags.h */
-static int flags_mode = 0; /* untouched releases by default; "flags=on" in the config file re-enables */ /* clear INCONTACT on releases; "flags=off" in the config file disables it */
+static int mouse_mode = 1;
+static int flags_mode = 1;
 static DWORD mode_read;
 
 /* Session counters, written to Z:\tmp\studiotouch.log every few seconds. They answer the only
@@ -25,6 +28,7 @@ static HANDLE log_file;
 static int log_tried;
 static DWORD log_started, log_last;
 static unsigned down_count, up_count, leave_count, move_count;
+static unsigned mouse_down_count, mouse_up_count;
 
 /* Windows hands a contact's whole lifetime to the window that got its POINTERDOWN. Wine picks the
  * window again for every message, so an up can land on a different window than its down and the
@@ -93,19 +97,15 @@ static void refresh_mode(void)
     file = CreateFileW(L"Z:\\tmp\\studiotouch.conf", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                        NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) {
-        mouse_mode = 0;
-        flags_mode = 0;
+        mouse_mode = 1;
+        flags_mode = 1;
         return;
     }
-    text[0] = 0;
-    ReadFile(file, text, sizeof(text) - 1, &read, NULL);
-    text[sizeof(text) - 1] = 0;
+    if (!ReadFile(file, text, sizeof(text) - 1, &read, NULL)) read = 0;
+    text[read] = 0;
     CloseHandle(file);
-    if (strstr(text, "mouse=off")) mouse_mode = 0;
-    else if (strstr(text, "mouse=global")) mouse_mode = 2;
-    else if (strstr(text, "mouse=sync")) mouse_mode = 3;
-    else mouse_mode = 1;
-    flags_mode = strstr(text, "flags=on") != NULL;
+    mouse_mode = studio_touch_mouse_mode(text);
+    flags_mode = strstr(text, "flags=off") == NULL;
 }
 
 static void log_summary(void)
@@ -115,9 +115,9 @@ static void log_summary(void)
     int length;
     if (!log_file || now - log_last < 5000) return;
     log_last = now;
-    length = wsprintfA(line, "sum t=%lus mode=%d flags=%d D=%u U=%u L=%u M=%u\r\n",
+    length = wsprintfA(line, "sum t=%lus mode=%d flags=%d D=%u U=%u L=%u M=%u MD=%u MU=%u\r\n",
                        (unsigned long)((now - log_started) / 1000), mouse_mode, flags_mode,
-                       down_count, up_count, leave_count, move_count);
+                       down_count, up_count, leave_count, move_count, mouse_down_count, mouse_up_count);
     log_line(line, length);
     for (unsigned i = 0; i < STUDIO_MOUSE_WINDOWS; i++) {
         struct studio_mouse_window *w = &studio_mouse_windows[i];
@@ -131,7 +131,7 @@ static void log_summary(void)
 
 static LRESULT CALLBACK touch_message(int code, WPARAM removed, LPARAM value)
 {
-    if (code >= 0 && value) {
+    if (studio_touch_consumed(code, (unsigned)removed) && value) {
         MSG *msg = (MSG *)value;
         unsigned message = msg->message;
         unsigned flags = HIWORD(msg->wParam);
@@ -147,7 +147,7 @@ static LRESULT CALLBACK touch_message(int code, WPARAM removed, LPARAM value)
             } else if (message == 0x0245 || message == 0x0247 || message == 0x024a) {
                 HWND owner = pin_get(id);
                 if (owner) msg->hwnd = owner;
-                if (message == 0x0247 || message == 0x024a) pin_clear(id);
+                if (message == 0x024a) pin_clear(id);
             }
         }
         if (flags_mode && fixed != flags)
@@ -157,6 +157,8 @@ static LRESULT CALLBACK touch_message(int code, WPARAM removed, LPARAM value)
         else if (message == 0x0247) up_count++;     /* WM_POINTERUP */
         else if (message == 0x024a) leave_count++;  /* WM_POINTERLEAVE */
         else if (message == 0x0245) move_count++;   /* WM_POINTERUPDATE */
+        if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) mouse_down_count++;
+        else if (message == WM_LBUTTONUP) mouse_up_count++;
         if (message == 0x0246 || message == 0x0247) {
             /* Which window a contact reaches decides whether Studio's view ever sees it. */
             log_open();

@@ -1,6 +1,23 @@
 #ifndef STUDIO_DROID_TOUCH_FLAGS_H
 #define STUDIO_DROID_TOUCH_FLAGS_H
 
+#include <string.h>
+
+/* WH_GETMESSAGE also observes PM_NOREMOVE peeks. They are not another press or
+ * release and must not advance contact/button state. */
+static int studio_touch_consumed(int code, unsigned removed)
+{
+    return code >= 0 && removed == 1; /* PM_REMOVE */
+}
+
+static int studio_touch_mouse_mode(const char *text)
+{
+    if (strstr(text, "mouse=off")) return 0;
+    if (strstr(text, "mouse=global")) return 2;
+    if (strstr(text, "mouse=sync")) return 3;
+    return 1;
+}
+
 /* Wine 11's X11 touch driver sends INCONTACT even on POINTERUP and the
  * following POINTERLEAVE. Roblox can interpret that as another held finger.
  * Only normalize release messages; leave IDs, coordinates, down and moves alone. */
