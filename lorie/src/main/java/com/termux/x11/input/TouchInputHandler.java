@@ -302,6 +302,11 @@ public class TouchInputHandler {
     }
 
     public boolean handleTouchEvent(View view0, View view, MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_CANCEL
+                && mInputStrategy instanceof InputStrategyInterface.NullInputStrategy) {
+            cancelTouchInputs();
+            return true;
+        }
         if (ignoreGamepadEvents && (event.isFromSource(InputDevice.SOURCE_GAMEPAD) || event.isFromSource(InputDevice.SOURCE_JOYSTICK)))
             return true;
 
@@ -352,10 +357,14 @@ public class TouchInputHandler {
             // Give the underlying input strategy a chance to observe the current motion event before
             // passing it to the gesture detectors.  This allows the input strategy to react to the
             // event or save the payload for use in recreating the gesture remotely.
-            if (mInputStrategy instanceof InputStrategyInterface.NullInputStrategy)
+            if (mInputStrategy instanceof InputStrategyInterface.NullInputStrategy) {
                 mInjector.sendTouchEvent(event, mRenderData);
-            else
-                mInputStrategy.onMotionEvent(event);
+                // Raw contacts belong entirely to the client. Mouse tap/long-press detectors
+                // also warp the cursor, even with a NullInputStrategy, moving the primary
+                // emulated mouse out from under a held touch and fighting in-game gestures.
+                return true;
+            }
+            mInputStrategy.onMotionEvent(event);
 
             // Avoid short-circuit logic evaluation - ensure all gesture detectors see all events so
             // that they generate correct notifications.
@@ -415,6 +424,9 @@ public class TouchInputHandler {
     }
 
     public void setInputMode(@InputMode int inputMode) {
+        if (mInputStrategy instanceof InputStrategyInterface.NullInputStrategy
+                && inputMode != InputMode.TOUCH)
+            cancelTouchInputs();
         if (mTouchpadHandler == null)
             mInputStrategy = new InputStrategyInterface.TrackpadInputStrategy(mInjector);
         else if (inputMode == InputMode.TOUCH)
@@ -423,6 +435,10 @@ public class TouchInputHandler {
             mInputStrategy = new InputStrategyInterface.SimulatedTouchInputStrategy(mRenderData, mInjector, mActivity);
         else
             mInputStrategy = new InputStrategyInterface.TrackpadInputStrategy(mInjector);
+    }
+
+    public void cancelTouchInputs() {
+        mInjector.cancelTouches();
     }
 
     private static boolean hasPointerCapture(View view) {
@@ -735,6 +751,15 @@ public class TouchInputHandler {
          */
         @Override
         public boolean onScale(ScaleGestureDetector detector) {
+            if (MainActivity.cameraPinchMode != null && MainActivity.cameraPinchMode.getAsBoolean()) {
+                // Send camera dolly input to Studio, keeping the displayed UI at its fitted size.
+                mPinchTracking = false;
+                PointF focus = mRenderData.mapScreenPoint(detector.getFocusX(), detector.getFocusY());
+                if (mRenderData.setCursorPosition(focus.x, focus.y))
+                    mInjector.sendCursorMove((int) focus.x, (int) focus.y, false);
+                mInjector.sendMouseWheelEvent(0, (float) (-Math.log(detector.getScaleFactor()) * 600));
+                return true;
+            }
             if (!mSwipePinchDetector.isPinching()) {
                 mPinchTracking = false;
                 return false;

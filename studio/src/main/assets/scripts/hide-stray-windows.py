@@ -108,7 +108,7 @@ def read_visibility(process):
 
 def scan(display):
     """Return (Studio windows, strays among them); both are lists of X window ids."""
-    studio, strays = [], []
+    studio, strays, areas = [], [], {}
     for window in root_children(display):
         style = prop(display, window, b'_WINE_HWND_STYLE')
         if not style or text_prop(display, window, b'WM_CLASS').split('\0')[0] not in CLASSES:
@@ -116,12 +116,18 @@ def scan(display):
         studio.append(window)
         attrs = Attributes()
         mapped = X.XGetWindowAttributes(display, window, ctypes.byref(attrs)) and attrs.map_state == 2
+        areas[window] = attrs.width * attrs.height
         observed, visible = visibility_snapshot
         # Require a fresh Windows snapshot, including this exact Wine X id. Missing/stale data
         # never hides anything. The X style property alone can remain visible after WM hide.
         hidden = time.monotonic() - observed < 2 and visible.get(window) is False
         if mapped and hidden:
             strays.append(window)  # Windows hides it, X still shows it.
+    # Wine reports the main window as hidden while it is still resizing/painting during startup.
+    # Withdrawing it leaves the whole Studio session unmapped, so always keep the largest window.
+    if strays and areas:
+        main = max(areas, key=areas.get)
+        strays = [window for window in strays if window != main]
     return studio, strays
 
 
@@ -133,8 +139,11 @@ def watch(display):
     except BlockingIOError:
         return 0  # Another watcher already covers every Studio window.
     wine = sys.argv[sys.argv.index('--watch') + 1:] or ['/opt/soda/bin/wine']
-    process = subprocess.Popen(wine + ['/opt/studio-droid/scripts/studiowin.exe', 'visibility-watch'],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    # A helper that cannot start would otherwise leave only a silent missing window snapshot.
+    log = open(os.path.join(runtime, 'studiowin-watch.log'), 'w')
+    process = subprocess.Popen(wine + ['/opt/studio-droid/scripts/studiowin.exe', 'visibility-watch',
+                                       r'Z:\tmp\studio-droid-screen'],
+                               stdout=subprocess.PIPE, stderr=log, text=True)
     threading.Thread(target=read_visibility, args=(process,), daemon=True).start()
     since = {}  # A window being shown is briefly "hidden" too: wait before acting.
     idle_until = time.monotonic() + 180  # Studio takes a while to open its first window.
@@ -143,6 +152,12 @@ def watch(display):
         now = time.monotonic()
         if studio:
             idle_until = now + 60
+        # Studio's sign-in page lives in the main window while Win32 reports it hidden; withdrawing it
+        # would leave the mobile sign-in display black. Leave every window alone during sign-in.
+        if os.path.exists('/tmp/studio-droid-signin'):
+            since = {}
+            time.sleep(0.5)
+            continue
         since = {window: since.get(window, now) for window in strays}
         for window, first in since.items():
             if now - first >= 1.5:
@@ -156,6 +171,8 @@ def watch(display):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+    log.write('helper exited with %s\n' % process.poll())
+    log.close()
     return 0
 
 

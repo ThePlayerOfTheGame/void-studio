@@ -5,9 +5,14 @@ Studio Droid Touch: a touch layout for Roblox Studio on a phone, drawn by Studio
 A user plugin (installed by the app into the prefix's Plugins folder) that lays a touch UI over Studio's
 3D view, made to look and work like WebStudio's phone layout: a dark top bar (place, play, undo, redo),
 a navigation bar at the bottom (a rail in landscape) switching between the View (the 3D view with the
-tools, camera pads and the selection) and full-size Explorer, Properties, Insert and Output panels. It is
-on in the app's mobile mode (where the 3D view is all that shows and covers most of the display,
-SD_DISPLAY); otherwise the Plugins tab's Touch UI button turns it on or off.
+tools, camera pads and the selection) and full-size Explorer, Properties and Output panels. It is on in
+the app's mobile mode (reported by the local display helper);
+otherwise the Plugins tab's Touch UI button turns it on or off.
+
+Requests for the app (the place picker) are printed as "[StudioDroid] <request>": Studio writes its
+output to its log, which the app's fill.py watches. Play runs a real play test with Studio's device
+simulator set to the phone, so games get Roblox's own touch controls; in the test's client a Stop
+button ends it through the test's server (StudioTestService:EndTest).
 
 It talks to Studio directly (Selection, ChangeHistoryService, ReflectionService), so nothing goes through
 the MCP server, a web page or screenshots. Its look comes from Roblox's Foundation design tokens (Studio's
@@ -21,7 +26,6 @@ tools and opening scripts are unavailable.
 
 local TOKENS = --[[SD_TOKENS]] nil
 local UI_SCALE = --[[SD_UISCALE]] nil   -- Android dp per Studio GUI unit
-local DISPLAY = --[[SD_DISPLAY]] nil    -- { width, height } of the phone's display in pixels
 local DPI = --[[SD_DPI]] nil            -- Studio's DPI (a GUI unit is DPI / 96 pixels)
 
 local CoreGui = game:GetService("CoreGui")
@@ -36,8 +40,60 @@ local LogService = game:GetService("LogService")
 local plugin = plugin -- nil when run outside a plugin
 local NAME = "StudioDroidTouch"
 
--- Only in the edit datamodel: during a play test Studio's own play UI is what the user needs.
-if RunService:IsRunning() and not RunService:IsEdit() then
+-- During a play test: the game's own (touch) UI, plus a Stop button in the client that ends the test
+-- through the server (only a test's server may end it).
+if not RunService:IsEdit() then
+	-- CoreGui can carry the edit layout into a test. Its transparent camera surface
+	-- must not consume the game's touch controls, even though this plugin returns early.
+	local editorGui = CoreGui:FindFirstChild(NAME)
+	if editorGui then editorGui:Destroy() end
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	if RunService:IsServer() then
+		local stop = Instance.new("RemoteEvent")
+		stop.Name, stop.Archivable = "StudioDroidStop", false
+		stop.OnServerEvent:Connect(function()
+			pcall(function() game:GetService("StudioTestService"):EndTest(nil) end)
+		end)
+		stop.Parent = ReplicatedStorage
+	elseif RunService:IsClient() then
+		-- Observe the actual client input path, rather than assuming that XInput2 contacts
+		-- arriving at Wine are necessarily delivered as independent Roblox touches.
+		local fingers, peak, traceCount = {}, 0, 0
+		UIS.TouchStarted:Connect(function(input)
+			fingers[input] = true
+			local count = 0
+			for _ in fingers do count += 1 end
+			if count > peak and count <= 10 then
+				peak = count
+				print("[StudioDroid] touch contacts " .. peak)
+			end
+		end)
+		UIS.TouchEnded:Connect(function(input)
+			fingers[input] = nil
+			if traceCount < 12 then
+				traceCount += 1
+				local count = 0
+				for _ in fingers do count += 1 end
+				print("[StudioDroid] touch released; remaining " .. count)
+			end
+		end)
+		print("[StudioDroid] play input touch=" .. tostring(UIS.TouchEnabled))
+		-- The app's top bar holds Stop (Shift+F5 in Studio), Pause and Client/Server: no floating controls.
+		-- The app keeps its loading cover until this arrives. Wait for the game data and the local
+		-- character, not just the plugin load, so Play does not uncover a half-loaded client.
+		task.spawn(function()
+			if not game:IsLoaded() then game.Loaded:Wait() end
+			local Players = game:GetService("Players")
+			local deadline = os.clock() + 20
+			while os.clock() < deadline do
+				local lp = Players.LocalPlayer
+				if lp and lp.Character then break end
+				task.wait(0.25)
+			end
+			task.wait(1)
+			print("[StudioDroid] play")
+		end)
+	end
 	return
 end
 
@@ -136,9 +192,10 @@ local function edge(parent, side, key)
 	end
 	return f
 end
+-- Type is a step heavier and larger than WebStudio's page: thin strokes are hard to read on a phone.
 local function text(props)
-	local t = make("TextLabel", { BackgroundTransparency = 1, FontFace = Font.new(props.mono and MONO or FONT, props.weight or W.Regular),
-		TextSize = props.size or 14.5, TextXAlignment = props.align or Enum.TextXAlignment.Left,
+	local t = make("TextLabel", { BackgroundTransparency = 1, FontFace = Font.new(props.mono and MONO or FONT, props.weight or W.Medium),
+		TextSize = props.size or 15.5, TextXAlignment = props.align or Enum.TextXAlignment.Left,
 		TextTruncate = Enum.TextTruncate.AtEnd, Size = props.frame or UDim2.new(0, 0, 1, 0),
 		AutomaticSize = props.frame and Enum.AutomaticSize.None or Enum.AutomaticSize.X, Text = props.text or "",
 		LayoutOrder = props.order or 0, TextColor3 = T[props.color or "text2"][1] })
@@ -177,7 +234,7 @@ end
 -- WebStudio's filled button (Foundation "standard" action).
 local function pillButton(label, props)
 	props = props or {}
-	local b = make("TextButton", { AutoButtonColor = false, Text = label, FontFace = Font.new(FONT, W.SemiBold), TextSize = props.size or 14.5,
+	local b = make("TextButton", { AutoButtonColor = false, Text = label, FontFace = Font.new(FONT, W.Bold), TextSize = props.size or 15.5,
 		TextColor3 = T[props.color or "text"][1], Size = props.frame or UDim2.fromOffset(0, 36), AutomaticSize = props.frame and Enum.AutomaticSize.None or Enum.AutomaticSize.X,
 		LayoutOrder = props.order or 0 }, { corner(props.radius or 8), padding(0, 14) })
 	bg(b, props.bg or "btn")
@@ -187,7 +244,7 @@ end
 -- WebStudio's input: dark well, thin border, rounded.
 local function field(props)
 	local box = make("TextBox", { ClearTextOnFocus = false, Text = props.text or "", PlaceholderText = props.placeholder or "",
-		TextSize = props.size or 14.5, FontFace = Font.new(props.mono and MONO or FONT, W.Regular), TextXAlignment = Enum.TextXAlignment.Left,
+		TextSize = props.size or 15.5, FontFace = Font.new(props.mono and MONO or FONT, W.Medium), TextXAlignment = Enum.TextXAlignment.Left,
 		TextTruncate = Enum.TextTruncate.AtEnd, Size = props.frame or UDim2.new(1, 0, 0, 38), LayoutOrder = props.order or 0,
 		TextColor3 = T.text[1], PlaceholderColor3 = T.dim[1] }, { corner(8), padding(0, 10, 0, props.icon and 34 or 10) })
 	bg(box, props.bg or "bg0")
@@ -208,15 +265,22 @@ local conns = {}
 local function on(signal, fn) local c = signal:Connect(fn); table.insert(conns, c); return c end
 
 local gui = make("ScreenGui", { Name = NAME, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-	DisplayOrder = 50, ResetOnSpawn = false })
+	DisplayOrder = 50, ResetOnSpawn = false, Archivable = false })
 local scaler = make("UIScale")
 local root = make("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = gui }, { scaler })
 
--- Mobile mode: the 3D view covers most of the display (in desktop mode Studio's panels take two thirds).
+-- An explicit mode flag: viewport area is unreliable at reduced render resolutions and while
+-- desktop docks are being resized. Only a tiny loopback request is made, once per second.
+local appMobile = false
+local current -- name of the open panel (nil = View)
+local appArea = nil    -- the game area the app reports, in pixels ("mobile W H")
+local displayArea = nil -- actual phone pixels, before the reduced rendering resolution
+local alive = true
+-- Studio reports the low-memory phone's full Android density to the plugin. Keep the mobile chrome
+-- compact enough to leave useful room for the viewport; desktop/plugin mode keeps the normal scale.
+local MOBILE_UI_FACTOR = 1.0
 local function fullScreen()
-	if not (DISPLAY and DPI) or DISPLAY[1] == 0 then return false end
-	local px = workspace.CurrentCamera.ViewportSize * (DPI / 96)
-	return px.X * px.Y >= 0.6 * DISPLAY[1] * DISPLAY[2]
+	return appMobile
 end
 
 -- Sizes are in Android dp. UI_SCALE = GUI units per dp (density / Studio's DPI scale). A view too small
@@ -227,9 +291,14 @@ local function rescale()
 	local abs = gui.AbsoluteSize
 	if abs.X < 1 then return end
 	landscape = abs.X > abs.Y * 1.15
-	local s = UI_SCALE or 1
+	local s = (UI_SCALE or 1) * (appMobile and MOBILE_UI_FACTOR or 1)
+	if appMobile and displayArea and displayArea.X > 0 and displayArea.Y > 0 then
+		-- Android enlarges the reduced Studio framebuffer. Cancel that magnification so one
+		-- layout unit stays a phone dp instead of being scaled a second time by the renderer.
+		s *= math.min(abs.X / displayArea.X, abs.Y / displayArea.Y) * ((DPI or 96) / 96)
+	end
 	if landscape then s = math.min(s, abs.Y / 330, abs.X / 520) else s = math.min(s, abs.X / 340, abs.Y / 480) end
-	s = math.max(s, 0.55)
+	s = math.max(s, 0.1)
 	scaler.Scale = s
 	root.Size = UDim2.fromScale(1 / s, 1 / s)
 	if relayout then relayout() end
@@ -335,46 +404,114 @@ local TOP, BAR, RAIL = 56, 64, 76
 local topBarFrame = make("Frame", { Name = "TopBar", Active = true, BorderSizePixel = 0, Parent = root })
 bg(topBarFrame, "nav")
 edge(topBarFrame, "bottom", "strokeMuted")   -- separators live outside list layouts, which would place them
-local topBar = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = topBarFrame }, { padding(0, 8, 0, 10), row(4) })
+local topBar = make("ScrollingFrame", { BackgroundTransparency = 1, Active = true, Size = UDim2.fromScale(1, 1),
+	CanvasSize = UDim2.fromScale(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.X, ScrollingDirection = Enum.ScrollingDirection.X,
+	ScrollBarThickness = 0, Parent = topBarFrame }, { padding(0, 8, 0, 10), row(4) })
 
-local place = make("TextButton", { AutoButtonColor = false, Text = "", BackgroundTransparency = 1, Size = UDim2.new(0, 0, 0, 40),
-	LayoutOrder = 1, Parent = topBar }, { corner(8), padding(0, 10), row(8), fill() })
+local place = make("TextButton", { AutoButtonColor = false, Text = "", BackgroundTransparency = 1, Size = UDim2.fromOffset(190, 40),
+	LayoutOrder = 2, Parent = topBar }, { corner(8), padding(0, 10), row(8) })
 local led = make("Frame", { Size = UDim2.fromOffset(8, 8), Parent = place }, { corner(4) })
 bg(led, "success")
 local ring = stroke("success", 3)
 ring.Transparency, ring.Parent = 0.82, led
-local title = text({ text = game.Name, weight = W.Bold, size = 16, color = "text", order = 1 })
+local title = text({ text = game.Name, weight = W.Bold, size = 17.5, color = "text", order = 1 })
 title.Parent = place
 make("UISizeConstraint", { MaxSize = Vector2.new(170, 40), Parent = title })
+-- A cloud place's DataModel is just "Game": ask Roblox for the place's real name.
+if game.PlaceId ~= 0 then
+	task.spawn(function()
+		local ok, info = pcall(function() return game:GetService("MarketplaceService"):GetProductInfoAsync(game.PlaceId) end)
+		if ok and info and info.Name then title.Text = info.Name end
+	end)
+end
 local chev = icon("down", 14, "dim")
 chev.LayoutOrder, chev.Parent = 2, place
-onTap(place, function() say(game.Name .. (game.PlaceId ~= 0 and ("  ·  place " .. game.PlaceId) or "  ·  not published"), "info") end)
+-- The place name opens the app's place picker (another place, a new one); without the app, it says where this is.
+onTap(place, function()
+	if fullScreen() then print("[StudioDroid] places") else
+		say(game.Name .. (game.PlaceId ~= 0 and ("  ·  place " .. game.PlaceId) or "  ·  not published"), "info")
+	end
+end)
 
 -- Play: WebStudio's round play button; amber with a stop square while the simulation runs.
-local playBtn = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(52, 40), LayoutOrder = 2,
+local playBtn = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(52, 40), LayoutOrder = 3,
 	Parent = topBar }, { corner(20) })
 local playIcon = icon("right", 18, "success")
 playIcon.AnchorPoint, playIcon.Position, playIcon.Parent = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), playBtn
+local testing -- forward: a play test is on
+local hideCameraControls -- forward: the editor's camera overlays come off during a test
 local function drawPlay()
-	local running = RunService:IsRunning()
+	local running = testing
 	bg(playBtn, running and "play" or "btn")
 	playIcon.Image = iconUrl(running and "stop" or "right")
 	playIcon.ImageColor3 = (running and T.playInk or T.success)[1]
 	led.BackgroundColor3 = (running and T.play or T.success)[1]
 	ring.Color = led.BackgroundColor3
 end
-onTap(playBtn, function()
-	local ok, err = pcall(function()
-		if RunService:IsRunning() then RunService:Stop() else RunService:Run() end
+-- A play test as the phone: a device the size of the 3D view in pixels, at the phone's resolution scale
+-- and form, so games see a touch screen and Roblox shows its own touch controls (touches reach Studio
+-- as a mouse, which a simulated phone treats as touch). Only for the test; edit mode is left as it was.
+local DEVICE = "StudioDroid_phone"
+testing = false
+local configuringEditorTouch = false
+local editorTouchAttempted = false
+local function enableEditorTouch()
+	if not appMobile or testing or not RunService:IsEdit() or configuringEditorTouch or editorTouchAttempted then return end
+	editorTouchAttempted = true
+	print("[StudioDroid] editor input touch=" .. tostring(UIS.TouchEnabled))
+	if UIS.TouchEnabled then return end
+	configuringEditorTouch = true
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local sim = game:GetService("StudioDeviceSimulatorService")
+			local area = appArea or workspace.CurrentCamera.ViewportSize
+			local scale = (UI_SCALE or 1) * ((DPI or 96) / 96)
+			pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
+			sim:CreateDeviceAsync({ Name = DEVICE, Width = math.round(area.X), Height = math.round(area.Y),
+				PixelDensity = math.round(160 * scale), ResolutionScale = scale, DeviceForm = Enum.DeviceForm.Phone })
+			sim:SetDeviceAsync(DEVICE)
+			sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow)
+		end)
+		configuringEditorTouch = false
+		print("[StudioDroid] editor touch simulator=" .. tostring(ok) .. " touch=" .. tostring(UIS.TouchEnabled))
+		if not ok then warn("[StudioDroid] editor touch: " .. tostring(err)) end
 	end)
-	if not ok then say(tostring(err)) end
-	task.wait(0.2)
+end
+local function play(area)
+	if testing then return end
+	while configuringEditorTouch do task.wait(0.1) end
+	testing = true
+	print("[StudioDroid] playstarting")
 	drawPlay()
-end)
-iconButton("undo", { order = 3, onTap = function() CHS:Undo() end }).Parent = topBar
-iconButton("redo", { order = 4, onTap = function() CHS:Redo() end }).Parent = topBar
--- In mobile mode the app's Desktop button sits over the top right corner.
-local appGap = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 1), LayoutOrder = 9, Parent = topBar })
+	-- The test runs the game full-screen: the editor's camera controls must not sit on top of it.
+	if hideCameraControls then hideCameraControls() end
+	local sim = game:GetService("StudioDeviceSimulatorService")
+	-- The game area the app shows (its mode report): the phone's picture the game fills, so its aspect is the phone's.
+	local vs = area or appArea or (workspace.CurrentCamera.ViewportSize * ((DPI or 96) / 96))
+	local scale = (UI_SCALE or 1) * ((DPI or 96) / 96)   -- device pixels per point (density / 160)
+	local simulated = pcall(function()
+		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
+		sim:CreateDeviceAsync({ Name = DEVICE, Width = math.round(vs.X), Height = math.round(vs.Y),
+			PixelDensity = math.round(160 * scale), ResolutionScale = scale, DeviceForm = Enum.DeviceForm.Phone })
+		sim:SetDeviceAsync(DEVICE)
+		sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow)
+	end)
+	local ok, err = pcall(function() (game:GetService("StudioTestService") :: any):ExecutePlayModeAsync({}) end)
+	if simulated then
+		pcall(function() sim:StopSimulationAsync() end)
+		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
+	end
+	testing = false
+	print("[StudioDroid] playend")
+	drawPlay()
+	editorTouchAttempted = false
+	enableEditorTouch()
+	rescale()
+	if not ok then say(tostring(err)) end
+end
+onTap(playBtn, function() task.spawn(play) end)
+iconButton("undo", { order = 4, onTap = function() CHS:Undo() end }).Parent = topBar
+iconButton("redo", { order = 5, onTap = function() CHS:Redo() end }).Parent = topBar
 
 ---------------------------------------------------------------- View tab: tools, selection, camera (WebStudio's game pad look)
 local function padFrame(props)
@@ -384,14 +521,18 @@ local function padFrame(props)
 	stroke("padLine", 1.5).Parent = f
 	return f
 end
-local toolPill = padFrame({ size = UDim2.fromOffset(0, 52), auto = Enum.AutomaticSize.X })
-padding(0, 6).Parent = toolPill
+local toolPill = padFrame({ size = UDim2.fromOffset(0, 42), auto = Enum.AutomaticSize.X })
+padding(0, 3).Parent = toolPill
 row(2).Parent = toolPill
 local toolButtons = {}
 local TOOLS = { { "select", Enum.RibbonTool.Select }, { "move", Enum.RibbonTool.Move }, { "scale", Enum.RibbonTool.Scale },
 	{ "rotate", Enum.RibbonTool.Rotate } }
-local currentTool = "select"
+local TOOL_LABELS = { "Select", "Move", "Scale", "Rotate" }
+local currentTool = nil -- camera navigation is the default; tapping an active tool turns it off
+local cameraSurface
 local function selectTool(name)
+	if name == "none" then name = nil end
+	if name == currentTool then name = nil end
 	for _, t in TOOLS do
 		if t[1] == name then
 			if plugin then
@@ -403,21 +544,24 @@ local function selectTool(name)
 		end
 	end
 	currentTool = name
+	if cameraSurface then cameraSurface.Visible = appMobile and name == nil and not testing end
 	for n, b in toolButtons do setOn(b, n == name, "padLine") end
 end
 for k, t in TOOLS do
-	local b = iconButton(t[1], { order = k, size = UDim2.fromOffset(42, 42), radius = 21, color = "text", iconSize = 22,
+	local b = iconButton(t[1], { order = k, size = UDim2.fromOffset(34, 34), radius = 17, color = "text", iconSize = 18,
 		onTap = function() selectTool(t[1]) end })
 	b.Parent = toolPill
 	toolButtons[t[1]] = b
 end
+-- Keep the tool strip in the top bar so the viewport remains clear for camera gestures.
+toolPill.Parent, toolPill.LayoutOrder = topBar, 6
 
 local chip = padFrame({ size = UDim2.fromOffset(0, 48), auto = Enum.AutomaticSize.X, radius = 24 })
-chip.AnchorPoint, chip.Visible = Vector2.new(0, 1), false
+chip.AnchorPoint, chip.Visible = Vector2.zero, false
 padding(0, 4, 0, 14).Parent = chip
 row(2).Parent = chip
 local chipIcon = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(18, 18), LayoutOrder = 1, Parent = chip })
-local chipName = text({ text = "", weight = W.SemiBold, color = "text", order = 2 })
+local chipName = text({ text = "", weight = W.Bold, color = "text", order = 2 })
 chipName.Parent = chip
 make("UISizeConstraint", { MaxSize = Vector2.new(140, 48), Parent = chipName })
 make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 4), Parent = chipName })
@@ -447,7 +591,7 @@ local function duplicateSelection()
 end
 iconButton("focus", { order = 3, radius = 20, color = "text", onTap = focusSelection }).Parent = chip
 iconButton("duplicate", { order = 4, radius = 20, color = "text", onTap = duplicateSelection }).Parent = chip
-local del = make("TextButton", { AutoButtonColor = false, Text = "Delete", FontFace = Font.new(FONT, W.SemiBold), TextSize = 14,
+local del = make("TextButton", { AutoButtonColor = false, Text = "Delete", FontFace = Font.new(FONT, W.Bold), TextSize = 15.5,
 	TextColor3 = T.alert[1]:Lerp(Color3.new(1, 1, 1), 0.25), BackgroundTransparency = 1, Size = UDim2.fromOffset(62, 40), LayoutOrder = 5,
 	Parent = chip }, { corner(20) })
 onTap(del, deleteSelection)
@@ -461,12 +605,204 @@ local function classIcon(img, className)
 	end
 end
 
+---------------------------------------------------------------- compact top-bar shortcuts
+local function topIcon(name, order, fn)
+	local b = iconButton(name, { order = order, size = UDim2.fromOffset(34, 34), radius = 17,
+		color = "text", iconSize = 18, onTap = fn })
+	b.Parent = topBar
+	return b
+end
+topIcon("focus", 8, focusSelection)
+topIcon("duplicate", 9, duplicateSelection)
+topIcon("close", 10, deleteSelection)
+
+local function menuFrame(name, size)
+	local f = make("Frame", { Name = name, Visible = false, ZIndex = 40, Size = size, Parent = root },
+		{ corner(10), padding(8, 8, 8, 8), column(3) })
+	bg(f, "bg2")
+	stroke("stroke").Parent = f
+	return f
+end
+
+-- File stays as a compact top-bar button; its long place menu scrolls inside the phone viewport.
+local colorMenu, insertMenu, modeMenu
+local fileMenu = make("ScrollingFrame", { Name = "FileMenu", Visible = false, Active = true, ZIndex = 40,
+	Size = UDim2.fromOffset(248, 420), CanvasSize = UDim2.fromScale(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y, ScrollBarThickness = 3, Parent = root },
+	{ corner(10), padding(8, 8, 8, 8), column(3) })
+bg(fileMenu, "bg2")
+stroke("stroke").Parent = fileMenu
+local function fileAction(action, message)
+	fileMenu.Visible = false
+	if action then print("[StudioDroid] " .. action) end
+	if message then say(message, "info") end
+end
+local function fileItem(label, action, message)
+	local b = make("TextButton", { AutoButtonColor = false, Text = label, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+		FontFace = Font.new(FONT, W.SemiBold), TextColor3 = T.text2[1], Size = UDim2.new(1, 0, 0, 30),
+		ZIndex = 41, Parent = fileMenu }, { corner(6), padding(0, 10) })
+	bg(b, "bg3")
+	onTap(b, function() fileAction(action, message) end)
+	return b
+end
+local function fileSeparator()
+	return make("Frame", { BorderSizePixel = 0, BackgroundColor3 = T.stroke[1], BackgroundTransparency = T.stroke[2],
+		Size = UDim2.new(1, 0, 0, 1), ZIndex = 41, Parent = fileMenu })
+end
+local function fileMenuItems()
+	fileItem("Desktop mode", "desktop")
+	fileSeparator()
+	fileItem("New", nil, "New place is available from the app's place list")
+	fileItem("Open from File", "openfile")
+	fileItem("Open from Roblox", "places")
+	fileItem("Recent", nil, "Recent places are in the app's place list")
+	fileSeparator()
+	if game.PlaceId ~= 0 then
+		fileItem("Close Place", "places")
+		fileSeparator()
+		fileItem("Import", "import")
+		fileItem("Import Roblox Model", "importmodel")
+		fileItem("Export as .obj", nil, "OBJ export is not available in mobile mode yet")
+		fileItem("Export as glTF", nil, "glTF export is not available in mobile mode yet")
+		fileSeparator()
+		fileItem("Save to Roblox", nil, "Use Studio's save command from desktop mode")
+		fileItem("Save to Roblox with Notes", nil, "Use Studio's save command from desktop mode")
+		fileItem("Save to Roblox As", nil, "Use Studio's save command from desktop mode")
+		fileSeparator()
+		fileItem("Publish", nil, "Use Studio's publish command from desktop mode")
+		fileItem("Publish As", nil, "Use Studio's publish command from desktop mode")
+		fileItem("Manage Audience", nil, "Use Studio's audience settings from desktop mode")
+		fileSeparator()
+		fileItem("Download a Copy", "openfile", "Choose a place file to open")
+		fileItem("Experience Settings", nil, "Use Studio's experience settings from desktop mode")
+		fileItem("Avatar Settings", nil, "Use Studio's avatar settings from desktop mode")
+		fileItem("Open Configs", nil, "Use Studio's config editor from desktop mode")
+		fileSeparator()
+	end
+	fileItem("Studio Settings", nil, "Studio Settings are available in desktop mode")
+	fileItem("Beta Features", nil, "Beta Features are available in desktop mode")
+	fileItem("Customize Shortcuts", nil, "Customize Shortcuts are available in desktop mode")
+	fileItem("Open Auto Saves", nil, "Auto Saves are available in desktop mode")
+	fileItem("About Roblox Studio", nil, "Roblox Studio")
+	fileItem("Exit", nil, "Use Android back to leave Studio")
+end
+fileMenuItems()
+local fileButton = make("TextButton", { AutoButtonColor = false, Text = "File", TextSize = 13, FontFace = Font.new(FONT, W.Bold),
+	TextColor3 = T.text2[1], Size = UDim2.fromOffset(40, 34), LayoutOrder = 1, BackgroundTransparency = 1, Parent = topBar },
+	{ corner(8), padding(0, 6) })
+onTap(fileButton, function() fileMenu.Visible = not fileMenu.Visible; colorMenu.Visible, insertMenu.Visible, modeMenu.Visible = false, false, false end)
+
+colorMenu = menuFrame("ColorMenu", UDim2.fromOffset(214, 168))
+text({ text = "Part color", size = 14, weight = W.Bold, color = "text", frame = UDim2.new(1, 0, 0, 24) }).Parent = colorMenu
+local colorRow = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 116), Parent = colorMenu },
+	{ make("UIGridLayout", { CellSize = UDim2.fromOffset(34, 34), CellPadding = UDim2.fromOffset(5, 5), SortOrder = Enum.SortOrder.LayoutOrder }) })
+local COLORS = {
+	Color3.fromRGB(255, 255, 255), Color3.fromRGB(190, 195, 205), Color3.fromRGB(45, 48, 58),
+	Color3.fromRGB(223, 64, 67), Color3.fromRGB(255, 148, 52), Color3.fromRGB(255, 211, 61),
+	Color3.fromRGB(67, 196, 111), Color3.fromRGB(55, 163, 255), Color3.fromRGB(126, 92, 255),
+}
+local function applyColor(c)
+	local list = selected()
+	if #list == 0 then say("Select a part first", "info"); return end
+	record("Color", function()
+		for _, i in list do if i:IsA("BasePart") then i.Color = c end end
+	end)
+	colorMenu.Visible = false
+end
+for k, c in COLORS do
+	local b = make("TextButton", { AutoButtonColor = false, Text = "", LayoutOrder = k, BackgroundColor3 = c,
+		Size = UDim2.fromOffset(34, 34), ZIndex = 41, Parent = colorRow }, { corner(17), stroke("padLine", 1) })
+	b.Activated:Connect(function() applyColor(c) end)
+end
+local colorButton = make("TextButton", { AutoButtonColor = false, Text = "●", TextSize = 22, FontFace = Font.new(FONT, W.Bold),
+	TextColor3 = COLORS[7], Size = UDim2.fromOffset(34, 34), LayoutOrder = 11, BackgroundTransparency = 1, Parent = topBar }, { corner(17) })
+
+insertMenu = menuFrame("InsertMenu", UDim2.fromOffset(220, 268))
+text({ text = "Insert", size = 14, weight = W.Bold, color = "text", frame = UDim2.new(1, 0, 0, 24) }).Parent = insertMenu
+local function insertionParent()
+	local i = selected()[1]
+	if i and (i:IsA("Model") or i:IsA("Folder") or i:IsA("Configuration")) then return i end
+	return workspace
+end
+local function insertClass(className)
+	local ok, object = pcall(Instance.new, className)
+	if not ok or not object then say("Cannot insert " .. className, "alert"); return end
+	record("Insert " .. className, function() object.Parent = insertionParent() end)
+	Selection:Set({ object })
+	insertMenu.Visible = false
+end
+for k, className in { "Part", "Model", "Folder", "Script", "LocalScript", "RemoteEvent" } do
+	local b = make("TextButton", { AutoButtonColor = false, Text = className, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+		FontFace = Font.new(FONT, W.SemiBold), TextColor3 = T.text2[1], Size = UDim2.new(1, 0, 0, 32), LayoutOrder = k,
+		ZIndex = 41, Parent = insertMenu }, { corner(6), padding(0, 10) })
+	bg(b, "bg3")
+	onTap(b, function() insertClass(className) end)
+end
+
+local insertButton = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(34, 34),
+	LayoutOrder = 12, BackgroundTransparency = 1, Parent = topBar }, { corner(17) })
+local insertIcon = icon("insert", 18, "text")
+insertIcon.AnchorPoint, insertIcon.Position, insertIcon.Parent = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), insertButton
+local insertHold, insertHeld = nil, false
+insertButton.InputBegan:Connect(function(input)
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+	insertHold = task.delay(0.45, function()
+		insertHeld = true
+		insertMenu.Visible, colorMenu.Visible = true, false
+	end)
+end)
+insertButton.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if insertHold then task.cancel(insertHold); insertHold = nil end
+	end
+end)
+
+local modeButton = make("TextButton", { AutoButtonColor = false, Text = "Edit", TextSize = 12.5, FontFace = Font.new(FONT, W.Bold),
+	TextColor3 = T.text2[1], Size = UDim2.fromOffset(42, 30), LayoutOrder = 13, BackgroundTransparency = 1, Parent = topBar }, { corner(8) })
+modeMenu = menuFrame("ModeMenu", UDim2.fromOffset(132, 126))
+text({ text = "Run as", size = 14, weight = W.Bold, color = "text", frame = UDim2.new(1, 0, 0, 24) }).Parent = modeMenu
+local function modeName()
+	if RunService:IsServer() then return "Server" elseif RunService:IsClient() then return "Client" end
+	return "Edit"
+end
+modeButton.Text = modeName()
+local function chooseMode(name)
+	modeMenu.Visible = false
+	if name == "Client" then
+		modeButton.Text = "Client"
+		task.spawn(play)
+	elseif name == "Server" then
+		modeButton.Text = "Server"
+		task.spawn(function()
+			local ok, err = pcall(function() (game:GetService("StudioTestService") :: any):ExecuteRunModeAsync({}) end)
+			if not ok then say(tostring(err), "alert") end
+		end)
+	else
+		modeButton.Text = "Edit"
+		say("Edit mode", "info")
+	end
+end
+for k, name in { "Edit", "Client", "Server" } do
+	local b = make("TextButton", { AutoButtonColor = false, Text = name, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+		FontFace = Font.new(FONT, W.SemiBold), TextColor3 = T.text2[1], Size = UDim2.new(1, 0, 0, 28),
+		LayoutOrder = k, ZIndex = 41, Parent = modeMenu }, { corner(6), padding(0, 10) })
+	bg(b, "bg3")
+	onTap(b, function() chooseMode(name) end)
+end
+
+onTap(colorButton, function() colorMenu.Visible = not colorMenu.Visible; insertMenu.Visible, fileMenu.Visible, modeMenu.Visible = false, false, false end)
+onTap(insertButton, function()
+	if insertHeld then insertHeld = false; return end
+	insertMenu.Visible, colorMenu.Visible, fileMenu.Visible, modeMenu.Visible = not insertMenu.Visible, false, false, false
+end)
+onTap(modeButton, function() modeMenu.Visible = not modeMenu.Visible; colorMenu.Visible, insertMenu.Visible, fileMenu.Visible = false, false, false end)
+
 local camPad = make("Frame", { Name = "Camera", AnchorPoint = Vector2.new(1, 1), BackgroundTransparency = 1,
-	Size = UDim2.fromOffset(52, 0), AutomaticSize = Enum.AutomaticSize.Y, Parent = root }, { column(10) })
+	Size = UDim2.fromOffset(0, 42), AutomaticSize = Enum.AutomaticSize.X, Parent = root }, { row(2) })
 local camList = camPad:FindFirstChildWhichIsA("UIListLayout")
 local function padButton(name, order, fn)
-	local b = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(52, 52), LayoutOrder = order, Parent = camPad },
-		{ corner(26) })
+	local b = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(34, 34), LayoutOrder = order, Parent = camPad },
+		{ corner(17) })
 	bg(b, "pad")
 	stroke("padLine", 1.5).Parent = b
 	local img = icon(name, 22, "text")
@@ -478,10 +814,12 @@ padButton("zoomIn", 1, function() zoom(0.75) end)
 padButton("zoomOut", 2, function() zoom(1.33) end)
 local orbitPad = padButton("rotate", 3)
 local panPad = padButton("pan", 4)
+camPad.Parent, camPad.LayoutOrder = topBar, 7
 
 ---------------------------------------------------------------- dragging (lists and camera pads)
 local scrollers = {}
 local drag -- { kind, target, start, last, canvas, moved, pivot }
+local cameraDrag -- a finger drag in the 3D viewport pans the Studio camera
 local function shown(gobj)
 	local a = gobj
 	while a and a ~= gui do
@@ -497,6 +835,7 @@ local function inside(gobj, p)
 end
 local function pointer(input) return Vector2.new(input.Position.X, input.Position.Y) end
 on(UIS.InputBegan, function(input)
+	if testing or not RunService:IsEdit() then return end
 	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
 	local p = pointer(input)
 	if inside(orbitPad, p) then drag = { kind = "orbit", last = p, start = p, pivot = viewPivot() }
@@ -511,6 +850,7 @@ on(UIS.InputBegan, function(input)
 	end
 end)
 on(UIS.InputChanged, function(input)
+	if testing or not RunService:IsEdit() then drag = nil; return end
 	if not drag or (input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch) then return end
 	local p = pointer(input)
 	local s = scaler.Scale
@@ -537,12 +877,146 @@ on(UIS.InputEnded, function(input)
 	end
 end)
 
+-- An active GUI surface consumes viewport clicks before Studio's selection tool sees them.
+-- It occupies only the camera area; the tool row and tabs remain independently clickable.
+local stickHeld = false
+local cameraPinchScale = nil
+cameraSurface = make("TextButton", { Name = "CameraNavigation", Text = "", AutoButtonColor = false,
+	BackgroundTransparency = 1, Active = true, Visible = false, ZIndex = 1, Parent = root })
+on(cameraSurface.InputBegan, function(input)
+	if testing or not RunService:IsEdit() then return end
+	local touch = input.UserInputType == Enum.UserInputType.Touch
+	if not fullScreen() or currentTool ~= nil or cameraDrag
+		or (not touch and input.UserInputType ~= Enum.UserInputType.MouseButton1) then return end
+	local p = pointer(input)
+	cameraDrag = { last = p, input = touch and input or nil }
+end)
+on(UIS.InputChanged, function(input)
+	if testing or not RunService:IsEdit() then cameraDrag = nil; return end
+	if cameraPinchScale then return end
+	if not cameraDrag then return end
+	if cameraDrag.input then
+		if input ~= cameraDrag.input then return end
+	elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+	local p = pointer(input)
+	local d = (p - cameraDrag.last) / scaler.Scale
+	cameraDrag.last = p
+	if d.Magnitude > 0.5 then
+		local c = cam()
+		local look = c.CFrame.LookVector
+		local yaw = math.atan2(-look.X, -look.Z) - math.rad(d.X * 0.25)
+		local pitch = math.clamp(math.asin(look.Y) - math.rad(d.Y * 0.25), math.rad(-85), math.rad(85))
+		c.CFrame = CFrame.new(c.CFrame.Position) * CFrame.fromOrientation(pitch, yaw, 0)
+		c.Focus = c.CFrame * CFrame.new(0, 0, -20)
+	end
+end)
+on(cameraSurface.InputChanged, function(input)
+	if testing or not RunService:IsEdit() then return end
+	if input.UserInputType == Enum.UserInputType.MouseWheel then
+		local c = cam()
+		local distance = math.max((c.CFrame.Position - viewPivot()).Magnitude, 4)
+		local step = c.CFrame.LookVector * input.Position.Z * distance * 0.1
+		c.CFrame += step
+		c.Focus += step
+	end
+end)
+on(UIS.InputEnded, function(input)
+	if cameraDrag and (input == cameraDrag.input or
+		(not cameraDrag.input and input.UserInputType == Enum.UserInputType.MouseButton1)) then cameraDrag = nil end
+end)
+
+-- A fixed movement stick: forward/back follows the camera's look direction, left/right strafes.
+local stick = make("TextButton", { Name = "CameraMove", Text = "", AutoButtonColor = false,
+	Size = UDim2.fromOffset(88, 88), Visible = false, Active = true, ZIndex = 5, Parent = root },
+	{ corner(44), stroke("padLine") })
+bg(stick, "pad")
+local stickKnob = make("Frame", { Size = UDim2.fromOffset(34, 34), AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5), ZIndex = 6, Parent = stick }, { corner(17) })
+bg(stickKnob, "btn")
+local stickTouch = nil
+local stickAxis = Vector2.zero
+local function moveStick(p)
+	local delta = (p - (stick.AbsolutePosition + stick.AbsoluteSize / 2)) / (stick.AbsoluteSize.X * 0.35)
+	if delta.Magnitude > 1 then delta = delta.Unit end
+	stickAxis = delta.Magnitude < 0.12 and Vector2.zero or delta
+	stickKnob.Position = UDim2.fromScale(0.5 + delta.X * 0.35, 0.5 + delta.Y * 0.35)
+end
+local function releaseStick()
+	stickHeld, stickAxis = false, Vector2.zero
+	stickTouch = nil
+	stickKnob.Position = UDim2.fromScale(0.5, 0.5)
+end
+hideCameraControls = function()
+	cameraSurface.Visible, stick.Visible = false, false
+	cameraDrag = nil
+	cameraPinchScale = nil
+	drag = nil
+	releaseStick()
+end
+on(stick.InputBegan, function(input)
+	if testing or not RunService:IsEdit() then return end
+	local touch = input.UserInputType == Enum.UserInputType.Touch
+	if not stickHeld and (touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
+		if not touch then cameraDrag = nil end
+		stickTouch = touch and input or nil
+		stickHeld = true
+		moveStick(pointer(input))
+	end
+end)
+on(UIS.InputChanged, function(input)
+	if stickHeld and (input == stickTouch or
+		(not stickTouch and input.UserInputType == Enum.UserInputType.MouseMovement)) then moveStick(pointer(input)) end
+end)
+on(UIS.InputEnded, function(input)
+	if stickHeld and (input == stickTouch or
+		(not stickTouch and input.UserInputType == Enum.UserInputType.MouseButton1)) then releaseStick() end
+end)
+-- Pinch belongs to the editor camera, not the Android renderer. Exclude the
+-- movement stick so stick + look remains two independent controls, not a pinch.
+on(UIS.TouchPinch, function(positions, scale, velocity, state)
+	if state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
+		cameraPinchScale = nil
+		return
+	end
+	if testing or not RunService:IsEdit() or not appMobile or currentTool ~= nil
+		or current ~= nil or stickHeld or not cameraSurface.Visible then
+		cameraPinchScale = nil
+		return
+	end
+	for _, p in positions do
+		if not inside(cameraSurface, p) or inside(stick, p) then return end
+	end
+	if scale <= 0 then return end
+	local previous = cameraPinchScale
+	cameraPinchScale = scale
+	cameraDrag = nil
+	if previous and previous > 0 then
+		local c = cam()
+		local distance = math.max((c.Focus.Position - c.CFrame.Position).Magnitude, 10)
+		local amount = math.clamp(math.log(scale / previous), -0.25, 0.25) * distance
+		local delta = c.CFrame.LookVector * amount
+		c.CFrame += delta
+		c.Focus += delta
+	end
+end)
+on(UIS.WindowFocusReleased, function() releaseStick(); cameraDrag = nil; cameraPinchScale = nil end)
+on(RunService.RenderStepped, function(dt)
+	if testing or not RunService:IsEdit() then hideCameraControls(); return end
+	if not stick.Visible or not gui.Enabled then releaseStick(); return end
+	if stickAxis.Magnitude > 0 then
+		local c = cam()
+		local step = (c.CFrame.RightVector * stickAxis.X - c.CFrame.LookVector * stickAxis.Y) * 32 * math.min(dt, 0.1)
+		c.CFrame += step
+		c.Focus += step
+	end
+end)
+
 ---------------------------------------------------------------- panels (WebStudio's side panels, one per tab)
 local panel = make("Frame", { Name = "Panel", Active = true, BorderSizePixel = 0, Visible = false, ZIndex = 1, Parent = root })
 bg(panel, "bg1")
 local panelEdge = edge(panel, "right", "strokeMuted")
 local head = make("Frame", { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, Parent = panel }, { padding(0, 6, 0, 16), row(2) })
-local panelTitle = text({ text = "", weight = W.Bold, size = 15.5, color = "text", order = 1 })
+local panelTitle = text({ text = "", weight = W.Bold, size = 18, color = "text", order = 1 })
 panelTitle.Parent = head
 fill().Parent = panelTitle
 local panelTools = make("Frame", { Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
@@ -562,7 +1036,6 @@ local function setSubhead(h)
 	body.Size = UDim2.new(1, 0, 1, -(48 + h))
 end
 
-local current -- name of the open panel (nil = View)
 local renderPanel -- forward
 local panelConns = {}
 local function clearPanel(keepSubhead)
@@ -636,12 +1109,12 @@ local function explorerRow(i, depth, order, match)
 		AutoButtonColor = false }, { padding(4) })
 	local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(18, 18), LayoutOrder = 2, Parent = r })
 	classIcon(ic, i.ClassName)
-	local n = text({ text = i.Name, weight = sel and W.SemiBold or W.Regular, size = 14.5, order = 3, color = sel and "text" or "text2" })
+	local n = text({ text = i.Name, weight = sel and W.Bold or W.SemiBold, size = 16, order = 3, color = sel and "text" or "text2" })
 	if match then n.RichText = true; n.Text = match end
 	n.Parent = r
 	local fillTarget = n
 	if i.Name ~= i.ClassName then
-		local c = text({ text = i.ClassName, size = 12, order = 4, color = "dim" })
+		local c = text({ text = i.ClassName, size = 13, order = 4, color = "dim" })
 		c.Parent = r
 		fillTarget = c
 	end
@@ -674,7 +1147,6 @@ end
 local function escape(s) return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")) end
 local function renderExplorer()
 	panelTitle.Text = "Explorer"
-	iconButton("insert", { onTap = function() setTab("insert") end }).Parent = panelTools
 	iconButton("focus", { order = 1, onTap = function() setTab(nil); focusSelection() end }).Parent = panelTools
 	local q = filterField("explorer", "Filter open folders")
 	-- With a filter: loaded rows that match, and the rows on the way to them (as WebStudio does).
@@ -817,7 +1289,7 @@ local enumPicker -- { inst, prop, enum } while choosing an enum value
 local function propRow(i, d, order)
 	local r = make("Frame", { Active = true, Size = UDim2.new(1, 0, 0, 40), LayoutOrder = order, BackgroundTransparency = 1, Parent = body },
 		{ padding(0, 4, 0, 18) })
-	local label = text({ text = d.name, size = 13.5, color = "dim", frame = UDim2.new(0.42, -8, 1, 0) })
+	local label = text({ text = d.name, size = 14.5, weight = W.SemiBold, color = "dim", frame = UDim2.new(0.42, -8, 1, 0) })
 	label.Parent = r
 	local slot = make("Frame", { Position = UDim2.fromScale(0.42, 0), Size = UDim2.new(0.58, 0, 1, 0), BackgroundTransparency = 1, Parent = r },
 		{ row(8) })
@@ -837,7 +1309,7 @@ local function propRow(i, d, order)
 		onTap(hit, function() record("Set " .. d.name, function() i[d.name] = not i[d.name] end) end)
 	elseif d.ty == "EnumItem" and editable then
 		-- WebStudio's select: a filled control with a chevron.
-		local b = make("TextButton", { AutoButtonColor = false, Text = enc(v), FontFace = Font.new(FONT, W.Medium), TextSize = 14,
+		local b = make("TextButton", { AutoButtonColor = false, Text = enc(v), FontFace = Font.new(FONT, W.SemiBold), TextSize = 15,
 			TextColor3 = T.text[1], TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
 			Size = UDim2.new(1, 0, 0, 32), Parent = slot }, { corner(8), padding(0, 28, 0, 10) })
 		bg(b, "btn")
@@ -852,7 +1324,8 @@ local function propRow(i, d, order)
 			make("Frame", { Size = UDim2.fromOffset(20, 20), BackgroundColor3 = v, Parent = slot }, { corner(5), stroke("stroke") })
 		end
 		-- WebStudio's value fields: plain text until touched.
-		local box = field({ text = enc(v), size = 14, bg = "bg1", border = false, frame = UDim2.new(1, d.ty == "Color3" and -28 or 0, 0, 34) })
+		local box = field({ text = enc(v), size = 15.5, bg = "bg1", border = false, frame = UDim2.new(1, d.ty == "Color3" and -28 or 0, 0, 34) })
+		box.FontFace = Font.new(FONT, W.SemiBold)
 		box.TextColor3 = T.text[1]
 		box.Parent = slot
 		local line = stroke("emph")
@@ -867,7 +1340,7 @@ local function propRow(i, d, order)
 			record("Set " .. d.name, function() i[d.name] = value end)
 		end)
 	else
-		local l = text({ text = enc(v), size = 13.5, mono = true, color = "dim", frame = UDim2.fromScale(1, 1) })
+		local l = text({ text = enc(v), size = 14, mono = true, color = "dim", frame = UDim2.fromScale(1, 1) })
 		make("UIPadding", { PaddingLeft = UDim.new(0, 10), Parent = l })
 		l.Parent = slot
 	end
@@ -879,8 +1352,8 @@ local function renderEnumPicker()
 	iconButton("close", { onTap = function() enumPicker = nil; renderPanel() end }).Parent = panelTools
 	local currentValue = p.inst[p.prop]
 	for k, item in (Enum :: any)[p.enum]:GetEnumItems() do
-		local b = make("TextButton", { AutoButtonColor = false, Text = item.Name, FontFace = Font.new(FONT, item == currentValue and W.SemiBold or W.Regular),
-			TextSize = 15, TextColor3 = T[item == currentValue and "text" or "text2"][1], TextXAlignment = Enum.TextXAlignment.Left,
+		local b = make("TextButton", { AutoButtonColor = false, Text = item.Name, FontFace = Font.new(FONT, item == currentValue and W.Bold or W.SemiBold),
+			TextSize = 16.5, TextColor3 = T[item == currentValue and "text" or "text2"][1], TextXAlignment = Enum.TextXAlignment.Left,
 			Size = UDim2.new(1, 0, 0, 44), LayoutOrder = k, BackgroundTransparency = 1, Parent = body }, { corner(8), padding(0, 14) })
 		if item == currentValue then bg(b, "wash") end
 		onTap(b, function()
@@ -910,8 +1383,8 @@ local function renderProperties()
 	local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(22, 22), Parent = titleRow })
 	classIcon(ic, i.ClassName)
 	local words = make("Frame", { Size = UDim2.new(1, -32, 0, 40), BackgroundTransparency = 1, LayoutOrder = 1, Parent = titleRow }, { column(1) })
-	text({ text = i.Name, weight = W.Bold, size = 16, color = "text", frame = UDim2.new(1, 0, 0, 20) }).Parent = words
-	local sub = text({ text = i.ClassName .. "  " .. i:GetFullName(), size = 11.5, mono = true, color = "dim", frame = UDim2.new(1, 0, 0, 16) })
+	text({ text = i.Name, weight = W.Bold, size = 17.5, color = "text", frame = UDim2.new(1, 0, 0, 22) }).Parent = words
+	local sub = text({ text = i.ClassName .. "  " .. i:GetFullName(), size = 12.5, mono = true, color = "dim", frame = UDim2.new(1, 0, 0, 16) })
 	sub.LayoutOrder, sub.Parent = 1, words
 	local f = filters.properties
 	if not (f and f.Parent == subhead) then
@@ -951,7 +1424,7 @@ local function renderProperties()
 		edge(h, "top", "strokeMuted")
 		local hrow = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = h }, { padding(0, 8, 0, 6), row(6) })
 		icon(shut and "right" or "down", 14, "dim").Parent = hrow
-		text({ text = cat, weight = W.Bold, size = 13.5, color = "text", order = 1 }).Parent = hrow
+		text({ text = cat, weight = W.Bold, size = 15, color = "text", order = 1 }).Parent = hrow
 		onTap(h, function() shutCats[cat] = not shutCats[cat] or nil; rerender() end)
 		if not shut then
 			for _, d in groups[cat] do
@@ -972,70 +1445,6 @@ local function renderProperties()
 	end
 end
 
----------------------------------------------------------------- insert
-local INSERTS = { "Part", "SpawnLocation", "Model", "Folder", "Script", "LocalScript", "ModuleScript", "PointLight",
-	"SpotLight", "Attachment", "ProximityPrompt", "ClickDetector", "Sound", "ParticleEmitter", "ScreenGui", "Frame",
-	"TextLabel", "TextButton", "ImageLabel", "RemoteEvent" }
-local function insertParent(class)
-	local sel = selected()[1]
-	if sel and sel ~= workspace.Terrain then
-		local probeInst = Instance.new(class)
-		local ok = pcall(function() probeInst.Parent = sel end)
-		probeInst:Destroy()
-		if ok and not (sel:IsA("BasePart") and (class == "Part" or class == "SpawnLocation" or class == "Model")) then
-			return sel
-		end
-	end
-	if class == "Script" then return game:GetService("ServerScriptService") end
-	if class == "LocalScript" then return game:GetService("StarterPlayer"):FindFirstChildOfClass("StarterPlayerScripts") end
-	if class == "ModuleScript" or class == "RemoteEvent" then return game:GetService("ReplicatedStorage") end
-	if class == "ScreenGui" then return game:GetService("StarterGui") end
-	return workspace
-end
-local function insert(class)
-	local made
-	record("Insert " .. class, function()
-		made = Instance.new(class)
-		if made:IsA("BasePart") then
-			made.Anchored = true
-			local c = cam()
-			made.CFrame = CFrame.new(c.CFrame.Position + c.CFrame.LookVector * 16)
-		end
-		made.Parent = insertParent(class)
-	end)
-	if made and made.Parent then
-		Selection:Set({ made })
-		say("Inserted " .. class .. " into " .. made.Parent.Name, "ok")
-	end
-end
-local function renderInsert()
-	panelTitle.Text = "Insert"
-	local q = filterField("insert", "Find an object to insert")
-	local into = selected()[1]
-	text({ text = "Into the selection, or where it usually goes" .. (into and (" (" .. into.Name .. " selected)") or ""),
-		size = 12.5, color = "dim", frame = UDim2.new(1, 0, 0, 28) }).Parent = body
-	body:FindFirstChildWhichIsA("TextLabel").LayoutOrder = 0
-	padding(0, 8, 0, 8).Parent = body:FindFirstChildWhichIsA("TextLabel")
-	local grid = make("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1,
-		Parent = body }, { padding(4, 4, 0, 4), make("UIGridLayout", { CellSize = UDim2.new(1 / 3, -6, 0, 76), CellPadding = UDim2.fromOffset(8, 8),
-			SortOrder = Enum.SortOrder.LayoutOrder }) })
-	for k, class in INSERTS do
-		if q == "" or class:lower():find(q, 1, true) then
-			local b = make("TextButton", { AutoButtonColor = false, Text = "", LayoutOrder = k, Parent = grid }, { corner(8), stroke("strokeMuted") })
-			bg(b, "bg2")
-			local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(24, 24), AnchorPoint = Vector2.new(0.5, 0),
-				Position = UDim2.new(0.5, 0, 0, 14), Parent = b })
-			classIcon(ic, class)
-			local l = text({ text = class, size = 12.5, weight = W.Medium, color = "text2", align = Enum.TextXAlignment.Center,
-				frame = UDim2.new(1, -8, 0, 16) })
-			l.AnchorPoint, l.Position, l.TextScaled = Vector2.new(0.5, 1), UDim2.new(0.5, 0, 1, -10), true
-			make("UITextSizeConstraint", { MaxTextSize = 12.5, MinTextSize = 8, Parent = l })
-			l.Parent = b
-			onTap(b, function() insert(class) end)
-		end
-	end
-end
-
 ---------------------------------------------------------------- output (WebStudio's log: muted text, coloured errors)
 local logLines = {} -- { text, kind } (Studio's history first, then what comes in while the plugin runs)
 local LOG_MAX = 300
@@ -1046,7 +1455,11 @@ local function logKind(t)
 	return "text2"
 end
 pcall(function()
-	for _, m in LogService:GetLogHistory() do table.insert(logLines, { m.message, logKind(m.messageType) }) end
+	local history = LogService:GetLogHistory()
+	for index = math.max(1, #history - LOG_MAX + 1), #history do
+		local m = history[index]
+		table.insert(logLines, { m.message, logKind(m.messageType) })
+	end
 end)
 local function renderOutput()
 	panelTitle.Text = "Output"
@@ -1054,7 +1467,7 @@ local function renderOutput()
 	local first = math.max(1, #logLines - LOG_MAX + 1)
 	for k = first, #logLines do
 		local line = logLines[k]
-		local l = text({ text = line[1], size = 12, mono = true, color = line[2], frame = UDim2.new(1, 0, 0, 0) })
+		local l = text({ text = line[1], size = 13, mono = true, color = line[2], frame = UDim2.new(1, 0, 0, 0) })
 		l.AutomaticSize, l.TextWrapped, l.TextTruncate, l.LayoutOrder = Enum.AutomaticSize.Y, true, Enum.TextTruncate.None, k
 		if line[2] == "alert" then l.TextColor3 = T.alert[1]:Lerp(Color3.new(1, 1, 1), 0.3) end
 		make("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2), PaddingLeft = UDim.new(0, 10),
@@ -1073,8 +1486,7 @@ on(LogService.MessageOut, function(message, t)
 end)
 
 ---------------------------------------------------------------- navigation (WebStudio's bottom bar; a rail in landscape)
-local TABS = { { "view", "View" }, { "explorer", "Explorer" }, { "properties", "Properties" }, { "insert", "Insert" },
-	{ "output", "Output" } }
+local TABS = { { "view", "View" }, { "explorer", "Explorer" }, { "properties", "Properties" }, { "output", "Output" } }
 local nav = make("Frame", { Name = "Tabs", Active = true, BorderSizePixel = 0, Parent = root })
 bg(nav, "nav")
 local navEdge = edge(nav, "top", "strokeMuted")
@@ -1089,7 +1501,7 @@ for k, t in TABS do
 		BackgroundTransparency = 1, Parent = b }, { corner(15) })
 	local img = icon(t[1], 21, "dim")
 	img.AnchorPoint, img.Position, img.Parent = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), pill
-	local l = text({ text = t[2], size = 11.5, weight = W.SemiBold, color = "dim", align = Enum.TextXAlignment.Center, frame = UDim2.new(1, 0, 0, 16) })
+	local l = text({ text = t[2], size = 12.5, weight = W.Bold, color = "dim", align = Enum.TextXAlignment.Center, frame = UDim2.new(1, 0, 0, 16) })
 	l.AnchorPoint, l.Position, l.Parent = Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 39), b
 	tabButtons[t[1]] = { button = b, pill = pill, img = img, label = l }
 end
@@ -1107,7 +1519,6 @@ function renderPanel(again)
 	clearPanel(again)
 	if current == "explorer" then renderExplorer()
 	elseif current == "properties" then renderProperties()
-	elseif current == "insert" then renderInsert()
 	elseif current == "output" then renderOutput()
 	end
 end
@@ -1119,53 +1530,66 @@ function setTab(name)
 	enumPicker = nil
 	drawTabs(name or "view")
 	panel.Visible = name ~= nil
+	cameraDrag = nil
+	cameraSurface.Visible = appMobile and name == nil and currentTool == nil and not testing
+	stick.Visible = appMobile and name == nil and not testing
+	releaseStick()
 	-- the View tab's own controls only show on the View tab (WebStudio shows the panels instead of the view)
 	camPad.Visible = name == nil
-	toolPill.Visible = name == nil
+	toolPill.Visible = name == nil and not appMobile   -- mobile: the app's tool strip replaces it
 	if changed then
 		body.CanvasPosition = Vector2.zero
 		clearPanel(false)
 	end
 	renderPanel(not changed)
 	drawSelection()
+	if relayout then relayout() end
 end
 
 -- Places everything for the current size: portrait has the navigation bar along the bottom, landscape a
 -- rail on the left; a panel takes the whole area between the bars (at most 480 dp wide in landscape, so
 -- the 3D view stays in sight beside it).
 function relayout()
-	local size = root.AbsoluteSize / scaler.Scale
+	local size = gui.AbsoluteSize / scaler.Scale
 	local w, h = size.X, size.Y
 	local left, bottom
 	if landscape then
 		nav.Position, nav.Size = UDim2.fromOffset(0, 0), UDim2.new(0, RAIL, 1, 0)
 		navList.FillDirection = Enum.FillDirection.Vertical
 		navEdge.AnchorPoint, navEdge.Position, navEdge.Size = Vector2.new(1, 0), UDim2.fromScale(1, 0), UDim2.new(0, 1, 1, 0)
-		left, bottom = RAIL, h
+		left, bottom = appMobile and 0 or RAIL, h
 	else
 		nav.Position, nav.Size = UDim2.new(0, 0, 1, -BAR), UDim2.new(1, 0, 0, BAR)
 		navList.FillDirection = Enum.FillDirection.Horizontal
 		navEdge.AnchorPoint, navEdge.Position, navEdge.Size = Vector2.zero, UDim2.fromScale(0, 0), UDim2.new(1, 0, 0, 1)
-		left, bottom = 0, h - BAR
+		left, bottom = 0, h - (appMobile and 0 or BAR)
 	end
 	for _, t in tabButtons do
 		t.button.Size = landscape and UDim2.fromOffset(RAIL, 64) or UDim2.new(1 / #TABS, 0, 1, 0)
 	end
 	topBarFrame.Position = UDim2.fromOffset(left, 0)
 	topBarFrame.Size = UDim2.new(1, -left, 0, TOP)
-	appGap.Size = UDim2.fromOffset(fullScreen() and 96 or 0, 1)
-	panel.Position = UDim2.fromOffset(left, TOP)
+	local top = appMobile and 0 or TOP
+	panel.Position = UDim2.fromOffset(left, top)
 	local pw = landscape and math.min(w - left, 480) or w - left
-	panel.Size = UDim2.fromOffset(pw, bottom - TOP)
+	panel.Size = UDim2.fromOffset(pw, bottom - top)
 	panelEdge.Visible = landscape and pw < w - left
-	-- View tab: tools centred at the bottom, the selection above them on the left, camera pads on the right
-	toolPill.AnchorPoint = Vector2.new(0.5, 1)
-	toolPill.Position = UDim2.fromOffset(left + (w - left) / 2, bottom - 12)
-	chip.Position = UDim2.fromOffset(left + 12, bottom - 12 - 52 - 10)
-	local short = landscape and h < 420
-	camList.FillDirection = short and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical
-	camPad.AutomaticSize = short and Enum.AutomaticSize.XY or Enum.AutomaticSize.Y
-	camPad.Position = UDim2.fromOffset(w - 12, bottom - 12 - (short and 0 or 52 + 10))
+	stick.Visible = appMobile and current == nil and not testing
+	stick.Position = UDim2.fromOffset(left + 16, bottom - 16 - 88)
+	cameraSurface.Position = UDim2.fromOffset(left, top)
+	cameraSurface.Size = UDim2.fromOffset(w - left, math.max(0, bottom - top))
+	cameraSurface.Visible = appMobile and current == nil and currentTool == nil and not testing
+	-- View controls live in the top bar; keep the remaining overlays limited to selection feedback and toast.
+	toolPill.AnchorPoint, toolPill.Position = Vector2.zero, UDim2.fromOffset(0, 0)
+	-- Top left, not over the thumbstick: the selection's name and its Duplicate/Delete actions.
+	chip.Position = UDim2.fromOffset(left + 12, top + 8)
+	camList.FillDirection = Enum.FillDirection.Horizontal
+	camPad.AutomaticSize, camPad.AnchorPoint, camPad.Position = Enum.AutomaticSize.X, Vector2.zero, UDim2.fromOffset(0, 0)
+	camPad.Visible = not appMobile and current == nil
+	fileMenu.Position = UDim2.fromOffset(left + 2.5, top + 2.5)
+	colorMenu.Position = UDim2.fromOffset(math.max(left + 8, w - 230), TOP + 8)
+	insertMenu.Position = UDim2.fromOffset(math.max(left + 8, w - 236), TOP + 8)
+	modeMenu.Position = UDim2.fromOffset(math.max(left + 8, w - 146), TOP + 8)
 	toast.Position = UDim2.new(0, left + (w - left) / 2, 0, bottom - 80)
 end
 
@@ -1181,7 +1605,7 @@ function drawSelection()
 end
 on(Selection.SelectionChanged, function()
 	drawSelection()
-	if current == "explorer" or current == "properties" or current == "insert" then
+	if current == "explorer" or current == "properties" then
 		enumPicker = nil
 		rerender()
 	end
@@ -1190,6 +1614,7 @@ on(gui:GetPropertyChangedSignal("AbsoluteSize"), rescale)
 
 ---------------------------------------------------------------- mount / unmount
 local function unmount()
+	alive = false
 	for _, c in conns do c:Disconnect() end
 	table.clear(conns)
 	for _, c in panelConns do c:Disconnect() end
@@ -1200,10 +1625,32 @@ _G.__sdTouch = unmount
 
 local function mount()
 	gui.Parent = CoreGui
+	-- Cloud edit / Team Create can leave Studio's loading ScreenGui over the viewport after the
+	-- place has loaded. Hide only loading/splash/intro GUIs, never the touch layout itself.
+	task.spawn(function()
+		for _ = 1, 60 do
+			for _, root in ipairs({CoreGui, game:GetService("ReplicatedFirst"), game:GetService("StarterGui")}) do
+				for _, obj in ipairs(root:GetDescendants()) do
+					if obj:IsA("ScreenGui") and obj ~= gui then
+						local n = obj.Name:lower()
+						if n:find("load") or n:find("splash") or n:find("intro") then
+							obj.Enabled = false
+						end
+					end
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
 	rescale()
 	setTab(current or "view")
 	drawPlay()
 	for n, b in toolButtons do setOn(b, n == currentTool, "padLine") end
+	-- The app keeps its loading cover until this reaches the screen: the 3D view exists a few seconds
+	-- before the touch layout is drawn, and Studio's desktop UI must not flash in between.
+	task.delay(0.3, function()
+		if gui.Parent then print("[StudioDroid] ui") end
+	end)
 end
 
 if plugin then
@@ -1217,8 +1664,17 @@ if plugin then
 		local show = wanted or fullScreen()
 		toggle:SetActive(show)
 		if show and not gui.Parent then mount()
-		elseif not show and gui.Parent then gui.Parent = nil end
-		if gui.Parent then relayout() end
+		elseif not show and gui.Parent then
+			gui.Parent = nil
+			print("[StudioDroid] ui0")
+		end
+		-- The app draws the bars around the picture in mobile mode (Studio's tabs and transform tools), so
+		-- this layout keeps only its panels and the View overlays.
+		gui.Enabled = true
+		topBarFrame.Visible = not appMobile
+		nav.Visible = not appMobile
+		if gui.Parent then rescale() end
+		enableEditorTouch()
 	end
 	toggle.Click:Connect(function()
 		wanted = not gui.Parent
@@ -1228,6 +1684,68 @@ if plugin then
 	on(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), update)
 	_G.__sdTouch = function() wanted = false; update() end
 	plugin.Unloading:Connect(unmount)
+	task.spawn(function()
+		local http = game:GetService("HttpService")
+		local warned = false
+		while alive do
+			local ok, result = pcall(function() return http:GetAsync("http://127.0.0.1:8791/mode", true) end)
+			if not alive then break end
+			if ok then
+				local mobile = string.match(result, "^mobile %d+ %d+") ~= nil
+				local w, h = string.match(result, "^mobile (%d+) (%d+)")
+				local dw, dh = string.match(result, "^mobile %d+ %d+ (%d+) (%d+)")
+				local display = dw and Vector2.new(tonumber(dw), tonumber(dh)) or nil
+				local area = w and Vector2.new(tonumber(w), tonumber(h)) or nil
+				if mobile ~= appMobile or area ~= appArea or display ~= displayArea then
+					displayArea = display
+					appArea, appMobile = area, mobile
+					update()
+				end
+				warned = false
+			elseif not warned then
+				warn("[StudioDroid] mode unavailable: " .. tostring(result))
+				warned = true
+			end
+			task.wait(1)
+		end
+	end)
+	-- The plugin owns the editor chrome in both desktop and mobile mode. The app still accepts commands for
+	-- compatibility with older builds, but normal mobile taps use these Studio-native controls directly.
+	task.spawn(function()
+		local http = game:GetService("HttpService")
+		while alive do
+			local ok, body = pcall(function() return http:GetAsync("http://127.0.0.1:8791/plugincmd", true) end)
+			local cmd = ok and (string.match(body, "^[^\r\n]*") or "") or ""
+			-- One failing command must not stop this loop: an undo outside the change history, or a
+			-- play rejected mid-transition, used to end the task and leave every later tap ignored
+			-- (play stopped responding until the place was reloaded).
+			if cmd ~= "" then
+				local handled, problem = pcall(function()
+					if cmd == "hideui" then gui.Enabled = false
+					elseif cmd == "showui" then gui.Enabled = true
+					elseif cmd == "undo" then CHS:Undo()
+					elseif cmd == "redo" then CHS:Redo()
+					elseif cmd == "file" then
+						fileMenu.Visible = not fileMenu.Visible
+						colorMenu.Visible, insertMenu.Visible, modeMenu.Visible = false, false, false
+					elseif cmd == "play" then task.spawn(play)
+					elseif cmd:sub(1, 5) == "play:" then
+						local w, h = cmd:match("^play:(%d+):(%d+)$")
+						if w and h and tonumber(w) > 0 and tonumber(h) > 0 then
+							task.spawn(play, Vector2.new(tonumber(w), tonumber(h)))
+						end
+					elseif cmd:sub(1, 5) == "tool:" then
+						selectTool(cmd:sub(6))
+					elseif cmd:sub(1, 4) == "tab:" then gui.Enabled = true; setTab(cmd:sub(5))
+					end
+				end)
+				if not handled then
+					warn("[StudioDroid] command failed (" .. cmd .. "): " .. tostring(problem))
+				end
+			end
+			task.wait(0.25)
+		end
+	end)
 	update()
 else
 	mount()

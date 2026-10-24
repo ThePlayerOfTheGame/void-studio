@@ -3,6 +3,10 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Studio's start and big places take minutes; the phone's screen timeout must not cut the wait short. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- One-time prompt: let Android stop suspending the app during long Studio loads. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:icon="@mipmap/lorie_ic_launcher"
@@ -27,6 +31,17 @@
         <activity android:name="com.termux.x11.MainActivity" tools:node="merge">
             <intent-filter tools:node="removeAll" />
         </activity>
+
+        <!-- Mobile mode's place picker (instead of Studio's start page). -->
+        <activity
+            android:name=".PlacesActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <activity
+            android:name=".FilePickerActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- Roblox's own links: after a browser sign-in the site opens roblox-studio-auth:. -->
         <activity

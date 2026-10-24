@@ -6,6 +6,8 @@ package com.termux.x11.input;
 
 import android.content.Context;
 import android.graphics.PointF;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
@@ -88,6 +90,10 @@ public interface InputStrategyInterface {
          */
         private final long mDoubleTapDurationInMs;
 
+        /** A single tap is held briefly so a second tap can become the mobile right click. */
+        private final Handler mTapHandler = new Handler(Looper.getMainLooper());
+        private final Runnable mSingleTap;
+
         /** Mouse-button currently held down, or BUTTON_UNDEFINED otherwise. */
         private int mHeldButton = InputStub.BUTTON_UNDEFINED;
 
@@ -101,6 +107,14 @@ public interface InputStrategyInterface {
                 throw new NullPointerException();
             mRenderData = renderData;
             mInjector = injector;
+            mSingleTap = () -> {
+                if (mLastTapPoint == null)
+                    return;
+                moveCursor(mLastTapPoint.x, mLastTapPoint.y);
+                mInjector.sendMouseClick(InputStub.BUTTON_LEFT, false);
+                mLastTapPoint = null;
+                mLastTapTimeInMs = 0;
+            };
 
             mDoubleTapDurationInMs = ViewConfiguration.getDoubleTapTimeout();
 
@@ -142,19 +156,28 @@ public interface InputStrategyInterface {
                 // attempting a double tap, we use the original event's location for that second tap.
                 long tapInterval = SystemClock.uptimeMillis() - mLastTapTimeInMs;
                 if (isDoubleTap(currentTapPoint.x, currentTapPoint.y, tapInterval)) {
+                    mTapHandler.removeCallbacks(mSingleTap);
                     moveCursor(mLastTapPoint.x, mLastTapPoint.y);
+                    // Mobile Studio uses a double tap as the context/right click. Do not emit the
+                    // first left click immediately: the delayed single tap above is what keeps the
+                    // two gestures distinct.
+                    mInjector.sendMouseClick(InputStub.BUTTON_RIGHT, false);
                     mLastTapPoint = null;
                     mLastTapTimeInMs = 0;
                 } else {
+                    mTapHandler.removeCallbacks(mSingleTap);
                     mLastTapPoint = currentTapPoint;
                     mLastTapTimeInMs = SystemClock.uptimeMillis();
+                    mTapHandler.postDelayed(mSingleTap, mDoubleTapDurationInMs + 8);
                 }
             } else {
+                mTapHandler.removeCallbacks(mSingleTap);
                 mLastTapPoint = null;
                 mLastTapTimeInMs = 0;
             }
 
-            mInjector.sendMouseClick(button, false);
+            if (button != InputStub.BUTTON_LEFT)
+                mInjector.sendMouseClick(button, false);
         }
 
         @Override

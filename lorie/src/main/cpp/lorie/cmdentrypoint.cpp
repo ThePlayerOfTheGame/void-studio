@@ -229,6 +229,8 @@ static Bool handleTouchEvent(__unused ClientPtr pClient, void *closure) {
     auto *e = (lorieEvent*) closure;
     double x = max(min((float) e->touch.x, pScreenPtr->width), 0);
     double y = max(min((float) e->touch.y, pScreenPtr->height), 0);
+    double axis_x = x * 0xFFFF / (float) pScreenPtr->width;
+    double axis_y = y * 0xFFFF / (float) pScreenPtr->height;
     valuator_mask_zero(&mask);
     DDXTouchPointInfoPtr touch = TouchFindByDDXID(lorieTouch, e->touch.id, FALSE);
 
@@ -238,24 +240,41 @@ static Bool handleTouchEvent(__unused ClientPtr pClient, void *closure) {
         if (e->touch.type == XI_TouchUpdate &&
             valuator_mask_fetch_double(touch->valuators, 0, &oldx) &&
             valuator_mask_fetch_double(touch->valuators, 1, &oldy) &&
-            oldx == x && oldy == y)
+            oldx == axis_x && oldy == axis_y)
             goto end;
     }
 
-    // Sometimes activity part does not send XI_TouchBegin and sends only XI_TouchUpdate.
+    // Android can recreate its view/connection and reuse a pointer ID. End the
+    // previous lifetime before beginning another, rather than emitting two downs.
+    if (e->touch.type == XI_TouchBegin && touch && touch->active)
+        QueueTouchEvents(lorieTouch, XI_TouchEnd, e->touch.id, 0, touch->valuators);
+
+    // A hover or delayed update is not a new contact. Creating a down here leaves
+    // Windows/Roblox holding a finger for which Android will never send an up.
     if (e->touch.type == XI_TouchUpdate && (!touch || !touch->active))
-        e->touch.type = XI_TouchBegin;
+        goto end;
 
     if (e->touch.type == XI_TouchEnd && (!touch || !touch->active))
         goto end;
 
-    valuator_mask_set_double(&mask, 0, x * 0xFFFF / (float) pScreenPtr->width);
-    valuator_mask_set_double(&mask, 1, y * 0xFFFF / (float) pScreenPtr->height);
+    valuator_mask_set_double(&mask, 0, axis_x);
+    valuator_mask_set_double(&mask, 1, axis_y);
     QueueTouchEvents(lorieTouch, e->touch.type, e->touch.id, 0, &mask);
     lorieSetCursorVisible(FALSE);
 
     end:
     free(e);
+    return TRUE;
+}
+
+static Bool cancelTouchContacts(__unused ClientPtr client, __unused void *closure) {
+    if (lorieTouch && lorieTouch->touch) {
+        for (int i = 0; i < lorieTouch->last.num_touches; i++) {
+            auto *touch = &lorieTouch->last.touches[i];
+            if (touch->active)
+                QueueTouchEvents(lorieTouch, XI_TouchEnd, touch->ddx_id, 0, touch->valuators);
+        }
+    }
     return TRUE;
 }
 
@@ -265,6 +284,8 @@ void handleLorieEvents(int fd, __unused int ready, __unused void *ignored) {
     valuator_mask_zero(&mask);
 
     if (ready & X_NOTIFY_ERROR) {
+        QueueWorkProc(cancelTouchContacts, nullptr, nullptr);
+        lorieWakeServer();
         LorieBuffer* buf;
         InputThreadUnregisterDev(fd);
         close(fd);

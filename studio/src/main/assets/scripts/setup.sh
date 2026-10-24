@@ -39,8 +39,13 @@ pacman_prepare() {
         printf 'Server = https://fl.us.mirror.archlinuxarm.org/$arch/$repo\nServer = https://ca.us.mirror.archlinuxarm.org/$arch/$repo\n' > /etc/pacman.d/mirrorlist
         # The ALARM image is a full system: its kernel and firmware (~400 MB to upgrade) are never
         # used in the app, and their install hooks cannot run under PRoot.
-        old=$(pacman -Qq linux-aarch64 mkinitcpio $(pacman -Qq | grep '^linux-firmware') 2>/dev/null)
-        [ -n "$old" ] && pacman -Rdd --noconfirm $old
+        # setup can run again on a rootfs it already trimmed, so a package that is gone must not
+        # make pacman -Qq fail (under set -e that ended setup silently before it printed anything).
+        old=$( { pacman -Qq linux-aarch64 mkinitcpio 2>/dev/null || true
+                 pacman -Qq 2>/dev/null | grep '^linux-firmware' || true; } )
+        if [ -n "$old" ]; then
+            pacman -Rdd --noconfirm $old
+        fi
     fi
     rm -f /etc/resolv.conf
     printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf
@@ -62,6 +67,11 @@ packages)
         grep -q '^\[multilib\]' /etc/pacman.conf ||
             printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
         for l in glibc $LIBS; do extra="$extra lib32-$l"; done
+    fi
+    if [ "$SD_ARCH" = aarch64 ]; then
+        # The bundled Turnip links these X/DRM/SPIR-V libraries. A minimal rootfs lacks them, the
+        # Vulkan loader then silently ignores the ICD, and DXVK starts without VK_KHR_surface.
+        extra="$extra libdrm libxshmfence xcb-util-keysyms libdisplay-info spirv-tools"
     fi
     pacman -Syyu --noconfirm --needed $LIBS $extra
     if [ "$SD_ENGINE" = box64 ]; then
@@ -88,6 +98,15 @@ CONF
 components)
     mkdir -p /opt/downloads
     cd /opt/downloads
+    # The Wine build is tied to the translator selected by the app. A previous installation may
+    # have used box64; replace it before installing the ARM64EC/FEX build so the two runtimes are
+    # never mixed.
+    engine_changed=0
+    if [ -x /opt/soda/bin/wine ] && [ "$(cat /opt/studio-droid/.engine 2>/dev/null || true)" != "$SD_ENGINE" ]; then
+        say "switching Wine engine to $SD_ENGINE"
+        rm -rf /opt/soda
+        engine_changed=1
+    fi
     if [ ! -x /opt/soda/bin/wine ]; then
         case "$SD_ENGINE" in
             fex) fetch "$SODA_AARCH64_URL" "$SODA_AARCH64_SHA" soda.tar.xz ;;
@@ -110,6 +129,11 @@ components)
     if [ ! -d /opt/dxvk ]; then
         fetch "$DXVK_URL" "$DXVK_SHA" dxvk.tar.gz
         tar xzf dxvk.tar.gz && mv dxvk-2.3.1 /opt/dxvk && rm dxvk.tar.gz
+    fi
+    # Registry files contain Wine's engine-specific builtin mappings. Recreate them when switching
+    # translators, while retaining drive_c so the installed Studio and local settings survive.
+    if [ "$engine_changed" = 1 ]; then
+        rm -f "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg"
     fi
     if [ ! -f "$WINEPREFIX/system.reg" ]; then
         say "creating the Wine prefix (this takes a minute or two)"
@@ -146,6 +170,7 @@ components)
         rm -rf "$WEBVIEW2_VERSION.tmp"
     fi
     $WINESERVER -w 2>/dev/null || true
+    printf '%s\n' "$SD_ENGINE" > /opt/studio-droid/.engine
     say "components done"
     ;;
 *)

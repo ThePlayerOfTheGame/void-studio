@@ -713,6 +713,10 @@ void Renderer::setFollowCursorPan(bool enabled) {
     withStateLock({ followCursorPan = enabled; });
 }
 
+void Renderer::setCursorHidden(bool hidden) {
+    withStateLock({ cursorHidden = hidden; });
+}
+
 void Renderer::refreshContext() {
     int width = pendingWin ? ANativeWindow_getWidth(pendingWin) : 0;
     int height = pendingWin ? ANativeWindow_getHeight(pendingWin) : 0;
@@ -1326,7 +1330,7 @@ void Renderer::drawRegion(GLuint id, float x0, float y0, float x1, float y1, flo
 void Renderer::drawCursor(float displayWidth, float displayHeight, float sourceLeft, float sourceTop, float cursorX, float cursorY) {
     float x, y, w, h;
 
-    if (!state->cursor.width || !state->cursor.height || !state->cursor.visible)
+    if (cursorHidden || !state->cursor.width || !state->cursor.height || !state->cursor.visible || state->cursor.hidden)
         return;
 
     x = 2.f * (cursorX - sourceLeft - (float) state->cursor.xhot) / displayWidth - 1.f;

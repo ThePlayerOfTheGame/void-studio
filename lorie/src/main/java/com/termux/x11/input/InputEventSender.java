@@ -26,9 +26,7 @@ import java.util.TreeSet;
  * remote host machine. This class uses a {@link InputStub} to do the real injections.
  */
 public final class InputEventSender {
-    private static final int XI_TouchBegin = 18;
-    private static final int XI_TouchUpdate = 19;
-    private static final int XI_TouchEnd = 20;
+    private final TouchContactState touchContacts;
 
     private static final Set<Integer> TOUCH_NAV_KEYCODES = Set.of(
         KEYCODE_BACK,
@@ -62,6 +60,7 @@ public final class InputEventSender {
             throw new NullPointerException();
         mActivity = activity;
         mInjector = injector;
+        touchContacts = new TouchContactState(injector::sendTouchEvent);
         mPressedTextKeys = new TreeSet<>();
         mPressedKeys = new TreeSet<>();
     }
@@ -149,15 +148,8 @@ public final class InputEventSender {
         mInjector.sendMouseWheelEvent(distanceX, distanceY);
     }
 
-    private final boolean[] pointers = new boolean[32];
-
-    private void releaseMissingPointers(MotionEvent event) {
-        for (int id = 0; id < pointers.length; id++) {
-            if (pointers[id] && (event == null || event.findPointerIndex(id) == -1)) {
-                pointers[id] = false;
-                mInjector.sendTouchEvent(XI_TouchEnd, id, 0, 0);
-            }
-        }
+    public void cancelTouches() {
+        touchContacts.cancel();
     }
 
     /**
@@ -170,11 +162,22 @@ public final class InputEventSender {
      */
     public void sendTouchEvent(MotionEvent event, RenderData renderData) {
         int action = event.getActionMasked();
-        releaseMissingPointers(action == MotionEvent.ACTION_DOWN || action == ACTION_CANCEL ? null : event);
-        if (action == ACTION_CANCEL)
+        if (action == ACTION_CANCEL) {
+            cancelTouches();
             return;
+        }
+        // Hover is not contact, and HOVER_EXIT is not a move. The old path turned
+        // all three into touch updates, which the server promoted into phantom downs.
+        if (action != MotionEvent.ACTION_DOWN && action != ACTION_POINTER_DOWN && action != ACTION_MOVE
+                && action != MotionEvent.ACTION_UP && action != ACTION_POINTER_UP)
+            return;
+        if (action == MotionEvent.ACTION_DOWN) cancelTouches();
+        int presentIds = 0;
+        for (int p = 0; p < event.getPointerCount(); p++)
+            presentIds |= 1 << event.getPointerId(p);
+        touchContacts.retain(presentIds);
 
-        if (action == ACTION_MOVE || action == ACTION_HOVER_MOVE || action == ACTION_HOVER_ENTER || action == ACTION_HOVER_EXIT) {
+        if (action == ACTION_MOVE) {
             int pointerCount = event.getPointerCount();
 
             int historySize = event.getHistorySize();
@@ -185,8 +188,7 @@ public final class InputEventSender {
                     renderData.mapScreenPoint(eventX, eventY, mappedPoint);
                     int x = clamp((int) mappedPoint[0], 0, renderData.screenWidth);
                     int y = clamp((int) mappedPoint[1], 0, renderData.screenHeight);
-                    pointers[event.getPointerId(p)] = true;
-                    mInjector.sendTouchEvent(XI_TouchUpdate, event.getPointerId(p), x, y);
+                    touchContacts.move(event.getPointerId(p), x, y);
                 }
             }
         } else {
@@ -198,11 +200,11 @@ public final class InputEventSender {
             renderData.mapScreenPoint(event.getX(activePointerIndex), event.getY(activePointerIndex), mappedPoint);
             int x =  clamp((int) mappedPoint[0], 0, renderData.screenWidth);
             int y =  clamp((int) mappedPoint[1], 0, renderData.screenHeight);
-            int a = (action == MotionEvent.ACTION_DOWN || action == ACTION_POINTER_DOWN) ? XI_TouchBegin : XI_TouchEnd;
-            if (a == XI_TouchEnd)
-                mInjector.sendTouchEvent(XI_TouchUpdate, id, x, y);
-            pointers[id] = a == XI_TouchBegin;
-            mInjector.sendTouchEvent(a, id, x, y);
+            if (action == MotionEvent.ACTION_DOWN || action == ACTION_POINTER_DOWN)
+                touchContacts.begin(id, x, y);
+            else
+                touchContacts.end(id, x, y);
+            if (action == MotionEvent.ACTION_UP) cancelTouches();
         }
     }
 

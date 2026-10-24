@@ -1,0 +1,172 @@
+"""The few X calls fill.py needs, over one connection (ctypes, libX11).
+
+Running xwininfo / xdotool for every look at the screen started several processes a second; Android 12+
+counts an app's child processes and its phantom process killer then killed the X server itself. One
+connection, kept open, starts none.
+"""
+import ctypes
+import os
+
+os.environ.setdefault('DISPLAY', ':0')
+X = ctypes.CDLL('libX11.so.6')
+D, W, I, U = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint
+X.XOpenDisplay.restype = D
+X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X.XDefaultRootWindow.argtypes = [D]
+X.XDefaultRootWindow.restype = W
+X.XFree.argtypes = [D]
+X.XFlush.argtypes = [D]
+X.XSync.argtypes = [D, I]
+X.XQueryTree.argtypes = [D, W, ctypes.POINTER(W), ctypes.POINTER(W), ctypes.POINTER(ctypes.POINTER(W)), ctypes.POINTER(U)]
+X.XGetGeometry.argtypes = [D, W, ctypes.POINTER(W), ctypes.POINTER(I), ctypes.POINTER(I), ctypes.POINTER(U),
+                           ctypes.POINTER(U), ctypes.POINTER(U), ctypes.POINTER(U)]
+X.XTranslateCoordinates.argtypes = [D, W, W, I, I, ctypes.POINTER(I), ctypes.POINTER(I), ctypes.POINTER(W)]
+X.XFetchName.argtypes = [D, W, ctypes.POINTER(ctypes.c_char_p)]
+X.XLowerWindow.argtypes = [D, W]
+X.XRaiseWindow.argtypes = [D, W]
+X.XInternAtom.argtypes = [D, ctypes.c_char_p, I]
+X.XInternAtom.restype = W
+X.XGetWindowProperty.argtypes = [D, W, W, ctypes.c_long, ctypes.c_long, I, W, ctypes.POINTER(W), ctypes.POINTER(I),
+                                 ctypes.POINTER(W), ctypes.POINTER(W), ctypes.POINTER(D)]
+
+
+class Attributes(ctypes.Structure):
+    _fields_ = [('x', I), ('y', I), ('width', I), ('height', I), ('border_width', I), ('depth', I), ('visual', D),
+                ('root', W), ('klass', I), ('bit_gravity', I), ('win_gravity', I), ('backing_store', I),
+                ('backing_planes', W), ('backing_pixel', W), ('save_under', I), ('colormap', W),
+                ('map_installed', I), ('map_state', I), ('all_event_masks', ctypes.c_long),
+                ('your_event_mask', ctypes.c_long), ('do_not_propagate_mask', ctypes.c_long),
+                ('override_redirect', I), ('screen', D)]
+
+
+X.XGetWindowAttributes.argtypes = [D, W, ctypes.POINTER(Attributes)]
+# XTest is how fill.py dismisses Studio's modal plugin-initialization dialog. It lives in libXtst,
+# not libX11; keep it optional so a rootfs without XTest still runs the display helper.
+try:
+    XT = ctypes.CDLL('libXtst.so.6')
+    XT.XTestFakeMotionEvent.argtypes = [D, I, I, I, U]
+    XT.XTestFakeButtonEvent.argtypes = [D, U, I, U]
+    XT.XTestFakeKeyEvent.argtypes = [D, U, I, U]
+    XT.XTestFakeMotionEvent.restype = I
+    XT.XTestFakeButtonEvent.restype = I
+    XT.XTestFakeKeyEvent.restype = I
+except OSError:
+    XT = None
+
+X.XKeysymToKeycode.argtypes = [D, ctypes.c_ulong]
+X.XKeysymToKeycode.restype = U
+
+# Windows vanish between calls; Xlib's default error handler would exit.
+_ignore = ctypes.CFUNCTYPE(I, D, D)(lambda d, e: 0)
+X.XSetErrorHandler(_ignore)
+
+
+class Window:
+    __slots__ = ('id', 'name', 'cls', 'x', 'y', 'w', 'h', 'viewable', 'depth')
+
+    def geometry(self):
+        return self.x, self.y, self.w, self.h
+
+
+class Display:
+    def __init__(self):
+        self.d = X.XOpenDisplay(None)
+        if not self.d:
+            raise OSError('cannot open the X display')
+        self.root = X.XDefaultRootWindow(self.d)
+        self.wm_class = X.XInternAtom(self.d, b'WM_CLASS', 0)
+
+    def size(self):
+        r, x, y, w, h, b, depth = W(), I(), I(), U(), U(), U(), U()
+        X.XGetGeometry(self.d, self.root, r, x, y, w, h, b, depth)
+        return w.value, h.value
+
+    def _children(self, win):
+        r, parent, count = W(), W(), U()
+        kids = ctypes.POINTER(W)()
+        if not X.XQueryTree(self.d, win, r, parent, kids, count):
+            return []
+        out = list(kids[:count.value]) if kids else []
+        if kids:
+            X.XFree(kids)
+        return out    # bottom to top
+
+    def _name(self, win):
+        p = ctypes.c_char_p()
+        if X.XFetchName(self.d, win, ctypes.byref(p)) and p.value is not None:
+            name = p.value.decode(errors='replace')
+            X.XFree(p)
+            return name
+        return None
+
+    def _class(self, win):
+        kind, fmt, n, left, data = W(), I(), W(), W(), D()
+        X.XGetWindowProperty(self.d, win, self.wm_class, 0, 256, 0, 0, kind, fmt, n, left, data)
+        if not data.value:
+            return ''
+        value = ctypes.string_at(data, n.value).split(b'\0')[0].decode(errors='replace')
+        X.XFree(data)
+        return value
+
+    def window(self, win, depth=0):
+        a = Attributes()
+        if not X.XGetWindowAttributes(self.d, win, ctypes.byref(a)):
+            return None
+        ax, ay, child = I(), I(), W()
+        X.XTranslateCoordinates(self.d, win, self.root, 0, 0, ax, ay, child)
+        out = Window()
+        out.id, out.name, out.cls = win, self._name(win), self._class(win)
+        out.x, out.y, out.w, out.h = ax.value, ay.value, a.width, a.height
+        out.viewable, out.depth = a.map_state == 2, depth
+        return out
+
+    def tree(self):
+        """Every window below the root, topmost first (as xwininfo -tree lists them), with depth."""
+        out = []
+
+        def walk(win, depth):
+            for kid in reversed(self._children(win)):
+                w = self.window(kid, depth)
+                if w:
+                    out.append(w)
+                    walk(kid, depth + 1)
+        walk(self.root, 1)
+        return out
+
+    def top_level(self):
+        return [w for w in (self.window(k, 1) for k in reversed(self._children(self.root))) if w]
+
+    def name(self, win):
+        return self._name(win)
+
+    def click(self, x, y):
+        if XT is None:
+            return
+        XT.XTestFakeMotionEvent(self.d, -1, int(x), int(y), 0)
+        XT.XTestFakeButtonEvent(self.d, 1, 1, 0)
+        XT.XTestFakeButtonEvent(self.d, 1, 0, 0)
+        X.XFlush(self.d)
+
+    def press(self, keysym, shift=False):
+        """Press and release a keysym (XK_F5 = 0xffc2), optionally with Shift held."""
+        if XT is None:
+            return
+        shift_code = X.XKeysymToKeycode(self.d, 0xffe1)
+        code = X.XKeysymToKeycode(self.d, keysym)
+        if not code:
+            return
+        if shift:
+            XT.XTestFakeKeyEvent(self.d, shift_code, 1, 0)
+        XT.XTestFakeKeyEvent(self.d, code, 1, 0)
+        XT.XTestFakeKeyEvent(self.d, code, 0, 0)
+        if shift:
+            XT.XTestFakeKeyEvent(self.d, shift_code, 0, 0)
+        X.XFlush(self.d)
+
+    def lower(self, win):
+        X.XLowerWindow(self.d, win)
+        X.XFlush(self.d)
+
+    def raise_(self, win):
+        X.XRaiseWindow(self.d, win)
+        X.XFlush(self.d)

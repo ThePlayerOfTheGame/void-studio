@@ -94,6 +94,7 @@ public class MainActivity extends AppCompatActivity {
      * with the activity and the root FrameLayout at the end of onCreate and on every new intent.
      */
     public static java.util.function.BiConsumer<MainActivity, FrameLayout> overlayHook;
+    public static java.util.function.BooleanSupplier cameraPinchMode;
 
     public static final String ACTION_STOP = "com.termux.x11.ACTION_STOP";
     public static final String ACTION_CUSTOM = "com.termux.x11.ACTION_CUSTOM";
@@ -879,6 +880,19 @@ public class MainActivity extends AppCompatActivity {
         app.onActivityPaused();
     }
 
+    /**
+     * Switch the touchscreen input mode while the display is running (the app uses direct touch for
+     * a play test's multi-touch controls and simulated touch in the editor).
+     */
+    public void setTouchMode(String mode) {
+        if (prefs == null || mode == null || mode.equals(prefs.touchMode.get()))
+            return;
+        prefs.touchMode.put(mode);
+        if (mInputHandler != null)
+            mInputHandler.reloadPreferences(prefs);
+        getLorieView().reloadPreferences(prefs);
+    }
+
     public LorieView getLorieView() {
         return findViewById(R.id.lorieView);
     }
@@ -1049,6 +1063,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && mInputHandler != null)
+            mInputHandler.cancelTouchInputs();
         KeyInterceptor.recheck();
 
         // The system bars come back when the window loses focus.

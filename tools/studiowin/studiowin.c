@@ -23,6 +23,45 @@ static HWND best;
 static LONG best_area;
 
 static int verbose;
+static HMODULE touch_module;
+static void (WINAPI *touch_attach)(HWND);
+static void (WINAPI *touch_detach)(void);
+
+static void load_touch_compatibility(void)
+{
+    WCHAR path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (!len || len >= MAX_PATH) return;
+    WCHAR *name = wcsrchr(path, L'\\');
+    if (!name || (name - path) + 17 >= MAX_PATH) return;
+    wcscpy(name + 1, L"studiotouch.dll");
+    touch_module = LoadLibraryW(path);
+    if (!touch_module) return; /* Older runtimes remain usable without the optional shim. */
+    touch_attach = (void (WINAPI *)(HWND))GetProcAddress(touch_module, "StudioTouchAttach");
+    touch_detach = (void (WINAPI *)(void))GetProcAddress(touch_module, "StudioTouchDetach");
+}
+/* The X screen size, written by fill.py. A long-running Wine process keeps the monitor list it
+   started with, so after the app switches between portrait and landscape it must not be asked. */
+static const char *screen_file;
+
+/* "W H" written atomically by fill.py; FALSE when it is missing or malformed. */
+static BOOL screen_rect(RECT *out)
+{
+    if (!screen_file)
+        return FALSE;
+    FILE *f = fopen(screen_file, "r");
+    if (!f)
+        return FALSE;
+    int w = 0, h = 0;
+    int read = fscanf(f, "%d %d", &w, &h);
+    fclose(f);
+    if (read != 2 || w < 200 || h < 200 || w > 16384 || h > 16384)
+        return FALSE;
+    out->left = out->top = 0;
+    out->right = w;
+    out->bottom = h;
+    return TRUE;
+}
 
 static BOOL CALLBACK pick(HWND hwnd, LPARAM unused)
 {
@@ -50,6 +89,7 @@ static BOOL CALLBACK pick(HWND hwnd, LPARAM unused)
     CloseHandle(p);
     if (!ok || !wcsstr(path, L"RobloxStudioBeta.exe"))
         return TRUE;
+    if (touch_attach) touch_attach(hwnd);
     RECT r;
     GetWindowRect(hwnd, &r);
     LONG w = r.right - r.left, h = r.bottom - r.top;
@@ -99,15 +139,63 @@ static BOOL CALLBACK largest_child(HWND hwnd, LPARAM unused)
     return TRUE;
 }
 
+/* Kept in the already-running visibility watcher: repeatedly starting Wine/FEX for each
+   display resize adds memory pressure and can fail while Studio is busy loading. */
+static void fill_main(void)
+{
+        static HWND last_window;
+        static RECT last_target;
+        /* Not SW_MAXIMIZE: Wine leaves maximizing to the X window manager (there is none here), so
+           the X window would keep its old size. Give the window the screen's rectangle instead, its
+           frame and title bar just outside the screen. With the title bar on screen Wine put the X
+           window at the client area's top (y = 39) but placed Studio's Direct3D surfaces (the 3D view)
+           without that offset, so touches landed 39 pixels below what they hit on screen. */
+        /* Use the current X screen size when fill.py has reported one. Wine's monitor list in this
+           long-running process does not follow the app's portrait/landscape resolution changes. */
+        RECT want;
+        if (!screen_rect(&want)) {
+            MONITORINFO mi = { sizeof(mi) };
+            GetMonitorInfoW(MonitorFromWindow(best, MONITOR_DEFAULTTONEAREST), &mi);
+            want = mi.rcMonitor;
+        }
+        RECT r;
+        AdjustWindowRectEx(&want, GetWindowLongW(best, GWL_STYLE), FALSE, GetWindowLongW(best, GWL_EXSTYLE));
+        /* A dock minimum can keep the window larger than the monitor. Do not keep reallocating
+           surfaces for the same impossible request on every visibility poll. */
+        if (last_window == best && EqualRect(&last_target, &want))
+            return;
+        last_window = best;
+        last_target = want;
+        GetWindowRect(best, &r);
+        if (IsZoomed(best))
+            ShowWindow(best, SW_RESTORE);
+        if (!EqualRect(&r, &want))
+            SetWindowPos(best, NULL, want.left, want.top, want.right - want.left, want.bottom - want.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
         fprintf(stderr, "usage: studiowin fill | close | list | place X Y W H\n");
         return 2;
     }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc > 2 && !strcmp(argv[1], "visibility-watch"))
+        screen_file = argv[2];
     if (!strcmp(argv[1], "visibility-watch") || !strcmp(argv[1], "visibility")) {
+        if (!strcmp(argv[1], "visibility-watch")) load_touch_compatibility();
         unsigned idle = 0;
         do {
+            if (!strcmp(argv[1], "visibility-watch")) {
+                best = NULL;
+                best_area = 0;
+                EnumWindows(pick, 0);
+                RECT r;
+                /* Do not enlarge splash windows or sign-in prompts before the main UI exists. */
+                if (best && GetWindowRect(best, &r) && r.right - r.left >= 600 && r.bottom - r.top >= 400)
+                    fill_main();
+            }
             studio_windows = 0;
             printf("windows");
             EnumWindows(visibility, 0);
@@ -116,12 +204,13 @@ int main(int argc, char **argv)
             if (!strcmp(argv[1], "visibility")) return 0;
             idle = studio_windows ? 0 : idle + 1;
             Sleep(500);
-        } while (idle < 120);
+        } while (idle < 360);
+        if (touch_detach) touch_detach();
+        if (touch_module) FreeLibrary(touch_module);
         return 0;
     }
     /* Raw pixels: unaware programs see coordinates scaled by the DPI ratio, which goes wild while
        the screen changes shape (Studio's window came back at x=29826155). */
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     verbose = !strcmp(argv[1], "list");
     EnumWindows(pick, 0);
     if (verbose)
@@ -131,21 +220,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!strcmp(argv[1], "fill")) {
-        /* Not SW_MAXIMIZE: Wine leaves maximizing to the X window manager (there is none here), so
-           the X window would keep its old size. Give the window the screen's rectangle instead, its
-           frame and title bar just outside the screen. With the title bar on screen Wine put the X
-           window at the client area's top (y = 39) but placed Studio's Direct3D surfaces (the 3D view)
-           without that offset, so touches landed 39 pixels below what they hit on screen. */
-        MONITORINFO mi = { sizeof(mi) };
-        GetMonitorInfoW(MonitorFromWindow(best, MONITOR_DEFAULTTONEAREST), &mi);
-        RECT want = mi.rcMonitor, r;
-        AdjustWindowRectEx(&want, GetWindowLongW(best, GWL_STYLE), FALSE, GetWindowLongW(best, GWL_EXSTYLE));
-        GetWindowRect(best, &r);
-        if (IsZoomed(best))
-            ShowWindow(best, SW_RESTORE);
-        if (!EqualRect(&r, &want))
-            SetWindowPos(best, NULL, want.left, want.top, want.right - want.left, want.bottom - want.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+        fill_main();
     } else if (!strcmp(argv[1], "view")) {
         /* "WX WY WW WH VX VY VW VH": the main window's and the 3D view's rectangles on the Windows side. */
         EnumChildWindows(best, largest_child, 0);

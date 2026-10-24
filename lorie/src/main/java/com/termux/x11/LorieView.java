@@ -716,12 +716,27 @@ public class LorieView extends SurfaceView implements InputStub {
      * not covered by bars) pixel for pixel when the sizes match; width 0 = the whole screen as usual.
      */
     public void setCrop(int x, int y, int width, int height, Rect dst) {
-        if (mNativeContext != 0)
-            setRendererCrop(mNativeContext, x, y, width, height, dst.left, dst.top, dst.width(), dst.height());
+        if (mNativeContext == 0)
+            return;
+        setRendererCrop(mNativeContext, x, y, width, height, dst.left, dst.top, dst.width(), dst.height());
+        // The picture is cropped and drawn into dst, so touch input must be mapped through the same
+        // rectangle. Without this the normal (uncropped) viewport is used: touches outside its
+        // letterbox are discarded and the rest land at the wrong point.
+        if (width > 0 && height > 0 && dst.width() > 0 && dst.height() > 0) {
+            inputViewport.set(dst);
+            inputSourceLeft = x;
+            inputSourceTop = y;
+            inputSourceWidth = width;
+            inputSourceHeight = height;
+            updateInputTransform();
+        } else {
+            updateViewport();
+        }
     }
     @FastNative private native void setZoomAnchor(long ptr, float sourceX, float sourceY, float fracX, float fracY);
     @FastNative private native void clearZoomAnchor(long ptr);
     @FastNative private native void setFollowCursorPan(long ptr, boolean enabled);
+    @FastNative private native void setCursorHidden(long ptr, boolean hidden);
     @FastNative private native long getCursorPosition(long ptr);
     @FastNative private native void sendSync(long ptr, int serial);
 
@@ -755,6 +770,12 @@ public class LorieView extends SurfaceView implements InputStub {
     /** Resumes normal cursor-following pan once a pinch ends. */
     public void clearPinchZoomFocus() {
         clearZoomAnchor(mNativeContext);
+    }
+
+    /** Hides the X cursor while mobile Studio is using direct touch input. */
+    public void setCursorHidden(boolean hidden) {
+        if (mNativeContext != 0)
+            setCursorHidden(mNativeContext, hidden);
     }
 
     /** The real X11 pointer position - unlike RenderData's copy, always accurate in trackpad mode. */

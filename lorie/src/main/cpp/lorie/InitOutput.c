@@ -441,7 +441,18 @@ static Bool lorieCursorFromMouse(DeviceIntPtr pDev) {
 }
 
 void lorieSetCursorVisible(Bool visible) {
-    pvfb->state->cursor.visible = visible;
+    if (!pvfb || !pvfb->state)
+        return;
+    pvfb->state->cursor.visible = visible && !pvfb->state->cursor.hidden;
+    pvfb->state->cursor.moved = TRUE;
+    pthread_cond_signal(rendererCond);
+}
+
+void lorieSetCursorHidden(Bool hidden) {
+    if (!pvfb || !pvfb->state)
+        return;
+    pvfb->state->cursor.hidden = hidden;
+    pvfb->state->cursor.visible = !hidden;
     pvfb->state->cursor.moved = TRUE;
     pthread_cond_signal(rendererCond);
 }

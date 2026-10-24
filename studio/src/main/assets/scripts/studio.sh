@@ -15,6 +15,12 @@ install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open 2>/dev
 # Applied before Studio starts; Wine reads it when the session starts.
 set_dpi() {
     local dpi=${SD_DPI:-96}
+    local stamp="$WINEPREFIX/.studio-droid-dpi"
+    # The registry write is a full Wine process. Keep it only for a new DPI or a new prefix.
+    if [ "${1:-}" != force ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$dpi" ] \
+            && [ -f /tmp/studio-droid-dpi.reg ]; then
+        return
+    fi
     printf 'REGEDIT4\n\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n"LogPixels"=dword:%08x\n\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]\n"LogPixels"=dword:%08x\n' "$dpi" "$dpi" > /tmp/studio-droid-dpi.reg
     # Soda enables Proton's mode emulation by default. On a resizable Android display it
     # retains stale virtual dimensions and overflows Wine's fractional DPI calculation.
@@ -26,6 +32,7 @@ set_dpi() {
 "EmulateModelist"="Y"
 REG
     $WINE regedit /S /tmp/studio-droid-dpi.reg
+    printf '%s' "$dpi" > "$stamp"
     say "UI scale: $dpi DPI"
 }
 
@@ -42,26 +49,140 @@ try:
 except (OSError, ValueError):
     flags = {}
 flags['FIntStudioLoginPageRolloutPercent4'] = 100
+# Cloud plugins are re-downloaded on every launch and defeat the mobile stash. Their plugin names are
+# cloud_<asset id>; deny the IDs found in the reversible mobile cloud stash. The app's own touch
+# plugin is StudioDroidTouch.lua and stays enabled.
+deny = set(filter(None, flags.get('FStringExternalUserPluginLoadDenyList', '').split(',')))
+version_dir = os.path.dirname(os.path.dirname(path))
+cloud_root = os.path.join(version_dir, '.studio-droid-mobile-cloud')
+for root, dirs, _ in os.walk(cloud_root):
+    if os.path.basename(root) == 'InstalledPlugins':
+        deny.update('cloud_' + d for d in dirs if d.isdigit())
+flags['FStringExternalUserPluginLoadDenyList'] = ','.join(sorted(deny))
 os.makedirs(os.path.dirname(path), exist_ok=True)
 json.dump(flags, open(path, 'w'), indent=1)
 PY
 }
 
+# Mobile mode draws its own toolbar, explorer and properties panels. Loading every Studio built-in
+# plugin anyway costs over a gigabyte on ARM Wine and can exhaust a phone's swap before the place is
+# usable. Move secondary plugins aside for the mobile session and keep them there until desktop mode
+# restores them. A marker avoids moving every plugin file back and out again on every mobile launch.
+restore_mobile_plugins() {
+    local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud"
+    rm -f "$dir/.studio-droid-mobile-profile"
+    local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+    if [ -d "$cloud" ]; then
+        find "$cloud" -type f 2>/dev/null | while read -r f; do
+            local rel="${f#"$cloud"/}"
+            local dest="$users/$rel"
+            mkdir -p "$(dirname "$dest")"
+            [ -e "$f" ] || continue
+            mv "$f" "$dest" 2>/dev/null || true
+        done
+        rm -rf "$cloud"
+    fi
+    [ -d "$stash" ] || return
+    # Older builds accidentally put the standalone Tutorials plugin directly in the stash root.
+    if [ -f "$stash/Tutorials.rbxm" ]; then
+        local tutorials="$stash/BuiltInStandalonePlugins/Optimized_Embedded_Signature/Tutorials.rbxm"
+        mkdir -p "$(dirname "$tutorials")"
+        [ -e "$tutorials" ] && rm -f "$stash/Tutorials.rbxm" || mv "$stash/Tutorials.rbxm" "$tutorials"
+    fi
+    find "$stash" -type f 2>/dev/null | while read -r f; do
+        local rel="${f#"$stash"/}"
+        local dest
+        case "$rel" in
+            *InstalledPlugins*) dest="$users/$rel" ;;  # legacy cloud-plugin stash
+            *) dest="$dir/$rel" ;;
+        esac
+        mkdir -p "$(dirname "$dest")"
+        [ -e "$f" ] || continue
+        mv "$f" "$dest" 2>/dev/null || true
+    done
+    find "$stash" -depth -type d -empty -delete 2>/dev/null || true
+}
+
+trim_mobile_plugins() {
+    local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
+        marker="$1/.studio-droid-mobile-profile" profile=2
+    local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+    # A completed profile is left in place between mobile launches. Verify that no cloud plugin
+    # files remain before trusting the marker: older builds restored them into a version folder.
+    # The profile number changes when the kept set changes, so existing installs trim again.
+    if [ -f "$marker" ] && [ "$(cat "$marker")" = "$profile" ] && [ -d "$stash" ] \
+            && [ -n "$(find "$stash" -type f -print -quit 2>/dev/null)" ] \
+            && ! find "$users" -type f -path '*/InstalledPlugins/*' -print -quit 2>/dev/null | grep -q .; then
+        return
+    fi
+    restore_mobile_plugins "$dir"
+    for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
+        local src="$dir/$root"
+        [ -d "$src" ] || continue
+        # Recursive: Studio has nested plugin bundles as well as the top-level rbxm files.
+        find "$src" -type f -name '*.rbxm' | while read -r f; do
+            local base="$(basename "$f")"
+            case "$base" in
+                LoginPage.rbxm|SystemMenu.rbxm|Dialog.rbxm|CancellableDialog.rbxm|\
+                SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
+                StudioCameraUI.rbxm) continue ;;
+            esac
+            local rel="${f#"$dir"/}"
+            local dest="$stash/$rel"
+            mkdir -p "$(dirname "$dest")"
+            mv "$f" "$dest" 2>/dev/null || true
+        done
+    done
+    # Cloud-installed plugins live in every InstalledPlugins folder, including the copies under
+    # Versions/version-*. Move all of them into a separate reversible stash.
+    find "$users" -type d -name InstalledPlugins 2>/dev/null | while read -r installed; do
+        local rel="${installed#"$users"/}"
+        local dest="$cloud/$rel"
+        mkdir -p "$dest"
+        find "$installed" -mindepth 1 -maxdepth 1 -exec mv {} "$dest"/ \; 2>/dev/null
+    done
+    printf '%s' "$profile" > "$marker"
+}
+
 # The touch layout plugin (scripts/StudioDroidTouch.luau): written into the prefix's Plugins folder on
 # every start with the installed Studio's Foundation tokens (read by WebStudio's studiotheme.py) and this
-# screen's scale (Android dp per Studio GUI unit) and size. It turns itself on in mobile mode (the 3D view
-# then covers the display); Studio's Plugins tab > Touch UI turns it on or off otherwise.
+# screen's scale (Android dp per Studio GUI unit). The local mode helper tells it when to show;
+# Studio's Plugins tab > Touch UI turns it on or off otherwise.
 install_touch() {
     local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
     local src=/opt/studio-droid/scripts/StudioDroidTouch.luau
+    local stamp="$dir/StudioDroidTouch.stamp"
     local scale
     scale=$(python3 -c "print(round(${SD_DENSITY:-160} / 160 / (${SD_DPI:-96} / 96), 3))")
     mkdir -p "$dir"
+    local key="$(basename "$(studio_dir)")|${SD_DPI:-96}|${SD_DENSITY:-160}|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$(wc -c < "$src" 2>/dev/null || echo 0)"
+    if [ -f "$dir/StudioDroidTouch.lua" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$key" ]; then
+        return
+    fi
     { (cd /opt/webstudio 2>/dev/null && WEBSTUDIO_PLATFORM=android WEBSTUDIO_PREFIX="$WINEPREFIX" \
         python3 studiotheme.py --plugin "$src" app) || cat "$src"; } \
         | sed -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
               -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" > "$dir/StudioDroidTouch.lua.part" \
         && mv "$dir/StudioDroidTouch.lua.part" "$dir/StudioDroidTouch.lua"
+    printf '%s' "$key" > "$stamp"
+}
+
+# A Studio session can outlive the app process that started it: Android's low-memory killer ends the
+# app but not always every PRoot child. Such a session has no display left and only competes for
+# memory (two RobloxStudioBeta at ~2 GB each thrash the phone), so end it before starting.
+cleanup_studio() {
+    local found=0
+    for p in /proc/[0-9]*; do
+        [ -r "$p/cmdline" ] || continue
+        if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -Eq '[R]obloxStudioBeta|[R]obloxCrashHandler|[m]sedgewebview2'; then
+            kill -9 "${p#/proc/}" 2>/dev/null
+            found=1
+        fi
+    done
+    if [ "$found" = 1 ]; then
+        $WINESERVER -k 2>/dev/null
+        sleep 1
+    fi
 }
 
 # Desktop mode: keep Studio's main window filling the screen (see fill.py).
@@ -70,7 +191,7 @@ start_fill() {
     # Same Wine hidden-window cleanup as the desktop bottle, adapted for X without a WM.
     # The watcher has its own singleton lock and waits before hiding transient windows.
     python3 /opt/studio-droid/scripts/hide-stray-windows.py --watch $WINE >/dev/null 2>&1 &
-    pgrep -f '[f]ill.py' >/dev/null || python3 /opt/studio-droid/scripts/fill.py $WINE >/dev/null 2>&1 &
+    pgrep -f '[f]ill.py' >/dev/null || python3 -u /opt/studio-droid/scripts/fill.py $WINE >/tmp/studio-droid-fill.log 2>&1 &
 }
 
 case "$1" in
@@ -78,46 +199,79 @@ install)
     mkdir -p /opt/downloads && cd /opt/downloads
     say "downloading RobloxStudioInstaller.exe from Roblox"
     curl -fL --retry 3 -o RobloxStudioInstaller.exe "$INSTALLER_URL" || exit 1
-    set_dpi
+    set_dpi force
     start_fill
     say "running Roblox's installer"
     $WINE RobloxStudioInstaller.exe
     say "installer exited ($?)"
     ;;
 run)
+    run_start=$(date +%s.%N)
+    mark() { echo "[studio-droid] +$(awk -v s="$run_start" -v n="$(date +%s.%N)" 'BEGIN{printf "%.2f", n-s}') $*"; }
     dir=$(studio_dir)
     [ -n "$dir" ] || { say "Roblox Studio is not installed yet"; exit 1; }
+    cleanup_studio
+    mark "cleanup"
+    # Studio keeps every sound it downloads in Temp/Roblox/sounds and never trims it (8 GB on a phone
+    # after a few sessions). Drop what has not been used for a day; Studio downloads again what it needs.
+    find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Temp/Roblox/sounds" -type f -mmin +1440 -delete 2>/dev/null || true
+    mark "cache"
+    # Only one Studio startup may touch the reversible plugin stash at a time. Cleanup runs before the
+    # lock so a requested place can terminate a stale warm Studio that is still holding the lock.
+    exec 9>/tmp/studio-droid-studio.lock
+    flock 9
+    case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in
+        mobile\ *) trim_mobile_plugins "$dir" ;;
+        *) restore_mobile_plugins "$dir" ;;
+    esac
+    mark "plugins"
     arg=$2
     case "$arg" in /*) arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;; esac
     # The touch editor talks to Studio through Studio's own MCP server, which is off until the
     # signed-in user enables it (Assistant > Settings > MCP Servers). Do that for every account that
     # has signed in here; it takes effect on this start, so the first sign-in needs one restart.
-    python3 - "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox" <<'PY'
+    python3 - "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox" "${SD_LOW_MEMORY:-0}" <<'PY'
 import json, os, sys
-root = sys.argv[1]
+root, low_memory = sys.argv[1], sys.argv[2] == '1'
+# The local touch layout does not use Studio's MCP server. On a constrained phone, leaving the
+# Assistant/MCP bridge off avoids its extra process and network state.
+wanted = True  # the MCP server is how the touch plugin is injected when user plugins are disabled
 for uid in (d for d in os.listdir(root) if d.isdigit()) if os.path.isdir(root) else ():
     path = os.path.join(root, 'AssistantSettings', uid + '.json')
     try:
         data = json.load(open(path))
     except (OSError, ValueError):
         data = {}
-    if data.get('mcp-server', {}).get('enabled') is not True:
-        data.setdefault('mcp-server', {})['enabled'] = True
+    if data.get('mcp-server', {}).get('enabled') is not wanted:
+        data.setdefault('mcp-server', {})['enabled'] = wanted
         os.makedirs(os.path.dirname(path), exist_ok=True)
         json.dump(data, open(path, 'w'))
-        print('[studio-droid] enabled Studio as MCP server for user', uid)
+        print('[studio-droid] Studio MCP server', 'enabled' if wanted else 'disabled', 'for user', uid)
 PY
+    mark "mcp settings"
     # box64 0.4.4's JIT mistranslates something below Studio's image base (Wine's x86_64 unix
     # libraries live there): Studio's heap gets corrupted and it dies in Qt5Core within 15 s.
     # Interpreting that range lets Studio start; only for Studio, everything else stays fast.
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     set_dpi
+    mark "dpi"
     set_flags "$dir"
+    mark "flags"
     install_touch
+    mark "touch plugin"
     start_fill
+    mark "fill watchers"
     say "starting $(basename "$dir")"
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"
+    # Studio's helpers (WebView2, StudioMCP) can outlive it and keep the session (and the app's idea that
+    # Studio is running) alive forever: end them with it.
+    sleep 2
+    $WINESERVER -k 2>/dev/null
+    # Keep the mobile plugin profile stashed for the next mobile launch; desktop mode restores it.
+    case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in
+        desktop) restore_mobile_plugins "$dir" ;;
+    esac
     ;;
 link)
     # A roblox-studio: or roblox-studio-auth: link from Android (e.g. the browser after signing in):
@@ -126,6 +280,17 @@ link)
     [ -n "$dir" ] || exit 1
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     cd "$dir" && $WINE RobloxStudioBeta.exe "$2"
+    exit 0
+    ;;
+open)
+    # Another place while Studio runs (the app's place picker): a roblox-studio: link or a place file,
+    # handed to Studio as when it starts.
+    dir=$(studio_dir)
+    [ -n "$dir" ] || exit 1
+    arg=$2
+    case "$arg" in /*) arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;; esac
+    [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
+    cd "$dir" && $WINE RobloxStudioBeta.exe "$arg"
     exit 0
     ;;
 close)

@@ -1,0 +1,157 @@
+"""Regression coverage for memory bounds and readiness during mode transitions."""
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'studio/src/main/assets/scripts/fill.py'
+spec = importlib.util.spec_from_file_location('mobile_fill', SCRIPT)
+fill = importlib.util.module_from_spec(spec)
+with patch.dict(sys.modules, {'xlib': types.ModuleType('xlib')}):
+    spec.loader.exec_module(fill)
+
+
+def window(w, h, *, x=0, y=0, name=None, depth=2, id=2):
+    return types.SimpleNamespace(w=w, h=h, x=x, y=y, name=name, cls='', depth=depth,
+                                 id=id, viewable=True, geometry=lambda: (x, y, w, h))
+
+
+class MobileDisplayTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 10.0
+        self.reports = []
+        self.fit = fill.MobileFit()
+        self.stack = []
+        for p in [patch.object(fill.time, 'monotonic', lambda: self.now),
+                  patch.object(fill, 'report_page', lambda *r: self.reports.append(r)),
+                  patch.object(fill, 'uncover'), patch.dict(os.environ, SD_LOW_MEMORY='1')]:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def step(self, size, view, target=(810, 1521), page='place'):
+        main = window(*size, name='Place - Roblox Studio', depth=1, id=1)
+        self.fit.step([main, view], target, size, main, page, True)
+        self.now += 4
+        return self.reports[-1]
+
+    def test_fixed_surface_never_causes_unbounded_growth(self):
+        size = (1080, 2028)
+        for _ in range(20):
+            # A stale surface stays small even after a resize (old code grew forever here).
+            report = self.step(size, window(400, 300, x=10, y=200))
+            size = report[0]
+            self.assertLessEqual(size[0] * size[1], 2_500_000)
+        self.assertLessEqual(self.fit.attempts, 3)
+        self.assertTrue(report[1].startswith('crop '))
+        self.assertNotEqual(report[1], 'crop off')
+
+    def test_pending_resize_not_reissued_while_wine_catches_up(self):
+        view = window(623, 1679, x=0, y=249)
+        self.step((1080, 2028), view)
+        requested = self.step((1080, 2028), view)[0]
+        self.now -= 3.5
+        before = len(self.reports)
+        self.step((1080, 2028), view)
+        self.assertEqual(len(self.reports), before)
+        self.assertNotEqual(requested, (1080, 2028))
+
+    def test_fitted_view_uses_actual_rectangle_without_cutting_ui(self):
+        view = window(822, 1533, x=0, y=240)
+        self.step((1280, 1880), view)
+        report = self.step((1280, 1880), view)
+        self.assertEqual(report[1], 'crop 0 240 822 1533')
+        self.assertEqual(self.fit.attempts, 0)
+
+    def test_home_preview_does_not_grow_framebuffer(self):
+        for _ in range(10):
+            report = self.step((1080, 2028), window(125, 125), page='home')
+            self.assertEqual(report[:2], ((1080, 2028), 'crop off'))
+
+    def test_phone_aspect_survives_studio_minimum_width(self):
+        # Observed POCO F1 geometry: the 960px desktop leaves a 777px viewport,
+        # even though the phone requested only 648px. Height must follow that width.
+        view = window(777, 1229, x=180, y=89)
+        target = (648, 1217)
+        self.step((960, 1412), view, target=target)
+        width, height = self.step((960, 1412), view, target=target)[0]
+        self.assertAlmostEqual((width - 183) / (height - 183), target[0] / target[1], places=3)
+        self.assertGreater(height, 1412)
+        self.assertLessEqual(width * height, 2_000_000)
+
+    def test_large_target_obeys_memory_and_dimension_limits(self):
+        view = window(600, 800, x=10, y=200)
+        self.step((1080, 2028), view, target=(10000, 20000))
+        size = self.step((1080, 2028), view, target=(10000, 20000))[0]
+        self.assertLessEqual(size[0] * size[1], 2_500_000)
+        self.assertLessEqual(max(size), 4096)
+
+    def test_play_does_not_grow_desktop_from_simulator_letterboxing(self):
+        with patch.object(fill, 'PLAY', True):
+            view = window(777, 1150, x=180, y=87)
+            for _ in range(10):
+                report = self.step((960, 1331), view, target=(648, 1080))
+                self.assertEqual(report[:2], ((960, 1331), 'crop 180 87 777 1150'))
+            self.assertEqual(self.fit.attempts, 0)
+
+    def test_log_retains_play_end_after_readiness(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(fill, 'LOGS', directory):
+            path = Path(directory) / 'test_Studio_1_last.log'
+            path.write_text('[StudioDroid] ui\n[StudioDroid] playstarting\n'
+                            '[StudioDroid] play\n[StudioDroid] playend\n')
+            self.assertEqual(fill.StudioLog().poll(), [b'ui', b'playstarting', b'play', b'playend'])
+
+    def test_log_recovers_readiness_without_replaying_actions(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(fill, 'LOGS', directory):
+            path = Path(directory) / 'test_Studio_1_last.log'
+            path.write_text('[StudioDroid] openfile\n[StudioDroid] ui\n')
+            log = fill.StudioLog()
+            self.assertEqual(log.poll(), [b'ui'])
+            with path.open('a') as stream:
+                stream.write('[StudioDroid] ui0\n[StudioDroid] places\n')
+            self.assertEqual(log.poll(), [b'ui0', b'places'])
+            path.write_text('[StudioDroid] ui\n')
+            self.assertEqual(log.poll(), [b'ui'])
+
+    def test_screen_size_is_published_for_the_windows_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'screen'
+            size = (2024, 994)
+            with patch.object(fill, 'SCREEN', str(path)), patch.object(fill, 'LAST_SCREEN', None), \
+                    patch.object(fill, 'display', lambda: types.SimpleNamespace(size=lambda: size)):
+                self.assertEqual(fill.screen(), size)
+                self.assertEqual(path.read_text(), '2024 994\n')
+                size = (1080, 2028)
+                self.assertEqual(fill.screen(), size)
+                self.assertEqual(path.read_text(), '1080 2028\n')
+
+    def test_mode_endpoint_tracks_switches_and_exposes_only_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mode = Path(directory) / 'mode'
+            with patch.object(fill, 'MODE', str(mode)):
+                server = fill.HTTPServer(('127.0.0.1', 0), fill.ModeHandler)
+                thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                url = 'http://127.0.0.1:%d' % server.server_port
+                try:
+                    for value in ('desktop', 'mobile 810 1521', 'desktop'):
+                        mode.write_text(value)
+                        with urlopen(url + '/mode', timeout=2) as response:
+                            self.assertEqual(response.read().decode().strip(), value)
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(url + '/etc/passwd', timeout=2)
+                    self.assertEqual(error.exception.code, 404)
+                    error.exception.close()
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
+
+
+if __name__ == '__main__':
+    unittest.main()

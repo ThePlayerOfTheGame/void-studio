@@ -34,6 +34,8 @@ public class RuntimeService extends Service {
     static final String ACTION_STUDIO = "studio";      // start Studio (if not running)
     static final String ACTION_WEBSTUDIO = "webstudio"; // start the touch editor server
     static final String ACTION_LINK = "link";            // pass a roblox-studio(-auth): link to Studio
+    static final String ACTION_OPEN = "open";            // open a place (link or file) from the place picker
+    static final String ACTION_CLOSE = "close";          // close the current Studio session
     private static final String TAG = "StudioDroid";
     private static final String CHANNEL = "runtime";
 
@@ -50,6 +52,8 @@ public class RuntimeService extends Service {
 
     private static Thread setupThread;
     private static Process studio, webstudio;
+    /** Prevent the background warm launch from winning a service queue race with a place request. */
+    private static volatile boolean placeOpenPending;
 
     static synchronized boolean busy() {
         return setupThread != null && setupThread.isAlive();
@@ -59,8 +63,21 @@ public class RuntimeService extends Service {
         return studio != null && studio.isAlive();
     }
 
+    static synchronized boolean placePending() {
+        return placeOpenPending;
+    }
+
     static boolean ready(Context ctx) {
-        return new File(Runtime.rootfs(ctx), "opt/studio-droid/.ready").exists();
+        File root = Runtime.rootfs(ctx);
+        File ready = new File(root, "opt/studio-droid/.ready");
+        File engine = new File(root, "opt/studio-droid/.engine");
+        if (!ready.exists() || !engine.exists())
+            return false;
+        try {
+            return Runtime.engine(ctx).equals(new String(java.nio.file.Files.readAllBytes(engine.toPath())).trim());
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /** Links Studio asks to open (xdg-open in the rootfs drops them here) go to Android's browser. */
@@ -91,6 +108,82 @@ public class RuntimeService extends Service {
             }
         };
         linkWatcher.startWatching();
+    }
+
+    /**
+     * A place from the place picker. One place at a time: each open place is a Studio process of its own
+     * (over 2 GB), and two of them get the app killed for memory. So the open one is closed first, the
+     * way its close button would (Studio asks about unsaved changes), and Studio starts again with the
+     * new place once it has exited. If the user keeps the open place (Cancel), nothing else opens.
+     */
+    private void open(String target) {
+        if (target == null || !ready(this))
+            return;
+        if (placeOpenPending)
+            return;
+        placeOpenPending = true;
+        Log.i(TAG, "open requested: " + target);
+        new Thread(() -> {
+            try {
+                Process running;
+                synchronized (RuntimeService.class) {
+                    running = studio;
+                }
+                if (running != null && running.isAlive()) {
+                    // The close helper can return "no Studio window" during the start-page transition
+                    // while the original studio.sh process remains alive. Waiting only on that process
+                    // used to leave the loading cover up forever and never launch the requested place.
+                    Process closer = Runtime.script(this, false, "studio.sh", "close")
+                            .redirectOutput(Runtime.logFile(this, "close")).start();
+                    if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
+                        closer.destroyForcibly();
+                    if (running.waitFor(35, java.util.concurrent.TimeUnit.SECONDS)) {
+                        Log.i(TAG, "closed the current Studio session before opening " + target);
+                    } else {
+                        Log.w(TAG, "Studio did not close cleanly; terminating the old session before opening " + target);
+                        running.destroyForcibly();
+                        running.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+                    }
+                    synchronized (RuntimeService.class) {
+                        if (studio == running)
+                            studio = null;
+                    }
+                }
+                startStudio(target);
+            } catch (IOException | InterruptedException e) {
+                Log.e(TAG, "cannot close the open place", e);
+            } finally {
+                placeOpenPending = false;
+            }
+        }, "open place").start();
+    }
+
+    /** Close the current Studio session, e.g. the temporary start page used for sign-in. */
+    private void closeStudio() {
+        new Thread(() -> {
+            Process running;
+            synchronized (RuntimeService.class) {
+                running = studio;
+            }
+            if (running == null || !running.isAlive())
+                return;
+            try {
+                Process closer = Runtime.script(this, false, "studio.sh", "close")
+                        .redirectOutput(Runtime.logFile(this, "close")).start();
+                if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
+                    closer.destroyForcibly();
+                if (!running.waitFor(35, java.util.concurrent.TimeUnit.SECONDS)) {
+                    running.destroyForcibly();
+                    running.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } catch (IOException | InterruptedException e) {
+                Log.e(TAG, "cannot close Studio", e);
+            }
+            synchronized (RuntimeService.class) {
+                if (studio == running)
+                    studio = null;
+            }
+        }, "close Studio").start();
     }
 
     private void passLink(String uri) {
@@ -124,12 +217,16 @@ public class RuntimeService extends Service {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_SETUP.equals(action))
             startSetup();
-        else if (ACTION_STUDIO.equals(action))
+        else if (ACTION_STUDIO.equals(action) && !placeOpenPending)
             startStudio(intent.getStringExtra("arg"));
         else if (ACTION_WEBSTUDIO.equals(action))
             startWebStudio();
         else if (ACTION_LINK.equals(action))
             passLink(intent.getStringExtra("uri"));
+        else if (ACTION_CLOSE.equals(action))
+            closeStudio();
+        else if (ACTION_OPEN.equals(action))
+            open(intent.getStringExtra("target"));
         return START_NOT_STICKY;
     }
 
@@ -197,7 +294,7 @@ public class RuntimeService extends Service {
             //noinspection ResultOfMethodCallIgnored
             marker.createNewFile();
         }
-        installAssets(root);
+        installAssets(this, root);
         if (Runtime.arch().equals("aarch64")) {
             // box64, Turnip (kgsl) and FEX parts built for this app; not in any distro repository.
             out.println("[studio-droid] unpacking box64, Turnip and FEX");
@@ -246,20 +343,26 @@ public class RuntimeService extends Service {
     }
 
     /** Scripts and the touch editor ship inside the APK; refresh them in the rootfs on every start. */
-    private void installAssets(File root) throws IOException {
+    static synchronized void installAssets(Context ctx, File root) throws IOException {
         File scripts = new File(root, "opt/studio-droid/scripts");
         //noinspection ResultOfMethodCallIgnored
         scripts.mkdirs();
-        for (String name : getAssets().list("scripts"))
-            try (InputStream in = getAssets().open("scripts/" + name);
-                 OutputStream os = new FileOutputStream(new File(scripts, name))) {
+        // Each file is written beside and renamed over the old one: a running bash script (studio.sh while
+        // Studio runs) keeps reading its own copy instead of a file changing under it.
+        for (String name : ctx.getAssets().list("scripts")) {
+            File part = new File(scripts, name + ".part");
+            try (InputStream in = ctx.getAssets().open("scripts/" + name);
+                 OutputStream os = new FileOutputStream(part)) {
                 copy(in, os);
             }
+            if (!part.renameTo(new File(scripts, name)))
+                throw new IOException("cannot replace " + name);
+        }
         File web = new File(root, "opt/webstudio");
         File stamp = new File(web, ".version");
-        String version = String.valueOf(BuildConfig.VERSION_CODE) + "-" + new File(getApplicationInfo().sourceDir).lastModified();
+        String version = String.valueOf(BuildConfig.VERSION_CODE) + "-" + new File(ctx.getApplicationInfo().sourceDir).lastModified();
         if (!stamp.exists() || !version.equals(new String(java.nio.file.Files.readAllBytes(stamp.toPath())))) {
-            try (InputStream in = new GZIPInputStream(getAssets().open("webstudio.tgz"))) {
+            try (InputStream in = new GZIPInputStream(ctx.getAssets().open("webstudio.tgz"))) {
                 new TarExtractor(web, 0).extract(in, null);
             }
             java.nio.file.Files.write(stamp.toPath(), version.getBytes());
@@ -280,9 +383,10 @@ public class RuntimeService extends Service {
     private synchronized void startStudio(String arg) {
         if (studioRunning() || !ready(this))
             return;
+        Log.i(TAG, "starting Studio with " + (arg == null ? "no place" : arg));
         startForegroundService(new Intent(this, XServerService.class));
         try {
-            installAssets(Runtime.rootfs(this));
+            installAssets(this, Runtime.rootfs(this));
             studio = (arg == null ? Runtime.script(this, false, "studio.sh", "run")
                     : Runtime.script(this, false, "studio.sh", "run", arg))
                     .redirectOutput(Runtime.logFile(this, "studio")).start();
@@ -295,7 +399,7 @@ public class RuntimeService extends Service {
         if ((webstudio != null && webstudio.isAlive()) || !ready(this))
             return;
         try {
-            installAssets(Runtime.rootfs(this));
+            installAssets(this, Runtime.rootfs(this));
             webstudio = Runtime.script(this, false, "webstudio.sh")
                     .redirectOutput(Runtime.logFile(this, "webstudio")).start();
         } catch (IOException e) {

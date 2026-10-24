@@ -45,6 +45,7 @@ bool lorieConnectionAlive(void);
 extern bool lorieDebugEnabled; // Set in activity.cpp's startLogcat, only called when TERMUX_X11_DEBUG=1.
 void lorieSetRendererWakeupCond(int fd);
 void lorieSetCursorVisible(Bool visible);
+void lorieSetCursorHidden(Bool hidden);
 void lorieSendSyncReply(uint32_t serial);
 void lorieSendHeartbeat(void);
 
@@ -260,7 +261,7 @@ struct lorie_shared_server_state {
         uint32_t x, y, xhot, yhot, width, height;
         uint32_t bits[512*512]; // 1 megabyte should be enough for any cursor up to 512x512
         // Signals to renderer to update cursor's texture or its coordinates
-        volatile uint8_t updated, moved, visible;
+        volatile uint8_t updated, moved, visible, hidden;
     } cursor;
 };
 
@@ -298,6 +299,7 @@ struct Renderer {
     volatile float pinchAnchorSourceX = -1.f, pinchAnchorSourceY = -1.f;
     volatile float pinchAnchorFracX = 0.5f, pinchAnchorFracY = 0.5f;
     volatile bool followCursorPan = true;
+    volatile bool cursorHidden = false;
     float panSourceLeft = 0.f, panSourceTop = 0.f;
     float hiddenPanSourceTop = -1.f; // the vertical pan of the other keyboard state, negative until there was one
     bool bottomWasHidden = false;
@@ -362,6 +364,7 @@ struct Renderer {
     void setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY);
     void clearZoomAnchor();
     void setFollowCursorPan(bool enabled);
+    void setCursorHidden(bool hidden);
     void releaseWinAndSurface(ANativeWindow** anw, EGLSurface* esfc);
     void refreshContext();
     LorieBuffer* findBufferWithRetry(uint64_t id);

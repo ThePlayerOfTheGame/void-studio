@@ -83,6 +83,9 @@ public class XServerService extends Service {
     private synchronized void startServer() {
         if (server != null && server.isAlive())
             return;
+        // A server from an earlier app process (killed by the system) still holds the display socket
+        // and ~150 MB. This process starts its own, so any other one is stale.
+        killStaleServers();
         File xkb;
         try {
             xkb = xkbDir();
@@ -96,10 +99,15 @@ public class XServerService extends Service {
         new File(tmp, ".X0-lock").delete();
 
         String apk = getApplicationInfo().sourceDir;
-        ProcessBuilder pb = new ProcessBuilder("/system/bin/app_process",
-                "-Xnoimage-dex2oat", "-Djava.class.path=" + apk, "/system/bin",
-                "com.termux.x11.CmdEntryPoint", DISPLAY, "-ac", "-legacy-drawing", "-audit", "4",
-                "-dpi", String.valueOf(Runtime.studioDpi(this)));
+        java.util.ArrayList<String> command = new java.util.ArrayList<>(java.util.Arrays.asList(
+                "/system/bin/app_process", "-Xnoimage-dex2oat", "-Djava.class.path=" + apk, "/system/bin",
+                "com.termux.x11.CmdEntryPoint", DISPLAY, "-ac", "-audit", "4",
+                "-dpi", String.valueOf(Runtime.studioDpi(this))));
+        // Let Lorie probe AHardwareBuffer support. It avoids a CPU framebuffer copy and falls back
+        // in native code on drivers that cannot share those buffers safely.
+        if (getSharedPreferences("runtime", MODE_PRIVATE).getBoolean("legacyDrawing", false))
+            command.add(command.size() - 2, "-legacy-drawing");
+        ProcessBuilder pb = new ProcessBuilder(command);
         Map<String, String> env = pb.environment();
         env.put("TMPDIR", tmp.getAbsolutePath());
         env.put("XKB_CONFIG_ROOT", xkb.getAbsolutePath());
@@ -111,6 +119,36 @@ public class XServerService extends Service {
             Log.i(TAG, "X server started, TMPDIR=" + tmp);
         } catch (IOException e) {
             Log.e(TAG, "Failed to start the X server", e);
+        }
+    }
+
+    /** A display server left behind by an earlier app process has no clients and no surface; it just
+     *  holds the socket and its framebuffer memory. */
+    private static void killStaleServers() {
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null)
+            return;
+        int self = android.os.Process.myPid();
+        for (File entry : entries) {
+            String name = entry.getName();
+            if (name.isEmpty() || !Character.isDigit(name.charAt(0)))
+                continue;
+            int pid;
+            try {
+                pid = Integer.parseInt(name);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (pid == self)
+                continue;
+            String cmd;
+            try {
+                cmd = new String(java.nio.file.Files.readAllBytes(new File(entry, "cmdline").toPath()));
+            } catch (Exception e) {
+                continue;
+            }
+            if (cmd.contains("com.termux.x11.CmdEntryPoint"))
+                android.os.Process.killProcess(pid);
         }
     }
 

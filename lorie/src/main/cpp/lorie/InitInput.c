@@ -155,7 +155,9 @@ lorieTouchProc(DeviceIntPtr device, int what) {
         case DEVICE_INIT:
             device->public.on = FALSE;
 
-            map[0] = 1;
+            /* X button maps are one-based. Touch pointer emulation uses button 1;
+               leaving map[1] at zero disables clicks for mouse-based Wine/Qt UI. */
+            map[1] = 1;
             btn_labels[0] = XIGetKnownProperty(BTN_LABEL_PROP_BTN_LEFT);
             axes_labels[0] = XIGetKnownProperty(AXIS_LABEL_PROP_ABS_MT_POSITION_X);
             axes_labels[1] = XIGetKnownProperty(AXIS_LABEL_PROP_ABS_MT_POSITION_Y);

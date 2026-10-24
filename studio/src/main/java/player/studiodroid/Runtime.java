@@ -1,6 +1,7 @@
 package player.studiodroid;
 
 import android.content.Context;
+import android.app.ActivityManager;
 import android.os.Build;
 
 import java.io.File;
@@ -23,7 +24,25 @@ final class Runtime {
         String chosen = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getString("engine", null);
         if (chosen != null)
             return chosen;
-        return arch().equals("x86_64") ? "native" : "box64";
+        // FEX runs the ARM64EC Wine build directly on ARM and avoids box64's large x86_64
+        // address space and translation cache. Keep the preference override for devices where
+        // a particular Studio build still needs box64.
+        return arch().equals("x86_64") ? "native" : "fex";
+    }
+
+    /** Avoid starting an empty, WebView2-backed Studio while a constrained phone shows Places. */
+    static boolean lowMemoryDevice(Context ctx) {
+        ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        if (am != null)
+            am.getMemoryInfo(info);
+        return (am != null && am.isLowRamDevice())
+                || (info.totalMem > 0 && info.totalMem <= 8L * 1024L * 1024L * 1024L);
+    }
+
+    /** Internal X11 size for mobile mode; the renderer scales this back to the phone's full view. */
+    static int mobilePixels(Context ctx, int pixels) {
+        return lowMemoryDevice(ctx) ? Math.max(1, Math.round(pixels * 0.60f)) : pixels;
     }
 
     /**
@@ -74,7 +93,10 @@ final class Runtime {
 
     static int studioDpi(Context ctx) {
         int density = ctx.getResources().getDisplayMetrics().densityDpi;
-        return Math.max(96, Math.min(240, Math.round(96f * density / 160 * 0.6f / 24) * 24));
+        int dpi = Math.max(96, Math.min(240, Math.round(96f * density / 160 * 0.6f / 24) * 24));
+        // Smaller Windows surfaces reduce Studio's UI texture and backing-store footprint. The
+        // touch plugin compensates with Android density, so its controls keep their phone size.
+        return lowMemoryDevice(ctx) ? Math.max(96, Math.round(dpi * 0.60f / 24) * 24) : dpi;
     }
 
     static File rootfs(Context ctx) {
@@ -105,6 +127,7 @@ final class Runtime {
             cmd.addAll(Arrays.asList("-b", "/apex"));
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
+                "SD_LOW_MEMORY=" + (lowMemoryDevice(ctx) ? "1" : "0"),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
                 "SD_DISPLAY_W=" + realSize(ctx).x, "SD_DISPLAY_H=" + realSize(ctx).y,
