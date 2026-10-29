@@ -134,6 +134,15 @@ def play_view(tree, client_screen=None):
     return min(sized, key=lambda w: (round(abs(w.w / w.h - want), 2), -w.w * w.h))
 
 
+def picture_rect(view, main):
+    """The 3D view's picture on the X screen. Its X window's reported position leaves out Studio's window
+    origin: with the frame and title bar above and left of the screen, the picture is drawn that far up and
+    left of it (here 4 px left, 30 px up). Cropping the reported rectangle showed Studio's bezel and command
+    bar under the picture."""
+    x, y, w, h = view.geometry()
+    return x + main.x, y + main.y, w, h
+
+
 def dialog_open(tree, main):
     """A Studio window other than the main one that someone has to see (dialogs, not tooltips)."""
     return any(w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
@@ -340,7 +349,7 @@ class MobileFit:
             client = CONTROLS.view == 'Client' and CONTROLS.layout.get('screen')
             view = play_view(tree, client or None)
             if view:
-                report_page(size, 'crop %d %d %d %d' % view.geometry(), page, ui)
+                report_page(size, 'crop %d %d %d %d' % picture_rect(view, main), page, ui)
                 return
         if dialog_open(tree, main):
             # Cloud plugins can leave this modal open forever. The touch plugin is already mounted
@@ -374,7 +383,7 @@ class MobileFit:
         if now - self.changed < 2:
             report_page(size, 'crop off', page, ui)
             return
-        vx, vy, vw, vh = view.geometry()
+        vx, vy, vw, vh = picture_rect(view, main)
         sw, sh = size
         W, H = target
         # Estimate desktop chrome from the current layout. Shrink the requested viewport until the

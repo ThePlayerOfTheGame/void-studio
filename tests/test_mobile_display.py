@@ -68,6 +68,18 @@ class MobileDisplayTests(unittest.TestCase):
         self.assertEqual(report[1], 'crop 0 240 822 1533')
         self.assertEqual(self.fit.attempts, 0)
 
+    def test_crop_follows_the_picture_inside_studio_frame_offset(self):
+        # Studio's frame and title bar sit above and left of the screen: the 3D view is drawn 4 px left and
+        # 30 px up of the position its surface reports, so the crop must be taken from the picture.
+        main = window(1304, 1190, x=-4, y=-30, name='Place - Roblox Studio', depth=1, id=1)
+        view = window(556, 971, x=367, y=132)
+        for playing in (False, True):
+            with patch.object(fill, 'PLAY', playing):
+                self.fit.step([main, view], (648, 1131), (1296, 1178), main, 'place', True)
+                self.now += 4
+                self.fit.step([main, view], (648, 1131), (1296, 1178), main, 'place', True)
+                self.assertEqual(self.reports[-1][1], 'crop 363 102 556 971')
+
     def test_home_preview_does_not_grow_framebuffer(self):
         for _ in range(10):
             report = self.step((1080, 2028), window(125, 125), page='home')

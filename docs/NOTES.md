@@ -206,6 +206,10 @@ made larger than the phone and the display shows only the 3D view's part of it:
 - studiowin fill now puts Studio's title bar above the screen. With it on screen Wine put the X window at
   the client area (y = 39) but Studio's Direct3D surfaces without that offset: touches landed 39 px below
   what they hit on screen (in desktop mode too).
+- Studio's frame sits above and left of the screen (its window origin is -4,-30 here), and the 3D picture is
+  drawn at the surface's reported position plus that origin. Cropping the reported rectangle showed Studio's
+  bezel and command bar under the bottom and right edges. `picture_rect` in fill.py adds the origin; the crop
+  then feeds the touch mapping and the drawn controls alike.
 - Guards: a crop file is deleted when mobile mode starts and when Studio starts; mobile mode starts from
   the native resolution; a window or surface reaching past the screen (Studio's window is at least 960 px
   wide) first gets a screen big enough for it.
