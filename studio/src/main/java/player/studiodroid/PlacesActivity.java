@@ -45,17 +45,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Mobile mode's place picker, standing in for Studio's start page: the experiences the signed-in
- * account can edit (its own, each group's, other creators' it opened before), each opening into its
- * places, plus a new place. Looks like the touch layout (WebStudio's dark style). The list comes from
- * scripts/places.py in the rootfs (it reads the account Studio signed in with); the last one is kept and
- * shown at once while a fresh one loads.
+ * Mobile mode's place picker, standing in for Studio's start page and styled like it: a side menu (New
+ * File, Home, My Experiences, each group, other creators, Local Files, Templates), Home with rows of
+ * recent experiences and templates, and card grids with each experience's thumbnail, privacy, modified
+ * date and creator. The list comes from scripts/places.py in the rootfs (it reads the account Studio
+ * signed in with); the last one is kept and shown at once while a fresh one loads.
  */
 public class PlacesActivity extends Activity {
     private static final String TAG = "StudioDroid";
-    // WebStudio's palette (Foundation dark tokens)
-    private static final int NAV = 0xff121215, PANEL = 0xff191a1f, RAISE = 0xff202227, LINE = 0x1fd0d9fb,
-            TEXT = 0xfff7f7f8, TEXT2 = 0xffd5d7dd, DIM = 0xff8a8c95, ACCENT = 0xff335fff, WASH = 0xff1f2a4b;
+    // Studio's start page (dark): page and side menu, cards, borders, the FILE bar.
+    private static final int NAV = 0xff1f2024, PANEL = 0xff1f2024, RAISE = 0xff2b2d33, LINE = 0xff303136,
+            TEXT = 0xffffffff, TEXT2 = 0xffd5d7dd, DIM = 0xffa2a4ab, ACCENT = 0xff335fff, WASH = 0xff3a3c44,
+            FILEBAR = 0xff353535, SELECTED = 0xff000000;
 
     /** Prevent the Studio home-page watcher from putting a second picker above this one. */
     static volatile boolean active;
@@ -75,10 +76,14 @@ public class PlacesActivity extends Activity {
     private float dp;
     private LinearLayout list;
     private ScrollView scroll;
-    private View localFilesHeader;
-    private TextView subtitle, state;
+    private TextView subtitle, state, pageTitle;
     private EditText search;
     private JSONObject data;
+    /** The side menu's page: home, mine, group:N (section index), others, files, templates. */
+    private String page = "home";
+    private FrameLayout frame;
+    private View drawer, scrim;
+    private LinearLayout drawerItems;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -96,52 +101,80 @@ public class PlacesActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(PANEL);
 
-        // top bar
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.VERTICAL);
-        bar.setBackgroundColor(NAV);
-        bar.setPadding(px(18), px(14), px(18), px(12));
-        LinearLayout heading = new LinearLayout(this);
-        heading.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("Places", 22, TEXT, true);
-        heading.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView file = text("File", 13, TEXT2, true);
+        // Studio's thin FILE bar, then the page's own bar with the side menu button.
+        LinearLayout fileBar = new LinearLayout(this);
+        fileBar.setBackgroundColor(FILEBAR);
+        fileBar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView file = text("FILE", 12, TEXT2, false);
         file.setGravity(Gravity.CENTER);
+        file.setPadding(px(12), 0, px(12), 0);
         file.setBackground(pressable());
         file.setOnClickListener(v -> showFileMenu(v));
-        heading.addView(file, new LinearLayout.LayoutParams(px(48), px(40)));
-        bar.addView(heading);
-        subtitle = text("", 14, DIM, true);
-        bar.addView(subtitle);
-        root.addView(bar);
-        root.addView(line());
+        fileBar.addView(file, new LinearLayout.LayoutParams(-2, -1));
+        subtitle = text("", 12, TEXT2, false);
+        subtitle.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        subtitle.setPadding(0, 0, px(12), 0);
+        fileBar.addView(subtitle, new LinearLayout.LayoutParams(0, -1, 1));
+        root.addView(fileBar, new LinearLayout.LayoutParams(-1, px(32)));
 
-        // search
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(NAV);
+        bar.setPadding(px(4), px(6), px(12), px(6));
+        TextView menu = text("\u2630", 22, TEXT, false);
+        menu.setGravity(Gravity.CENTER);
+        menu.setBackground(pressable());
+        menu.setContentDescription("Menu");
+        menu.setOnClickListener(v -> showDrawer(true));
+        bar.addView(menu, new LinearLayout.LayoutParams(px(48), px(48)));
+        pageTitle = text("Home", 22, TEXT, true);
+        pageTitle.setPadding(px(6), 0, 0, 0);
+        bar.addView(pageTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(bar);
+
+        // search (filters the page)
         search = new EditText(this);
-        search.setHint("Find an experience");
+        search.setHint("Search");
         search.setHintTextColor(DIM);
         search.setTextColor(TEXT);
-        search.setTextSize(16);
-        search.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        search.setTextSize(15);
         search.setSingleLine(true);
-        search.setBackground(round(NAV, px(8), LINE));
-        search.setPadding(px(14), px(10), px(14), px(10));
+        search.setBackground(round(0xff16171a, px(8), LINE));
+        search.setPadding(px(14), px(9), px(14), px(9));
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) {}
             public void afterTextChanged(Editable s) { draw(); }
         });
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
-        slp.setMargins(px(12), px(12), px(12), px(4));
+        slp.setMargins(px(12), px(2), px(12), px(4));
         root.addView(search, slp);
 
         scroll = new ScrollView(this);
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(px(6), px(4), px(6), px(24));
+        list.setPadding(px(12), px(4), px(12), px(28));
         scroll.addView(list);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        setContentView(root);
+
+        // The side menu slides over the page, with a scrim behind it.
+        frame = new FrameLayout(this);
+        frame.addView(root, new FrameLayout.LayoutParams(-1, -1));
+        scrim = new View(this);
+        scrim.setBackgroundColor(0x99000000);
+        scrim.setVisibility(View.GONE);
+        scrim.setOnClickListener(v -> showDrawer(false));
+        frame.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+        ScrollView drawerScroll = new ScrollView(this);
+        drawerScroll.setBackground(edge(NAV));
+        drawerItems = new LinearLayout(this);
+        drawerItems.setOrientation(LinearLayout.VERTICAL);
+        drawerItems.setPadding(px(10), px(14), px(10), px(14));
+        drawerScroll.addView(drawerItems);
+        drawer = drawerScroll;
+        drawer.setVisibility(View.GONE);
+        frame.addView(drawer, new FrameLayout.LayoutParams(px(272), -1, Gravity.START));
+        setContentView(frame);
 
         state = text("Loading your places…", 15, DIM, true);
         state.setPadding(px(12), px(16), px(12), px(16));
@@ -164,6 +197,14 @@ public class PlacesActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (drawer.getVisibility() == View.VISIBLE) {
+            showDrawer(false);
+            return;
+        }
+        if (!page.equals("home")) {
+            goTo("home");
+            return;
+        }
         if (desktop) {
             startActivity(new Intent(this, HomeActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
             finish();
@@ -254,12 +295,34 @@ public class PlacesActivity extends Activity {
         }
     }
 
+    private JSONArray sections() {
+        return data == null ? null : data.optJSONArray("sections");
+    }
+
+    private JSONObject section(String kind) {
+        JSONArray all = sections();
+        for (int i = 0; all != null && i < all.length(); i++)
+            if (kind.equals(all.optJSONObject(i).optString("kind")))
+                return all.optJSONObject(i);
+        return null;
+    }
+
+    private List<JSONObject> filtered(JSONArray items) {
+        String q = search.getText().toString().trim().toLowerCase();
+        List<JSONObject> shown = new ArrayList<>();
+        for (int k = 0; items != null && k < items.length(); k++) {
+            JSONObject item = items.optJSONObject(k);
+            if (item != null && (q.isEmpty() || item.optString("name").toLowerCase().contains(q)))
+                shown.add(item);
+        }
+        return shown;
+    }
+
     private void draw() {
         if (dead)
             return;
         list.removeAllViews();
-        localFilesHeader = null;
-        list.addView(newPlaceRow());
+        drawDrawer();
         if (!fresh) {
             state.setText("Checking your Studio sign-in…");
             list.addView(state);
@@ -270,6 +333,7 @@ public class PlacesActivity extends Activity {
             return;
         }
         if (!data.optBoolean("signedIn")) {
+            list.addView(newFileRow());
             state.setText("Sign in to Roblox to load your experiences. The sign-in page will appear here.");
             list.addView(state);
             Button signIn = new Button(this);
@@ -285,46 +349,394 @@ public class PlacesActivity extends Activity {
                 finish();
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, px(52));
-            lp.setMargins(px(12), px(8), px(12), px(12));
+            lp.setMargins(0, px(8), 0, px(12));
             list.addView(signIn, lp);
             return;
         }
         JSONObject user = data.optJSONObject("user");
         if (user != null)
-            subtitle.setText(user.optString("displayName", user.optString("name")) + "  ·  @" + user.optString("name"));
-        String q = search.getText().toString().trim().toLowerCase();
-        JSONArray sections = data.optJSONArray("sections");
-        for (int i = 0; sections != null && i < sections.length(); i++) {
-            JSONObject section = sections.optJSONObject(i);
-            JSONArray items = section.optJSONArray("items");
-            List<JSONObject> shown = new ArrayList<>();
-            for (int k = 0; items != null && k < items.length(); k++) {
-                JSONObject item = items.optJSONObject(k);
-                if (q.isEmpty() || item.optString("name").toLowerCase().contains(q))
-                    shown.add(item);
-            }
-            if (shown.isEmpty())
-                continue;
-            String kind = section.optString("kind");
-            View sectionHeader = header(section.optString("title"),
-                    kind.equals("group") ? "Group" : kind.equals("creator") ? "Created by this player" : null);
-            if (kind.equals("files")) localFilesHeader = sectionHeader;
-            list.addView(sectionHeader);
-            for (JSONObject item : shown)
-                list.addView(kind.equals("files") ? fileRow(item) : experienceRow(item));
+            subtitle.setText(user.optString("displayName", user.optString("name")) + "  @" + user.optString("name"));
+        if (page.equals("home")) drawHome();
+        else if (page.equals("files")) drawFiles(false);
+        else if (page.equals("templates")) drawGrid(filtered(data.optJSONArray("templates")), true);
+        else if (page.equals("others")) drawOthers();
+        else if (page.startsWith("group:")) {
+            JSONObject g = sections().optJSONObject(Integer.parseInt(page.substring(6)));
+            drawGrid(filtered(g == null ? null : g.optJSONArray("items")), false);
+        } else {
+            JSONObject mine = section("mine");
+            drawGrid(filtered(mine == null ? null : mine.optJSONArray("items")), false);
         }
     }
 
-    // ---------------------------------------------------------------- rows
+    // ---------------------------------------------------------------- pages
 
-    private View newPlaceRow() {
+    private void drawHome() {
+        JSONObject recent = section("recent");
+        if (recent == null) recent = section("mine");
+        List<JSONObject> experiences = filtered(recent == null ? null : recent.optJSONArray("items"));
+        if (!experiences.isEmpty()) {
+            list.addView(heading("My Recent Experiences", null, () -> goTo("mine")));
+            list.addView(cardRow(experiences, false));
+        }
+        List<JSONObject> templates = filtered(data.optJSONArray("templates"));
+        if (!templates.isEmpty()) {
+            list.addView(heading("Open a Template",
+                    "See what's possible on Roblox in popular genres with ready-made experiences, or start from scratch.",
+                    () -> goTo("templates")));
+            list.addView(cardRow(templates, true));
+        }
+        drawFiles(true);
+    }
+
+    private void drawFiles(boolean onHome) {
+        JSONObject files = section("files");
+        List<JSONObject> shown = filtered(files == null ? null : files.optJSONArray("items"));
+        if (onHome) {
+            if (shown.isEmpty()) return;
+            list.addView(heading("Local Files", null, () -> goTo("files")));
+            shown = shown.subList(0, Math.min(4, shown.size()));
+        } else {
+            list.addView(newFileRow());
+            if (shown.isEmpty()) {
+                state.setText("No place files on this phone yet.");
+                list.addView(state);
+            }
+        }
+        for (JSONObject item : shown)
+            list.addView(fileRow(item));
+    }
+
+    private void drawOthers() {
+        JSONArray all = sections();
+        for (int i = 0; all != null && i < all.length(); i++) {
+            JSONObject section = all.optJSONObject(i);
+            if (!"creator".equals(section.optString("kind"))) continue;
+            List<JSONObject> shown = filtered(section.optJSONArray("items"));
+            if (shown.isEmpty()) continue;
+            list.addView(heading(section.optString("title"), null, null));
+            list.addView(grid(shown, false));
+        }
+    }
+
+    private void drawGrid(List<JSONObject> items, boolean template) {
+        if (items.isEmpty()) {
+            state.setText(search.getText().length() > 0 ? "Nothing matches." : "Nothing here yet.");
+            list.addView(state);
+            return;
+        }
+        list.addView(grid(items, template));
+    }
+
+    private void goTo(String next) {
+        page = next;
+        search.setText("");
+        pageTitle.setText(pageName(next));
+        showDrawer(false);
+        draw();
+        scroll.scrollTo(0, 0);
+    }
+
+    private String pageName(String p) {
+        if (p.equals("home")) return "Home";
+        if (p.equals("mine")) return "My Experiences";
+        if (p.equals("others")) return "Other Creators";
+        if (p.equals("files")) return "Local Files";
+        if (p.equals("templates")) return "Templates";
+        if (p.startsWith("group:") && sections() != null) {
+            JSONObject g = sections().optJSONObject(Integer.parseInt(p.substring(6)));
+            if (g != null) return g.optString("title");
+        }
+        return "Places";
+    }
+
+    // ---------------------------------------------------------------- side menu
+
+    private void showDrawer(boolean show) {
+        drawer.setVisibility(show ? View.VISIBLE : View.GONE);
+        scrim.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) {
+            drawer.setTranslationX(-px(272));
+            drawer.animate().translationX(0).setDuration(160).start();
+        }
+    }
+
+    private void drawDrawer() {
+        drawerItems.removeAllViews();
+        LinearLayout create = new LinearLayout(this);
+        create.setGravity(Gravity.CENTER_VERTICAL);
+        create.setPadding(px(8), px(8), px(8), px(8));
+        create.setBackground(pressable());
+        TextView plus = text("+", 20, TEXT, true);
+        plus.setGravity(Gravity.CENTER);
+        plus.setBackground(round(ACCENT, px(4), 0));
+        create.addView(plus, new LinearLayout.LayoutParams(px(26), px(26)));
+        TextView label = text("New File", 15, TEXT, true);
+        label.setPadding(px(12), 0, 0, 0);
+        create.addView(label);
+        create.setOnClickListener(v -> { showDrawer(false); createPlace(v); });
+        drawerItems.addView(create);
+        View gap = new View(this);
+        drawerItems.addView(gap, new LinearLayout.LayoutParams(1, px(14)));
+        drawerItems.addView(drawerItem("\u2302", "Home", "home"));
+        drawerItems.addView(drawerItem("\u25a6", "My Experiences", "mine"));
+        JSONArray all = sections();
+        boolean groups = false, others = false;
+        for (int i = 0; all != null && i < all.length(); i++) {
+            JSONObject section = all.optJSONObject(i);
+            String kind = section.optString("kind");
+            if (kind.equals("group")) {
+                if (!groups) {
+                    drawerItems.addView(drawerHeading("Groups"));
+                    groups = true;
+                }
+                drawerItems.addView(drawerItem("\u25c9", section.optString("title"), "group:" + i));
+            } else if (kind.equals("creator")) {
+                others = true;
+            }
+        }
+        if (others) drawerItems.addView(drawerItem("\u263a", "Other Creators", "others"));
+        drawerItems.addView(drawerHeading("This phone"));
+        drawerItems.addView(drawerItem("\u2630", "Local Files", "files"));
+        drawerItems.addView(drawerItem("\u25a4", "Templates", "templates"));
+    }
+
+    private View drawerHeading(String title) {
+        TextView t = text(title.toUpperCase(), 11.5f, DIM, true);
+        t.setPadding(px(10), px(16), px(10), px(4));
+        return t;
+    }
+
+    private View drawerItem(String glyph, String title, String target) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(px(10), 0, px(10), 0);
+        boolean on = target.equals(page);
+        row.setBackground(on ? round(SELECTED, px(6), 0) : pressable());
+        TextView icon = text(glyph, 17, on ? TEXT : TEXT2, false);
+        icon.setGravity(Gravity.CENTER);
+        row.addView(icon, new LinearLayout.LayoutParams(px(24), -1));
+        TextView label = text(title, 14.5f, on ? TEXT : TEXT2, on);
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        label.setPadding(px(12), 0, 0, 0);
+        row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        row.setOnClickListener(v -> goTo(target));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, px(44));
+        lp.bottomMargin = px(2);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    // ---------------------------------------------------------------- cards
+
+    /** A start-page section heading, with its "See All" button. */
+    private View heading(String title, String note, Runnable seeAll) {
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.VERTICAL);
+        h.setPadding(0, px(18), 0, px(8));
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(text(title, 19, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        if (seeAll != null) {
+            TextView all = text("See All", 13, TEXT, true);
+            all.setGravity(Gravity.CENTER);
+            all.setPadding(px(12), px(6), px(12), px(6));
+            all.setBackground(round(Color.TRANSPARENT, px(8), 0xff5c5e66));
+            all.setOnClickListener(v -> seeAll.run());
+            top.addView(all);
+        }
+        h.addView(top);
+        if (note != null) {
+            TextView n = text(note, 13, DIM, false);
+            n.setPadding(0, px(2), 0, 0);
+            h.addView(n);
+        }
+        return h;
+    }
+
+    private View cardRow(List<JSONObject> items, boolean template) {
+        android.widget.HorizontalScrollView h = new android.widget.HorizontalScrollView(this);
+        h.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        int width = px(150);
+        for (JSONObject item : items.subList(0, Math.min(12, items.size()))) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(width, -2);
+            lp.rightMargin = px(10);
+            row.addView(card(item, template, width), lp);
+        }
+        h.addView(row);
+        return h;
+    }
+
+    private View grid(List<JSONObject> items, boolean template) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        int columns = getResources().getDisplayMetrics().widthPixels > px(600) ? 3 : 2;
+        int width = (getResources().getDisplayMetrics().widthPixels - px(24) - px(10) * (columns - 1)) / columns;
+        LinearLayout row = null;
+        for (int k = 0; k < items.size(); k++) {
+            if (k % columns == 0) {
+                row = new LinearLayout(this);
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+                rp.topMargin = px(10);
+                column.addView(row, rp);
+            }
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(width, -2);
+            if (k % columns != columns - 1) lp.rightMargin = px(10);
+            row.addView(card(items.get(k), template, width), lp);
+        }
+        return column;
+    }
+
+    /** A start-page card: picture, privacy badge, name, modified date, creator, and a menu. */
+    private View card(JSONObject item, boolean template, int width) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(round(RAISE, px(6), 0));
+        c.setPadding(px(6), px(6), px(6), px(8));
+        c.setClickable(true);
+        c.setForeground(pressableForeground());
+        ImageView picture = new ImageView(this);
+        picture.setBackground(round(0xff3a3c44, px(4), 0));
+        picture.setClipToOutline(true);
+        picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        int inner = width - px(12);
+        c.addView(picture, new LinearLayout.LayoutParams(inner, inner));
+        String url = item.optString("thumbnail");
+        if (url.isEmpty() || url.equals("null")) url = item.optString("icon");
+        loadIcon(picture, url);
+        if (!template) {
+            String privacy = item.optString("privacy");
+            if (!privacy.isEmpty() && !privacy.equals("null")) {
+                TextView badge = text(privacy, 10.5f, TEXT, true);
+                badge.setBackground(round(0xff000000, px(4), 0));
+                badge.setPadding(px(6), px(1), px(6), px(2));
+                LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-2, -2);
+                bp.topMargin = px(8);
+                c.addView(badge, bp);
+            }
+        }
+        LinearLayout nameRow = new LinearLayout(this);
+        TextView name = text(item.optString("name"), 13.5f, TEXT, true);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        nameRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!template) {
+            TextView more = text("\u22ee", 17, TEXT2, true);
+            more.setGravity(Gravity.CENTER);
+            more.setOnClickListener(v -> placesMenu(v, item));
+            nameRow.addView(more, new LinearLayout.LayoutParams(px(24), px(26)));
+        }
+        LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(-1, -2);
+        np.topMargin = px(template ? 10 : 4);
+        c.addView(nameRow, np);
+        if (!template) {
+            String modified = modified(item.optString("updated"));
+            if (!modified.isEmpty()) c.addView(text("Modified " + modified, 11, DIM, false));
+            String creator = item.optString("creator");
+            if (!creator.isEmpty() && !creator.equals("null")) {
+                TextView by = text("@" + creator, 11, DIM, false);
+                by.setSingleLine(true);
+                by.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                c.addView(by);
+            }
+            long universe = item.optLong("id");
+            c.setOnClickListener(v -> {
+                long root = item.optLong("rootPlaceId");
+                if (root > 0)
+                    open("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:" + root + "+universeId:" + universe,
+                            item.optString("name"), item.optString("icon"), item.optString("creator"));
+                else
+                    placesMenu(v, item);
+            });
+        } else {
+            c.setOnClickListener(v -> openTemplate(v, item));
+        }
+        return c;
+    }
+
+    private static String modified(String iso) {
+        if (iso == null || iso.length() < 16) return "";
+        try {
+            java.time.ZonedDateTime t = java.time.OffsetDateTime.parse(iso).atZoneSameInstant(java.time.ZoneId.systemDefault());
+            return t.format(java.time.format.DateTimeFormatter.ofPattern("MM/dd/yyyy h:mm a", java.util.Locale.US));
+        } catch (RuntimeException e) {
+            return iso.substring(0, 10);
+        }
+    }
+
+    /** The card's menu: the experience's places (each opens), as the start page's "..." menu. */
+    private void placesMenu(View anchor, JSONObject item) {
+        long universe = item.optLong("id");
+        PopupMenu menu = new PopupMenu(this, anchor);
+        menu.getMenu().add(0, 0, 0, "Loading places…").setEnabled(false);
+        menu.show();
+        pool.execute(() -> {
+            JSONArray found = null;
+            try {
+                found = new JSONObject(run("places", String.valueOf(universe))).optJSONArray("places");
+            } catch (JSONException ignored) {
+            }
+            JSONArray result = found;
+            handler.post(() -> {
+                if (dead) return;
+                menu.dismiss();
+                PopupMenu places = new PopupMenu(this, anchor);
+                List<long[]> ids = new ArrayList<>();
+                if (result == null || result.length() == 0) {
+                    places.getMenu().add(0, 0, 0, "Open " + item.optString("name"));
+                    ids.add(new long[] {item.optLong("rootPlaceId")});
+                } else {
+                    for (int k = 0; k < result.length(); k++) {
+                        JSONObject pl = result.optJSONObject(k);
+                        boolean start = pl.optLong("id") == item.optLong("rootPlaceId");
+                        places.getMenu().add(0, k, k, pl.optString("name") + (start ? "  (start place)" : ""));
+                        ids.add(new long[] {pl.optLong("id")});
+                    }
+                }
+                places.setOnMenuItemClickListener(m -> {
+                    long place = ids.get(m.getItemId())[0];
+                    if (place > 0)
+                        open("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:" + place + "+universeId:" + universe,
+                                item.optString("name"), item.optString("icon"), item.optString("creator"));
+                    return true;
+                });
+                places.show();
+            });
+        });
+    }
+
+    /** Studio copies a template into a new place; here the template's place file becomes a new local file. */
+    private void openTemplate(View trigger, JSONObject item) {
+        trigger.setEnabled(false);
+        Toast.makeText(this, "Copying " + item.optString("name") + "…", Toast.LENGTH_SHORT).show();
+        pool.execute(() -> {
+            JSONObject made = null;
+            try {
+                made = new JSONObject(run("template", String.valueOf(item.optLong("placeId")), item.optString("name")));
+            } catch (JSONException ignored) {
+            }
+            JSONObject result = made;
+            handler.post(() -> {
+                if (dead) return;
+                trigger.setEnabled(true);
+                if (result == null || result.optString("file").isEmpty()) {
+                    Toast.makeText(this, "Couldn't copy the template", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                open(result.optString("file"), result.optString("name"), item.optString("thumbnail"), null);
+            });
+        });
+    }
+
+    private View newFileRow() {
         LinearLayout row = row(px(56));
         TextView plus = text("+", 24, TEXT, true);
         plus.setGravity(Gravity.CENTER);
-        plus.setBackground(round(ACCENT, px(10), 0));
-        row.addView(plus, new LinearLayout.LayoutParams(px(44), px(44)));
-        LinearLayout words = words("New place", "A baseplate, on this phone");
-        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        plus.setBackground(round(ACCENT, px(6), 0));
+        row.addView(plus, new LinearLayout.LayoutParams(px(40), px(40)));
+        row.addView(words("New File", "A baseplate, on this phone"), new LinearLayout.LayoutParams(0, -2, 1));
         row.setOnClickListener(this::createPlace);
         return row;
     }
@@ -346,20 +758,8 @@ public class PlacesActivity extends Activity {
                     startActivity(new Intent(this, FilePickerActivity.class)
                             .putExtra(FilePickerActivity.EXTRA_ACTION, "openfile"));
                     break;
-                case 3:
-                    search.setText("");
-                    scroll.smoothScrollTo(0, 0);
-                    search.requestFocus();
-                    break;
-                case 4:
-                    search.setText("");
-                    scroll.post(() -> {
-                        if (localFilesHeader != null)
-                            scroll.smoothScrollTo(0, localFilesHeader.getTop());
-                        else
-                            Toast.makeText(this, "No local places yet", Toast.LENGTH_SHORT).show();
-                    });
-                    break;
+                case 3: goTo("mine"); break;
+                case 4: goTo("files"); break;
                 case 5: load(); break;
                 case 6:
                     MobileOverlay.useDesktopMode(this);
@@ -398,107 +798,16 @@ public class PlacesActivity extends Activity {
         });
     }
 
-    private View header(String title, String note) {
-        LinearLayout h = new LinearLayout(this);
-        h.setOrientation(LinearLayout.VERTICAL);
-        h.setPadding(px(12), px(18), px(12), px(6));
-        h.addView(text(title, 17, TEXT, true));
-        if (note != null)
-            h.addView(text(note, 13, DIM, true));
-        return h;
-    }
-
-    private View experienceRow(JSONObject item) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout row = row(px(68));
-        ImageView icon = new ImageView(this);
-        icon.setBackground(round(RAISE, px(10), 0));
-        icon.setClipToOutline(true);
-        icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        row.addView(icon, new LinearLayout.LayoutParams(px(48), px(48)));
-        String sub = item.optString("creator");
-        String updated = item.optString("updated");
-        if (updated.length() >= 10)
-            sub += (sub.isEmpty() ? "" : "  ·  ") + "updated " + updated.substring(0, 10);
-        row.addView(words(item.optString("name"), sub), new LinearLayout.LayoutParams(0, -2, 1));
-        TextView chev = text("›", 26, DIM, false);
-        chev.setPadding(px(14), px(8), px(4), px(8));   // its own target: expanding is a separate action
-        row.addView(chev);
-        box.addView(row);
-        LinearLayout places = new LinearLayout(this);
-        places.setOrientation(LinearLayout.VERTICAL);
-        places.setVisibility(View.GONE);
-        box.addView(places);
-        loadIcon(icon, item.optString("icon"));
-
-        // Tapping the experience opens its start place at once. The chevron is for experiences that
-        // have more than one place: it lists them, and each lists row opens on a tap.
-        long universe = item.optLong("id");
-        row.setOnClickListener(v -> {
-            long root = item.optLong("rootPlaceId");
-            if (root > 0)
-                open("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:" + root + "+universeId:" + universe,
-                        item.optString("name"), item.optString("icon"), item.optString("creator"));
-            else   // no root place in the listing: fall back to the place list
-                togglePlaces(places, chev, item);
-        });
-        chev.setOnClickListener(v -> togglePlaces(places, chev, item));
-        return box;
-    }
-
-    private void togglePlaces(LinearLayout places, TextView chev, JSONObject item) {
-        if (places.getVisibility() == View.VISIBLE) {
-            places.setVisibility(View.GONE);
-            chev.setText("›");
-            return;
-        }
-        chev.setText("⌄");
-        places.setVisibility(View.VISIBLE);
-        places.removeAllViews();
-        places.addView(text("  Loading places…", 14, DIM, true));
-        long universe = item.optLong("id");
-        pool.execute(() -> {
-            JSONArray found = null;
-            try {
-                found = new JSONObject(run("places", String.valueOf(universe))).optJSONArray("places");
-            } catch (JSONException ignored) {
-            }
-            JSONArray result = found;
-            handler.post(() -> {
-                places.removeAllViews();
-                if (result == null || result.length() == 0) {
-                    // Roblox would not list them: the start place is enough to open the experience.
-                    places.addView(placeRow(item.optString("name"), item.optLong("rootPlaceId"), universe, true,
-                            item.optString("icon"), item.optString("creator")));
-                    return;
-                }
-                for (int k = 0; k < result.length(); k++) {
-                    JSONObject p = result.optJSONObject(k);
-                    places.addView(placeRow(p.optString("name"), p.optLong("id"), universe,
-                            p.optLong("id") == item.optLong("rootPlaceId"),
-                            item.optString("icon"), item.optString("creator")));
-                }
-            });
-        });
-    }
-
-    private View placeRow(String name, long placeId, long universe, boolean start, String icon, String creator) {
-        LinearLayout row = row(px(50));
-        row.setPadding(px(64), 0, px(12), 0);
-        row.addView(words(name, start ? "Start place" : "Place " + placeId), new LinearLayout.LayoutParams(0, -2, 1));
-        TextView open = text("Open", 15, TEXT, true);
-        open.setBackground(round(ACCENT, px(16), 0));
-        open.setPadding(px(16), px(6), px(16), px(6));
-        row.addView(open);
-        row.setOnClickListener(v -> open("roblox-studio:1+launchmode:edit+task:EditPlace+placeId:" + placeId
-                + "+universeId:" + universe, name, icon, creator));
-        return row;
-    }
-
     private View fileRow(JSONObject item) {
         LinearLayout row = row(px(56));
-        row.addView(words(item.optString("name"), item.optString("file")), new LinearLayout.LayoutParams(0, -2, 1));
+        TextView icon = text("\u25a7", 20, TEXT2, false);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(round(RAISE, px(6), 0));
+        row.addView(icon, new LinearLayout.LayoutParams(px(40), px(40)));
+        long when = item.optLong("modified");
+        String sub = when > 0 ? "Modified " + java.time.Instant.ofEpochSecond(when).atZone(java.time.ZoneId.systemDefault())
+                .format(java.time.format.DateTimeFormatter.ofPattern("MM/dd/yyyy h:mm a", java.util.Locale.US)) : item.optString("file");
+        row.addView(words(item.optString("name"), sub), new LinearLayout.LayoutParams(0, -2, 1));
         row.setOnClickListener(v -> open(item.optString("file"), item.optString("name")));
         return row;
     }
@@ -601,6 +910,22 @@ public class PlacesActivity extends Activity {
         return d;
     }
 
+    /** The side menu's background: its fill with a 1 px border line on the right. */
+    private android.graphics.drawable.Drawable edge(int fill) {
+        android.graphics.drawable.LayerDrawable d = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[] {new android.graphics.drawable.ColorDrawable(LINE),
+                        new android.graphics.drawable.ColorDrawable(fill)});
+        d.setLayerInset(1, 0, 0, Math.max(1, px(1)), 0);
+        return d;
+    }
+
+    private android.graphics.drawable.Drawable pressableForeground() {
+        android.graphics.drawable.StateListDrawable s = new android.graphics.drawable.StateListDrawable();
+        s.addState(new int[] {android.R.attr.state_pressed}, round(0x22ffffff, px(6), 0));
+        s.addState(new int[] {}, new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        return s;
+    }
+
     private android.graphics.drawable.Drawable pressable() {
         android.graphics.drawable.StateListDrawable s = new android.graphics.drawable.StateListDrawable();
         s.addState(new int[] {android.R.attr.state_pressed}, round(WASH, px(6), 0));
@@ -637,7 +962,7 @@ public class PlacesActivity extends Activity {
                     BitmapFactory.Options opts = new BitmapFactory.Options();
                     int longest = Math.max(bounds.outWidth, bounds.outHeight);
                     opts.inSampleSize = 1;
-                    while (longest > 192 * opts.inSampleSize)
+                    while (longest > 384 * opts.inSampleSize)
                         opts.inSampleSize <<= 1;
                     opts.inPreferredConfig = Bitmap.Config.RGB_565;
                     Bitmap b = BitmapFactory.decodeFile(cached.getPath(), opts);

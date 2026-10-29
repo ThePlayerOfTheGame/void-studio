@@ -831,6 +831,10 @@ public class LorieView extends SurfaceView implements InputStub {
     public void sendTouchEvent(int action, int id, int x, int y) { sendTouchEvent(mNativeContext, action, id, x, y); }
     @FastNative private native void sendTouchEvent(long ptr, int action, int id, int x, int y);
 
+    /** Whether a touch also drives the emulated mouse pointer (off while a game owns the touch). */
+    public void setTouchEmulation(boolean enabled) { setTouchEmulation(mNativeContext, enabled); }
+    @FastNative private native void setTouchEmulation(long ptr, boolean enabled);
+
     public void sendStylusEvent(float x, float y, int pressure, int tiltX, int tiltY, int orientation, int buttons, boolean eraser, boolean mouseMode) { sendStylusEvent(mNativeContext, x, y, pressure, tiltX, tiltY, orientation, buttons, eraser, mouseMode); }
     @FastNative private native void sendStylusEvent(long ptr, float x, float y, int pressure, int tiltX, int tiltY, int orientation, int buttons, boolean eraser, boolean mouseMode);
 

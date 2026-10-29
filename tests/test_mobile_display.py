@@ -134,7 +134,7 @@ class MobileDisplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             mode = Path(directory) / 'mode'
             with patch.object(fill, 'MODE', str(mode)):
-                server = fill.HTTPServer(('127.0.0.1', 0), fill.ModeHandler)
+                server = fill.ThreadingHTTPServer(('127.0.0.1', 0), fill.ModeHandler)
                 thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 url = 'http://127.0.0.1:%d' % server.server_port
@@ -156,7 +156,7 @@ class MobileDisplayTests(unittest.TestCase):
         with patch.object(fill, 'CAMERA_ZOOM', 0.0), \
                 patch.object(fill, 'read_command', lambda: 'tool:move'), \
                 patch.object(fill, 'clear_command') as clear:
-            server = fill.HTTPServer(('127.0.0.1', 0), fill.ModeHandler)
+            server = fill.ThreadingHTTPServer(('127.0.0.1', 0), fill.ModeHandler)
             thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             url = 'http://127.0.0.1:%d' % server.server_port
@@ -183,3 +183,71 @@ class MobileDisplayTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DialogCropTests(unittest.TestCase):
+    def test_dialog_is_reported_with_a_margin_inside_the_screen(self):
+        dlg = types.SimpleNamespace(x=300, y=700, w=470, h=160)
+        self.assertEqual(fill.dialog_crop(dlg, (1080, 1577)), 'crop 288 688 494 184 dialog')
+
+    def test_dialog_at_the_edge_stays_on_the_screen(self):
+        dlg = types.SimpleNamespace(x=0, y=1500, w=500, h=77)
+        self.assertEqual(fill.dialog_crop(dlg, (1080, 1577)), 'crop 0 1488 512 89 dialog')
+
+    def test_largest_answerable_dialog_wins(self):
+        main = window(1080, 1500, depth=1, id=1, name='Roblox Studio')
+        small = window(220, 100, depth=1, id=3, name='x')
+        big = window(470, 160, depth=1, id=4, name='Auto Recovery')
+        for w in (main, small, big):
+            w.cls = 'steam_proton'
+        self.assertIs(fill.dialog_window([main, small, big], main), big)
+
+
+class DialogMirrorTests(unittest.TestCase):
+    INFO = {'title': 'Roblox Studio', 'rect': [300, 600, 360, 160], 'text': ['Save changes?'],
+            'buttons': [{'name': 'Save', 'enabled': True, 'rect': [320, 700, 80, 30]},
+                        {'name': "Don't Save", 'enabled': True, 'rect': [410, 700, 90, 30]}], 'checks': []}
+
+    def test_report_carries_the_dialog_on_one_line(self):
+        lines = []
+        with patch.object(fill, 'report', lines.append):
+            fill.report_page((960, 1554), 'crop 1 2 3 4 dialog', 'place', True, dict(self.INFO))
+        dialog = [l for l in lines[0].split('\n') if l.startswith('dialog ')]
+        self.assertEqual(len(dialog), 1)
+        self.assertIn('"Don\'t Save"', dialog[0])
+
+    def test_read_keeps_a_dialog_with_buttons(self):
+        mirror = fill.DialogMirror()
+        done = types.SimpleNamespace(returncode=0, stdout=__import__('json').dumps(self.INFO) + '\n')
+        with patch.object(mirror, 'helper', return_value=done) as helper:
+            info = mirror.read(window(360, 160, name='Roblox Studio', depth=1, id=9))
+            mirror.read(window(360, 160, name='Roblox Studio', depth=1, id=9))
+        self.assertEqual(helper.call_count, 1)
+        self.assertEqual(info['window'], 9)
+
+    def test_press_without_invoke_clicks_the_button(self):
+        mirror = fill.DialogMirror()
+        mirror.info = dict(self.INFO)
+        clicks = types.SimpleNamespace(click=lambda x, y: clicks.at.append((x, y)), at=[])
+        with patch.object(mirror, 'helper', return_value=types.SimpleNamespace(returncode=3, stdout='')), \
+                patch.object(fill, 'display', return_value=clicks, create=True):
+            mirror.answer('dialog press 1')
+        self.assertEqual(clicks.at, [(455, 715)])
+        self.assertIsNone(mirror.info)
+
+
+class SettingsApiTests(unittest.TestCase):
+    def test_settings_list_has_the_sections_reflection_hides(self):
+        import json
+        api = json.loads((SCRIPT.parent / 'settings_api.json').read_text())
+        for section in ('Studio', 'RenderSettings', 'PhysicsSettings', 'DebugSettings'):
+            self.assertTrue(api.get(section), section)
+        quality = next(p for p in api['RenderSettings'] if p['name'] == 'EditQualityLevel')
+        self.assertEqual((quality['ty'], quality['enum'], quality['write']), ('EnumItem', 'QualityLevel', True))
+
+
+class PlayViewTests(unittest.TestCase):
+    def test_client_view_picks_the_phone_shaped_surface_under_a_stale_server_one(self):
+        tree = [window(954, 1211, x=3, y=47, id=3), window(656, 1145, x=145, y=102, id=4)]
+        self.assertEqual(fill.play_view(tree, [647, 1111]).id, 4)
+        self.assertEqual(fill.play_view(tree).id, 3)

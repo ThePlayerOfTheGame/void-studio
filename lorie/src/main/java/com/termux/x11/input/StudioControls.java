@@ -1,0 +1,319 @@
+package com.termux.x11.input;
+
+/**
+ * Per-finger control ownership. Wine gives Studio a single finger, so movement (keys), look and
+ * zoom (MCP) and jump (key) each use their own channel and only ONE finger at a time, on a GUI
+ * button, is passed through as a real contact.
+ */
+public final class StudioControls {
+    public interface Sink {
+        /** {@code stickX/Y}: the stick finger's viewport position while held (for the native
+         *  PlayerModule ThumbstickAction), not the normalized vector. */
+        void state(float x, float y, boolean jump, boolean active,
+                   float stickX, float stickY, boolean stickActive);
+        void look(float x, float y);
+        void zoom(float amount);
+        void raw(int action, int id, float x, float y);
+        /** Two quick taps on the same spot of the camera area (a touch screen's right-click). */
+        void doubleTap(float x, float y);
+    }
+
+    public static final class Rect {
+        public final float x, y, w, h;
+        public Rect(float x, float y, float w, float h) { this.x = x; this.y = y; this.w = w; this.h = h; }
+        public boolean contains(float px, float py) {
+            return w > 0 && h > 0 && px >= x && py >= y && px <= x + w && py <= y + h;
+        }
+    }
+
+    private static final int NONE = 0, MOVE = 1, LOOK = 2, JUMP = 3, RAW = 4, IGNORE = 5, PENDING = 6;
+    private static final class Finger {
+        int role;
+        float startX, startY, x, y;
+        boolean moved;
+        long downAt, beganAt;
+    }
+    /** A transform tool is active: one finger works the tool (raw), two fingers move the camera. */
+    private boolean toolMode;
+    /** How long a lone finger waits for a second one before it goes to the tool. */
+    private static final long PENDING_MS = 90;
+    /** After a tool press, how long its moves wait: Studio must see the press before the drag (a
+     *  press and a jump in the same instant grabbed a handle late, or missed it). */
+    private static final long PRESS_SETTLE_MS = 40;
+    private final android.os.Handler timer = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Finger[] fingers = new Finger[32];
+    private final Sink sink;
+    private Rect stick, jump;
+    private Rect[] blocks = new Rect[0];
+    private float scale = 1, moveX, moveY, span;
+    /** PlayerModule's size factor: 2 when the game screen's shorter side is over 500 units, else 1. */
+    private float unit = 1;
+    private int moveId = -1, rawId = -1;
+    private boolean lastJump, lastActive, rawStick, dynamicStick;
+    private float lastMoveX, lastMoveY, lastStickX, lastStickY;
+    private boolean lastStickActive;
+    private long lastTapAt;
+    private float lastTapX, lastTapY;
+
+    public StudioControls(Sink sink) { this.sink = sink; }
+
+    /** {@code dynamic}: the stick rectangle is a region, and the stick centres where the finger lands. */
+    public void layout(Rect stick, Rect jump, Rect[] blocks, float scale, boolean dynamic) {
+        cancel();
+        this.stick = stick;
+        this.jump = jump;
+        this.blocks = blocks;
+        this.scale = Math.max(0.01f, scale);
+        this.dynamicStick = dynamic;
+    }
+
+    /** Where the game's dynamic stick rests ({cx, cy, w, h}, from its ThumbstickStart), or null. */
+    private float[] rest;
+    public void rest(float[] r) { rest = r; }
+
+    /** The game screen in game units (PlayerModule sizes its sticks from it). */
+    public void screen(float width, float height) { unit = Math.min(width, height) > 500 ? 2 : 1; }
+
+    /** Pass stick touches through as the real contact instead of keys (unused: it costs the one finger). */
+    public void toolMode(boolean on) {
+        if (on != toolMode) cancel();
+        toolMode = on;
+    }
+
+    public void nativeStick(boolean raw) {
+        cancel();
+        rawStick = raw;
+    }
+
+    private boolean valid(int id) { return id >= 0 && id < fingers.length; }
+
+    public void begin(int id, float x, float y) {
+        if (!valid(id)) return;
+        if (fingers[id] != null) end(id, fingers[id].x, fingers[id].y, true);
+        Finger finger = new Finger();
+        finger.x = finger.startX = x;
+        finger.y = finger.startY = y;
+        if (stick != null && stick.contains(x, y) && moveId < 0 && !(rawStick && rawId >= 0)) {
+            if (rawStick) finger.role = RAW;
+            else { finger.role = MOVE; moveId = id; }
+        } else if (jump != null && jump.contains(x, y)) {
+            finger.role = JUMP;
+        } else {
+            finger.role = LOOK;
+            for (Rect block : blocks) if (block.contains(x, y)) {
+                finger.role = rawId < 0 ? RAW : IGNORE;
+                break;
+            }
+            if (toolMode && finger.role == LOOK) {
+                int pending = pendingFinger();
+                if (pending >= 0) {
+                    // Second finger in time: both are the camera; the tool never saw the first.
+                    fingers[pending].role = LOOK;
+                    fingers[pending].moved = true;
+                    finger.moved = true;
+                } else if (rawId >= 0 || lookFingers() > 0) {
+                    finger.role = rawId >= 0 ? IGNORE : LOOK;   // a tool drag in progress keeps its finger
+                    finger.moved = true;
+                } else {
+                    finger.role = PENDING;
+                    finger.downAt = android.os.SystemClock.uptimeMillis();
+                    // A finger held still on a handle presses it on time, not at its first move.
+                    final Finger held = finger;
+                    timer.postDelayed(() -> {
+                        if (valid(id) && fingers[id] == held && held.role == PENDING) toTool(id, held);
+                    }, PENDING_MS);
+                }
+            }
+        }
+        fingers[id] = finger;
+        if (finger.role == RAW) {
+            rawId = id;
+            sink.raw(TouchContactState.BEGIN, id, x, y);
+        } else if (finger.role == MOVE) {
+            moveStick(x, y);
+        }
+        span = spread();
+        if (span > 0) for (Finger f : fingers) if (f != null && f.role == LOOK) f.moved = true;
+        state();
+    }
+
+    public void move(int id, float x, float y) {
+        if (!valid(id) || fingers[id] == null) return;
+        Finger f = fingers[id];
+        float dx = x - f.x, dy = y - f.y;
+        if (f.role == PENDING && (Math.hypot(x - f.startX, y - f.startY) / scale > 6
+                || android.os.SystemClock.uptimeMillis() - f.downAt > PENDING_MS))
+            toTool(id, f);
+        f.x = x; f.y = y;
+        if (Math.hypot(x - f.startX, y - f.startY) / scale > 4) f.moved = true;
+        if (f.role == MOVE) {
+            moveStick(x, y);
+            state();
+        } else if (f.role == RAW) {
+            if (android.os.SystemClock.uptimeMillis() - f.beganAt >= PRESS_SETTLE_MS)
+                sink.raw(TouchContactState.UPDATE, id, x, y);
+        } else if (f.role == LOOK) {
+            float next = spread();
+            if (next > 0) {
+                if (span > 0) sink.zoom((float) Math.max(-0.25, Math.min(0.25, Math.log(next / span))));
+                span = next;
+                // With a tool on, two fingers also turn the camera (half of each finger's move: the midpoint).
+                if (toolMode && (dx != 0 || dy != 0)) sink.look(dx / scale / 2, dy / scale / 2);
+            } else if (f.moved && (dx != 0 || dy != 0)) {
+                sink.look(dx / scale, dy / scale);
+            }
+        }
+    }
+
+    private float spread() {
+        Finger first = null;
+        for (Finger f : fingers) if (f != null && f.role == LOOK) {
+            if (first == null) first = f;
+            else return Math.max(1, (float) Math.hypot(first.x - f.x, first.y - f.y));
+        }
+        return 0;
+    }
+
+    // PlayerModule's sticks, 1:1. DynamicThumbstick: centred where the finger lands, a 2-unit dead
+    // zone, full speed at 20 units (both doubled on big screens). TouchThumbstick: recentred on the
+    // finger too, the offset over half the stick's size, a 0.05 dead zone rescaled to 0..1.
+    private void moveStick(float x, float y) {
+        Finger f = moveId >= 0 ? fingers[moveId] : null;
+        float cx = f != null ? f.startX : stick.x + stick.w / 2, cy = f != null ? f.startY : stick.y + stick.h / 2;
+        float dx = x - cx, dy = y - cy, length = (float) Math.hypot(dx, dy), magnitude;
+        if (dynamicStick) {
+            magnitude = length < 2 * unit ? 0 : Math.min(1, length / (20 * unit));
+        } else {
+            float v = length / Math.max(1, stick.w / 2);
+            magnitude = v < 0.05f ? 0 : Math.min(1, (v - 0.05f) / 0.95f);
+        }
+        if (magnitude == 0) moveX = moveY = 0;
+        else { moveX = dx / length * magnitude; moveY = dy / length * magnitude; }
+    }
+
+    public void end(int id, float x, float y, boolean cancelled) {
+        if (!valid(id) || fingers[id] == null) return;
+        Finger f = fingers[id];
+        if (f.role == PENDING) {
+            if (cancelled) { fingers[id] = null; return; }
+            toTool(id, f);   // a quick tap: the tool's click
+        }
+        if (f.role == MOVE) { moveId = -1; moveX = moveY = 0; }
+        if (f.role == RAW) {
+            if (f.x != x || f.y != y || android.os.SystemClock.uptimeMillis() - f.beganAt < PRESS_SETTLE_MS)
+                sink.raw(TouchContactState.UPDATE, id, x, y);   // where the finger really lifted
+            sink.raw(TouchContactState.END, id, x, y);
+            rawId = -1;
+        } else if (f.role == LOOK && !f.moved && !cancelled && rawId < 0 && !active2(id)) {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - lastTapAt < 350 && Math.hypot(x - lastTapX, y - lastTapY) / scale < 30) {
+                lastTapAt = 0;
+                sink.doubleTap(x, y);
+            } else {
+                // A stationary camera-area finger is still a click/select, not a drag.
+                lastTapAt = now;
+                lastTapX = x;
+                lastTapY = y;
+                sink.raw(TouchContactState.BEGIN, id, x, y);
+                sink.raw(TouchContactState.END, id, x, y);
+            }
+        }
+        fingers[id] = null;
+        span = spread();
+        state();
+    }
+
+    /** Missing IDs, focus loss and cancellation release only what this router owns. */
+    public void retain(int mask) {
+        for (int i = 0; i < fingers.length; i++)
+            if (fingers[i] != null && (mask & (1 << i)) == 0) end(i, fingers[i].x, fingers[i].y, true);
+    }
+
+    public void cancel() { retain(0); }
+
+    private int pendingFinger() {
+        for (int i = 0; i < fingers.length; i++) if (fingers[i] != null && fingers[i].role == PENDING) return i;
+        return -1;
+    }
+
+    private int lookFingers() {
+        int n = 0;
+        for (Finger f : fingers) if (f != null && f.role == LOOK) n++;
+        return n;
+    }
+
+    /** The waiting finger was not the start of a camera gesture: it goes to the tool, from where it landed. */
+    private void toTool(int id, Finger f) {
+        if (rawId >= 0) { f.role = IGNORE; return; }
+        f.role = RAW;
+        rawId = id;
+        f.beganAt = android.os.SystemClock.uptimeMillis();
+        sink.raw(TouchContactState.BEGIN, id, f.startX, f.startY);   // its moves follow after PRESS_SETTLE_MS
+        timer.postDelayed(() -> {   // catch up with a finger that moved during the wait, then stopped
+            if (fingers[id] == f && f.role == RAW && (f.x != f.startX || f.y != f.startY))
+                sink.raw(TouchContactState.UPDATE, id, f.x, f.y);
+        }, PRESS_SETTLE_MS);
+    }
+
+    /** Another finger is down besides {@code id} (a pinch's lift is not a tap). */
+    private boolean active2(int id) {
+        for (int i = 0; i < fingers.length; i++) if (i != id && fingers[i] != null) return true;
+        return false;
+    }
+
+    // What the app's drawn stick and jump button show (TouchVisuals), in game coordinates.
+    public Rect stickRect() { return stick; }
+    public Rect jumpRect() { return jump; }
+    public boolean dynamicStick() { return dynamicStick; }
+    public float scale() { return scale; }
+    /**
+     * {centreX, centreY, knobX, knobY, ringDiameter, knobDiameter} while the stick finger is down, else
+     * null. Dynamic: a 74-unit ring with a 36-unit knob that follows the finger freely; classic: the
+     * stick's own size, its knob (half of it) held within half the size.
+     */
+    public float[] stickTouch() {
+        Finger f = moveId >= 0 ? fingers[moveId] : null;
+        if (f == null || stick == null) return null;
+        float cx = f.startX, cy = f.startY, dx = f.x - cx, dy = f.y - cy;
+        if (dynamicStick) return new float[] {cx, cy, f.x, f.y, 74 * unit, 36 * unit};
+        float max = stick.w / 2, length = (float) Math.hypot(dx, dy);
+        if (length > max) { dx *= max / length; dy *= max / length; }
+        return new float[] {cx, cy, cx + dx, cy + dy, stick.w, stick.w / 2};
+    }
+
+    /** The dynamic stick's resting ring: DynamicThumbstick's start image, at 3.3 / 2.8 ring sizes in. */
+    public float[] stickRest() {
+        if (stick == null) return null;
+        if (!dynamicStick) return new float[] {stick.x + stick.w / 2, stick.y + stick.h / 2, stick.w, stick.w / 2};
+        if (rest != null && rest[2] > 0) return new float[] {rest[0], rest[1], rest[2], rest[2] * 36 / 74};
+        // Roblox's frame reaches past the screen's left and bottom edges by its safe-area inset (it
+        // starts at x = -inset); the ring is placed from the visible corner, not the frame's.
+        float inset = Math.max(0, -stick.x);
+        return new float[] {stick.x + inset + 66 * unit, stick.y + stick.h - inset - 56 * unit, 74 * unit, 36 * unit};
+    }
+
+    public boolean jumpDown() {
+        for (Finger f : fingers) if (f != null && f.role == JUMP) return true;
+        return false;
+    }
+
+    public boolean active() {
+        for (Finger f : fingers) if (f != null) return true;
+        return false;
+    }
+
+    private void state() {
+        boolean jumpDown = false, active = active();
+        for (Finger f : fingers) if (f != null && f.role == JUMP) jumpDown = true;
+        Finger stick = moveId >= 0 ? fingers[moveId] : null;
+        float stickX = stick != null ? stick.x : 0, stickY = stick != null ? stick.y : 0;
+        boolean stickActive = stick != null;
+        if (moveX != lastMoveX || moveY != lastMoveY || jumpDown != lastJump || active != lastActive
+                || stickActive != lastStickActive
+                || (stickActive && (stickX != lastStickX || stickY != lastStickY))) {
+            lastMoveX = moveX; lastMoveY = moveY; lastJump = jumpDown; lastActive = active;
+            lastStickX = stickX; lastStickY = stickY; lastStickActive = stickActive;
+            sink.state(moveX, moveY, jumpDown, active, stickX, stickY, stickActive);
+        }
+    }
+}

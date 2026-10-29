@@ -1,0 +1,153 @@
+# Native Play Client multitouch (protocol 1)
+
+`bash tools/studiomultitouch/build.sh` cross-builds the two user-authored AMD64
+Windows assets and runs `tests/test_native_touch_protocol.py` against the actual
+portable C implementation. Requires an existing MinGW-w64 GCC, host C compiler
+and Python 3; no downloaded packages. Overrides: `MINGW_CC`, `HOST_CC`,
+`HOST_CFLAGS`, `PYTHON`, `TMPDIR`. Deterministic PE timestamps are disabled.
+The script installs assets only after the tests pass.
+
+## Supported engine and restrictions
+
+This implementation uses the already-proven Play Client context (`getContext(4)`)
+and queueing ABI for exactly this Studio executable:
+
+* SHA-256: `781b36ed6fb62e61292b9e6a64327280c7da12b00f3ea8b2c91a3f4834f860ec`
+* AMD64 PE timestamp: `0xa317344b`; image size: `0x0decc000`
+* Context RVA: `0x6a5c600`; native touch send RVA: `0x6a62fd0`
+
+The DLL checks the PE signature, AMD64/PE32+ architecture, exact timestamp/image
+size and both recovered byte prefixes before calling either engine entry point.
+It does not hash the executable on startup, scan it, patch code, hook functions,
+modify script permissions, synthesize mouse input, or create UI. Only the short
+26-byte function fingerprints are retained from Studio. All other shipped native
+code is user-authored. Unsupported builds publish `unsupported` then unload.
+The shipped DLL exports no callable bridge/helper functions; protocol symbols
+are available only in the separate host-test shared library.
+
+The supported worker is resident until Studio exits. A named mutex prevents a
+second worker in the same process, even if another copy of the DLL is loaded.
+Its bounded nonblocking socket loop polls configuration every 50 ms (plus at
+most a 20 ms select wait under normal scheduling), checks deadlines independently
+of incoming data, and writes status approximately once per second. A failed bind
+is reported and retried once per second without unloading or spinning.
+
+## Loader
+
+```text
+studiomultitouch-load.exe --studio <full Windows RobloxStudioBeta.exe path> --dll <full Windows studiomultitouch.dll path>
+```
+
+Both arguments must be absolute Windows paths to existing files with those exact
+basenames (case-insensitive). The loader accepts only one running process with
+basename `RobloxStudioBeta.exe` **and** a case-insensitively matching
+`QueryFullProcessImageName` path. Multiple matches, an unqueryable Studio,
+architecture mismatch or an already-loaded differently located touch DLL fail
+closed. It rechecks the opened process's image path and serializes concurrent
+loaders with a per-PID mutex.
+
+Toolhelp module enumeration avoids another `LoadLibraryA` call when the exact
+DLL path is already loaded. Otherwise it allocates/writes only the DLL pathname
+and makes one `CreateRemoteThread` call to the target system module's
+`LoadLibraryA`, resolving its module-relative address rather than assuming equal
+process ASLR bases. It waits up to 10 seconds and verifies the resulting full
+module path. Every handle is closed; remote pathname memory is freed after
+confirmed thread exit (also when loading failed). A timeout/failing wait is an
+error, not success: its small remote pathname allocation is deliberately retained
+because the still-running thread might use it. Do not blindly retry that error.
+There are no arbitrary address/call/patch arguments or privilege changes.
+
+Exit 0 prints one JSON line, `{"state":"loaded"|"already_loaded","pid":N}`.
+Exit 1 indicates a load/target failure; exit 2 indicates invalid CLI arguments.
+Loader success means the module was observed, not that its asynchronous worker
+has already bound the port; consult native status for readiness/build support.
+
+## Exact wire and configuration contract
+
+The DLL listens on TCP **127.0.0.1:8792**, uses `TCP_NODELAY`, and permits one
+client connection. Extra connections are rejected without disturbing the owner.
+There is no network-wide listener. The manager must atomically replace a private
+file at `Z:\tmp\studio-droid-native-touch.config` (`/tmp` inside the Wine guest):
+
+```text
+SDT1 <64 lowercase hex nonce> <0 or 1>\n
+```
+
+That is exactly 72 bytes, including one LF (not CRLF). Missing, malformed or
+disabled config is disabled. The manager owns private filesystem permissions and
+nonce creation/rotation; the DLL never generates or logs tokens.
+
+* Handshake: exactly **68 bytes**, ASCII `SDT1` followed by the 64 lowercase hex
+  nonce. Partial handshake deadline: **500 ms**, not renewed by partial reads.
+* Handshake reply: **8 bytes**, ASCII `SDT1` plus little-endian `u32` status:
+  `0` okay, `1` unauthorized, `2` disabled/unavailable/busy, `3` protocol error.
+  A timed-out/extra connection gets a best-effort reply before closing.
+* Snapshot: exactly **280 bytes**, all integers/floats little-endian:
+
+| Offset | Value |
+| --- | --- |
+| 0 | four ASCII magic bytes `SDT1` |
+| 4 | `u32 sequence` |
+| 8 | `u32 gestureEpoch` |
+| 12 | `u32 heldMask` |
+| 16 | `float32 width` |
+| 20 | `float32 height` |
+| 24 | 32 ordered `(float32 x, float32 y)` pairs, Android IDs 0..31 |
+
+Only set bits consume coordinates. Width/height must be finite and in
+`[1,16384]`; each held coordinate must be finite and in `[0,width]`/`[0,height]`,
+including edges. Unused pairs are ignored and may be zero. A first sequence may
+be any `u32`; subsequent forward modular distances must be in `1..2^31-1`.
+Duplicates, backward/ambiguous half-range sequences and malformed/incomplete
+frames disconnect and release, never terminate Studio. Partial bytes never
+refresh the full-packet watchdog. Send periodic complete snapshots, including
+mask-zero idle heartbeats (recommended 100 ms active, 200 ms idle).
+
+After applying a valid snapshot, its ack is exactly **8 bytes**, ASCII `SDT1`
+plus that little-endian `u32 sequence`. No ack is emitted for a rejected frame.
+One small pending reply limits write-side buffering; socket backpressure cannot
+block configuration or the watchdog.
+
+Android ID `i` maps to native ID `10000+i`; native state 0=begin, 1=move, 2=end.
+New mask bits begin, changed held positions move, and absent bits end at their
+last positions. Epoch **or either dimension** changes end all old contacts
+before applying new downs. A full snapshot prevents a missed UP from sticking.
+The bridge never invents a touch absent from the snapshot mask.
+
+Disable, missing/invalid config, nonce rotation, disconnect, malformed data or
+**500 ms since the last complete accepted packet** ends owned contacts at their
+last coordinates and disconnects. Config disable keeps the worker listening.
+
+Provider identity is captured at authentication from context pointer plus
+provider `+0x1108` and weak pointer `+0x1110`, or ring `+0xb0` if no provider.
+It is checked periodically, on every frame and immediately before every event.
+If it changes/disappears, old contacts are **forgotten without releasing into
+the new DataModel**, the client is disconnected, and the old nonce is refused
+until a different valid config nonce appears. The manager must use a fresh nonce
+for each Play session. As with any unlocked engine ABI, a provider can still
+change concurrently inside a native call; the DLL introduces no broad hook or
+engine lock to eliminate that engine-owned race.
+
+## Status
+
+`Z:\tmp\studio-droid-native-touch.status` is atomically replaced with:
+
+```json
+{"protocol":1,"state":"listening","pid":123,"active":0,"begins":0,"moves":0,"ends":0,"watchdogReleases":0,"error":""}
+```
+
+`state` is exactly `listening`, `unsupported`, or `error`. State transitions are
+published immediately; contacts/counters/error detail refresh about every second
+without per-coordinate disk logs. `begins`, `moves` and `ends` count calls queued
+to the proven engine function. `watchdogReleases` counts end calls caused by
+full-packet watchdog expiry (contacts, not timeout incidents). Provider-forgotten
+contacts do not increment `ends`. No status field contains a token. If the status
+directory is unavailable/readonly, publishing is best-effort and cannot produce
+an error file in that same inaccessible directory.
+
+Host tests cover the actual C wire/config parsers, exact status/ack numbers,
+32-contact diffs, sequence wrap/rejection, release ordering, epoch/size resets,
+provider-emitter failures, deadline boundaries, and randomized model comparison.
+They do **not** execute Windows networking/injection or re-prove the native ABI.
+These assets have no host Wine/Studio runtime test; phone installation and testing
+belong to the separately managed integration scope.

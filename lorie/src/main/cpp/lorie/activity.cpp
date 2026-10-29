@@ -511,6 +511,10 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                     }
                 }
             }},
+            {"setTouchEmulation", "(JZ)V", (void *) +[](__unused JNIEnv* env, __unused jobject cls, jlong ptr, jboolean enable) {
+                auto* r = (LorieViewResources*) ptr;
+                sendEvent(r, .touchEmulation = { .t = EVENT_TOUCH_EMULATION, .enable = (uint8_t) (enable ? 1 : 0) });
+            }},
             {"sendMouseEvent", "(JFFIZZ)V", (void *) +[](JNIEnv* env, __unused jobject cls, jlong ptr, jfloat x, jfloat y, jint which_button, jboolean button_down, jboolean relative) {
                 lastInputTimestampMs = nowMs();
                 auto* r = (LorieViewResources*) ptr;

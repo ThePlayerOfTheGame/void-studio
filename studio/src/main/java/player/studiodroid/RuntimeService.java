@@ -9,7 +9,7 @@ import android.content.Intent;
 import android.os.IBinder;
 import android.util.Log;
 
-import com.github.luben.zstd.ZstdInputStream;
+import org.tukaani.xz.XZInputStream;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -31,6 +31,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class RuntimeService extends Service {
     static final String ACTION_SETUP = "setup";        // runtime + Studio install
+    static final String ACTION_SETUP_RUNTIME = "setup_runtime"; // runtime only; no Studio installer
     static final String ACTION_STUDIO = "studio";      // start Studio (if not running)
     static final String ACTION_WEBSTUDIO = "webstudio"; // start the touch editor server
     static final String ACTION_LINK = "link";            // pass a roblox-studio(-auth): link to Studio
@@ -39,16 +40,12 @@ public class RuntimeService extends Service {
     private static final String TAG = "StudioDroid";
     private static final String CHANNEL = "runtime";
 
-    // Pinned root filesystems. ALARM publishes only a rolling tarball, checked against its own .md5.
-    private static final String ARCH_X86_64_URL =
-            "https://archive.archlinux.org/iso/2026.10.01/archlinux-bootstrap-2026.10.01-x86_64.tar.zst";
-    private static final String ARCH_X86_64_SHA = "0c9c97b7a58a8a023c9e07f84cb307a9e8006e65d8fc4c17b83ddc8010b45c10";
-    // os.archlinuxarm.org's certificate does not name that host and archlinuxarm.org redirects to
-    // plain-HTTP mirrors, so use mirrors that serve HTTPS (each checked against its own .md5).
-    private static final String[] ALARM_URLS = {
-            "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
-            "https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
-    };
+    // Void's dated, glibc ROOTFS images (not musl or full live/PLATFORMFS images).
+    // Digests are pinned from the release's sha256sum.txt, not downloaded with each image.
+    private static final String ROOTFS_ID = "void-glibc-20250202";
+    private static final String VOID_BASE_URL = "https://repo-default.voidlinux.org/live/20250202/";
+    private static final String VOID_AARCH64_SHA = "01a30f17ae06d4d5b322cd579ca971bc479e02cc284ec1e5a4255bea6bac3ce6";
+    private static final String VOID_X86_64_SHA = "3f48e6673ac5907a897d913c97eb96edbfb230162731b4016562c51b3b8f1876";
 
     private static Thread setupThread;
     private static Process studio, webstudio;
@@ -71,10 +68,12 @@ public class RuntimeService extends Service {
         File root = Runtime.rootfs(ctx);
         File ready = new File(root, "opt/studio-droid/.ready");
         File engine = new File(root, "opt/studio-droid/.engine");
-        if (!ready.exists() || !engine.exists())
+        File image = new File(root, "opt/studio-droid/.rootfs");
+        if (!ready.exists() || !engine.exists() || !image.exists())
             return false;
         try {
-            return Runtime.engine(ctx).equals(new String(java.nio.file.Files.readAllBytes(engine.toPath())).trim());
+            return ROOTFS_ID.equals(new String(java.nio.file.Files.readAllBytes(image.toPath())).trim())
+                    && Runtime.engine(ctx).equals(new String(java.nio.file.Files.readAllBytes(engine.toPath())).trim());
         } catch (IOException e) {
             return false;
         }
@@ -216,7 +215,9 @@ public class RuntimeService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_SETUP.equals(action))
-            startSetup();
+            startSetup(true);
+        else if (ACTION_SETUP_RUNTIME.equals(action))
+            startSetup(false);
         else if (ACTION_STUDIO.equals(action) && !placeOpenPending)
             startStudio(intent.getStringExtra("arg"));
         else if (ACTION_WEBSTUDIO.equals(action))
@@ -230,14 +231,14 @@ public class RuntimeService extends Service {
         return START_NOT_STICKY;
     }
 
-    private synchronized void startSetup() {
+    private synchronized void startSetup(boolean installStudio) {
         if (busy())
             return;
         setupThread = new Thread(() -> {
             File log = Runtime.logFile(this, "setup");
             try (PrintStream out = new PrintStream(new FileOutputStream(log, false), true)) {
                 try {
-                    setup(out);
+                    setup(out, installStudio);
                     out.println("[studio-droid] setup finished");
                 } catch (Throwable e) {  // Errors too: a crash here would take the whole app down
                     out.println("[studio-droid] setup failed: " + e);
@@ -250,8 +251,8 @@ public class RuntimeService extends Service {
         setupThread.start();
     }
 
-    private void setup(PrintStream out) throws Exception {
-        out.println("[studio-droid] setup started (" + Runtime.arch() + ", " + Runtime.engine(this) + ")");
+    private void setup(PrintStream out, boolean installStudio) throws Exception {
+        out.println("[studio-droid] Void Linux glibc setup started (" + Runtime.arch() + ", " + Runtime.engine(this) + ")");
         File root = Runtime.rootfs(this);
         File marker = new File(root, "opt/studio-droid/.rootfs");
         startForegroundService(new Intent(this, XServerService.class));
@@ -259,30 +260,15 @@ public class RuntimeService extends Service {
             File dl = new File(getFilesDir(), "downloads");
             //noinspection ResultOfMethodCallIgnored
             dl.mkdirs();
-            boolean x86 = Runtime.arch().equals("x86_64");
-            File archive = new File(dl, x86 ? "rootfs.tar.zst" : "rootfs.tar.gz");
-            if (x86)
-                download(ARCH_X86_64_URL, archive, ARCH_X86_64_SHA, "SHA-256", out);
-            else {
-                Exception last = null;
-                for (String url : ALARM_URLS) {
-                    try {
-                        download(url, archive, fetchText(url + ".md5").split("\\s+")[0], "MD5", out);
-                        last = null;
-                        break;
-                    } catch (Exception e) {
-                        out.println("[studio-droid] " + url + " failed: " + e.getMessage());
-                        last = e;
-                    }
-                }
-                if (last != null)
-                    throw last;
-            }
-            out.println("[studio-droid] unpacking the Linux runtime");
+            String name = "void-" + Runtime.arch() + "-ROOTFS-20250202.tar.xz";
+            File archive = new File(dl, name);
+            download(VOID_BASE_URL + name, archive,
+                    Runtime.arch().equals("x86_64") ? VOID_X86_64_SHA : VOID_AARCH64_SHA, "SHA-256", out);
+            out.println("[studio-droid] unpacking the Void Linux runtime");
             try (InputStream raw = new BufferedInputStream(new FileInputStream(archive), 1 << 16);
-                 InputStream in = x86 ? new ZstdInputStream(raw) : new GZIPInputStream(raw, 1 << 16)) {
+                 InputStream in = new XZInputStream(raw, 128 * 1024)) {
                 final int[] count = {0};
-                new TarExtractor(root, x86 ? 1 : 0).extract(in, name -> {
+                new TarExtractor(root, 0).extract(in, entry -> {
                     if (++count[0] % 5000 == 0)
                         out.println("[studio-droid]   " + count[0] + " files");
                 });
@@ -292,13 +278,15 @@ public class RuntimeService extends Service {
             //noinspection ResultOfMethodCallIgnored
             marker.getParentFile().mkdirs();
             //noinspection ResultOfMethodCallIgnored
-            marker.createNewFile();
+            java.nio.file.Files.write(marker.toPath(), ROOTFS_ID.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } else if (!ROOTFS_ID.equals(new String(java.nio.file.Files.readAllBytes(marker.toPath())).trim())) {
+            throw new IOException("This runtime is not the expected Void glibc image; refusing to mix distributions");
         }
         installAssets(this, root);
         if (Runtime.arch().equals("aarch64")) {
             // box64, Turnip (kgsl) and FEX parts built for this app; not in any distro repository.
             out.println("[studio-droid] unpacking box64, Turnip and FEX");
-            try (InputStream in = new GZIPInputStream(getAssets().open("rootfs-extra-aarch64.tgz"))) {
+            try (InputStream in = new GZIPInputStream(getAssets().open("rootfs-extra-void-aarch64.tgz"))) {
                 new TarExtractor(root, 0).extract(in, null);
             }
         }
@@ -306,10 +294,10 @@ public class RuntimeService extends Service {
         run(out, false, "setup.sh", "components");
         //noinspection ResultOfMethodCallIgnored
         new File(root, "opt/studio-droid/.ready").createNewFile();
-        if (!studioInstalled(root) || !webView2Installed(root)) {
-            out.println("[studio-droid] installing Roblox Studio with Roblox's installer");
-            // The installer opens its own window and then starts Studio: keep the display up.
-            startActivity(new Intent(this, com.termux.x11.MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        if (installStudio && (!studioInstalled(root) || !webView2Installed(root))) {
+            // studioinstall.py downloads Studio's packages (progress in the studio log, which the setup
+            // screen shows); the screen switches to the display when Studio starts for the sign-in.
+            out.println("[studio-droid] installing Roblox Studio");
             synchronized (RuntimeService.class) {
                 studio = Runtime.script(this, false, "studio.sh", "install")
                         .redirectOutput(Runtime.logFile(this, "studio")).start();
@@ -347,25 +335,42 @@ public class RuntimeService extends Service {
         File scripts = new File(root, "opt/studio-droid/scripts");
         //noinspection ResultOfMethodCallIgnored
         scripts.mkdirs();
-        // Each file is written beside and renamed over the old one: a running bash script (studio.sh while
-        // Studio runs) keeps reading its own copy instead of a file changing under it.
-        for (String name : ctx.getAssets().list("scripts")) {
-            File part = new File(scripts, name + ".part");
-            try (InputStream in = ctx.getAssets().open("scripts/" + name);
-                 OutputStream os = new FileOutputStream(part)) {
-                copy(in, os);
+        String version = String.valueOf(BuildConfig.VERSION_CODE) + "-" + new File(ctx.getApplicationInfo().sourceDir).lastModified();
+        // Rewriting every script on every launch costs 50-100 ms and churns dentries through PRoot.
+        // The APK version + source mtime changes exactly when a new build is installed.
+        File scriptStamp = new File(scripts, ".studio-droid-scripts-version");
+        if (!scriptStamp.exists() || !version.equals(new String(java.nio.file.Files.readAllBytes(scriptStamp.toPath())))) {
+            // Each file is written beside and renamed over the old one: a running bash script (studio.sh while
+            // Studio runs) keeps reading its own copy instead of a file changing under it.
+            for (String name : ctx.getAssets().list("scripts")) {
+                File part = new File(scripts, name + ".part");
+                try (InputStream in = ctx.getAssets().open("scripts/" + name);
+                     OutputStream os = new FileOutputStream(part)) {
+                    copy(in, os);
+                }
+                if (!part.renameTo(new File(scripts, name)))
+                    throw new IOException("cannot replace " + name);
             }
-            if (!part.renameTo(new File(scripts, name)))
-                throw new IOException("cannot replace " + name);
+            java.nio.file.Files.write(scriptStamp.toPath(), version.getBytes());
         }
         File web = new File(root, "opt/webstudio");
         File stamp = new File(web, ".version");
-        String version = String.valueOf(BuildConfig.VERSION_CODE) + "-" + new File(ctx.getApplicationInfo().sourceDir).lastModified();
         if (!stamp.exists() || !version.equals(new String(java.nio.file.Files.readAllBytes(stamp.toPath())))) {
             try (InputStream in = new GZIPInputStream(ctx.getAssets().open("webstudio.tgz"))) {
                 new TarExtractor(web, 0).extract(in, null);
             }
             java.nio.file.Files.write(stamp.toPath(), version.getBytes());
+        }
+        // The ARM extras (box64, Turnip, FEX) were only unpacked by setup, so an app update never
+        // reached an existing install (a patched Turnip, say). Unpack them again whenever the app
+        // changes. Each file is deleted before it is rewritten, so a running Studio keeps its copy.
+        File extraStamp = new File(root, "opt/studio-droid/.extra-version");
+        if (Runtime.arch().equals("aarch64") && new File(root, "opt/studio-droid/.ready").exists()
+                && (!extraStamp.exists() || !version.equals(new String(java.nio.file.Files.readAllBytes(extraStamp.toPath()))))) {
+            try (InputStream in = new GZIPInputStream(ctx.getAssets().open("rootfs-extra-void-aarch64.tgz"))) {
+                new TarExtractor(root, 0).extract(in, null);
+            }
+            java.nio.file.Files.write(extraStamp.toPath(), version.getBytes());
         }
     }
 
@@ -407,48 +412,83 @@ public class RuntimeService extends Service {
         }
     }
 
-    private static String fetchText(String url) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(30000);
-        c.setReadTimeout(60000);
-        try (InputStream in = c.getInputStream()) {
-            java.io.ByteArrayOutputStream text = new java.io.ByteArrayOutputStream();
-            copy(in, text);  // InputStream.readAllBytes() needs Android 13
-            return text.toString().trim();
-        } finally {
-            c.disconnect();
-        }
-    }
-
+    /**
+     * Downloads with resume: the bytes so far stay in TO.part, and each attempt (and a later run of
+     * setup, after the connection dropped or the network changed) continues them with a Range request.
+     */
     private static void download(String url, File to, String digest, String algorithm, PrintStream out) throws Exception {
         out.println("[studio-droid] downloading " + url);
-        MessageDigest md = MessageDigest.getInstance(algorithm);
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setInstanceFollowRedirects(true);
-        c.setConnectTimeout(30000);
-        c.setReadTimeout(60000);
-        long total = c.getContentLengthLong(), got = 0, shown = 0;
-        try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(to)) {
-            byte[] buf = new byte[1 << 16];
-            for (int n; (n = in.read(buf)) > 0; ) {
-                os.write(buf, 0, n);
-                md.update(buf, 0, n);
-                got += n;
-                if (got - shown > 32 << 20) {
-                    shown = got;
-                    out.println("[studio-droid]   " + (got >> 20) + " / " + (total >> 20) + " MB");
-                }
+        File part = new File(to.getPath() + ".part");
+        // A finished download from an earlier run (unpacking failed after it) is checked, not fetched again.
+        if (to.exists() && !part.exists() && !to.renameTo(part))
+            throw new IOException("cannot reuse " + to);
+        IOException last = null;
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            try {
+                downloadOnce(url, part, out);
+                last = null;
+                break;
+            } catch (IOException e) {
+                last = e;
+                out.println("[studio-droid] connection lost (" + e.getMessage() + "); resuming");
+                Thread.sleep(3000L * attempt);
             }
-        } finally {
-            c.disconnect();
+        }
+        if (last != null)
+            throw new IOException("download interrupted (connection lost?); run setup again to continue", last);
+        MessageDigest md = MessageDigest.getInstance(algorithm);
+        try (InputStream in = new java.io.FileInputStream(part)) {
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = in.read(buf)) > 0; )
+                md.update(buf, 0, n);
         }
         StringBuilder hex = new StringBuilder();
         for (byte b : md.digest())
             hex.append(String.format("%02x", b));
         if (!hex.toString().equalsIgnoreCase(digest)) {
             //noinspection ResultOfMethodCallIgnored
-            to.delete();
+            part.delete();
             throw new IOException("checksum mismatch for " + url);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        to.delete();
+        if (!part.renameTo(to))
+            throw new IOException("cannot finish " + to);
+    }
+
+    private static void downloadOnce(String url, File part, PrintStream out) throws IOException {
+        long have = part.length();
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setInstanceFollowRedirects(true);
+        c.setConnectTimeout(30000);
+        c.setReadTimeout(30000);   // a stalled connection fails fast and the next attempt resumes
+        if (have > 0)
+            c.setRequestProperty("Range", "bytes=" + have + "-");
+        try {
+            int code = c.getResponseCode();
+            if (code == 416)           // nothing left to fetch: the file is complete
+                return;
+            boolean resumed = code == 206;
+            if (!resumed)
+                have = 0;              // the server sent the whole file again
+            if (code != 200 && code != 206)
+                throw new IOException("HTTP " + code);
+            long total = c.getContentLengthLong() < 0 ? -1 : c.getContentLengthLong() + have, got = have, shown = have;
+            try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(part, resumed)) {
+                byte[] buf = new byte[1 << 16];
+                for (int n; (n = in.read(buf)) > 0; ) {
+                    os.write(buf, 0, n);
+                    got += n;
+                    if (got - shown > 32 << 20) {
+                        shown = got;
+                        out.println("[studio-droid]   " + (got >> 20) + " / " + (total >> 20) + " MB");
+                    }
+                }
+            }
+            if (total > 0 && got < total)
+                throw new IOException("connection closed early");
+        } finally {
+            c.disconnect();
         }
     }
 

@@ -16,8 +16,9 @@ install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open 2>/dev
 set_dpi() {
     local dpi=${SD_DPI:-96}
     local stamp="$WINEPREFIX/.studio-droid-dpi"
+    local stamp_value="$dpi-perf1"   # bump to re-apply the Wine performance keys once
     # The registry write is a full Wine process. Keep it only for a new DPI or a new prefix.
-    if [ "${1:-}" != force ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$dpi" ] \
+    if [ "${1:-}" != force ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$stamp_value" ] \
             && [ -f /tmp/studio-droid-dpi.reg ]; then
         return
     fi
@@ -30,9 +31,22 @@ set_dpi() {
 [HKEY_CURRENT_USER\Software\Wine\X11 Driver]
 "EmulateModeset"="N"
 "EmulateModelist"="Y"
+"Decorated"="N"
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winehid]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\wineusb]
+"Start"=dword:00000004
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebth]
+"Start"=dword:00000004
 REG
     $WINE regedit /S /tmp/studio-droid-dpi.reg
-    printf '%s' "$dpi" > "$stamp"
+    printf '%s' "$stamp_value" > "$stamp"
     say "UI scale: $dpi DPI"
 }
 
@@ -42,7 +56,7 @@ REG
 # sign-in. Put every install in the rollout. Studio updates into a new folder: done on every start.
 set_flags() {
     python3 - "$1/ClientSettings/ClientAppSettings.json" <<'PY'
-import json, os, sys
+import glob, json, os, sys
 path = sys.argv[1]
 try:
     flags = json.load(open(path))
@@ -50,17 +64,44 @@ except (OSError, ValueError):
     flags = {}
 flags['FIntStudioLoginPageRolloutPercent4'] = 100
 # Cloud plugins are re-downloaded on every launch and defeat the mobile stash. Their plugin names are
-# cloud_<asset id>; deny the IDs found in the reversible mobile cloud stash. The app's own touch
-# plugin is StudioDroidTouch.lua and stays enabled.
-deny = set(filter(None, flags.get('FStringExternalUserPluginLoadDenyList', '').split(',')))
+# cloud_<asset id>; deny every ID in the stash and in the live InstalledPlugins folders (the mobile
+# profile no longer moves them on every launch). The app's own touch plugin stays enabled.
+# Roblox's own defaults must survive: replacing the key with only the cloud IDs re-enabled the 12
+# plugins Roblox blocks in StudioAppSettings.json. Read them and merge, with a static fallback.
 version_dir = os.path.dirname(os.path.dirname(path))
+roblox_root = os.path.dirname(os.path.dirname(version_dir))
+deny = set('''AutomaticRun.rbxm,AvatarImporter.rbxm,CageMeshMigrationTool.rbxm,DeveloperInspector.rbxm,
+DeveloperStorybook.rbxm,DynamicHeadExportTool.rbxm,Flipbook.rbxm,InternalAvatarTools.rbxm,
+NestedPackagePublisher.rbxm,RoduxDevtools.rbxm,SuperTemplate.rbxm,UserInputPlayback.rbxm'''.replace('\n', '').split(','))
+try:
+    remote = json.load(open(os.path.join(roblox_root, 'ClientSettings', 'StudioAppSettings.json')))
+    deny.update(filter(None, str(remote.get('FStringExternalUserPluginLoadDenyList', '')).split(',')))
+except (OSError, ValueError):
+    pass
+deny.update(filter(None, flags.get('FStringExternalUserPluginLoadDenyList', '').split(',')))
 cloud_root = os.path.join(version_dir, '.studio-droid-mobile-cloud')
 for root, dirs, _ in os.walk(cloud_root):
     if os.path.basename(root) == 'InstalledPlugins':
         deny.update('cloud_' + d for d in dirs if d.isdigit())
+for pattern in ('*/InstalledPlugins', 'Versions/*/InstalledPlugins', 'Versions/*/*/InstalledPlugins'):
+    for folder in glob.glob(os.path.join(roblox_root, pattern)):
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            continue
+        deny.update(e for e in entries if e.startswith('cloud_') and e[6:].isdigit())
 flags['FStringExternalUserPluginLoadDenyList'] = ','.join(sorted(deny))
-os.makedirs(os.path.dirname(path), exist_ok=True)
-json.dump(flags, open(path, 'w'), indent=1)
+# Background work that costs CPU/RAM but does not help this phone's editing session.
+flags['DFFlagDebugEnableRemoteProfiling2'] = False
+flags['FIntOpenTelemetrySampleRateHundredthPercent'] = 0
+flags['FIntStudioPluginOTATimerIntervalSeconds'] = 3600
+flags['FIntStudioCheckTeamServerExistsFrequency'] = 60000
+# Write the non-versioned file Studio now prefers (the version-folder one is deprecation-warned)
+# as well as the legacy path, so an update cannot drop every override.
+for target in dict.fromkeys((path, os.path.join(roblox_root, 'ClientSettings', 'ClientAppSettings.json'))):
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, 'w') as out:
+        json.dump(flags, out, indent=1)
 PY
 }
 
@@ -103,20 +144,32 @@ restore_mobile_plugins() {
     find "$stash" -depth -type d -empty -delete 2>/dev/null || true
 }
 
+# Folders Studio installs cloud plugins into: <user id>/InstalledPlugins at the top and inside each
+# version folder. Globs rather than find: walking Roblox's ~24,000 files through PRoot took seconds.
+# (The stash folders start with a dot, so * never matches them.)
+installed_plugin_dirs() {
+    local d
+    for d in "$1"/*/InstalledPlugins "$1"/Versions/*/InstalledPlugins "$1"/Versions/*/*/InstalledPlugins; do
+        [ -d "$d" ] && printf '%s\n' "$d"
+    done
+}
+
 trim_mobile_plugins() {
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile=2
+        marker="$1/.studio-droid-mobile-profile" profile=3
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
-    # A completed profile is left in place between mobile launches. Verify that no cloud plugin
-    # files remain before trusting the marker: older builds restored them into a version folder.
-    # The profile number changes when the kept set changes, so existing installs trim again.
+    # A completed profile is left in place between mobile launches. The profile number changes when
+    # the kept set changes, so existing installs trim again.
+    # Studio downloads its cloud plugins again in every session, but they are denied by name in
+    # set_flags(); moving thousands of files in and out of the stash on every launch cost ~2 s
+    # through PRoot, so only the first launch (or a desktop -> mobile switch) does the full trim.
+    local builtins_trimmed=0
     if [ -f "$marker" ] && [ "$(cat "$marker")" = "$profile" ] && [ -d "$stash" ] \
-            && [ -n "$(find "$stash" -type f -print -quit 2>/dev/null)" ] \
-            && ! find "$users" -type f -path '*/InstalledPlugins/*' -print -quit 2>/dev/null | grep -q .; then
-        return
+            && [ -n "$(find "$stash" -type f -print -quit 2>/dev/null)" ]; then
+        return 0
     fi
-    restore_mobile_plugins "$dir"
-    for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
+    [ "$builtins_trimmed" = 1 ] || restore_mobile_plugins "$dir"
+    [ "$builtins_trimmed" = 1 ] || for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
         local src="$dir/$root"
         [ -d "$src" ] || continue
         # Recursive: Studio has nested plugin bundles as well as the top-level rbxm files.
@@ -125,7 +178,7 @@ trim_mobile_plugins() {
             case "$base" in
                 LoginPage.rbxm|SystemMenu.rbxm|Dialog.rbxm|CancellableDialog.rbxm|\
                 SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
-                StudioCameraUI.rbxm) continue ;;
+                StudioCameraUI.rbxm|Assistant.rbxm) continue ;;
             esac
             local rel="${f#"$dir"/}"
             local dest="$stash/$rel"
@@ -135,11 +188,17 @@ trim_mobile_plugins() {
     done
     # Cloud-installed plugins live in every InstalledPlugins folder, including the copies under
     # Versions/version-*. Move all of them into a separate reversible stash.
-    find "$users" -type d -name InstalledPlugins 2>/dev/null | while read -r installed; do
+    # (Not the stash's own copies, which would nest the stash inside itself.) A newer download
+    # replaces the stashed copy, so a plugin the user updated comes back updated in desktop mode.
+    installed_plugin_dirs "$users" | while read -r installed; do
         local rel="${installed#"$users"/}"
         local dest="$cloud/$rel"
         mkdir -p "$dest"
-        find "$installed" -mindepth 1 -maxdepth 1 -exec mv {} "$dest"/ \; 2>/dev/null
+        for item in "$installed"/* "$installed"/.[!.]*; do
+            [ -e "$item" ] || continue
+            rm -rf "$dest/$(basename "$item")"
+            mv "$item" "$dest"/ 2>/dev/null || true
+        done
     done
     printf '%s' "$profile" > "$marker"
 }
@@ -152,19 +211,52 @@ install_touch() {
     local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
     local src=/opt/studio-droid/scripts/StudioDroidTouch.luau
     local stamp="$dir/StudioDroidTouch.stamp"
+    local base="$dir/StudioDroidTouch.base" basestamp="$dir/StudioDroidTouch.base-stamp"
     local scale
     scale=$(python3 -c "print(round(${SD_DENSITY:-160} / 160 / (${SD_DPI:-96} / 96), 3))")
     mkdir -p "$dir"
-    local key="$(basename "$(studio_dir)")|${SD_DPI:-96}|${SD_DENSITY:-160}|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$(wc -c < "$src" 2>/dev/null || echo 0)"
+    local classic=nil
+    [ -d "$(studio_dir)/content/studio_droid_classic" ] && classic=true
+    # Theme + class index do not depend on the phone's current view size. Cache that output so a
+    # rotation only re-runs the cheap sed, not two Python starts and the 424 KB XML parse.
+    local basekey="$(basename "$(studio_dir)")|$classic|${SD_DPI:-96}|${SD_DENSITY:-160}|$(wc -c < "$src" 2>/dev/null || echo 0)"
+    if [ ! -f "$base" ] || [ "$(cat "$basestamp" 2>/dev/null || true)" != "$basekey" ]; then
+        { (cd /opt/webstudio 2>/dev/null && WEBSTUDIO_PLATFORM=android WEBSTUDIO_PREFIX="$WINEPREFIX" \
+            python3 studiotheme.py --plugin "$src" app) || cat "$src"; } \
+            | python3 /opt/studio-droid/scripts/classindex.py "$(studio_dir)/ReflectionMetadata.xml" \
+            > "$base.part" && mv "$base.part" "$base" || { rm -f "$base.part"; return; }
+        printf '%s' "$basekey" > "$basestamp"
+    fi
+    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}"
     if [ -f "$dir/StudioDroidTouch.lua" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$key" ]; then
         return
     fi
-    { (cd /opt/webstudio 2>/dev/null && WEBSTUDIO_PLATFORM=android WEBSTUDIO_PREFIX="$WINEPREFIX" \
-        python3 studiotheme.py --plugin "$src" app) || cat "$src"; } \
-        | sed -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
-              -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" > "$dir/StudioDroidTouch.lua.part" \
+    sed -e "s/--\[\[SD_CLASSIC\]\] nil/$classic/" -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
+        -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" "$base" > "$dir/StudioDroidTouch.lua.part" \
         && mv "$dir/StudioDroidTouch.lua.part" "$dir/StudioDroidTouch.lua"
     printf '%s' "$key" > "$stamp"
+}
+
+# Classic (2019-2021) Studio icons for the app's bars and the touch plugin, recovered by content
+# from the installed RobloxStudioBeta.exe (classic_icons.py; nothing of Roblox's ships with the app).
+# /root/classic-icons is read by the app; the copy in Studio's content folder is the plugin's
+# rbxasset://studio_droid_classic/... Redone when Studio updates.
+install_classic() {
+    local studio out=/root/classic-icons key
+    studio=$(studio_dir)
+    key="$(basename "$studio")|$(wc -c < /opt/studio-droid/scripts/classic_icons.json)|$(wc -c < /opt/studio-droid/scripts/classgrid.py)"
+    if [ "$(cat "$out/.stamp" 2>/dev/null || true)" = "$key" ] && [ -d "$studio/content/studio_droid_classic" ]; then
+        return
+    fi
+    rm -rf "$out.part" && mkdir -p "$out.part" \
+        && python3 /opt/studio-droid/scripts/classic_icons.py "$studio/RobloxStudioBeta.exe" "$out.part" \
+        && rm -rf "$out" && mv "$out.part" "$out" || { rm -rf "$out.part"; return 0; }
+    # Roblox shrinks images over 1024 px, so the plugin gets ClassImages.PNG as a grid.
+    python3 /opt/studio-droid/scripts/classgrid.py "$studio/content/textures/ClassImages.PNG" "$out/ClassGrid.png" || true
+    python3 /opt/studio-droid/scripts/classgrid.py --wheel "$out/ColorWheel.png" || true
+    rm -rf "$studio/content/studio_droid_classic"
+    cp -r "$out" "$studio/content/studio_droid_classic"
+    printf '%s' "$key" > "$out/.stamp"
 }
 
 # A Studio session can outlive the app process that started it: Android's low-memory killer ends the
@@ -188,26 +280,50 @@ cleanup_studio() {
 # Desktop mode: keep Studio's main window filling the screen (see fill.py).
 start_fill() {
     rm -f /tmp/studio-droid-crop   # mobile mode's crop is worked out again for this Studio
+    # Helpers are latency-tolerant; putting them behind Studio/FEX keeps frame-time outliers down.
+    local helper=(python3)
+    if command -v ionice >/dev/null 2>&1; then helper=(ionice -c3 "${helper[@]}"); fi
+    if command -v nice >/dev/null 2>&1; then helper=(nice -n 10 "${helper[@]}"); fi
     # Same Wine hidden-window cleanup as the desktop bottle, adapted for X without a WM.
     # The watcher has its own singleton lock and waits before hiding transient windows.
-    python3 /opt/studio-droid/scripts/hide-stray-windows.py --watch $WINE >/dev/null 2>&1 &
-    pgrep -f '[f]ill.py' >/dev/null || python3 -u /opt/studio-droid/scripts/fill.py $WINE >/tmp/studio-droid-fill.log 2>&1 &
+    "${helper[@]}" /opt/studio-droid/scripts/hide-stray-windows.py --watch $WINE >/dev/null 2>&1 &
+    pgrep -f '[f]ill.py' >/dev/null || "${helper[@]}" -u /opt/studio-droid/scripts/fill.py $WINE >/tmp/studio-droid-fill.log 2>&1 &
+}
+
+# Studio doesn't add places it is handed on the command line to its own recent list (its registry
+# list stays empty on the phone), so the app keeps one: newest first, at most 40 experiences.
+remember_recent() {
+    local u f=/root/.studio-droid-recent
+    u=$(printf '%s' "$1" | sed -n 's/.*universeId:\([0-9][0-9]*\).*/\1/p')
+    [ -n "$u" ] || return 0
+    { echo "$u"; grep -vx "$u" "$f" 2>/dev/null; } | head -40 > "$f.part" && mv -f "$f.part" "$f"
 }
 
 case "$1" in
 install)
-    mkdir -p /opt/downloads && cd /opt/downloads
-    say "downloading RobloxStudioInstaller.exe from Roblox"
-    curl -fL --retry 3 -o RobloxStudioInstaller.exe "$INSTALLER_URL" || exit 1
+    # Roblox's installer refuses the ARM64EC Wine ("no longer supports Windows 32-bit devices"): it
+    # sees an ARM64 machine. studioinstall.py installs Studio's packages from Roblox's servers itself
+    # (as Vinegar does), then Studio starts for the sign-in, as it did after the installer.
+    mkdir -p /opt/downloads
+    python3 /opt/studio-droid/scripts/studioinstall.py "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox" || exit 1
     set_dpi force
-    start_fill
-    say "running Roblox's installer"
-    $WINE RobloxStudioInstaller.exe
-    say "installer exited ($?)"
+    exec bash "$0" run
     ;;
 run)
     run_start=$(date +%s.%N)
     mark() { echo "[studio-droid] +$(awk -v s="$run_start" -v n="$(date +%s.%N)" 'BEGIN{printf "%.2f", n-s}') $*"; }
+    # Without Roblox's installer Studio can't update itself: check Roblox's current version in the
+    # background. The installed version starts immediately; the updater builds a hidden version
+    # folder and renames it when complete, so the next launch picks it up. A lock stops duplicates
+    # and /root/.studio-droid-no-update skips the check entirely for offline/benchmark runs.
+    if [ ! -f /root/.studio-droid-no-update ]; then
+        (
+            exec 8>/tmp/studio-droid-update.lock
+            flock -n 8 || exit 0
+            python3 /opt/studio-droid/scripts/studioinstall.py --update "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox" >/tmp/studio-droid-update.log 2>&1
+        ) &
+    fi
+    mark "update check"
     dir=$(studio_dir)
     [ -n "$dir" ] || { say "Roblox Studio is not installed yet"; exit 1; }
     cleanup_studio
@@ -225,29 +341,12 @@ run)
         *) restore_mobile_plugins "$dir" ;;
     esac
     mark "plugins"
+    remember_recent "$2"
     arg=$2
     case "$arg" in /*) arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;; esac
-    # The touch editor talks to Studio through Studio's own MCP server, which is off until the
-    # signed-in user enables it (Assistant > Settings > MCP Servers). Do that for every account that
-    # has signed in here; it takes effect on this start, so the first sign-in needs one restart.
-    python3 - "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox" "${SD_LOW_MEMORY:-0}" <<'PY'
-import json, os, sys
-root, low_memory = sys.argv[1], sys.argv[2] == '1'
-# The local touch layout does not use Studio's MCP server. On a constrained phone, leaving the
-# Assistant/MCP bridge off avoids its extra process and network state.
-wanted = True  # the MCP server is how the touch plugin is injected when user plugins are disabled
-for uid in (d for d in os.listdir(root) if d.isdigit()) if os.path.isdir(root) else ():
-    path = os.path.join(root, 'AssistantSettings', uid + '.json')
-    try:
-        data = json.load(open(path))
-    except (OSError, ValueError):
-        data = {}
-    if data.get('mcp-server', {}).get('enabled') is not wanted:
-        data.setdefault('mcp-server', {})['enabled'] = wanted
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        json.dump(data, open(path, 'w'))
-        print('[studio-droid] Studio MCP server', 'enabled' if wanted else 'disabled', 'for user', uid)
-PY
+    # MCP backs independent Play controls, as in WebStudio. Its integration lives
+    # in Assistant.rbxm, which the mobile profile must keep as well as this setting.
+    python3 /opt/studio-droid/scripts/studiosettings.py "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     mark "mcp settings"
     # box64 0.4.4's JIT mistranslates something below Studio's image base (Wine's x86_64 unix
     # libraries live there): Studio's heap gets corrupted and it dies in Qt5Core within 15 s.
@@ -257,10 +356,24 @@ PY
     mark "dpi"
     set_flags "$dir"
     mark "flags"
+    # Studio starts RobloxCrashHandler.exe beside itself only to upload crash reports to Roblox. Under
+    # FEX it holds ~100 MB of a phone's RAM for the whole session. Studio refuses to start without the
+    # file (exit 5), but runs on when the handler is stopped once it is up (tested 2026-10-25).
+    [ -f "$dir/RobloxCrashHandler.exe.studio-droid-off" ] && [ ! -f "$dir/RobloxCrashHandler.exe" ] \
+        && mv -f "$dir/RobloxCrashHandler.exe.studio-droid-off" "$dir/RobloxCrashHandler.exe"
+    # Only after Studio is well past its start-up handshake with the handler.
+    ( sleep 30
+      for i in $(seq 1 24); do
+          if pkill -f '[R]obloxCrashHandler.exe'; then break; fi
+          sleep 5
+      done ) >/dev/null 2>&1 &
+    install_classic
+    mark "classic icons"
     install_touch
     mark "touch plugin"
     start_fill
     mark "fill watchers"
+    [ -n "${TU_DEBUG_FILE:-}" ] && reset_tudebug
     say "starting $(basename "$dir")"
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"
@@ -287,6 +400,7 @@ open)
     # handed to Studio as when it starts.
     dir=$(studio_dir)
     [ -n "$dir" ] || exit 1
+    remember_recent "$2"
     arg=$2
     case "$arg" in /*) arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;; esac
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
@@ -295,7 +409,7 @@ open)
     ;;
 close)
     # Close Studio like its close button (it asks about unsaved changes first).
-    $WINE /opt/studio-droid/scripts/studiowin.exe close
+    $WINE "$STUDIOWIN" close
     exit 0
     ;;
 align)

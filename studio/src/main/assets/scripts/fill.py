@@ -14,13 +14,17 @@ crop is lifted ("crop off") so the dialog can be reached.
 import os
 import re
 import math
+import json
+import shlex
+import subprocess
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xlib  # noqa: E402
+from controlbridge import Controls  # noqa: E402
 
 MODE = '/tmp/studio-droid-mode'
 REQUEST = '/tmp/studio-droid-request'   # for the app: "places" (the touch layout asks for the place picker)
@@ -115,10 +119,98 @@ def view_window(tree):
     return best
 
 
+def play_view(tree, client_screen=None):
+    """A play test's game view. The Client and Server views are both Direct3D surfaces, and after
+    switching tabs the other side's can stay mapped (even over this one): in the Client view take the
+    surface shaped like the client's screen (its emulated phone), else the largest."""
+    found = [w for w in surfaces(tree) if w.viewable and w.w * w.h >= 10000]
+    if not found:
+        return None
+    largest = max(found, key=lambda w: w.w * w.h)
+    if not client_screen or min(client_screen) <= 0:
+        return largest
+    want = client_screen[0] / client_screen[1]
+    sized = [w for w in found if w.w * w.h >= largest.w * largest.h * 0.2]
+    return min(sized, key=lambda w: (round(abs(w.w / w.h - want), 2), -w.w * w.h))
+
+
 def dialog_open(tree, main):
     """A Studio window other than the main one that someone has to see (dialogs, not tooltips)."""
     return any(w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
                and w.w >= 200 and w.h >= 90 for w in tree)
+
+
+def dialog_window(tree, main):
+    """The dialog someone has to answer (Auto Recovery, save prompts...): the largest one open."""
+    found = [w for w in tree if w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_')
+             and w.name is not None and w.w >= 200 and w.h >= 90]
+    return max(found, key=lambda w: w.w * w.h, default=None)
+
+
+def dialog_crop(dlg, size, margin=12):
+    """The dialog plus a margin, kept on the screen: the app fits it on the phone so it can be tapped."""
+    x0, y0 = max(0, dlg.x - margin), max(0, dlg.y - margin)
+    x1, y1 = min(size[0], dlg.x + dlg.w + margin), min(size[1], dlg.y + dlg.h + margin)
+    return 'crop %d %d %d %d dialog' % (x0, y0, x1 - x0, y1 - y0)
+
+
+class DialogMirror:
+    """A Studio dialog read for the app's native sheet: its title, texts, buttons and checkboxes, from
+    studiodialog.exe (UI Automation). Read once per dialog (a few tries while Qt fills it in); None
+    when it can't be read, and the app shows Studio's dialog itself, zoomed, as before."""
+    def __init__(self):
+        self.key, self.info, self.tries, self.next = None, None, 0, 0.0
+
+    def helper(self, *args, timeout=10):
+        wine, exe = os.environ.get('WINE'), os.environ.get('STUDIODIALOG')
+        if not wine or not exe or not os.path.isfile(exe):
+            return None
+        try:
+            return subprocess.run(shlex.split(wine) + [exe] + [str(a) for a in args], capture_output=True,
+                                  timeout=timeout, text=True, errors='replace')
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def read(self, dlg):
+        key = (dlg.id, dlg.name, dlg.w, dlg.h)
+        if key != self.key:
+            self.key, self.info, self.tries, self.next = key, None, 0, 0.0
+        now = time.monotonic()
+        if self.info is None and self.tries < 4 and now >= self.next:
+            self.tries += 1
+            self.next = now + 1.5
+            done = self.helper('read', dlg.name, dlg.w, dlg.h)
+            try:
+                info = json.loads(done.stdout.strip().splitlines()[-1]) if done and done.returncode == 0 else None
+            except (ValueError, IndexError):
+                info = None
+            if info and info.get('buttons'):
+                info['window'] = dlg.id
+                self.info = info
+        return self.info
+
+    def answer(self, cmd):
+        """"dialog press N" / "dialog toggle N" from the app's sheet, on the dialog last read."""
+        parts = cmd.split()
+        info = self.info
+        if not info or len(parts) != 3 or parts[1] not in ('press', 'toggle') or not parts[2].isdigit():
+            return
+        n = int(parts[2])
+        done = self.helper(parts[1], info['title'], info['rect'][2], info['rect'][3], n)
+        if parts[1] == 'press' and (not done or done.returncode != 0):
+            # No Invoke pattern: click the button where Studio drew it.
+            buttons = info.get('buttons', [])
+            if n < len(buttons):
+                x, y, w, h = buttons[n]['rect']
+                display().click(x + w // 2, y + h // 2)
+        if parts[1] == 'toggle':
+            self.key = None   # read again: the checkbox changed
+        else:
+            self.info = None
+            self.next = time.monotonic() + 1.0
+
+
+DIALOG = DialogMirror()
 
 
 def plugin_init_dialog(tree, main):
@@ -156,7 +248,8 @@ def clear_command():
 
 def plugin_command(cmd):
     """Commands the touch plugin handles (the rest are Studio-level, handled here)."""
-    return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file') or cmd.startswith(('tool:', 'tab:', 'play:'))
+    return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject') \
+        or cmd.startswith(('tool:', 'tab:', 'play:'))
 
 
 class StudioLog:
@@ -181,7 +274,8 @@ class StudioLog:
         except OSError:
             return []
         self.pos += len(data)
-        events = re.findall(rb'\[StudioDroid\] (\w+)', data)
+        # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
+        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|\w+)', data)
         if fresh:
             # Recover layout/play readiness on helper restart, but never replay old file/place actions.
             keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
@@ -208,13 +302,14 @@ def report(text):
     os.replace(CROP + '.part', CROP)
 
 
-def report_page(screen, crop, page, ui):
+def report_page(screen, crop, page, ui, dialog=None):
     """The app's crop report. "ui" is the touch layout being on screen: until then, while a place is
     opening, the app keeps its loading cover instead of showing Studio's desktop UI. "play" lets the
     cover stay up until the play client has actually loaded the game."""
     report('screen %d %d\n%s\npage %s\nui %d\nplay %d\ntesting %d\n' % (screen[0], screen[1], crop, page,
                                                               1 if ui else 0, 1 if PLAY else 0,
-                                                              1 if TESTING else 0))
+                                                              1 if TESTING else 0)
+           + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else ''))
 
 
 class MobileFit:
@@ -242,7 +337,8 @@ class MobileFit:
         # grow several generations of GPU buffers during the heaviest part of startup.
         # The app supplies Play's correct phone aspect explicitly in the play command.
         if PLAY or TESTING:
-            view = view_window(tree)
+            client = CONTROLS.view == 'Client' and CONTROLS.layout.get('screen')
+            view = play_view(tree, client or None)
             if view:
                 report_page(size, 'crop %d %d %d %d' % view.geometry(), page, ui)
                 return
@@ -253,7 +349,15 @@ class MobileFit:
             dlg = plugin_init_dialog(tree, main)
             if dlg and ui:
                 display().click(dlg.x + dlg.w - 60, dlg.y + dlg.h - 38)
-            report_page(size, 'crop off' if dlg else 'crop off dialog', page, ui)
+            if dlg:
+                report_page(size, 'crop off', page, ui)
+            else:
+                # Zoom the phone onto the dialog (Auto Recovery and the like) so its buttons are big
+                # enough to tap, instead of showing all of Studio's window with the dialog tiny in it.
+                other = dialog_window(tree, main)
+                # Read through UI Automation, it becomes the app's own sheet (Studio's stays behind it).
+                info = DIALOG.read(other) if other else None
+                report_page(size, dialog_crop(other, size) if other else 'crop off dialog', page, ui, info)
             return
         view = view_window(tree)
         if not view:
@@ -303,6 +407,12 @@ class MobileFit:
                 break
             scale *= 0.95
         fits = abs(vw - W) <= 24 and abs(vh - H) <= 24
+        # Edit mode simulates the phone (touch input): Studio letterboxes the device inside its
+        # viewport and this view is the device itself. Its aspect is the target's (the plugin
+        # resizes the device with the app's area); the letterbox is not chrome, so growing the
+        # screen to remove it only chases the bars (the screen grew 107 px per step).
+        if not fits and vw > 0 and vh > 0 and W > 0 and H > 0 and abs(vw / vh - W / H) <= 0.015 * W / H:
+            fits = True
         if not fits and want and want != size and self.attempts < 3:
             self.attempts += 1
             self.pending, self.changed = want, now
@@ -319,10 +429,13 @@ class MobileFit:
 
 
 CAMERA_ZOOM = 0.0
+CAMERA_ZOOM_LOCK = threading.Lock()  # requests are served in parallel (the editor poll waits)
+CONTROLS = Controls()
 
 
 class ModeHandler(BaseHTTPRequestHandler):
     """Loopback display state, plugin commands and accumulated editor-camera input."""
+    protocol_version = 'HTTP/1.1'   # responses set Content-Length, so keep-alive is safe
     def do_GET(self):
         if self.path == '/plugincmd':
             cmd = read_command()
@@ -331,10 +444,34 @@ class ModeHandler(BaseHTTPRequestHandler):
             else:
                 cmd = ''
             global CAMERA_ZOOM
-            zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
+            with CAMERA_ZOOM_LOCK:
+                zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
             body = (cmd + '\nzoom %.9f\n' % zoom).encode()
         elif self.path == '/mode':
             body = (mode() + '\n').encode()
+        elif self.path == '/settings/api':
+            # The settings() sections' properties (tools/settings-api): ReflectionService hides them.
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'settings_api.json'), 'rb') as f:
+                    body = f.read()
+            except OSError:
+                body = b'{}\n'
+        elif self.path in ('/keyboard/show', '/keyboard/hide'):
+            # A text box in the touch layout gained or lost focus: the app shows or hides Android's
+            # keyboard (Studio can't, it only sees the X display).
+            request('keyboard ' + self.path.rsplit('/', 1)[1])
+            body = b'ok\n'
+        elif self.path.split('?')[0] == '/controls/editor':
+            # ?wait=S: answer as soon as there is input, else after S seconds (long poll). The plugin
+            # used to ask 30 times a second even when nothing moved, each request a round trip through
+            # Wine's sockets and PRoot.
+            wait = 0.0
+            if '?wait=' in self.path:
+                try:
+                    wait = max(0.0, min(1.0, float(self.path.split('?wait=', 1)[1])))
+                except ValueError:
+                    wait = 0.0
+            body = json.dumps(CONTROLS.editor(wait)).encode()
         else:
             self.send_error(404)
             return
@@ -350,6 +487,26 @@ class ModeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global CAMERA_ZOOM
+        if self.path in ('/controls/layout', '/controls/input'):
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 65536:
+                    raise ValueError('invalid length')
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict):
+                    raise ValueError('invalid input')
+                if self.path == '/controls/layout':
+                    CONTROLS.publish(body)
+                elif not CONTROLS.submit(body):
+                    self.send_error(409, 'input session is not ready')
+                    return
+            except (OSError, ValueError, TypeError, KeyError):
+                self.send_error(400)
+                return
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path != '/camera/zoom':
             self.send_error(404)
             return
@@ -363,9 +520,10 @@ class ModeHandler(BaseHTTPRequestHandler):
         except (ValueError, OSError):
             self.send_error(400)
             return
-        # HTTPServer dispatches one request at a time. Retain every increment until
-        # the plugin polls, independently of the single pending toolbar command.
-        CAMERA_ZOOM = max(-4.0, min(4.0, CAMERA_ZOOM + delta))
+        # Retain every increment until the plugin polls, independently of the single pending
+        # toolbar command.
+        with CAMERA_ZOOM_LOCK:
+            CAMERA_ZOOM = max(-4.0, min(4.0, CAMERA_ZOOM + delta))
         self.send_response(204)
         self.send_header('Content-Length', '0')
         self.end_headers()
@@ -379,38 +537,98 @@ class ModeHandler(BaseHTTPRequestHandler):
 
 
 def start_mode_server():
-    server = HTTPServer(('127.0.0.1', 8791), ModeHandler)
+    server = ThreadingHTTPServer(('127.0.0.1', 8791), ModeHandler)
+    server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
 
+_studio_pid = None
+
+
 def studio_running():
-    """From /proc rather than ps (no process each second)."""
+    """From /proc rather than ps; remember the pid so the 1 s loop does not rescan 700 processes."""
+    global _studio_pid
+    if _studio_pid:
+        try:
+            with open('/proc/%d/cmdline' % _studio_pid, 'rb') as f:
+                if b'RobloxStudioBeta' in f.read():
+                    return True
+        except OSError:
+            pass
+        _studio_pid = None
     for pid in os.listdir('/proc'):
         if pid.isdigit():
             try:
                 with open('/proc/%s/cmdline' % pid, 'rb') as f:
                     if b'RobloxStudioBeta' in f.read():
+                        _studio_pid = int(pid)
                         return True
             except OSError:
                 pass
     return False
 
 
+# File menu items the touch plugin hands to Studio's own default shortcuts ("[StudioDroid] save" in its
+# log, or the same word as an app command): keysym and modifiers for press(). Ctrl+S is Studio's
+# contextual Save (to Roblox for a cloud place, to the file for a local one), Ctrl+Shift+S Save As,
+# Alt+P Publish to Roblox and Alt+Shift+P Publish to Roblox As. Their dialogs are mirrored by DIALOG.
+STUDIO_KEYS = {
+    'save': (0x73, {'ctrl': True}),                    # s
+    'saveas': (0x73, {'ctrl': True, 'shift': True}),
+    'publish': (0x70, {'alt': True}),                  # p
+    'publishas': (0x70, {'alt': True, 'shift': True}),
+}
+
+
+def studio_key(name):
+    """Press the Studio shortcut for a File menu item; not in a play test (Studio saves only the edit
+    session). True when it was one of these names."""
+    key = STUDIO_KEYS.get(name)
+    if not key:
+        return False
+    if not (TESTING or PLAY):
+        display().press(key[0], **key[1])
+    return True
+
+
 def handle_command(tree):
     """Studio-level controls from the app's top bar. F5 plays or pauses, Shift+F5 stops (Studio's own
     shortcuts); Client and Server are the play test's tabs, above the 3D view."""
     cmd = read_command()
+    if cmd and TESTING and (cmd in ('showui', 'hideui') or cmd.startswith(('tab:', 'tool:'))):
+        # In a play test the bars act on the side on screen; its plugin is reached over MCP.
+        try:
+            CONTROLS.panel(cmd)
+        except ValueError:
+            pass
+        clear_command()
+        return
     if not cmd or plugin_command(cmd):
         return   # the touch plugin takes its own commands (it reads them over HTTP)
+    if cmd.startswith('dialog '):
+        DIALOG.answer(cmd)
+        clear_command()
+        return
     if cmd in ('pause', 'resume'):
+        CONTROLS.set_paused(cmd == 'pause')
         display().press(0xffc2)           # F5: play/pause
     elif cmd == 'stop':
+        CONTROLS.set_paused(True)        # Revoke/release native touches before changing DataModels.
         display().press(0xffc2, shift=True)
+    elif cmd in STUDIO_KEYS:
+        studio_key(cmd)
     elif cmd in ('client', 'server'):
-        view = view_window(tree)
-        if view:
-            display().click(view.x + (78 if cmd == 'client' else 163), max(0, view.y - 16))
+        CONTROLS.set_view(cmd)
+        # Studio's play test shows Client and Server as the first two document tabs, just above the
+        # document area. Its top-left corner is the device toolbar (Client) or the server's view
+        # (Server, no toolbar): the leftmost wide child below the menu bar. Tabs: Client at +32,
+        # Server at +112, 18 px above it.
+        # (Left edge anywhere: with docked panels hidden the document area starts at the window's edge.)
+        area = [w for w in tree if w.viewable and w.depth > 1 and w.w > 300 and 30 < w.y < 120]
+        if area:
+            a = min(area, key=lambda w: (w.y, w.x))
+            display().click_paced(a.x + (32 if cmd == 'client' else 112), max(0, a.y - 18))
     clear_command()
 
 
@@ -441,7 +659,8 @@ def main():
             log_path, ui = log.path, False
             PLAY, TESTING = False, False
         for what in events:
-            if what in (b'places', b'openfile', b'import', b'importmodel', b'desktop'):
+            if what in (b'places', b'openfile', b'import', b'importmodel', b'desktop') \
+                    or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
                 PLAY = False
                 request(what.decode())
             elif what == b'play':
@@ -453,6 +672,9 @@ def main():
             elif what in (b'ui', b'ui0'):
                 PLAY, TESTING = False, False
                 ui = what == b'ui'
+            else:
+                studio_key(what.decode(errors='replace'))   # File > Save / Publish (STUDIO_KEYS)
+        CONTROLS.mode_changed(TESTING or PLAY)
         handle_command(tree)
         try:
             target = tuple(map(int, m[1:3]))

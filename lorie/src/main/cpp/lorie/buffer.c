@@ -46,7 +46,47 @@ struct LorieBuffer {
     struct xorg_list link;
 
     int32_t gpuCopyPending;
+    // A client's GPU buffer (DRI3): the CPU cache must be invalidated before every read.
+    int8_t gpuWritten;
 };
+
+void LorieBuffer_setGpuWritten(LorieBuffer* buffer) {
+    if (buffer)
+        buffer->gpuWritten = 1;
+}
+
+// Clean+invalidate the CPU cache over a mapping that a GPU writes behind the CPU's back.
+// Buffers allocated cached are ~20x faster to read than uncached ones (5 MB frame: ~1 ms
+// instead of ~22 ms on an SD845 big core), but only if stale lines are thrown away first; the
+// kernel's DMA_BUF_IOCTL_SYNC does nothing for ION buffers on older kernels. Linux lets user
+// space run DC CIVAC (SCTLR_EL1.UCI). Harmless for uncached memory.
+// DMA_BUF_IOCTL_SYNC (linux/dma-buf.h): the supported way to make a dma-buf coherent for CPU
+// access. On newer kernels (dma-heap buffers) it does the cache maintenance; on old ION kernels it
+// is a no-op, hence the DC CIVAC below as well.
+struct lorie_dma_buf_sync { uint64_t flags; };
+#define LORIE_DMA_BUF_SYNC_READ (1 << 0)
+#define LORIE_DMA_BUF_SYNC_START (0 << 2)
+#define LORIE_DMA_BUF_SYNC_END (1 << 2)
+#define LORIE_DMA_BUF_IOCTL_SYNC _IOW('b', 0, struct lorie_dma_buf_sync)
+static void dmaBufSync(int fd, uint64_t flags) {
+    if (fd >= 0) {
+        struct lorie_dma_buf_sync sync = { flags | LORIE_DMA_BUF_SYNC_READ };
+        ioctl(fd, LORIE_DMA_BUF_IOCTL_SYNC, &sync);   // ENOTTY on a plain memfd: harmless
+    }
+}
+
+static void invalidateCpuCache(const void* data, size_t len) {
+#if defined(__aarch64__)
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uintptr_t line = 4u << ((ctr >> 16) & 0xf), end = (uintptr_t) data + len;
+    for (uintptr_t a = (uintptr_t) data & ~(line - 1); a < end; a += line)
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void) data; (void) len;
+#endif
+}
 
 void LorieBuffer_gpuCopyPendingInc(LorieBuffer* buffer) {
     if (buffer)
@@ -332,8 +372,13 @@ __LIBC_HIDDEN__ int LorieBuffer_lock(LorieBuffer* buffer, void** out) {
         return EEXIST;
     }
 
-    if (buffer->desc.type == LORIEBUFFER_REGULAR || buffer->desc.type == LORIEBUFFER_FD)
+    if (buffer->desc.type == LORIEBUFFER_REGULAR || buffer->desc.type == LORIEBUFFER_FD) {
         buffer->lockedData = buffer->desc.data;
+        if (buffer->gpuWritten && buffer->desc.data) {
+            dmaBufSync(buffer->fd, LORIE_DMA_BUF_SYNC_START);
+            invalidateCpuCache(buffer->desc.data, buffer->size);
+        }
+    }
     else if (buffer->desc.type == LORIEBUFFER_AHARDWAREBUFFER) {
         if (__builtin_available(android 26, *))
             ret = AHardwareBuffer_lock(buffer->desc.buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &buffer->lockedData);
@@ -360,7 +405,8 @@ __LIBC_HIDDEN__ int LorieBuffer_unlock(LorieBuffer* buffer) {
     if (buffer->desc.type == LORIEBUFFER_AHARDWAREBUFFER) {
         if (__builtin_available(android 26, *))
             ret = AHardwareBuffer_unlock(buffer->desc.buffer, NULL);
-    }
+    } else if (buffer->desc.type == LORIEBUFFER_FD && buffer->gpuWritten)
+        dmaBufSync(buffer->fd, LORIE_DMA_BUF_SYNC_END);
 
     buffer->lockedData = NULL;
     buffer->locked = false;

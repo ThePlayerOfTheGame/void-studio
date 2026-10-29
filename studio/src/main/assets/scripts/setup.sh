@@ -1,4 +1,4 @@
-# Studio Droid runtime setup, run inside the app's PRoot rootfs.
+# Void-Studio runtime setup, run inside the app's PRoot rootfs.
 #   setup.sh packages    (as PRoot's fake root) system libraries Wine needs, from the distro's mirrors
 #   setup.sh components  (as the app user) Soda Wine and DXVK, checksum-pinned, then the Wine prefix
 set -e
@@ -18,78 +18,70 @@ WEBVIEW2_SHA=cf54aa717a0ebd05b40e87620724583cb6eb0a5b8b64764cc11e42822f68bf6c
 DXVK_URL=https://github.com/doitsujin/dxvk/releases/download/v2.3.1/dxvk-2.3.1.tar.gz
 DXVK_SHA=c51416d873ced17a6a52d1fb288f887148e9ab7841f25233b6aae24853956d2c
 
-LIBS="libx11 libxext libxrandr libxrender libxi libxfixes libxcursor libxinerama libxcomposite libxxf86vm
-      freetype2 fontconfig gnutls libunwind vulkan-icd-loader"
+LIBS="libX11 libXext libXrandr libXrender libXi libXfixes libXcursor libXinerama libXcomposite libXxf86vm
+      freetype fontconfig gnutls libunwind vulkan-loader libgcc libstdc++"
 
 fetch() {  # fetch URL SHA256 FILE
     say "downloading $(basename "$3")"
-    curl -fL --retry 3 -o "$3.part" "$1"
+    # Survives a dropped or switched connection: the partial file is kept and every retry resumes it
+    # (-C -), and a connection that stalls (under 2 KB/s for 30 s) counts as dropped instead of
+    # hanging until --max-time. If all retries fail, running setup again resumes from the same .part.
+    local tries=0
+    until curl -fL -C - --connect-timeout 30 --speed-limit 2048 --speed-time 30 \
+            --retry 5 --retry-delay 3 --retry-all-errors -o "$3.part" "$1"; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 3 ] || { say "download interrupted: $(basename "$3") (connection lost?); run setup again to continue"; exit 1; }
+        say "connection lost; resuming $(basename "$3")"
+        sleep 5
+    done
     echo "$2  $3.part" | sha256sum -c --quiet || { rm -f "$3.part"; say "checksum mismatch for $1"; exit 1; }
     mv "$3.part" "$3"
 }
 
-pacman_prepare() {
-    # PRoot has no real root: pacman must not drop privileges, sandbox itself or check mounts.
-    sed -i -e 's/^DownloadUser/#DownloadUser/' -e 's/^CheckSpace/#CheckSpace/' \
-           -e 's/^#DisableSandbox/DisableSandbox/' /etc/pacman.conf
-    [ -f /etc/pacman.d/mirrorlist ] && sed -i 's/^#Server = https:\/\/geo/Server = https:\/\/geo/' /etc/pacman.d/mirrorlist
-    if [ "$SD_ARCH" = aarch64 ]; then
-        # mirror.archlinuxarm.org redirects every request to some mirror, and they lag differently:
-        # an index from one names packages another doesn't have (404). Use fixed HTTPS mirrors.
-        printf 'Server = https://fl.us.mirror.archlinuxarm.org/$arch/$repo\nServer = https://ca.us.mirror.archlinuxarm.org/$arch/$repo\n' > /etc/pacman.d/mirrorlist
-        # The ALARM image is a full system: its kernel and firmware (~400 MB to upgrade) are never
-        # used in the app, and their install hooks cannot run under PRoot.
-        # setup can run again on a rootfs it already trimmed, so a package that is gone must not
-        # make pacman -Qq fail (under set -e that ended setup silently before it printed anything).
-        old=$( { pacman -Qq linux-aarch64 mkinitcpio 2>/dev/null || true
-                 pacman -Qq 2>/dev/null | grep '^linux-firmware' || true; } )
-        if [ -n "$old" ]; then
-            pacman -Rdd --noconfirm $old
-        fi
-    fi
+void_prepare() {
+    . /etc/os-release
+    [ "$ID" = void ] || { say "refusing to install Void packages into a different distribution"; exit 1; }
+    # PRoot uses Android's kernel and networking; no base-system, kernel, firmware or init is needed.
+    # The pinned ROOTFS includes Void's repository signing keys. Keep signature/TLS checks enabled.
+    export XBPS_ARCH="$SD_ARCH" CONNECTION_TIMEOUT=60000 XBPS_SYSLOG=false
+    mkdir -p /etc/xbps.d
+    repo=https://repo-default.voidlinux.org/current
+    [ "$SD_ARCH" = aarch64 ] && repo="$repo/aarch64"
+    printf 'repository=%s\n' "$repo" > /etc/xbps.d/00-repository-main.conf
+    printf 'syslog=false\n' > /etc/xbps.d/90-studio-droid.conf
     rm -f /etc/resolv.conf
     printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf
-    if [ ! -d /etc/pacman.d/gnupg ]; then
-        pacman-key --init
-        pacman-key --populate
-    fi
 }
 
 case "$1" in
 packages)
-    pacman_prepare
-    say "installing system libraries"
-    extra="python curl xz xdotool xorg-xwininfo xorg-xdpyinfo"
+    void_prepare
+    say "updating Void's package manager"
+    xbps-install -Syu xbps
+    say "updating the minimal Void runtime"
+    xbps-install -Syu
+    say "installing Void system libraries"
+    extra="python3 curl xz xdotool xwininfo xdpyinfo bsdtar ca-certificates dejavu-fonts-ttf"
     if [ "$SD_ARCH" = x86_64 ]; then
-        extra="$extra vulkan-swrast"
-        # Soda runs 32-bit Windows programs (WebView2's setup is one; without it Studio has no
-        # sign-in page) through 32-bit unix libraries, which Arch keeps in its multilib repository.
-        grep -q '^\[multilib\]' /etc/pacman.conf ||
-            printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
-        for l in glibc $LIBS; do extra="$extra lib32-$l"; done
+        extra="$extra mesa-vulkan-lavapipe"
+        printf 'repository=https://repo-default.voidlinux.org/current/multilib\n' > /etc/xbps.d/10-repository-multilib.conf
+        # Native x86 Wine's WoW64 side needs Void's multilib packages, named NAME-32bit.
+        for l in glibc $LIBS; do extra="$extra $l-32bit"; done
     fi
     if [ "$SD_ARCH" = aarch64 ]; then
         # The bundled Turnip links these X/DRM/SPIR-V libraries. A minimal rootfs lacks them, the
         # Vulkan loader then silently ignores the ICD, and DXVK starts without VK_KHR_surface.
-        extra="$extra libdrm libxshmfence xcb-util-keysyms libdisplay-info spirv-tools"
+        extra="$extra libdrm libxshmfence xcb-util-keysyms libdisplay-info eudev-libudev libelf SPIRV-Tools"
     fi
-    pacman -Syyu --noconfirm --needed $LIBS $extra
+    xbps-install -Sy $LIBS $extra
     if [ "$SD_ENGINE" = box64 ]; then
-        # x86_64 libraries for box64, installed from Arch's x86_64 repositories into their own root.
+        # Do not run a foreign architecture's package hooks in the ARM root. Keys come from the
+        # SHA256-pinned Void image, and the foreign tree gets its own repository configuration.
         say "installing x86_64 libraries for box64"
-        mkdir -p /opt/x86_64/var/lib/pacman
-        cat > /etc/pacman-x86_64.conf <<'CONF'
-[options]
-Architecture = x86_64
-SigLevel = Required DatabaseOptional
-DisableSandbox
-[core]
-Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
-[extra]
-Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
-CONF
-        pacman-key --populate archlinux
-        pacman --config /etc/pacman-x86_64.conf --root /opt/x86_64 --noscriptlet -Sy --noconfirm --needed glibc $LIBS
+        mkdir -p /opt/x86_64/var/db/xbps/keys /opt/x86_64/etc/xbps.d
+        cp /var/db/xbps/keys/*.plist /opt/x86_64/var/db/xbps/keys/
+        printf 'repository=https://repo-default.voidlinux.org/current\n' > /opt/x86_64/etc/xbps.d/00-repository-main.conf
+        XBPS_ARCH=x86_64 XBPS_TARGET_ARCH=x86_64 xbps-install -r /opt/x86_64 -Syu glibc $LIBS
     fi
     # Links Studio opens (sign-in via browser) go to Android's browser through the app.
     install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open
@@ -126,6 +118,23 @@ components)
         cp /opt/studio-droid/fex/*.dll /opt/soda/lib/wine/aarch64-windows/
         cp /opt/studio-droid/fex/*.so /opt/soda/lib/wine/aarch64-unix/
     fi
+    # Distro changes can otherwise look successful until Wine or the Vulkan loader silently
+    # fails to load an Arch-built binary. Check native dependencies before creating the prefix.
+    say "checking native runtime compatibility"
+    $WINE --version
+    python3 - "$SD_ARCH" "$SD_ENGINE" <<'PY'
+import ctypes
+import sys
+
+libraries = ["libX11.so.6", "libvulkan.so.1", "libgnutls.so.30"]
+if sys.argv[1] == "aarch64":
+    libraries.append("/opt/turnip/lib/libvulkan_freedreno.so")
+    if sys.argv[2] == "fex":
+        libraries.append("/opt/studio-droid/fex/libarm64ecfex.so")
+for library in libraries:
+    ctypes.CDLL(library)
+print("[studio-droid] native runtime libraries loaded successfully", flush=True)
+PY
     if [ ! -d /opt/dxvk ]; then
         fetch "$DXVK_URL" "$DXVK_SHA" dxvk.tar.gz
         tar xzf dxvk.tar.gz && mv dxvk-2.3.1 /opt/dxvk && rm dxvk.tar.gz

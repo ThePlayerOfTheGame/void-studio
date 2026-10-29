@@ -43,3 +43,8 @@ local.properties
 
 # Built locally (box64 v0.4.4, Mesa 26.2.5 Turnip kgsl, FEX-2610 Wine parts); see docs/BUILDING.md
 studio/src/main/assets/rootfs-extra-aarch64.tgz
+studio/src/main/assets/rootfs-extra-void-aarch64.tgz
+
+# Python bytecode
+__pycache__/
+*.pyc

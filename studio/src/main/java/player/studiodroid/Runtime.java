@@ -100,7 +100,8 @@ final class Runtime {
     }
 
     static File rootfs(Context ctx) {
-        return new File(ctx.getFilesDir(), "rootfs");
+        // Never unpack Void over an existing Arch runtime or an interrupted Arch download.
+        return new File(ctx.getFilesDir(), "rootfs-void");
     }
 
     static File logFile(Context ctx, String name) {
@@ -112,14 +113,18 @@ final class Runtime {
 
     /**
      * A process running `bash /opt/studio-droid/scripts/SCRIPT ARGS...` inside the rootfs.
-     * fakeRoot makes PRoot report uid 0 (pacman needs it); everything else runs as the app's user.
+     * fakeRoot makes PRoot report uid 0 (XBPS needs it); everything else runs as the app's user.
      */
     static ProcessBuilder script(Context ctx, boolean fakeRoot, String script, String... args) {
         String lib = bin(ctx).getAbsolutePath();
         File tmp = XServerService.tmpDir(ctx);
         List<String> cmd = new ArrayList<>(Arrays.asList(lib + "/libproot.so", "--kill-on-exit"));
-        if (fakeRoot)
+        if (fakeRoot) {
             cmd.add("-0");
+            // Android apps can't create hard links, and Void packages ship some (glibc's getconf
+            // entries): XBPS failed with "Permission denied". PRoot stands in with symlinks.
+            cmd.add("--link2symlink");
+        }
         cmd.addAll(Arrays.asList("-r", rootfs(ctx).getAbsolutePath(), "-w", "/root",
                 "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", tmp.getAbsolutePath() + ":/tmp",
                 "-b", "/system", "-b", "/vendor"));

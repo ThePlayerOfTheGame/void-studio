@@ -1,4 +1,4 @@
-# Studio Droid — notes
+# Void-Studio — notes
 
 Roblox Studio as an Android app: Soda Wine inside a PRoot Linux userland, drawn by an embedded
 Termux:X11 server, with two ways to use it — the full Studio window (desktop mode) and the
@@ -9,17 +9,22 @@ WebStudio touch editor (mobile mode).
 | Layer | What | Where it comes from |
 |---|---|---|
 | Display | Termux:X11 `lorie` X server, started by the app in a child process (`app_process`) | built into the APK (GPL-3) |
-| Linux userland | Arch Linux x86_64 bootstrap 2026.10.01 / Arch Linux ARM, run through PRoot (no root) | downloaded on first run, checksum-checked |
+| Linux userland | Void Linux glibc aarch64 / x86_64 ROOTFS 20250202, run through PRoot (no root) | downloaded on first run, SHA-256 pinned |
 | Wine | Soda 11.0-10 (Bottles' Proton-based Wine, same as the desktop bottle) | Bottles' GitHub release, SHA-256 pinned |
 | Direct3D | DXVK 2.3.1 (the version the desktop bottle settled on) | DXVK's GitHub release, SHA-256 pinned |
-| x86 on ARM | box64 0.4.4 (FEX-2610 arm64ec kept as an option) | built for the app, `rootfs-extra-aarch64.tgz` |
+| x86 on ARM | FEX-2610 ARM64EC (default), Box64 0.4.4 fallback | Void-compatible builds in `rootfs-extra-void-aarch64.tgz` |
 | GPU on Adreno | Mesa 26.2.5 Turnip with the kgsl backend | built for the app |
 | Roblox Studio | Roblox's own `RobloxStudioInstaller.exe` | downloaded from `setup.rbxcdn.com` on the device |
 | Touch editor | WebStudio, `android` branch (`WEBSTUDIO_PLATFORM=android`), 127.0.0.1 only | bundled `webstudio.tgz` |
 
 Everything lives in the app's private directory (`/data/data/player.studiodroid/files`):
-`rootfs/` (Linux, Wine, the Wine prefix with Studio in `rootfs/root/prefix`), `bin/` (PRoot),
+`rootfs-void/` (Linux, Wine, the Wine prefix with Studio in `rootfs-void/root/prefix`), `bin/` (PRoot),
 `tmp/` (X socket), `logs/`, `downloads/`.
+
+The Void build never mixes packages with the former Arch root: an existing `rootfs/` is not reused
+or deleted. Its image marker is distro/version-specific, and setup uses XBPS with the image's
+trusted repository keys. The base ROOTFS does not include a kernel or booted init system;
+Android still supplies the kernel. See `docs/BUILDING.md` for native library compatibility.
 
 ## Bundling Studio vs. bring-your-own-installer
 
@@ -49,7 +54,7 @@ Studio keeps its sign-in in Wine's Credential Manager, i.e. the prefix's `user.r
 - **Studio's own updates** — new `Versions/version-*` folders, registry untouched; the app always
   starts the newest version.
 - **App updates** — Android keeps app data when the new APK has the same signature. Every build is
-  signed with one key (`/mnt/storage/Android/keys/studio-droid.jks`, outside git). Losing that key
+  signed with one key (`/mnt/storage/Android/keys/studio-droid-player.jks`, outside git). Losing that key
   means the next version must be installed after an uninstall, which deletes the sign-in.
   Verified on the emulator: 0.1.0 → 0.1.6 in place, `user.reg` byte-identical.
 - **Wine (Soda) updates** — Wine updates a prefix in place (`wineboot -u`); the registry stays.
@@ -208,3 +213,21 @@ made larger than the phone and the display shows only the 3D view's part of it:
 Verified on emulator-5554: start page and Baseplate cropped exactly (1080 x 2205 with the keys bar off,
 1080 x 2008 with it), touches land on what they show, AutoRecovery dialog lifts the crop, desktop <->
 mobile switching, landscape (2268 x 943, the plugin's rail layout). Mobile mode no longer starts WebStudio.
+
+## Native multi-touch bridge (2026-10-28)
+
+Wine/lorie already carry 20 XI2 contacts, but Studio's Windows executable has no `WM_POINTER`/`WM_TOUCH`
+consumer: Studio's mouse-driven Device Simulator was the only touch source, so the game saw one finger.
+However the engine has an internal input sink. `tools/studiomultitouch/` is a user-authored,
+build-pinned DLL that calls Studio's native touch entry (`base+0x6a62fd0`, context `base+0x6a5c600`)
+from a resident worker; no hooks, code patches or script-identity changes are involved. Android sends
+whole contact snapshots over authenticated loopback TCP 8792 (`Java NativeTouchClient` -> DLL), so
+touches never go through Python or MCP.
+
+Verified on the phone (POCO F1, Studio sha256 781b36ed...):
+three injected Android pointers produced three `UserInputService.TouchStarted` InputObjects, independent
+moves, three releases, and a final native `active=0`, `watchdogReleases=0`. Each of three temporary GUI
+buttons received its own touch. The DLL is loaded by a scoped loader after the running Studio's path and
+SHA-256 (the runtime version, not a staged update) are verified; an unknown build reports unsupported and
+keeps the old single-touch path. Play pause/stop and view switches rotate the nonce and release contacts.
+The DLL unloads with Studio. Tests: `tests/test_native_touch_{client,manager,protocol}.py`.

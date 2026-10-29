@@ -1,4 +1,4 @@
-# Building Studio Droid
+# Building Void-Studio
 
 Needs the Android SDK on DEVDRIVE (`/mnt/storage/Android/Sdk`, NDK 29.0.14206865, CMake 4.1.2) and
 the signing key in `/mnt/storage/Android/keys/` (or `STUDIO_DROID_SIGNING=<properties file>`).
@@ -7,20 +7,64 @@ the signing key in `/mnt/storage/Android/keys/` (or `STUDIO_DROID_SIGNING=<prope
 git submodule update --init --depth 1        # Termux:X11's X server sources
 tools/fetch-proot.sh                          # PRoot for both ABIs (checksum-pinned, not in git)
 tools/pack-webstudio.sh ~/Projects/webstudio-android   # WebStudio android branch -> assets
+sh tools/studiomultitouch/build.sh             # MinGW-w64: native touch DLL + scoped loader
 export JAVA_HOME=/mnt/storage/Android/android-studio/jbr ANDROID_HOME=/mnt/storage/Android/Sdk
 ./gradlew :studio:assembleDebug               # studio/build/outputs/apk/debug/studio-droid-debug.apk
 ```
 
-`studio/src/main/assets/rootfs-extra-aarch64.tgz` (ARM only, not in git) holds, under `usr/` and `opt/`:
+The native touch bridge is an experimental, build-pinned Windows DLL, not a Wine/kernel patch.
+Its two custom binaries live in `studio/src/main/assets/scripts/`; rebuilding them requires
+`x86_64-w64-mingw32-gcc`. The loader and Python manager refuse an unknown Studio executable.
+Only Studio SHA-256 `781b36ed6fb62e61292b9e6a64327280c7da12b00f3ea8b2c91a3f4834f860ec`
+(`version-7062aec9dbe74b14`) has been validated; newer builds keep the old single-touch path until
+their native ABI is checked. Set `SD_NATIVE_TOUCH=0` in the runtime environment to disable loading.
 
-- `usr/bin/box64` — box64 v0.4.4 (`git checkout v0.4.4`), built in an Arch Linux ARM chroot:
+Android sends complete contact snapshots over authenticated loopback TCP port 8792. The token is
+private to the app and changes between play sessions/views. Moves can be coalesced, but the first
+down and each up are retained. Socket loss and a native watchdog release held contacts; reconnects
+require a fresh gesture. There are no executable-byte patches or script-identity changes.
+Runtime diagnostics: `/tmp/studio-droid-native-touch.status` and `/tmp/studio-droid-fill.log`
+inside the app's rootfs (`/tmp` is backed by its private `files/tmp`).
+
+The Linux userland is Void **glibc** (`aarch64` on phones, `x86_64` on emulators),
+downloaded from the dated 20250202 ROOTFS release with SHA-256 pinned in `RuntimeService.java`.
+Both images are `.tar.xz`; the app uses the pure-Java XZ decoder, not a native distro utility.
+XBPS updates itself first, then the minimal root and runtime libraries. No init system is booted,
+and setup does not install a kernel or firmware. The Void runtime lives in `files/rootfs-void`;
+any older `files/rootfs` is left untouched.
+
+`studio/src/main/assets/rootfs-extra-void-aarch64.tgz` (ARM only, not in git) holds, under `usr/` and `opt/`:
+
+- `usr/bin/box64` — box64 v0.4.4 (`git checkout v0.4.4`), built against a Void glibc sysroot:
   `cmake .. -DSD845=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo && make`, then `llvm-strip --strip-unneeded`.
-- `opt/turnip/` — Mesa 26.2.5 (sha256 794b3d17…, matches Arch's PKGBUILD) Vulkan only:
+- `opt/turnip/` — Mesa 26.2.5 (sha256 794b3d17…), built against Void's X11/DRM/SPIR-V libraries, Vulkan only:
   `meson setup b --prefix=/opt/turnip --libdir=lib -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl,msm
   -Dgallium-drivers= -Dplatforms=x11 -Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled
-  -Dopengl=false -Dllvm=disabled`.
+  -Dopengl=false -Dllvm=disabled`, with `tools/turnip/cached-export.patch` applied
+  (`patch -p1 < cached-export.patch`): shareable BOs are allocated as cached ION memory, so the X
+  server copies presented frames ~20x faster (lorie invalidates the CPU cache before reading them).
+  Build with `ninja -C b src/freedreno/vulkan/libvulkan_freedreno.so`, then `strip --strip-unneeded`.
 - `opt/studio-droid/fex/` — FEX-2610 `libarm64ecfex.dll`/`libwow64fex.dll` (llvm-mingw 20261006,
   FEX's `.github/workflows/wine_build` recipe) and the matching `Source/Windows/UnixLib` `.so` files.
+
+Use `tools/build-void-extras.sh` to cross-build Box64 and the patched Turnip for Void.
+It requires `VOID_SYSROOT`, `CROSS_COMPILE`, `BOX64_SOURCE`, `MESA_SOURCE`, and a dedicated
+`VOID_BUILD_DIR`. Install the target development packages into the sysroot with XBPS, including
+`glibc-devel libgcc-devel libstdc++-devel zlib-devel libzstd-devel libdrm-devel libxcb-devel
+libX11-devel libXrandr-devel libxshmfence-devel xcb-util-keysyms-devel libdisplay-info-devel
+eudev-libudev-devel SPIRV-Tools-devel expat-devel elfutils-devel libunwind-devel`.
+Update XBPS itself and then the full sysroot before adding packages, as for normal Void updates.
+The build also needs host CMake/Ninja/Meson, pkg-config, Python Mako, packaging, PyYAML and pycparser,
+and glslangValidator.
+It retains the FEX libraries and GPU configuration files from the original `rootfs-extra-aarch64.tgz`;
+the older Arch-linked Box64/Turnip binaries must **not** be used directly in the Void runtime.
+
+For runtime validation without launching Roblox's installer, the private runtime service accepts
+`setup_runtime` instead of `setup`. Both paths install Void, Soda/FEX and DXVK; only `setup`
+starts Roblox's installer. The home screen now separates **Set up Void Linux runtime** from
+**Install Roblox Studio**, so preparing Void does not automatically restart the Studio installation.
+Debug builds can invoke runtime-only setup from `DebugExecService`'s app-UID shell
+using `am start-foreground-service --user 0 -n player.studiodroid/.RuntimeService -a setup_runtime`.
 
 Debugging on a device: debug builds include `DebugExecService`, which runs `files/NAME` with
 `/system/bin/sh` in the app's own SELinux domain (run-as uses `runas_app`, where Wine cannot map

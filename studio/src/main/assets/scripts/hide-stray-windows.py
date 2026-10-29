@@ -3,8 +3,8 @@
 
 Wine sometimes leaves hidden windows mapped, including tool squares and closed dialogs.
 A persistent studiowin helper reports Wine X ids and IsWindowVisible twice per second.
-Only mapped Studio windows confirmed hidden for 1.5 seconds are withdrawn. Missing or
-stale helper output leaves windows untouched. Enumerate root children without a WM.
+Only mapped Studio windows confirmed hidden for 1.5 seconds are withdrawn, and slivers (2 px
+thin or less) whatever Win32 says. Otherwise missing or stale helper output leaves windows untouched. Enumerate root children without a WM.
 Run --watch [WINE COMMAND...] to monitor, or -n [WINE COMMAND...] to inspect once.
 """
 import ctypes
@@ -64,11 +64,21 @@ X.XGetWindowProperty.argtypes = [
     ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
 
 
+_atoms = {}
+
+
+def atom(display, name):
+    """XInternAtom once per name: it is a round trip, and scans run twice a second."""
+    if name not in _atoms:
+        _atoms[name] = X.XInternAtom(display, name, 0)
+    return _atoms[name]
+
+
 def prop(display, window, name):
     """Return a 32-bit format property as a list of integers (empty if unset)."""
     kind, fmt = ctypes.c_ulong(), ctypes.c_int()
     count, left, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
-    X.XGetWindowProperty(display, window, X.XInternAtom(display, name, 0), 0, 4096, 0, 0,
+    X.XGetWindowProperty(display, window, atom(display, name), 0, 4096, 0, 0,
                          ctypes.byref(kind), ctypes.byref(fmt), ctypes.byref(count),
                          ctypes.byref(left), ctypes.byref(data))
     if not data.value:
@@ -81,7 +91,7 @@ def prop(display, window, name):
 def text_prop(display, window, name):
     kind, fmt = ctypes.c_ulong(), ctypes.c_int()
     count, left, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
-    X.XGetWindowProperty(display, window, X.XInternAtom(display, name, 0), 0, 256, 0, 0,
+    X.XGetWindowProperty(display, window, atom(display, name), 0, 256, 0, 0,
                          ctypes.byref(kind), ctypes.byref(fmt), ctypes.byref(count),
                          ctypes.byref(left), ctypes.byref(data))
     if not data.value:
@@ -93,6 +103,8 @@ def text_prop(display, window, name):
 
 # Each immutable snapshot is replaced by the reader thread in one assignment.
 visibility_snapshot = (0.0, {})
+# env.sh picks the helper built for this CPU (an ARM64 one runs without FEX).
+STUDIOWIN = os.environ.get('STUDIOWIN', '/opt/studio-droid/scripts/studiowin.exe')
 
 def read_visibility(process):
     global visibility_snapshot
@@ -121,8 +133,11 @@ def scan(display):
         # Require a fresh Windows snapshot, including this exact Wine X id. Missing/stale data
         # never hides anything. The X style property alone can remain visible after WM hide.
         hidden = time.monotonic() - observed < 2 and visible.get(window) is False
-        if mapped and hidden:
-            strays.append(window)  # Windows hides it, X still shows it.
+        # A Studio window no more than 2 px thin shows nothing but a line across the picture (one
+        # 350x1 window drew a white line mid-screen while Win32 still called it visible).
+        sliver = attrs.width <= 2 or attrs.height <= 2
+        if mapped and (hidden or sliver):
+            strays.append(window)  # Windows hides it (or it is a sliver), X still shows it.
     # Wine reports the main window as hidden while it is still resizing/painting during startup.
     # Withdrawing it leaves the whole Studio session unmapped, so always keep the largest window.
     if strays and areas:
@@ -141,7 +156,7 @@ def watch(display):
     wine = sys.argv[sys.argv.index('--watch') + 1:] or ['/opt/soda/bin/wine']
     # A helper that cannot start would otherwise leave only a silent missing window snapshot.
     log = open(os.path.join(runtime, 'studiowin-watch.log'), 'w')
-    process = subprocess.Popen(wine + ['/opt/studio-droid/scripts/studiowin.exe', 'visibility-watch',
+    process = subprocess.Popen(wine + [STUDIOWIN, 'visibility-watch',
                                        r'Z:\tmp\studio-droid-screen'],
                                stdout=subprocess.PIPE, stderr=log, text=True)
     threading.Thread(target=read_visibility, args=(process,), daemon=True).start()
@@ -185,7 +200,7 @@ def main():
     if '--watch' in sys.argv[1:]:
         return watch(display)
     wine = [arg for arg in sys.argv[1:] if arg != '-n'] or ['/opt/soda/bin/wine']
-    result = subprocess.run(wine + ['/opt/studio-droid/scripts/studiowin.exe', 'visibility'],
+    result = subprocess.run(wine + [STUDIOWIN, 'visibility'],
                             stdout=subprocess.PIPE, text=True, timeout=10, check=True)
     # Reuse the stream reader for one complete authoritative snapshot.
     import io

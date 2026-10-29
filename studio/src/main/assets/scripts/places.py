@@ -1,9 +1,14 @@
 """Places for the app's place picker (mobile mode never shows Studio's start page).
 
     places.py list                JSON: the signed-in user, recent experiences, the user's own, each group's,
-                                  and other creators' (recently opened, grouped by creator)
+                                  other creators' (recently opened, grouped by creator), the place files
+                                  on this phone and Studio's templates
     places.py places UNIVERSE     JSON: that experience's places
     places.py new                 JSON: a new local Baseplate file to open
+    places.py template PLACE NAME JSON: a new local place file copied from that Studio template
+    places.py settings UNIVERSE   JSON: the experience's settings (basic info, audience, avatar, places)
+    places.py setsettings UNIVERSE CHANGES
+                                  applies CHANGES (a JSON object of changed settings); JSON {ok, errors, settings}
 
 It uses the account Studio signed in with: Studio keeps the .ROBLOSECURITY cookie in Wine's Credential
 Manager (the prefix's user.reg; Wine encrypts each password with RC4 under a key stored next to it).
@@ -22,6 +27,7 @@ import urllib.request
 PREFIX = os.environ.get('WINEPREFIX', '/root/prefix')
 USER = os.environ.get('USER', 'user')
 REG = os.path.join(PREFIX, 'user.reg')
+RECENT = os.environ.get('SD_RECENT', '/root/.studio-droid-recent')
 
 
 def registry():
@@ -104,8 +110,16 @@ def safe(fn, default):
 
 
 def recent_universes(text):
+    """Experiences opened lately, newest first: the app's own list (studio.sh remember_recent; Studio
+    doesn't record places it is handed), then Studio's, for ones opened from Studio itself."""
+    try:
+        with open(RECENT) as f:
+            mine = [int(line) for line in f if line.strip().isdigit()]
+    except OSError:
+        mine = []
     body = section(text, r'Software\\\\Roblox\\\\RobloxStudio\\\\rbxRecentRobloxApiGames_v\d+_' + str(USER_ID))
-    return [int(v) for k, v in re.findall(r'^"(\d*gameId)"="(\d+)"$', body, re.M)]
+    studio = [int(v) for k, v in re.findall(r'^"(\d*gameId)"="(\d+)"$', body, re.M)]
+    return list(dict.fromkeys(mine + studio))
 
 
 def recent_files(text):
@@ -127,6 +141,69 @@ def games(ids):
             out[g['id']] = {'id': g['id'], 'name': g.get('name'), 'rootPlaceId': g.get('rootPlaceId'),
                             'creator': (g.get('creator') or {}).get('name'), 'creatorType': (g.get('creator') or {}).get('type'),
                             'creatorId': (g.get('creator') or {}).get('id'), 'updated': g.get('updated')}
+    return out
+
+
+def thumbnails(ids):
+    """Each experience's first game thumbnail (the start page's card picture), 16:9."""
+    out = {}
+    for data in batches(ids, lambda batch: safe(lambda: get(
+            'https://thumbnails.roblox.com/v1/games/multiget/thumbnails?countPerUniverse=1&defaults=false'
+            '&size=480x270&format=Png&universeIds=' + ','.join(map(str, batch))), {})):
+        for t in data.get('data', []):
+            pics = [p for p in t.get('thumbnails') or [] if p.get('state') == 'Completed']
+            if pics:
+                out[t['universeId']] = pics[0]['imageUrl']
+    return out
+
+
+def privacy(ids):
+    """Public / Private, as the start page's badge."""
+    out = {}
+    for data in batches(ids, lambda batch: safe(lambda: get(
+            'https://develop.roblox.com/v1/universes/multiget?' + '&'.join('ids=%d' % u for u in batch)), {})):
+        for u in data.get('data', []):
+            out[u['id']] = u.get('privacyType') or ('Public' if u.get('isActive') else 'Private')
+    return out
+
+
+def templates():
+    """Studio's templates (the start page's "Open a Template"), with their pictures."""
+    data = safe(lambda: get('https://develop.roblox.com/v1/gametemplates'), {}).get('data', [])
+    items = [{'name': t['universe'].get('name'), 'universeId': t['universe'].get('id'),
+              'placeId': t['universe'].get('rootPlaceId'), 'type': t.get('gameTemplateType')}
+             for t in data if t.get('universe')]
+    pics = thumbnails([t['universeId'] for t in items])
+    for t in items:
+        t['thumbnail'] = pics.get(t['universeId'])
+    return items
+
+
+def local_files(text):
+    """Place files on this phone: Documents/Places plus Studio's recent files, newest first."""
+    folder = os.path.join(PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places')
+    seen, out = set(), []
+
+    def add(windows):
+        path = windows.replace('\\', '/')
+        unix = path
+        if re.match(r'^[A-Za-z]:/', path):
+            unix = os.path.join(PREFIX, 'drive_c' if path[0].lower() == 'c' else 'dosdevices/' + path[0].lower() + ':', path[3:])
+        key = os.path.normcase(os.path.abspath(unix))
+        if key in seen or not os.path.isfile(unix):
+            return
+        seen.add(key)
+        out.append({'name': os.path.splitext(os.path.basename(path))[0], 'file': windows,
+                    'modified': int(os.path.getmtime(unix))})
+    try:
+        for name in os.listdir(folder):
+            if name.lower().endswith(('.rbxl', '.rbxlx')):
+                add('C:/users/' + USER + '/Documents/Places/' + name)
+    except OSError:
+        pass
+    for f in recent_files(text):
+        add(f)
+    out.sort(key=lambda f: -f['modified'])
     return out
 
 
@@ -191,15 +268,17 @@ def listing():
     per_group = [(n, ids) for n, ids in per_group if ids]
     recent = recent_universes(text)
     every = recent + mine + [u for _, ids in per_group for u in ids]
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
         info_f, pics_f = pool.submit(games, every), pool.submit(icons, every)
-        info, pics = info_f.result(), pics_f.result()
+        thumbs_f, privacy_f, templates_f = pool.submit(thumbnails, every), pool.submit(privacy, every), pool.submit(templates)
+        info, pics, thumbs, private = info_f.result(), pics_f.result(), thumbs_f.result(), privacy_f.result()
+        template_list = templates_f.result()
 
     def card(u):
         g = info.get(u)
         if not g:
             return None
-        card = dict(g, icon=pics.get(u))
+        card = dict(g, icon=pics.get(u), thumbnail=thumbs.get(u), privacy=private.get(u))
         if g.get('name') == 'MIC [DEV]' and os.path.exists(os.path.join(
                 PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places', 'MIC-DEV.rbxl')):
             card['localFile'] = 'C:/users/' + USER + '/Documents/Places/MIC-DEV.rbxl'
@@ -207,8 +286,8 @@ def listing():
 
     sections = []
     if recent:
-        sections.append({'title': 'Recent', 'items': [c for c in map(card, recent) if c]})
-    sections.append({'title': 'My experiences', 'items': [c for c in map(card, mine) if c]})
+        sections.append({'title': 'Recent', 'kind': 'recent', 'items': [c for c in map(card, recent) if c]})
+    sections.append({'title': 'My experiences', 'kind': 'mine', 'items': [c for c in map(card, mine) if c]})
     for name, ids in per_group:
         items = [c for c in map(card, ids) if c]
         if items:
@@ -222,21 +301,243 @@ def listing():
             others.setdefault(g['creator'] or 'Other creators', []).append(card(u))
     for creator, items in sorted(others.items()):
         sections.append({'title': creator, 'kind': 'creator', 'items': items})
-    files = recent_files(text)
+    files = local_files(text)
     if files:
-        sections.append({'title': 'Files', 'kind': 'files', 'items': [{'name': os.path.basename(f.replace('\\', '/')), 'file': f}
-                                                                       for f in files]})
-    local_mic = os.path.join(PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places', 'MIC-DEV.rbxl')
-    if os.path.exists(local_mic):
-        sections.append({'title': 'Local copies', 'kind': 'files',
-                         'items': [{'name': 'MIC [DEV] (local)', 'file': 'C:/users/' + USER + '/Documents/Places/MIC-DEV.rbxl'}]})
+        sections.append({'title': 'Local files', 'kind': 'files', 'items': files})
     return {'signedIn': True, 'user': {'id': USER_ID, 'name': me.get('name'), 'displayName': me.get('displayName')},
-            'sections': sections}
+            'sections': sections, 'templates': template_list}
 
 
 def places(universe):
     data = safe(lambda: get(f'https://develop.roblox.com/v1/universes/{universe}/places?limit=100'), {})
     return {'universeId': universe, 'places': [{'id': p['id'], 'name': p.get('name')} for p in data.get('data', [])]}
+
+
+# ---------------------------------------------------------------- experience settings
+# Studio's Experience Settings / Avatar Settings / Manage Audience, through the same web APIs Studio's
+# own dialogs use: develop.roblox.com's universe configuration (GET v1, PATCH v2), the start place
+# (max players), and universes/{id}/activate|deactivate for public/private.
+
+GENRES = ('All', 'Adventure', 'Tutorial', 'Funny', 'Ninja', 'FPS', 'Scary', 'Fantasy', 'War', 'Pirate',
+          'RPG', 'SciFi', 'Sports', 'TownAndCity', 'WildWest')
+DEVICES = ('Computer', 'Phone', 'Tablet', 'Console', 'VR')
+AUDIENCES = ('Public', 'Friends', 'Private')
+AVATAR = {
+    'universeAvatarType': ('MorphToR6', 'MorphToR15', 'PlayerChoice'),
+    'universeScaleType': ('NoScales', 'AllScales'),
+    'universeAnimationType': ('Standard', 'PlayerChoice'),
+    'universeCollisionType': ('InnerBox', 'OuterBox'),
+    'universeBodyType': ('Standard', 'PlayerChoice'),
+    'universeJointPositioningType': ('Standard', 'ArtistIntent'),
+}
+SCALES = ('height', 'width', 'head', 'depth', 'proportion', 'bodyType')
+MAX_PLAYERS = 700
+CSRF = {'token': ''}
+
+
+class ApiError(Exception):
+    pass
+
+
+def api_error(error):
+    """Roblox's own message for a failed call ({"errors": [{"message": ...}]}), else the HTTP status."""
+    try:
+        body = json.loads(error.read() or b'{}')
+        messages = [e.get('message') for e in body.get('errors') or [] if e.get('message')]
+        if messages:
+            return '; '.join(messages)
+    except Exception:
+        pass
+    return 'HTTP %s' % getattr(error, 'code', '?')
+
+
+def send(method, url, body=None):
+    """A write to roblox.com: POST/PATCH with the account's cookie and the X-CSRF-TOKEN dance (the first
+    403 hands back a token in its x-csrf-token header; the call is repeated with it)."""
+    if not (url.startswith('https://') and urllib.parse.urlparse(url).hostname.endswith('.roblox.com')):
+        raise ValueError('not a roblox.com URL')
+    data = json.dumps(body).encode() if body is not None else b''
+    for attempt in range(4):
+        headers = {'Accept': 'application/json', 'Content-Type': 'application/json',
+                   'User-Agent': 'RobloxStudio/StudioDroid', 'X-CSRF-TOKEN': CSRF['token']}
+        if COOKIE:
+            headers['Cookie'] = '.ROBLOSECURITY=' + COOKIE
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method=method),
+                                        timeout=15) as r:
+                raw = r.read()
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as e:
+            token = e.headers.get('x-csrf-token') if e.headers else None
+            if e.code == 403 and token and token != CSRF['token'] and attempt < 3:
+                CSRF['token'] = token
+                continue
+            if e.code == 429 and attempt < 3:
+                time.sleep(1.0 + attempt)
+                continue
+            raise ApiError(api_error(e)) from e
+
+
+def audience(config):
+    """Public / Friends / Private from the configuration (privacyType, isFriendsOnly)."""
+    if config.get('privacyType') == 'Private' or config.get('isActive') is False:
+        return 'Private'
+    return 'Friends' if config.get('isFriendsOnly') else 'Public'
+
+
+def read_settings(config, game, place):
+    """The settings screen's JSON from the three reads (configuration, games/v1/games, the start place)."""
+    out = {
+        'universeId': config.get('id'),
+        'name': config.get('name') or game.get('name') or '',
+        'description': game.get('description') or place.get('description') or '',
+        'genre': config.get('genre') or game.get('genre') or 'All',
+        'playableDevices': [d for d in config.get('playableDevices') or [] if d in DEVICES],
+        'audience': audience(config),
+        'allowPrivateServers': bool(config.get('allowPrivateServers')),
+        'privateServerPrice': config.get('privateServerPrice'),
+        'maxPlayers': place.get('maxPlayerCount') or game.get('maxPlayers'),
+        'rootPlaceId': game.get('rootPlaceId') or place.get('id'),
+        'creator': (game.get('creator') or {}).get('name'),
+        'studioAccessToApisAllowed': config.get('isStudioAccessToApisAllowed',
+                                                config.get('studioAccessToApisAllowed')),
+        'universeAvatarAssetOverrides': config.get('universeAvatarAssetOverrides') or [],
+        'universeAvatarMinScales': config.get('universeAvatarMinScales') or {},
+        'universeAvatarMaxScales': config.get('universeAvatarMaxScales') or {},
+    }
+    for key in AVATAR:
+        out[key] = config.get(key)
+    return out
+
+
+def settings(universe):
+    if not COOKIE:
+        return {'error': 'Sign in to Roblox Studio first'}
+    try:
+        config = get(f'https://develop.roblox.com/v1/universes/{universe}/configuration')
+    except urllib.error.HTTPError as e:
+        return {'error': api_error(e)}
+    except Exception as e:  # offline
+        return {'error': str(e) or 'offline'}
+    game = next(iter(safe(lambda: get(f'https://games.roblox.com/v1/games?universeIds={universe}'), {}).get('data') or []), {})
+    root = game.get('rootPlaceId') or config.get('rootPlaceId')
+    place = safe(lambda: get(f'https://develop.roblox.com/v1/places/{root}'), {}) if root else {}
+    out = read_settings(config, game, place)
+    out['universeId'] = universe
+    out['places'] = places(universe)['places']
+    return out
+
+
+def number(value, low, high, name):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'{name} must be a whole number')
+    if not low <= n <= high:
+        raise ValueError(f'{name} must be between {low} and {high}')
+    return n
+
+
+def build_patch(changes):
+    """The changed fields (the settings screen sends only those) as the calls that make them:
+    (universe configuration PATCH body, start place PATCH body, 'activate' / 'deactivate' / None).
+    Unknown keys and bad values raise ValueError before anything is sent."""
+    config, place, action = {}, {}, None
+    for key, value in changes.items():
+        if key == 'name':
+            value = str(value).strip()
+            if not value:
+                raise ValueError('The name cannot be empty')
+            if len(value) > 50:
+                raise ValueError('The name can be at most 50 characters')
+            config['name'] = value
+        elif key == 'description':
+            value = str(value)
+            if len(value) > 1000:
+                raise ValueError('The description can be at most 1000 characters')
+            config['description'] = value
+        elif key == 'genre':
+            if value not in GENRES:
+                raise ValueError('Unknown genre: %s' % value)
+            config['genre'] = value
+        elif key == 'playableDevices':
+            devices = list(dict.fromkeys(value or []))
+            if not devices:
+                raise ValueError('Choose at least one device')
+            bad = [d for d in devices if d not in DEVICES]
+            if bad:
+                raise ValueError('Unknown device: %s' % ', '.join(map(str, bad)))
+            config['playableDevices'] = devices
+        elif key == 'maxPlayers':
+            place['maxPlayerCount'] = number(value, 1, MAX_PLAYERS, 'Max players')
+        elif key == 'allowPrivateServers':
+            config['allowPrivateServers'] = bool(value)
+        elif key == 'privateServerPrice':
+            config['privateServerPrice'] = number(value, 0, 1_000_000, 'Private server price')
+        elif key == 'studioAccessToApisAllowed':
+            config['studioAccessToApisAllowed'] = bool(value)
+        elif key == 'audience':
+            if value not in AUDIENCES:
+                raise ValueError('Unknown audience: %s' % value)
+            if value == 'Private':
+                action = 'deactivate'
+            else:
+                action = 'activate'
+                config['isFriendsOnly'] = value == 'Friends'
+        elif key in AVATAR:
+            if value not in AVATAR[key]:
+                raise ValueError(f'Unknown {key}: {value}')
+            config[key] = value
+        elif key in ('universeAvatarMinScales', 'universeAvatarMaxScales'):
+            if not isinstance(value, dict) or set(value) - set(SCALES):
+                raise ValueError(f'Bad {key}')
+            config[key] = {k: float(v) for k, v in value.items()}
+        elif key == 'universeAvatarAssetOverrides':
+            if not isinstance(value, list):
+                raise ValueError('Bad universeAvatarAssetOverrides')
+            config[key] = [{'assetTypeID': int(o['assetTypeID']), 'isPlayerChoice': bool(o.get('isPlayerChoice', True)),
+                            'assetID': int(o.get('assetID') or 0)} for o in value]
+        else:
+            raise ValueError('Unknown setting: %s' % key)
+    if config.get('allowPrivateServers') and 'privateServerPrice' not in config:
+        config['privateServerPrice'] = 0
+    return config, place, action
+
+
+def set_settings(universe, changes):
+    """Apply the changes; {'ok', 'errors', 'settings'} (the settings as Roblox now has them)."""
+    if not COOKIE:
+        return {'ok': False, 'errors': ['Sign in to Roblox Studio first']}
+    changes = dict(changes)
+    root = changes.pop('rootPlaceId', None)
+    try:
+        config, place, action = build_patch(changes)
+    except (ValueError, KeyError, TypeError) as e:
+        return {'ok': False, 'errors': [str(e)]}
+    errors = []
+    base = f'https://develop.roblox.com/v%d/universes/{universe}/configuration'
+    if config:
+        try:
+            send('PATCH', base % 2, config)
+        except ApiError as e:
+            errors.append('Experience settings: %s' % e)
+        except Exception as e:  # offline
+            errors.append('Experience settings: %s' % (str(e) or 'offline'))
+    if place:
+        root = root or next(iter(safe(lambda: get(
+            f'https://games.roblox.com/v1/games?universeIds={universe}'), {}).get('data') or []), {}).get('rootPlaceId')
+        try:
+            if not root:
+                raise ApiError('the start place is unknown')
+            send('PATCH', f'https://develop.roblox.com/v1/places/{root}', place)
+        except Exception as e:
+            errors.append('Max players: %s' % (str(e) or 'offline'))
+    if action:
+        try:
+            send('POST', f'https://develop.roblox.com/v1/universes/{universe}/{action}')
+        except Exception as e:
+            errors.append('Audience: %s' % (str(e) or 'offline'))
+    return {'ok': not errors, 'errors': errors, 'settings': settings(universe)}
 
 
 # A new place: Roblox's Baseplate template is a cloud place Studio copies; locally the app writes a
@@ -271,6 +572,29 @@ def new_place():
     return {'file': 'C:\\users\\' + USER + '\\Documents\\Places\\' + f'Place{n}.rbxlx', 'name': f'Place{n}'}
 
 
+def from_template(place, name):
+    """A new local place file from one of Studio's templates (downloaded with the signed-in account)."""
+    folder = os.path.join(PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places')
+    os.makedirs(folder, exist_ok=True)
+    base = re.sub(r'[^A-Za-z0-9 _-]', '', name).strip().replace(' ', '') or 'Template'
+    n = 1
+    while os.path.exists(os.path.join(folder, f'{base}{n}.rbxl')):
+        n += 1
+    headers = {'User-Agent': 'RobloxStudio/StudioDroid', 'Accept': 'application/octet-stream'}
+    if COOKIE:
+        headers['Cookie'] = '.ROBLOSECURITY=' + COOKIE
+    req = urllib.request.Request('https://assetdelivery.roblox.com/v1/asset/?id=%d' % place, headers=headers)
+    with urllib.request.urlopen(req, timeout=90) as response:
+        data = response.read()
+    if not data.startswith(b'<roblox'):
+        raise ValueError('not a place file')
+    path = os.path.join(folder, f'{base}{n}.rbxl')
+    with open(path + '.part', 'wb') as f:
+        f.write(data)
+    os.replace(path + '.part', path)
+    return {'file': 'C:\\users\\' + USER + '\\Documents\\Places\\' + f'{base}{n}.rbxl', 'name': f'{base}{n}'}
+
+
 def refresh_local_mic():
     """Refresh the runnable local copy of MIC [DEV] from the cloud (latest saved place)."""
     if not COOKIE:
@@ -299,10 +623,27 @@ def main():
         print(json.dumps(places(int(sys.argv[2]))))
     elif sys.argv[1:2] == ['new']:
         print(json.dumps(new_place()))
+    elif sys.argv[1:2] == ['template'] and len(sys.argv) == 4:
+        try:
+            print(json.dumps(from_template(int(sys.argv[2]), sys.argv[3])))
+        except Exception as error:  # offline, or Roblox would not hand the template out
+            print(json.dumps({'error': str(error)}))
     elif sys.argv[1:2] == ['refresh']:
         print(json.dumps(refresh_local_mic()))
+    elif sys.argv[1:2] == ['settings'] and len(sys.argv) == 3:
+        print(json.dumps(settings(int(sys.argv[2]))))
+    elif sys.argv[1:2] == ['setsettings'] and len(sys.argv) == 4:
+        try:
+            changes = json.loads(sys.argv[3])
+            if not isinstance(changes, dict):
+                raise ValueError('changes must be a JSON object')
+        except ValueError as error:
+            print(json.dumps({'ok': False, 'errors': [str(error)]}))
+        else:
+            print(json.dumps(set_settings(int(sys.argv[2]), changes)))
     else:
         print(json.dumps(listing()))
 
 
-main()
+if __name__ == '__main__':
+    main()

@@ -90,12 +90,17 @@ import java.util.TreeSet;
 @SuppressWarnings({"deprecation", "unused"})
 public class MainActivity extends AppCompatActivity {
     /**
-     * Studio Droid: the host app can lay its own views over the display (its touch editor). Called
+     * Void-Studio: the host app can lay its own views over the display (its touch editor). Called
      * with the activity and the root FrameLayout at the end of onCreate and on every new intent.
      */
     public static java.util.function.BiConsumer<MainActivity, FrameLayout> overlayHook;
     public static java.util.function.BooleanSupplier cameraPinchMode;
     public static java.util.function.BiConsumer<MainActivity, Float> cameraZoomHook;
+    public interface TouchControlsHook {
+        boolean onTouch(MainActivity activity, android.view.MotionEvent event);
+        void cancel();
+    }
+    public static TouchControlsHook touchControlsHook;
 
     public static final String ACTION_STOP = "com.termux.x11.ACTION_STOP";
     public static final String ACTION_CUSTOM = "com.termux.x11.ACTION_CUSTOM";
@@ -870,6 +875,9 @@ public class MainActivity extends AppCompatActivity {
             super.onPause();
             return;
         }
+
+        if (mInputHandler != null)
+            mInputHandler.cancelTouchInputs();
 
         getLorieView().setKeyboardVisible(false);
 

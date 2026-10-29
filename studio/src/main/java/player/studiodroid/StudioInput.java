@@ -1,0 +1,540 @@
+package player.studiodroid;
+
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.MotionEvent;
+import com.termux.x11.LorieView;
+import com.termux.x11.MainActivity;
+import com.termux.x11.input.StudioControls;
+import com.termux.x11.input.TouchContactState;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import java.io.OutputStream;
+import java.lang.ref.WeakReference;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Routes the existing controls without adding any views. Adapted from WebStudio's input channels. */
+final class StudioInput implements MainActivity.TouchControlsHook, StudioControls.Sink {
+    private final StudioControls controls = new StudioControls(this);
+    private final NativeTouchClient nativeTouch = new NativeTouchClient();
+    private static final int PLAY_NONE = 0, PLAY_NATIVE = 1, PLAY_LEGACY = 2;
+    private int playRoute, nativeHeld;
+    private final float[] nativePoints = new float[64];
+    private String nativeToken = "";
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService states = Executors.newSingleThreadExecutor();
+    private final ExecutorService camera = Executors.newSingleThreadExecutor();
+    private final ArrayDeque<String> stateQueue = new ArrayDeque<>();
+    private final Object cameraLock = new Object();
+    private WeakReference<MainActivity> owner = new WeakReference<>(null);
+    private final TouchContactState raw = new TouchContactState((a, id, x, y) -> {
+        MainActivity activity = owner.get();
+        if (activity != null && !activity.isDestroyed()) activity.getLorieView().sendTouchEvent(a, id, x, y);
+    });
+    private boolean enabled, play, sendingStates, sendingCamera;
+    /** Null until the view has been told which touch→mouse mode it should use. */
+    private Boolean touchEmulation;
+    /** Play routing: stick goes to keys; jump and camera share the one real touch contact. */
+    private StudioControls.Rect stickRect, jumpRect;
+    private boolean dynamicStick, stickActive;
+    private int unit = 1, lookId = -1, moveId = -1, jumpId = -1;
+    private float moveStartX, moveStartY, stickX, stickY, moveX, moveY;
+    /** Keeps the jump contact on the button's centre; an edge tap would fall into the stick's area. */
+    private float jumpOffX, jumpOffY, jumpTouchX, jumpTouchY;
+    /** Movement keys held through the X server, so they do not depend on the MCP key channel. */
+    private final java.util.Set<Integer> keys = new java.util.HashSet<>();
+    private String profile = "", session = "", lastState, clientProfile;
+    private float width = 1, height = 1;
+    private int[] crop;
+    /** The thumbstick and jump button the app draws in Play (the game's own are hidden). */
+    private TouchVisuals visuals;
+    private double lookX, lookY, zoom;
+    private final Runnable heartbeat = new Runnable() {
+        @Override public void run() {
+            MainActivity activity = owner.get();
+            if (!controls.active() || activity == null || !activity.hasWindowFocus()) {
+                cancel();
+                return;
+            }
+            if (lastState != null) queueState(lastState);
+            handler.postDelayed(this, 200);
+        }
+    };
+
+    private boolean client = true;
+
+    /** {@code client}: a play test's Client view is on screen (the Server view has no jump button). */
+    void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
+                   boolean tool) {
+        owner = new WeakReference<>(activity);
+        try {
+            // The Server view reuses the Client's layout: the hidden client's GUI isn't laid out for
+            // the screen, so its stick (and its resting ring) came out somewhere else.
+            if (!play) clientProfile = null;
+            else if (client) clientProfile = text;
+            else if (clientProfile != null) text = clientProfile;
+            JSONObject data = new JSONObject(text);
+            boolean ready = allowed && nextCrop != null && data.optBoolean("ready")
+                    && data.optString("mode").equals(play ? "play" : "edit");
+            if (!ready) {
+                cancel(); nativeTouch.configure(false, ""); nativeToken = "";
+                enabled = false; showVisuals(activity, false); emulatePointer(activity, true); return;
+            }
+            if (!profile.equals(text) || client != this.client) {
+                JSONArray screen = data.getJSONArray("screen");
+                // A layout refresh may move an animated control without changing the input space.
+                // Do not release real held fingers merely because that metadata changed.
+                if (!play || play != this.play || client != this.client
+                        || !session.equals(data.getString("session"))
+                        || width != (float) screen.getDouble(0) || height != (float) screen.getDouble(1))
+                    cancel();
+                this.client = client;
+                session = data.getString("session");
+                width = (float) screen.getDouble(0); height = (float) screen.getDouble(1);
+                JSONArray list = data.optJSONArray("blocks");
+                StudioControls.Rect[] blocks = new StudioControls.Rect[list == null ? 0 : list.length()];
+                for (int i = 0; i < blocks.length; i++) blocks[i] = rect(list.getJSONArray(i));
+                StudioControls.Rect stick = rect(data.getJSONArray("stick"));
+                stickRect = stick;
+                jumpRect = data.has("jump") ? rect(data.getJSONArray("jump")) : null;
+                dynamicStick = play && stick.w > width * 0.4f;
+                unit = Math.min(width, height) > 500 ? 2 : 1;
+                // WebStudio's method: the stick and jump become keys and the camera its own channel,
+                // so the single finger Wine passes on stays free for the game's GUI buttons.
+                // Without the game's thumbstick the stick rectangle is a region (Roblox's dynamic stick).
+                // Server view: the stick flies the camera and there is nothing to jump.
+                controls.layout(stick, client || !play ? rect(data.getJSONArray("jump")) : null, blocks,
+                        (float) data.optDouble("scale", 1), play && stick.w > width * 0.4f);
+                controls.screen(width, height);
+                JSONArray rest = data.optJSONArray("rest");
+                controls.rest(rest != null && rest.length() == 4 ? new float[] {(float) rest.getDouble(0),
+                        (float) rest.getDouble(1), (float) rest.getDouble(2), (float) rest.getDouble(3)} : null);
+                controls.nativeStick(false);
+                profile = text;
+            }
+            if (crop != null && !java.util.Arrays.equals(crop, nextCrop)) cancel();
+            crop = nextCrop.clone();
+            this.play = play;
+            // A transform tool on: one finger is the tool's, two fingers turn and zoom the camera.
+            controls.toolMode(tool);
+            enabled = true;
+            JSONObject touch = data.optJSONObject("nativeTouch");
+            String nextToken = play && client && touch != null && touch.optBoolean("ready")
+                    && touch.optInt("protocol") == 1 && touch.optInt("port") == NativeTouchClient.PORT
+                    ? touch.optString("token") : "";
+            if (!nativeToken.equals(nextToken)) cancel();
+            nativeToken = nextToken;
+            nativeTouch.configure(!nativeToken.isEmpty(), nativeToken);
+            // The game's own PlayerModule draws its thumbstick/jump button; firing its InputActions
+            // keeps those textures and animations, so the app adds no second control layer.
+            showVisuals(activity, false);
+            // A game must receive exactly one stream per finger. Pointer emulation adds a second,
+            // mouse-derived contact for the same touch, which Studio never releases.
+            emulatePointer(activity, !play);
+        } catch (JSONException | IllegalArgumentException error) {
+            cancel(); enabled = false; showVisuals(activity, false);
+            nativeTouch.configure(false, ""); nativeToken = "";
+            emulatePointer(activity, true);
+        }
+    }
+
+    private void emulatePointer(MainActivity activity, boolean enabled) {
+        if (touchEmulation != null && touchEmulation == enabled) return;
+        touchEmulation = enabled;
+        if (!activity.isDestroyed()) activity.getLorieView().setTouchEmulation(enabled);
+    }
+
+    /** Adds the drawn controls over the game's picture (same parent and bounds as the X view). */
+    private void showVisuals(MainActivity activity, boolean show) {
+        LorieView view = activity.getLorieView();
+        if (!(view.getParent() instanceof android.view.ViewGroup)) return;
+        android.view.ViewGroup parent = (android.view.ViewGroup) view.getParent();
+        if (show && visuals == null) {
+            visuals = new TouchVisuals(activity, controls, (x, y) -> {
+                // Game coordinates -> X screen (crop) -> this view (the renderer's source/viewport).
+                float sx = crop[0] + x * crop[2] / width, sy = crop[1] + y * crop[3] / height;
+                Rect viewport = view.getInputViewport();
+                RectF source = view.getInputSourceRect();
+                return new float[] {viewport.left + (sx - source.left) * viewport.width() / Math.max(1f, source.width()),
+                        viewport.top + (sy - source.top) * viewport.height() / Math.max(1f, source.height())};
+            });
+            parent.addView(visuals, parent.indexOfChild(view) + 1, view.getLayoutParams());
+        } else if (!show && visuals != null) {
+            parent.removeView(visuals);
+            visuals = null;
+        }
+        if (visuals != null) visuals.invalidate();
+    }
+
+    private static StudioControls.Rect rect(JSONArray a) throws JSONException {
+        return new StudioControls.Rect((float) a.getDouble(0), (float) a.getDouble(1),
+                (float) a.getDouble(2), (float) a.getDouble(3));
+    }
+
+    private float[] point(LorieView view, float x, float y) {
+        Rect viewport = view.getInputViewport();
+        RectF source = view.getInputSourceRect();
+        float sx = source.left + (x - viewport.left) * source.width() / Math.max(1, viewport.width());
+        float sy = source.top + (y - viewport.top) * source.height() / Math.max(1, viewport.height());
+        return new float[] {(sx - crop[0]) * width / crop[2], (sy - crop[1]) * height / crop[3]};
+    }
+
+    @Override public boolean onTouch(MainActivity activity, MotionEvent event) {
+        if (!enabled || crop == null) return false;
+        owner = new WeakReference<>(activity);
+        LorieView view = activity.getLorieView();
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_CANCEL) { cancel(); return true; }
+        if (play) {
+            playTouch(event, view, action);
+            return true;
+        }
+        int present = 0;
+        for (int i = 0; i < event.getPointerCount(); i++) present |= 1 << event.getPointerId(i);
+        controls.retain(present);
+        if (action == MotionEvent.ACTION_MOVE) {
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                float[] p = point(view, event.getX(i), event.getY(i));
+                controls.move(event.getPointerId(i), p[0], p[1]);
+            }
+        } else {
+            int i = event.getActionIndex();
+            float[] p = point(view, event.getX(i), event.getY(i));
+            int id = event.getPointerId(i);
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
+                controls.begin(id, p[0], p[1]);
+            else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
+                controls.end(id, p[0], p[1], false);
+        }
+        if (action == MotionEvent.ACTION_UP) cancel();
+        if (visuals != null) visuals.invalidate();
+        return true;
+    }
+
+    /** In a supported build, send actual per-finger snapshots directly to Roblox's native input.
+     * Unsupported builds retain the old X/Wine single-pointer path. A gesture never changes
+     * transports midway through its lifetime, including on reconnect. */
+    private void playTouch(MotionEvent event, LorieView view, int action) {
+        if (action == MotionEvent.ACTION_DOWN) {
+            raw.cancel();
+            nativeHeld = 0;
+            playRoute = nativeTouch.beginGesture(width, height) ? PLAY_NATIVE : PLAY_LEGACY;
+        }
+        if (playRoute == PLAY_NATIVE) {
+            int present = 0;
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                int id = event.getPointerId(i);
+                if (id < 0 || id >= 32) continue;
+                present |= 1 << id;
+                float[] p = point(view, event.getX(i), event.getY(i));
+                nativePoints[id * 2] = Math.max(0, Math.min(width, p[0]));
+                nativePoints[id * 2 + 1] = Math.max(0, Math.min(height, p[1]));
+            }
+            nativeHeld &= present;
+            int id = event.getPointerId(event.getActionIndex());
+            if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
+                    && id >= 0 && id < 32) nativeHeld |= 1 << id;
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+                // Keep the lift's final coordinate, even when Android sent no preceding MOVE.
+                nativeTouch.submit(nativeHeld, width, height, nativePoints);
+                if (id >= 0 && id < 32) nativeHeld &= ~(1 << id);
+            }
+            nativeTouch.submit(nativeHeld, width, height, nativePoints);
+            // Do not cancel/clear the queue here: a quick tap's DOWN and UP may both still be
+            // queued, and both must reach the game. Cancellation is reserved for aborted gestures.
+            if (action == MotionEvent.ACTION_UP) playRoute = PLAY_NONE;
+            return;
+        }
+        if (playRoute != PLAY_LEGACY) return;  // Cancel/rotation: wait for a fresh DOWN.
+        legacyPlayTouch(event, view, action);
+        if (action == MotionEvent.ACTION_UP) playRoute = PLAY_NONE;
+    }
+
+    /** Compatibility path only: Studio's mouse-driven device simulator accepts one contact. */
+    private void legacyPlayTouch(MotionEvent event, LorieView view, int action) {
+        if (action == MotionEvent.ACTION_DOWN) raw.cancel();
+        else {
+            int present = 0;
+            for (int i = 0; i < event.getPointerCount(); i++)
+                present |= 1 << event.getPointerId(i);
+            raw.retain(present);
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                float[] p = point(view, event.getX(i), event.getY(i));
+                raw(TouchContactState.UPDATE, event.getPointerId(i), p[0], p[1]);
+            }
+        } else if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+                || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+            int i = event.getActionIndex();
+            float[] p = point(view, event.getX(i), event.getY(i));
+            raw(action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+                    ? TouchContactState.BEGIN : TouchContactState.END, event.getPointerId(i), p[0], p[1]);
+            if (action == MotionEvent.ACTION_UP) raw.cancel();
+        }
+    }
+
+    /**
+     * The game's own coordinate space, which is not the renderer's: the picture is drawn shifted
+     * up by about 15.7% of its height, so routing on the renderer coordinates put the jump
+     * button in the stick area. Touch forwarding still uses {@link #point} (the renderer maps
+     * those exactly), this only decides which control a finger belongs to.
+     */
+    private float[] routePoint(LorieView view, float x, float y) {
+        float gx = x * width / Math.max(1, view.getWidth());
+        float gy = y * height / Math.max(1, view.getHeight()) - height * 0.157f;
+        return new float[] {gx, gy};
+    }
+
+    /** The jump button is small and the app's mapping can be a few percent off; forgive that edge. */
+    private boolean inJump(float x, float y) {
+        float pad = Math.max(24, Math.max(jumpRect.w, jumpRect.h) * 0.6f);
+        return x >= jumpRect.x - pad && x <= jumpRect.x + jumpRect.w + pad
+                && y >= jumpRect.y - pad && y <= jumpRect.y + jumpRect.h + pad;
+    }
+
+    private void beginPlay(int id, float[] route, float[] touch) {
+        float x = route[0], y = route[1];
+        // Jump is a real touch on Roblox's own button, so it keeps its pressed state. Keys
+        // carry movement, so the contact is free for it; only one contact can exist, so a
+        // jump landing while the camera is held is dropped rather than stealing the camera.
+        Log.i("StudioDroid", "route id=" + id + " at " + Math.round(x) + "," + Math.round(y)
+                + " touch " + Math.round(touch[0]) + "," + Math.round(touch[1]));
+        if (jumpRect != null && inJump(x, y)) {
+            Log.i("StudioDroid", "route -> jump");
+            if (lookId < 0 && jumpId < 0) {
+                jumpId = id;
+                jumpTouchX = touch[0];
+                jumpTouchY = touch[1];
+                jumpOffX = jumpRect.x + jumpRect.w / 2f - x;
+                jumpOffY = jumpRect.y + jumpRect.h / 2f - y;
+                raw(TouchContactState.BEGIN, id, (int) (touch[0] + jumpOffX), (int) (touch[1] + jumpOffY));
+            }
+            return;
+        }
+        if (lookId < 0 && jumpId < 0 && !stickRect.contains(x, y)) {
+            Log.i("StudioDroid", "route -> look");
+            lookId = id;
+            raw(TouchContactState.BEGIN, id, (int) touch[0], (int) touch[1]);
+            return;
+        }
+        if (moveId < 0 && stickRect.contains(x, y)) {
+            Log.i("StudioDroid", "route -> move");
+            moveId = id;
+            moveX = moveY = 0;
+            moveStartX = x;
+            moveStartY = y;
+            stickX = x;
+            stickY = y;
+            stickActive = true;
+            holdKeys(java.util.Collections.emptySet());
+        }
+    }
+
+    /** Holds exactly {@code want} down, releasing the rest: W/A/S/D around the stick. */
+    private void holdKeys(java.util.Set<Integer> want) {
+        MainActivity activity = owner.get();
+        if (activity == null || activity.isDestroyed()) return;
+        LorieView view = activity.getLorieView();
+        for (java.util.Iterator<Integer> it = keys.iterator(); it.hasNext(); ) {
+            int key = it.next();
+            if (!want.contains(key)) { view.sendKeyEvent(0, key, false); it.remove(); }
+        }
+        for (int key : want) if (keys.add(key)) view.sendKeyEvent(0, key, true);
+    }
+
+    private void moveKeys(float x, float y) {
+        java.util.Set<Integer> want = new java.util.HashSet<>();
+        if (y < -0.3f) want.add(android.view.KeyEvent.KEYCODE_W);
+        if (y > 0.3f) want.add(android.view.KeyEvent.KEYCODE_S);
+        if (x < -0.3f) want.add(android.view.KeyEvent.KEYCODE_A);
+        if (x > 0.3f) want.add(android.view.KeyEvent.KEYCODE_D);
+        holdKeys(want);
+    }
+
+    private void movePlay(int id, float x, float y) {
+        if (id != moveId) return;
+        float cx = dynamicStick ? moveStartX : stickRect.x + stickRect.w / 2;
+        float cy = dynamicStick ? moveStartY : stickRect.y + stickRect.h / 2;
+        float dx = x - cx, dy = y - cy;
+        float length = (float) Math.hypot(dx, dy), magnitude;
+        if (dynamicStick) {
+            magnitude = length < 2 * unit ? 0 : Math.min(1, length / (20 * unit));
+        } else {
+            float v = length / Math.max(1, stickRect.w / 2);
+            magnitude = v < 0.05f ? 0 : Math.min(1, (v - 0.05f) / 0.95f);
+        }
+        if (magnitude == 0) moveX = moveY = 0;
+        else {
+            moveX = dx / length * magnitude;
+            moveY = dy / length * magnitude;
+        }
+        stickX = x;
+        stickY = y;
+        moveKeys(moveX, moveY);
+    }
+
+    private void endPlay(int id, float x, float y) {
+        if (id == lookId) {
+            lookId = -1;
+            raw(TouchContactState.END, id, (int) x, (int) y);
+        } else if (id == jumpId) {
+            jumpId = -1;
+            raw(TouchContactState.END, id, (int) (jumpTouchX + jumpOffX), (int) (jumpTouchY + jumpOffY));
+        } else if (id == moveId) {
+            moveId = -1;
+            moveX = moveY = 0;
+            stickActive = false;
+            holdKeys(java.util.Collections.emptySet());
+        }
+    }
+
+    /** Ends contacts for fingers Android no longer reports, without disturbing the rest. */
+    private void retainPlay(int present) {
+        if (lookId >= 0 && (present & (1 << lookId)) == 0) {
+            int id = lookId;
+            lookId = -1;
+            raw(TouchContactState.END, id, (int) stickX, (int) stickY);
+        }
+        if (jumpId >= 0 && (present & (1 << jumpId)) == 0) {
+            int id = jumpId;
+            jumpId = -1;
+            raw(TouchContactState.END, id, (int) (jumpTouchX + jumpOffX), (int) (jumpTouchY + jumpOffY));
+        }
+        if (moveId >= 0 && (present & (1 << moveId)) == 0) {
+            moveId = -1;
+            moveX = moveY = 0;
+            stickActive = false;
+        }
+    }
+
+    private void releasePlay() {
+        raw.cancel();
+        lookId = moveId = jumpId = -1;
+        moveX = moveY = 0;
+        stickActive = false;
+        holdKeys(java.util.Collections.emptySet());
+    }
+
+    @Override public void cancel() {
+        controls.cancel();
+        raw.cancel();
+        nativeTouch.cancel();
+        playRoute = PLAY_NONE;
+        nativeHeld = 0;
+        lookId = moveId = jumpId = -1;
+        moveX = moveY = 0;
+        stickActive = false;
+        holdKeys(java.util.Collections.emptySet());
+        handler.removeCallbacks(heartbeat);
+        if (visuals != null) visuals.invalidate();
+    }
+
+    @Override public void state(float x, float y, boolean jump, boolean active,
+                               float stickX, float stickY, boolean stickActive) {
+        try {
+            lastState = new JSONObject().put("session", session).put("move", new JSONArray().put(x).put(y))
+                    .put("jump", jump).put("stick", new JSONArray().put(stickX).put(stickY).put(stickActive))
+                    .toString();
+            queueState(lastState);
+            handler.removeCallbacks(heartbeat);
+            if (active) handler.postDelayed(heartbeat, 200);
+        } catch (JSONException error) { Log.w("StudioDroid", "invalid control state", error); }
+    }
+
+    @Override public void look(float x, float y) {
+        synchronized (cameraLock) { lookX += x; lookY += y; }
+        queueCamera();
+    }
+
+    @Override public void zoom(float amount) {
+        synchronized (cameraLock) { zoom += amount; }
+        queueCamera();
+    }
+
+    @Override public void raw(int action, int id, float x, float y) {
+        int px = Math.round(crop[0] + x * crop[2] / width), py = Math.round(crop[1] + y * crop[3] / height);
+        if (action == TouchContactState.BEGIN) raw.begin(id, px, py);
+        else if (action == TouchContactState.UPDATE) raw.move(id, px, py);
+        else if (action == TouchContactState.END) raw.end(id, px, py);
+    }
+
+    @Override public void doubleTap(float x, float y) {
+        // Edit only (Studio's right-click Insert Object); in a game a double tap is the game's.
+        MainActivity activity = owner.get();
+        if (!play && activity != null) MobileOverlay.sendCommand(activity, "insertobject");
+    }
+
+    private void queueState(String body) {
+        synchronized (stateQueue) {
+            // Only the newest state matters (each is the whole stick): a FIFO of every finger move
+            // kept the release waiting behind dozens of stale posts while the camera glided on.
+            stateQueue.clear();
+            stateQueue.add(body);
+            if (sendingStates) return;
+            sendingStates = true;
+        }
+        states.execute(() -> {
+            while (true) {
+                String next;
+                synchronized (stateQueue) {
+                    next = stateQueue.poll();
+                    if (next == null) { sendingStates = false; return; }
+                }
+                // A lost post (above all the release) is sent again unless a newer state replaced it.
+                for (int attempt = 0; !post(next) && attempt < 3; attempt++) {
+                    synchronized (stateQueue) { if (!stateQueue.isEmpty()) break; }
+                }
+            }
+        });
+    }
+
+    private void queueCamera() {
+        synchronized (cameraLock) {
+            if (sendingCamera) return;
+            sendingCamera = true;
+        }
+        camera.execute(() -> {
+            while (true) {
+                double x, y, z;
+                synchronized (cameraLock) {
+                    x = lookX; y = lookY; z = zoom;
+                    lookX = lookY = zoom = 0;
+                    if (x == 0 && y == 0 && z == 0) { sendingCamera = false; return; }
+                }
+                try {
+                    post(new JSONObject().put("session", session).put("look", new JSONArray().put(x).put(y))
+                            .put("zoom", z).toString());
+                } catch (JSONException error) { Log.w("StudioDroid", "invalid camera input", error); }
+            }
+        });
+    }
+
+    /** False when the input did not arrive (worth sending again). */
+    private static boolean post(String text) {
+        HttpURLConnection connection = null;
+        try {
+            byte[] body = text.getBytes(StandardCharsets.UTF_8);
+            connection = (HttpURLConnection) new URL("http://127.0.0.1:8791/controls/input").openConnection();
+            connection.setConnectTimeout(300); connection.setReadTimeout(300);
+            connection.setRequestMethod("POST"); connection.setDoOutput(true);
+            connection.setFixedLengthStreamingMode(body.length);
+            try (OutputStream out = connection.getOutputStream()) { out.write(body); }
+            int response = connection.getResponseCode();
+            if (response != 204 && response != 409) Log.w("StudioDroid", "control input rejected: " + response);
+            return response < 500;
+        } catch (java.io.IOException error) {
+            Log.w("StudioDroid", "control input unavailable", error);
+            return false;
+        } finally { if (connection != null) connection.disconnect(); }
+    }
+}

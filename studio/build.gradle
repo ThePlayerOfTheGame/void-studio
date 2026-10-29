@@ -20,11 +20,14 @@ android {
         // which the bundled Wine runtime needs.
         //noinspection ExpiredTargetSdkVersion
         targetSdkVersion 28
-        versionCode 43
-        versionName "0.3.0"
+        versionCode 46
+        versionName "0.3.3-void"
     }
 
     buildFeatures.buildConfig true
+    // The legacy extras are input to the Void cross-build, not runnable Void assets.
+    // Host bytecode caches must not appear as directories in installAssets()'s script list.
+    androidResources.ignoreAssetsPatterns.addAll(['rootfs-extra-aarch64.tgz', '__pycache__', '*.pyc'])
     compileOptions.sourceCompatibility JavaVersion.VERSION_1_9
     compileOptions.targetCompatibility JavaVersion.VERSION_1_9
     if (signingProps.storeFile) {
@@ -54,7 +57,19 @@ androidComponents {
 
 dependencies {
     implementation project(':lorie')
-    implementation 'com.github.luben:zstd-jni:1.5.7-22@aar'
+    implementation 'org.tukaani:xz:1.10'
     // Lorie's display activity is an AppCompatActivity; same version lorie already brings in.
     implementation 'androidx.appcompat:appcompat:1.1.0'
 }
+
+tasks.register('verifyVoidRuntimeAssets') {
+    doLast {
+        if (!file('src/main/assets/rootfs-extra-void-aarch64.tgz').isFile())
+            throw new GradleException('Build the Void ARM runtime extras with tools/build-void-extras.sh first')
+        for (name in ['studiomultitouch.dll', 'studiomultitouch-load.exe']) {
+            if (!file('src/main/assets/scripts/' + name).isFile())
+                throw new GradleException('Build native touch assets with tools/studiomultitouch/build.sh first')
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'verifyVoidRuntimeAssets' }

@@ -1,0 +1,574 @@
+/* User-authored, single-build native Play Client touch bridge. No hooks/patches.
+ * Proven Studio SHA-256:
+ * 781b36ed6fb62e61292b9e6a64327280c7da12b00f3ea8b2c91a3f4834f860ec
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "protocol.h"
+
+#define CONFIG_PATH "Z:\\tmp\\studio-droid-native-touch.config"
+#define STATUS_PATH "Z:\\tmp\\studio-droid-native-touch.status"
+#define CONTEXT_RVA 0x6a5c600
+#define SEND_RVA 0x6a62fd0
+
+typedef void *(*GetInputContext)(int);
+typedef void (*SendNativeTouch)(void *, int, int, float, float);
+
+typedef struct ProviderIdentity {
+    void *context;
+    uintptr_t provider, weak, ring;
+} ProviderIdentity;
+
+typedef struct Client {
+    SOCKET socket;
+    int authenticated, close_after_send, provider_changed;
+    unsigned char rx[MT_PACKET_BYTES], tx[MT_REPLY_BYTES];
+    unsigned rx_used, tx_used, tx_sent;
+    ULONGLONG accepted_at, last_full_packet, reject_deadline;
+    char nonce[MT_NONCE_BYTES + 1];
+    ProviderIdentity identity;
+    MTTracker contacts;
+} Client;
+
+typedef struct Runtime {
+    unsigned char *image;
+    GetInputContext get_context;
+    SendNativeTouch send_touch;
+    SOCKET listener;
+    HANDLE singleton;
+    int winsock_ready, blocked_nonce_valid;
+    char blocked_nonce[MT_NONCE_BYTES + 1];
+    MTConfig config;
+    Client client;
+    uint64_t begins, moves, ends, watchdog_releases;
+    ULONGLONG last_config, last_status, last_listen_attempt;
+    const char *state;
+    char error[128];
+} Runtime;
+
+static HMODULE self_module;
+
+static int copy_memory(const void *address, void *out, SIZE_T size) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), address, out, size, &got) && got == size;
+}
+
+/* The engine has no exported touch API, so the two internal entry points are found by
+ * signature instead of a build hash. A Studio update that keeps these prologues keeps
+ * multi-touch working; if the signatures disappear, the DLL reports "unsupported" and
+ * the app keeps its single-touch fallback. */
+typedef struct Signature {
+    const unsigned char *bytes;
+    const unsigned char *mask;   /* 1 = compare, 0 = build-specific byte (wildcard) */
+    size_t length;
+} Signature;
+
+/* 0x146a62fd0 in the validated build: send(this, id, state, x, y). */
+static const unsigned char SEND_SIGNATURE[] = {
+    0x48,0x8b,0xc4,0xf3,0x0f,0x11,0x58,0x20,
+    0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x56
+};
+/* 0x146a5c600: input context by type (4 = Play Client). The four bytes after 8b 15 are a
+ * RIP displacement and vary between builds; the rest of the prologue is stable. */
+static const unsigned char CONTEXT_SIGNATURE[] = {
+    0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x8b,0xf9,0x8b,0x15,
+    0x00,0x00,0x00,0x00,
+    0x65,0x48,0x8b,0x04,0x25,0x58,0x00,0x00,0x00,0xb9,0x28,0x00,0x00,0x00
+};
+static const unsigned char CONTEXT_MASK[] = {
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    0,0,0,0,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1
+};
+
+static int text_section(Runtime *r, unsigned char **data, size_t *size) {
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    IMAGE_SECTION_HEADER section;
+    unsigned i;
+    unsigned char *headers;
+    if (!copy_memory(r->image, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE
+        || dos.e_lfanew <= 0 || dos.e_lfanew > 0x100000
+        || !copy_memory(r->image + dos.e_lfanew, &nt, sizeof(nt))
+        || nt.Signature != IMAGE_NT_SIGNATURE
+        || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64
+        || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
+    headers = r->image + dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER)
+        + nt.FileHeader.SizeOfOptionalHeader;
+    for (i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
+        if (!copy_memory(headers + i * sizeof(section), &section, sizeof(section))) return 0;
+        if (!memcmp(section.Name, ".text", 5)) {
+            *data = r->image + section.VirtualAddress;
+            *size = section.Misc.VirtualSize ? section.Misc.VirtualSize : section.SizeOfRawData;
+            return *size > 0;
+        }
+    }
+    return 0;
+}
+
+/* Returns the unique match, or the one nearest `near` when `nearest` is set. */
+static uintptr_t scan_signature(const unsigned char *data, size_t size,
+                                const Signature *signature, uintptr_t hint, int nearest) {
+    uintptr_t found = 0, best = UINTPTR_MAX;
+    unsigned count = 0;
+    size_t i, j;
+    for (i = 0; i + signature->length <= size; ++i) {
+        if ((!signature->mask || signature->mask[0]) && data[i] != signature->bytes[0])
+            continue;
+        for (j = 1; j < signature->length; ++j) {
+            if (signature->mask && !signature->mask[j]) continue;
+            if (data[i + j] != signature->bytes[j]) break;
+        }
+        if (j != signature->length) continue;
+        ++count;
+        if (!nearest && count > 1) return 0;
+        if (nearest) {
+            uintptr_t distance = i > hint ? i - hint : hint - i;
+            if (distance < best) { best = distance; found = i; }
+        } else found = i;
+    }
+    return count ? found : 0;
+}
+
+static int valid_build(Runtime *r) {
+    static const Signature send_signature = {
+        SEND_SIGNATURE, NULL, sizeof(SEND_SIGNATURE)
+    };
+    static const Signature context_signature = {
+        CONTEXT_SIGNATURE, CONTEXT_MASK, sizeof(CONTEXT_SIGNATURE)
+    };
+    unsigned char *text;
+    size_t size;
+    uintptr_t send, context;
+    if (!r->image || !text_section(r, &text, &size)) return 0;
+    send = scan_signature(text, size, &send_signature, 0, 0);
+    if (!send) return 0;
+    /* Two identical context getters exist in this build; the input one is next to the
+     * send routine, so prefer the nearest match rather than the first. */
+    context = scan_signature(text, size, &context_signature, send, 1);
+    if (!context) return 0;
+    /* scan_signature returns an offset within .text, not an RVA. */
+    r->get_context = (GetInputContext)(text + context);
+    r->send_touch = (SendNativeTouch)(text + send);
+    return 1;
+}
+
+static int capture_identity(Runtime *r, ProviderIdentity *out) {
+    unsigned char *context = (unsigned char *)r->get_context(4);
+    memset(out, 0, sizeof(*out));
+    if (!context) return 0;
+    out->context = context;
+    if (!copy_memory(context + 0x1108, &out->provider, sizeof(out->provider))
+        || !copy_memory(context + 0x1110, &out->weak, sizeof(out->weak))
+        || !copy_memory(context + 0xb0, &out->ring, sizeof(out->ring))) return 0;
+    return out->provider != 0 || out->ring != 0;
+}
+
+static int same_identity(const ProviderIdentity *a, const ProviderIdentity *b) {
+    if (a->context != b->context || a->provider != b->provider) return 0;
+    /* The queue's current storage is not an identity when a provider exists. */
+    return a->provider ? a->weak == b->weak : a->ring == b->ring;
+}
+
+static int provider_unchanged(Runtime *r) {
+    ProviderIdentity current;
+    return capture_identity(r, &current) && same_identity(&r->client.identity, &current);
+}
+
+static void set_error(Runtime *r, const char *message) {
+    /* Only fixed program-authored messages, never input or the nonce. */
+    snprintf(r->error, sizeof(r->error), "%s", message);
+}
+
+static void socket_error(Runtime *r, const char *operation, int code) {
+    snprintf(r->error, sizeof(r->error), "%s failed (%d)", operation, code);
+}
+
+static void publish_status(Runtime *r) {
+    char temporary[256], json[768];
+    DWORD written = 0;
+    HANDLE file;
+    int length;
+    if (!r->state) return;
+    snprintf(temporary, sizeof(temporary), STATUS_PATH ".%lu.tmp",
+             (unsigned long)GetCurrentProcessId());
+    length = snprintf(json, sizeof(json),
+        "{\"protocol\":1,\"state\":\"%s\",\"pid\":%lu,\"active\":%u,"
+        "\"begins\":%" PRIu64 ",\"moves\":%" PRIu64 ",\"ends\":%" PRIu64 ","
+        "\"watchdogReleases\":%" PRIu64 ",\"error\":\"%s\"}\n",
+        r->state, (unsigned long)GetCurrentProcessId(), mt_active_count(&r->client.contacts),
+        r->begins, r->moves, r->ends, r->watchdog_releases, r->error);
+    r->last_status = GetTickCount64();
+    if (length < 0 || length >= (int)sizeof(json)) return;
+    file = CreateFileA(temporary, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return;
+    if (!WriteFile(file, json, (DWORD)length, &written, NULL)
+        || written != (DWORD)length || !FlushFileBuffers(file)) {
+        CloseHandle(file);
+        DeleteFileA(temporary);
+        return;
+    }
+    CloseHandle(file);
+    if (!MoveFileExA(temporary, STATUS_PATH,
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        DeleteFileA(temporary);
+}
+
+static void set_state(Runtime *r, const char *state) {
+    if (r->state && !strcmp(r->state, state)) return;
+    r->state = state;
+    publish_status(r);
+}
+
+static void read_config(Runtime *r) {
+    unsigned char bytes[MT_CONFIG_BYTES + 1];
+    DWORD got = 0;
+    MTConfig config;
+    HANDLE file = CreateFileA(CONFIG_PATH, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    memset(&config, 0, sizeof(config));
+    if (file != INVALID_HANDLE_VALUE) {
+        if (ReadFile(file, bytes, sizeof(bytes), &got, NULL))
+            mt_parse_config(bytes, got, &config);
+        CloseHandle(file);
+    }
+    r->config = config;
+    SecureZeroMemory(bytes, sizeof(bytes));
+    SecureZeroMemory(&config, sizeof(config));
+    if (r->blocked_nonce_valid && r->config.valid
+        && !mt_nonce_equal(r->blocked_nonce, r->config.nonce)) {
+        r->blocked_nonce_valid = 0;
+        SecureZeroMemory(r->blocked_nonce, sizeof(r->blocked_nonce));
+    }
+    r->last_config = GetTickCount64();
+}
+
+static int emit_touch(void *opaque, int android_id, int state, float x, float y) {
+    Runtime *r = (Runtime *)opaque;
+    /* Check every event as well as every full frame and periodic watchdog tick.
+     * In particular, never send old releases into a replacement DataModel. */
+    if (!provider_unchanged(r)) {
+        r->client.provider_changed = 1;
+        return 0;
+    }
+    r->send_touch(r->client.identity.context, MT_NATIVE_ID_BASE + android_id, state, x, y);
+    if (state == MT_BEGIN) ++r->begins;
+    else if (state == MT_MOVE) ++r->moves;
+    else ++r->ends;
+    return 1;
+}
+
+static void close_client(Runtime *r, int release, int watchdog, const char *reason) {
+    Client *c = &r->client;
+    uint64_t old_ends = r->ends;
+    if (c->socket == INVALID_SOCKET) return;
+    if (release && c->authenticated && !c->provider_changed)
+        mt_release(&c->contacts, emit_touch, r);
+    if (watchdog) r->watchdog_releases += r->ends - old_ends;
+    if (c->provider_changed) {
+        memcpy(r->blocked_nonce, c->nonce, sizeof(r->blocked_nonce));
+        r->blocked_nonce_valid = 1;
+        set_error(r, "Play Client provider changed; new nonce required");
+    } else if (reason) set_error(r, reason);
+    closesocket(c->socket);
+    SecureZeroMemory(c, sizeof(*c));
+    c->socket = INVALID_SOCKET;
+}
+
+static void queue_reply(Client *c, uint32_t value, int close_after) {
+    mt_make_reply(c->tx, value);
+    c->tx_used = MT_REPLY_BYTES;
+    c->tx_sent = 0;
+    c->close_after_send = close_after;
+    c->reject_deadline = GetTickCount64() + 100;
+}
+
+static void immediate_reply(SOCKET socket, uint32_t value) {
+    unsigned char bytes[MT_REPLY_BYTES];
+    mt_make_reply(bytes, value);
+    /* Only for sockets about to close; best effort, never a blocking wait. */
+    send(socket, (const char *)bytes, sizeof(bytes), 0);
+}
+
+static void tick(Runtime *r) {
+    ULONGLONG now = GetTickCount64();
+    Client *c = &r->client;
+    if (mt_timed_out(now, r->last_config, MT_CONFIG_POLL_MS)) {
+        read_config(r);
+        if (c->socket != INVALID_SOCKET && c->authenticated) {
+            if (!provider_unchanged(r)) {
+                c->provider_changed = 1;
+                close_client(r, 0, 0, NULL);
+            } else if (!r->config.valid || !r->config.enabled
+                       || !mt_nonce_equal(c->nonce, r->config.nonce)) {
+                close_client(r, 1, 0, "native touch disabled or nonce rotated");
+            }
+        }
+    }
+    if (c->socket != INVALID_SOCKET) {
+        if (c->authenticated && mt_timed_out(now, c->last_full_packet, MT_WATCHDOG_MS))
+            close_client(r, 1, 1, "full-packet watchdog timeout");
+        else if (c->close_after_send && now >= c->reject_deadline)
+            close_client(r, 0, 0, NULL);
+        else if (!c->authenticated
+                 && mt_timed_out(now, c->accepted_at, MT_HANDSHAKE_TIMEOUT_MS)) {
+            immediate_reply(c->socket, MT_HANDSHAKE_PROTOCOL);
+            close_client(r, 0, 0, "partial handshake timeout");
+        }
+    }
+    if (mt_timed_out(now, r->last_status, 1000)) publish_status(r);
+}
+
+static void complete_message(Runtime *r) {
+    Client *c = &r->client;
+    if (!c->authenticated) {
+        int status = mt_check_handshake(c->rx, MT_HANDSHAKE_BYTES, &r->config);
+        if (status == MT_HANDSHAKE_OK && r->blocked_nonce_valid
+            && mt_nonce_equal((const char *)c->rx + 4, r->blocked_nonce))
+            status = MT_HANDSHAKE_DISABLED;
+        if (status == MT_HANDSHAKE_OK && !capture_identity(r, &c->identity))
+            status = MT_HANDSHAKE_DISABLED;
+        if (status == MT_HANDSHAKE_OK) {
+            memcpy(c->nonce, c->rx + 4, MT_NONCE_BYTES);
+            c->nonce[MT_NONCE_BYTES] = 0;
+            c->authenticated = 1;
+            c->last_full_packet = GetTickCount64();
+            set_error(r, "");
+        }
+        SecureZeroMemory(c->rx, sizeof(c->rx));
+        c->rx_used = 0;
+        queue_reply(c, (uint32_t)status, status != MT_HANDSHAKE_OK);
+    } else {
+        MTSnapshot frame;
+        int result;
+        if (!mt_decode_snapshot(c->rx, MT_PACKET_BYTES, &frame)) {
+            close_client(r, 1, 0, "malformed snapshot");
+            return;
+        }
+        if (!provider_unchanged(r)) {
+            c->provider_changed = 1;
+            close_client(r, 0, 0, NULL);
+            return;
+        }
+        result = mt_apply_snapshot(&c->contacts, &frame, emit_touch, r);
+        if (result != MT_APPLY_OK) {
+            close_client(r, result == MT_APPLY_STALE, 0,
+                         result == MT_APPLY_STALE ? "stale snapshot sequence" : NULL);
+            return;
+        }
+        c->last_full_packet = GetTickCount64();
+        c->rx_used = 0;
+        queue_reply(c, frame.sequence, 0);
+    }
+}
+
+static int nonblocking(SOCKET socket) {
+    u_long enabled = 1;
+    return ioctlsocket(socket, FIONBIO, &enabled) == 0;
+}
+
+static void accept_client(Runtime *r) {
+    struct sockaddr_in address;
+    int length = sizeof(address), enabled = 1;
+    SOCKET socket = accept(r->listener, (struct sockaddr *)&address, &length);
+    if (socket == INVALID_SOCKET) return;
+    if (!nonblocking(socket)
+        || setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, (const char *)&enabled,
+                      sizeof(enabled)) == SOCKET_ERROR) {
+        closesocket(socket);
+        return;
+    }
+    if (address.sin_family != AF_INET || address.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+        immediate_reply(socket, MT_HANDSHAKE_UNAUTHORIZED);
+        closesocket(socket);
+        return;
+    }
+    if (r->client.socket != INVALID_SOCKET) {
+        immediate_reply(socket, MT_HANDSHAKE_DISABLED);
+        closesocket(socket);
+        return;
+    }
+    memset(&r->client, 0, sizeof(r->client));
+    r->client.socket = socket;
+    r->client.accepted_at = GetTickCount64();
+}
+
+static void ensure_listener(Runtime *r) {
+    struct sockaddr_in address;
+    WSADATA data;
+    SOCKET socket;
+    int code, exclusive = 1;
+    ULONGLONG now = GetTickCount64();
+    if (r->listener != INVALID_SOCKET
+        || !mt_timed_out(now, r->last_listen_attempt, 1000)) return;
+    r->last_listen_attempt = now;
+    if (!r->winsock_ready) {
+        code = WSAStartup(MAKEWORD(2, 2), &data);
+        if (code) {
+            socket_error(r, "WSAStartup", code);
+            set_state(r, "error");
+            return;
+        }
+        r->winsock_ready = 1;
+    }
+    socket = WSASocketA(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+    if (socket == INVALID_SOCKET) {
+        socket_error(r, "socket", WSAGetLastError());
+        set_state(r, "error");
+        return;
+    }
+    /* No SO_REUSEADDR. Exclusive binding is also requested where supported. */
+    setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&exclusive,
+               sizeof(exclusive));
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(MT_PORT);
+    if (!nonblocking(socket)
+        || bind(socket, (struct sockaddr *)&address, sizeof(address)) == SOCKET_ERROR
+        || listen(socket, 1) == SOCKET_ERROR) {
+        socket_error(r, "loopback listen", WSAGetLastError());
+        closesocket(socket);
+        set_state(r, "error");
+        return;
+    }
+    r->listener = socket;
+    set_error(r, "");
+    set_state(r, "listening");
+}
+
+static void service_sockets(Runtime *r) {
+    fd_set reads, writes, exceptions;
+    struct timeval wait = { 0, 20000 };
+    Client *c = &r->client;
+    int result;
+    if (r->listener == INVALID_SOCKET && c->socket == INVALID_SOCKET) {
+        Sleep(20);
+        return;
+    }
+    FD_ZERO(&reads);
+    FD_ZERO(&writes);
+    FD_ZERO(&exceptions);
+    if (r->listener != INVALID_SOCKET) {
+        FD_SET(r->listener, &reads);
+        FD_SET(r->listener, &exceptions);
+    }
+    if (c->socket != INVALID_SOCKET) {
+        FD_SET(c->socket, &exceptions);
+        if (c->tx_used) FD_SET(c->socket, &writes);
+        else if (!c->close_after_send) FD_SET(c->socket, &reads);
+    }
+    result = select(0, &reads, &writes, &exceptions, &wait);
+    if (result == SOCKET_ERROR) {
+        socket_error(r, "select", WSAGetLastError());
+        close_client(r, 1, 0, NULL);
+        if (r->listener != INVALID_SOCKET) closesocket(r->listener);
+        r->listener = INVALID_SOCKET;
+        set_state(r, "error");
+        Sleep(20);
+        return;
+    }
+    if (!result) return;
+    /* Re-evaluate deadlines/config after the bounded wait, before touching data. */
+    tick(r);
+    if (r->listener != INVALID_SOCKET && FD_ISSET(r->listener, &exceptions)) {
+        closesocket(r->listener);
+        r->listener = INVALID_SOCKET;
+        close_client(r, 1, 0, "listener socket error");
+        set_error(r, "listener socket error");
+        set_state(r, "error");
+        return;
+    }
+    if (r->listener != INVALID_SOCKET && FD_ISSET(r->listener, &reads)) accept_client(r);
+    if (c->socket == INVALID_SOCKET) return;
+    if (FD_ISSET(c->socket, &exceptions)) {
+        close_client(r, 1, 0, "client socket error");
+        return;
+    }
+    if (c->tx_used && FD_ISSET(c->socket, &writes)) {
+        int sent = send(c->socket, (const char *)c->tx + c->tx_sent,
+                        (int)(c->tx_used - c->tx_sent), 0);
+        if (sent > 0) {
+            c->tx_sent += (unsigned)sent;
+            if (c->tx_sent == c->tx_used) {
+                c->tx_used = c->tx_sent = 0;
+                if (c->close_after_send) {
+                    close_client(r, 0, 0, NULL);
+                    return;
+                }
+            }
+        } else if (!sent || WSAGetLastError() != WSAEWOULDBLOCK) {
+            close_client(r, 1, 0, "client reply failed");
+            return;
+        }
+    }
+    if (!c->tx_used && !c->close_after_send && FD_ISSET(c->socket, &reads)) {
+        unsigned wanted = c->authenticated ? MT_PACKET_BYTES : MT_HANDSHAKE_BYTES;
+        int got = recv(c->socket, (char *)c->rx + c->rx_used,
+                       (int)(wanted - c->rx_used), 0);
+        if (got > 0) {
+            c->rx_used += (unsigned)got;
+            if (c->rx_used == wanted) complete_message(r);
+        } else if (!got || WSAGetLastError() != WSAEWOULDBLOCK)
+            close_client(r, 1, 0, "client disconnected");
+    }
+}
+
+static DWORD WINAPI worker(void *unused) {
+    Runtime r;
+    char mutex_name[96];
+    DWORD error;
+    (void)unused;
+    memset(&r, 0, sizeof(r));
+    r.listener = r.client.socket = INVALID_SOCKET;
+    snprintf(mutex_name, sizeof(mutex_name), "Local\\StudioDroid.NativeTouch.%lu",
+             (unsigned long)GetCurrentProcessId());
+    SetLastError(ERROR_SUCCESS);
+    r.singleton = CreateMutexA(NULL, FALSE, mutex_name);
+    error = GetLastError();
+    if (!r.singleton) {
+        set_error(&r, "singleton mutex unavailable");
+        set_state(&r, "error");
+        FreeLibraryAndExitThread(self_module, 1);
+    }
+    if (error == ERROR_ALREADY_EXISTS) {
+        CloseHandle(r.singleton);
+        FreeLibraryAndExitThread(self_module, 0);
+    }
+    r.image = (unsigned char *)GetModuleHandleA(NULL);
+    if (!valid_build(&r)) {
+        set_error(&r, "unsupported Studio build or native entry fingerprint");
+        set_state(&r, "unsupported");
+        CloseHandle(r.singleton);
+        FreeLibraryAndExitThread(self_module, 2);
+    }
+    read_config(&r);
+    r.last_listen_attempt = GetTickCount64() - 1000;
+    /* Resident until Studio exits; a disabled config does not unload the DLL. */
+    for (;;) {
+        tick(&r);
+        ensure_listener(&r);
+        service_sockets(&r);
+    }
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        HANDLE thread;
+        self_module = instance;
+        DisableThreadLibraryCalls(instance);
+        thread = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+        if (!thread) return FALSE;
+        CloseHandle(thread);
+    }
+    return TRUE;
+}

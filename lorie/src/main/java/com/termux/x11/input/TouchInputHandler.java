@@ -356,6 +356,11 @@ public class TouchInputHandler {
             if (isDexEvent(event) && mDexListener.onTouch(view, event))
                 return true;
 
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
+                mInjector.cancelTouches();
+            if (MainActivity.touchControlsHook != null && MainActivity.touchControlsHook.onTouch(mActivity, event))
+                return true;
+
             // Give the underlying input strategy a chance to observe the current motion event before
             // passing it to the gesture detectors.  This allows the input strategy to react to the
             // event or save the payload for use in recreating the gesture remotely.
@@ -459,6 +464,7 @@ public class TouchInputHandler {
 
     public void cancelTouchInputs() {
         mInjector.cancelTouches();
+        if (MainActivity.touchControlsHook != null) MainActivity.touchControlsHook.cancel();
         if (mDirectCameraZoom || mDirectCameraPinch) {
             MotionEvent cancel = MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, 0, 0, 0);
             mZoomer.onTouchEvent(cancel);

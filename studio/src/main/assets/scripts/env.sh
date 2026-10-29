@@ -1,12 +1,14 @@
-# Sourced inside the app's PRoot rootfs by every Studio Droid script.
+# Sourced inside the app's PRoot rootfs by every Void-Studio script.
 # The app passes SD_ARCH (x86_64 or aarch64) and SD_ENGINE (native, box64 or fex).
 
 export HOME=/root USER=user LOGNAME=user LANG=C.UTF-8 TERM=xterm TMPDIR=/tmp
 export PATH=/opt/soda/bin:/usr/local/bin:/usr/bin
 export DISPLAY=:0
 export WINEPREFIX=/root/prefix WINEARCH=win64 WINEDEBUG=${WINEDEBUG:--all}
-# No /dev/shm or futex_waitv to rely on inside an app: Wine's server-side sync works everywhere.
+# No futex_waitv (fsync) or /dev/ntsync on phone kernels: Wine's server-side sync works everywhere.
 export WINEESYNC=0 WINEFSYNC=0 WINENTSYNC=0
+# (Soda 11, like Proton 10 and later, has no esync any more: only fsync and ntsync, which need
+# kernels 5.16 and 6.14.)
 # Proton-based Soda names windows steam_app_<id> when this is set (and warns without it).
 export SteamGameId=robloxstudio
 # Studio's sign-in page is WebView2 (Edge). Its GPU process dies on software or translated
@@ -20,10 +22,35 @@ done
 
 # Low-memory phones: bound GPU allocations and glibc arenas instead of letting DXVK and Wine
 # reserve for the desktop-sized surfaces they were configured with.
+# DXVK_CONFIG entries are separated by ";" (a "," made the whole value one unknown option).
+# Fast camera turns tore. The cause is the GPU driver, not the present mode as such: Turnip on kgsl
+# has no implicit sync, and Mesa's X11 presentation only waits for a frame's rendering fence before
+# handing it to the X server in MAILBOX mode (x11_needs_wait_for_fences in wsi_common_x11.c). In
+# FIFO and IMMEDIATE the X server copies the frame while the GPU may still be drawing it.
+# syncInterval=0 with tearFree makes DXVK choose MAILBOX, so every frame is finished before it shows.
+# maxFrameLatency=1: one queued frame instead of DXVK's default three, so the slow emulated CPU
+# never gets ahead of the GPU with frames (and their memory) waiting, and input lags less.
+DXVK_CONFIG="dxvk.tearFree=True;dxgi.syncInterval=0;dxgi.maxFrameLatency=1"
 if [ "${SD_LOW_MEMORY:-0}" = 1 ]; then
     export MALLOC_ARENA_MAX=2
-    export DXVK_CONFIG="dxvk.maxMemoryBudget=768,dxvk.numCompilerThreads=1,dxgi.maxDeviceMemory=1024,dxgi.maxSharedMemory=512"
+    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=1024;dxgi.maxSharedMemory=512"
 fi
+# Benchmark hooks, all opt-in files so the shipped defaults stay conservative.
+[ -f /root/.studio-droid-frame-cap ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxFrameRate=$(cat /root/.studio-droid-frame-cap)"
+[ -f /root/.studio-droid-compiler-threads ] && DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=$(cat /root/.studio-droid-compiler-threads)"
+[ -f /root/.studio-droid-malloc-arena ] && export MALLOC_ARENA_MAX=$(cat /root/.studio-droid-malloc-arena)
+[ -f /root/.studio-droid-topology ] && export WINE_CPU_TOPOLOGY=$(cat /root/.studio-droid-topology)
+export DXVK_CONFIG
+# DXVK 2.3.1 builds the state-cache filename from DXVK_STATE_CACHE_PATH alone. Unset, it resolves
+# against Wine's current directory and is never found again, so every launch recompiles every
+# pipeline under FEX. Z: is Wine's mapping of the rootfs root; the directory must exist first.
+export DXVK_STATE_CACHE_PATH='Z:\root\.cache\dxvk'
+mkdir -p /root/.cache/dxvk 2>/dev/null || true
+# Mesa's software present path (MESA_VK_WSI_DEBUG=sw) was tried against tearing in fast camera turns:
+# Studio crashed right after creating its swap chains (2026-10-25). Off; SD_TEARFREE=1 or a file
+# /root/.studio-droid-tearfree holding 1 turns it back on for experiments.
+[ -f /root/.studio-droid-tearfree ] && SD_TEARFREE=$(cat /root/.studio-droid-tearfree)
+[ "${SD_TEARFREE:-0}" = 1 ] && export MESA_VK_WSI_DEBUG=sw
 
 case "$SD_ENGINE" in
     box64)
@@ -39,10 +66,92 @@ case "$SD_ENGINE" in
         ;;
 esac
 
+if [ "$SD_ENGINE" = fex ]; then
+    # FEX (loaded by Wine as libarm64ecfex.dll / libwow64fex.dll) reads FEX_<OPTION> from the
+    # environment. These two are what Valve's Steam builds of FEX default to (Source/Steam/
+    # ConfigTemplate.json in FEX):
+    # - DiskCache keeps translated code on disk (%LOCALAPPDATA%\fex-emu\DiskCache in the prefix,
+    #   capped at 1 GB by FEX), so later launches skip most of the JIT work that dominates
+    #   Studio's start-up on a phone.
+    # - X87ReducedPrecision runs x87 maths in 64-bit floats instead of a slow 80-bit soft path.
+    # TSO stays at FEX's defaults: Studio is heavily multithreaded, and FEX warns that turning TSO
+    # off breaks such programs. SD_FEX_DISKCACHE=0 turns the cache off for comparisons.
+    export FEX_DISKCACHE=${SD_FEX_DISKCACHE:-1} FEX_X87REDUCEDPRECISION=1
+    [ -f /root/.studio-droid-fex-cache-mem ] && export FEX_DISKCACHEMEMORYSIZE=$(cat /root/.studio-droid-fex-cache-mem)
+    # On kernels before 4.11 Wine can't read the CPU's ID registers, so FEX takes the phone for a
+    # bare ARMv8.0 CPU (no LSE atomics, no LRCPC, no crypto) and emulates every x86 lock with slow
+    # fallbacks. cpufeatures.py finds what the cores really run (once per CPU and kernel; cached)
+    # and FEX is told to use exactly that. SD_FEX_HOSTFEATURES overrides it ("" = FEX's own guess).
+    if [ -z "${SD_FEX_HOSTFEATURES+x}" ]; then
+        # Bump probe_version whenever cpufeatures.py changes. Without it the cache key stays
+        # identical and an empty result from an older/broken probe is trusted forever.
+        probe_version=2
+        key="$probe_version $(uname -r) $(grep -E '^(CPU part|Features)' /proc/cpuinfo 2>/dev/null | sort -u | tr -s ' \n' ' ')"
+        cache=/root/.cache/studio-droid-hostfeatures
+        if [ "$(head -1 "$cache" 2>/dev/null)" != "$key" ]; then
+            mkdir -p /root/.cache
+            result=$(python3 /opt/studio-droid/scripts/cpufeatures.py 2>/dev/null)
+            if [ $? -eq 0 ] && [ -n "$result" ]; then
+                printf '%s\n%s\n' "$key" "$result" > "$cache"
+            else
+                # Never cache an empty/failed probe: retry on the next launch instead of
+                # disabling LSE/LRCPC/crypto until the CPU or kernel string changes.
+                rm -f "$cache"
+                echo "[studio-droid] host feature probe returned '${result}'; FEX will use its defaults"
+            fi
+        fi
+        SD_FEX_HOSTFEATURES=$(sed -n 2p "$cache" 2>/dev/null)
+    fi
+    if [ -n "$SD_FEX_HOSTFEATURES" ]; then
+        export FEX_HOSTFEATURES="$SD_FEX_HOSTFEATURES"
+        echo "[studio-droid] FEX host features: $FEX_HOSTFEATURES"
+    fi
+fi
+
+# Draw-on-demand is opt-in: allowing a frame between Choreographer ticks beat against the 60 Hz
+# panel and cost presented frames on this MAILBOX/Adreno path. Set SD_DRAW_ON_DEMAND=1 (or write 1
+# to /root/.studio-droid-draw-on-demand) to experiment.
+export LORIE_DRAW_ON_DEMAND=${SD_DRAW_ON_DEMAND:-0}
+[ -f /root/.studio-droid-draw-on-demand ] && export LORIE_DRAW_ON_DEMAND=$(cat /root/.studio-droid-draw-on-demand)
+# The post-swap 1x1 clear/fence and the per-frame AHB relock are correctness/ready-buffer guards;
+# keep them on unless an experiment writes 0/1 to the matching file.
+export LORIE_POST_SWAP_CLEAR=${SD_POST_SWAP_CLEAR:-1}
+[ -f /root/.studio-droid-post-swap-clear ] && export LORIE_POST_SWAP_CLEAR=$(cat /root/.studio-droid-post-swap-clear)
+[ -f /root/.studio-droid-frame-relock ] && export LORIE_FRAME_AHB_RELOCK=$(cat /root/.studio-droid-frame-relock)
+
+# Turnip's starting flags for a Studio launch: the experiment file's, else sysmem (see below).
+reset_tudebug() {
+    if [ -f /root/.studio-droid-tudebug ]; then cat /root/.studio-droid-tudebug > /tmp/studio-droid-tudebug
+    else echo sysmem > /tmp/studio-droid-tudebug; fi
+}
+
 # Vulkan: Turnip (kgsl) on Adreno phones; the rootfs' own Mesa drivers elsewhere.
 if [ -f /opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json ] && [ -e /dev/kgsl-3d0 ]; then
     export VK_ICD_FILENAMES=/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json
+    # sysmem: draw straight to memory instead of in GMEM tiles. With tiles, fast camera turns showed
+    # rectangles from the previous frame (the X server read the frame before every tile had been
+    # written back, even after its fence). Costs about 20% of the frame rate on an Adreno 630
+    # (2026-10-25: 7 instead of 9 frames/s while turning). /root/.studio-droid-tudebug overrides
+    # the starting flags for experiments (an empty file = tiles again).
+    # The flags go through TU_DEBUG_FILE, which Turnip watches: writing other flags into
+    # /tmp/studio-droid-tudebug switches a running Studio (sysmem, flushall, ...), no restart.
+    # Only a Studio launch resets it (studio.sh run), so a helper script can't undo a live experiment.
+    unset TU_DEBUG
+    export TU_DEBUG_FILE=/tmp/studio-droid-tudebug
+    [ -f "$TU_DEBUG_FILE" ] || reset_tudebug
 fi
+
+# The window helper (tools/studiowin). On ARM the ARM64 build runs natively in Soda's ARM64EC Wine
+# (not under box64, whose Wine is x86-64);
+# the x86-64 one went through FEX and held ~60 MB for the whole session.
+STUDIOWIN=/opt/studio-droid/scripts/studiowin.exe
+if [ "$SD_ARCH" = aarch64 ] && [ "$SD_ENGINE" != box64 ] && [ -f /opt/studio-droid/scripts/studiowin-arm64.exe ]; then
+    STUDIOWIN=/opt/studio-droid/scripts/studiowin-arm64.exe
+fi
+export STUDIOWIN
+# Reads and answers Studio's dialogs for the app's native sheet (tools/studiowin/studiodialog.c).
+STUDIODIALOG=${STUDIOWIN%studiowin*}studiodialog${STUDIOWIN##*studiowin}
+export STUDIODIALOG WINE
 
 # Newest installed Studio (it updates itself into a new Versions/version-<hash> folder).
 studio_dir() {

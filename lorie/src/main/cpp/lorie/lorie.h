@@ -109,6 +109,7 @@ typedef enum {
     EVENT_REMOVE_BUFFER,
     EVENT_SCREEN_SIZE,
     EVENT_TOUCH,
+    EVENT_TOUCH_EMULATION,
     EVENT_MOUSE,
     EVENT_KEY,
     EVENT_STYLUS,
@@ -143,6 +144,10 @@ typedef union {
         uint8_t t;
         uint16_t type, id, x, y;
     } touch;
+    struct {
+        uint8_t t;
+        uint8_t enable;
+    } touchEmulation;
     struct {
         uint8_t t;
         float x, y;
@@ -310,6 +315,9 @@ struct Renderer {
     jmethodID setRendererViewportMethod = nullptr;
     int reportedViewportX = -1, reportedViewportY = -1, reportedViewportW = -1, reportedViewportH = -1;
     float reportedSourceLeft = -1.f, reportedSourceTop = -1.f, reportedSourceWidth = -1.f, reportedSourceHeight = -1.f;
+    // When draw-on-demand let the renderer start a frame between vsync ticks, this caps it to
+    // one frame per 60 Hz period. Zero until the first swap.
+    struct timespec lastDraw{};
 
     pthread_mutex_t stateLock{};
     // Shared with the X server so it can signal us directly. Only this thread ever waits on it, so stateLock

@@ -600,12 +600,17 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
         return TRUE;
 
     if (nonEmpty && priv->buffer) {
-        // We should unlock and lock buffer in order to update texture content on some devices
-        // In most cases AHardwareBuffer uses DMA memory which is shared between CPU and GPU
-        // and this is not needed. But according to docs we should do it for any case.
-        // Also according to AHardwareBuffer docs simultaneous reading in rendering thread and
-        // locking for writing in other thread is fine.
-        if (priv->locked) {
+        // Some gralloc implementations need a fresh lock to see the X server's writes. On this
+        // cached dma-buf path the coherency probe already passed, and a per-frame unlock/lock
+        // costs 0.3-2 ms. Opt back in with LORIE_FRAME_AHB_RELOCK=1.
+        static int frameRelock = -1;
+        if (frameRelock < 0) {
+            const char *relock = getenv("LORIE_FRAME_AHB_RELOCK");
+            // Default on: it is the old, known-correct behaviour. Set the file/env to 0 to skip
+            // the per-frame unlock/lock on devices where the coherency probe passed.
+            frameRelock = relock ? atoi(relock) != 0 : 1;
+        }
+        if (frameRelock && priv->locked) {
             LorieBuffer_unlock(priv->buffer);
             status = LorieBuffer_lock(priv->buffer, &priv->locked);
             if (status)
@@ -1287,6 +1292,7 @@ static PixmapPtr loriePixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *
 
     if (modifier == DRM_FORMAT_MOD_INVALID || modifier == DRM_FORMAT_MOD_LINEAR || modifier == RAW_MMAPPABLE_FD) {
         check(!(priv->buffer = LorieBuffer_wrapFileDescriptor(width, strides[0]/4, height, AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM, fds[0], offsets[0])), "DRI3: LorieBuffer_wrapAHardwareBuffer failed.");
+        LorieBuffer_setGpuWritten(priv->buffer);
         screen->ModifyPixmapHeader(pixmap, width, height, 0, 0, strides[0], NULL);
         if (lorieServerDebugEnabled)
             log(INFO, "DRI3: imported raw fd, modifier %llu, %ux%u stride %u", (unsigned long long) modifier, width, height, strides[0]);

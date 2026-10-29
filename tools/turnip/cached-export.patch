@@ -1,0 +1,75 @@
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -15,6 +15,7 @@
+ #include "ion/ion.h"
+ #include "ion/ion_4.19.h"
+ #include "msm_kgsl.h"
++#include "util/os_misc.h"
+ 
+ #include "util/libsync.h"
+ #include "util/os_file.h"
+@@ -108,14 +109,34 @@
+    return result;
+ }
+ 
++/* ION_FLAG_CACHED for window-system images (swapchain images exported to the X server, marked
++ * TU_BO_ALLOC_IMPLICIT_SYNC by Mesa's WSI). Their reader is the X server's CPU, which copies every
++ * presented frame: uncached that took ~22 ms per 5 MB frame on an SD845, cached ~1 ms. The reader
++ * must invalidate its CPU cache before reading, as GPU writes don't snoop it (Studio Droid's X
++ * server does). The application never CPU-maps these images, so nothing else changes.
++ * TU_KGSL_CACHED_EXPORT=0 turns it off. (Studio Droid patch.)
++ */
++#define TU_ION_FLAG_CACHED 1u
++
++static bool
++tu_kgsl_cached_export(enum tu_bo_alloc_flags flags)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *env = os_get_option("TU_KGSL_CACHED_EXPORT");
++      enabled = !(env && env[0] == '0');
++   }
++   return enabled && (flags & TU_BO_ALLOC_IMPLICIT_SYNC);
++}
++
+ static VkResult
+ bo_init_new_ion(struct tu_device *dev, struct tu_bo **out_bo, uint64_t size,
+-                enum tu_bo_alloc_flags flags)
++                enum tu_bo_alloc_flags flags, bool cached)
+ {
+    struct ion_new_allocation_data alloc = {
+       .len = size,
+       .heap_id_mask = KGSL_ION_SYSTEM_HEAP_MASK,
+-      .flags = 0,
++      .flags = cached ? TU_ION_FLAG_CACHED : 0,
+       .fd = -1,
+    };
+ 
+@@ -136,13 +157,13 @@
+ 
+ static VkResult
+ bo_init_new_ion_legacy(struct tu_device *dev, struct tu_bo **out_bo, uint64_t size,
+-                       enum tu_bo_alloc_flags flags)
++                       enum tu_bo_alloc_flags flags, bool cached)
+ {
+    struct ion_allocation_data alloc = {
+       .len = size,
+       .align = 4096,
+       .heap_id_mask = KGSL_ION_SYSTEM_HEAP_MASK,
+-      .flags = 0,
++      .flags = cached ? TU_ION_FLAG_CACHED : 0,
+       .handle = -1,
+    };
+ 
+@@ -270,9 +291,9 @@
+       case TU_KGSL_DMA_TYPE_DMAHEAP:
+          return bo_init_new_dmaheap(dev, out_bo, size, flags);
+       case TU_KGSL_DMA_TYPE_ION:
+-         return bo_init_new_ion(dev, out_bo, size, flags);
++         return bo_init_new_ion(dev, out_bo, size, flags, tu_kgsl_cached_export(flags));
+       case TU_KGSL_DMA_TYPE_ION_LEGACY:
+-         return bo_init_new_ion_legacy(dev, out_bo, size, flags);
++         return bo_init_new_ion_legacy(dev, out_bo, size, flags, tu_kgsl_cached_export(flags));
+       }
+    }
+ 

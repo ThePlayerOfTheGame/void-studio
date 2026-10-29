@@ -316,6 +316,13 @@ void handleLorieEvents(int fd, __unused int ready, __unused void *ignored) {
                 lorieWakeServer();
                 break;
             }
+            case EVENT_TOUCH_EMULATION: {
+                // Play forwards contacts to the game, which must see one touch stream only:
+                // pointer emulation would add a second, mouse-derived contact that never ends.
+                touchEmulatePointer = e.touchEmulation.enable;
+                lorieWakeServer();
+                break;
+            }
             case EVENT_TOUCH: {
                 auto *copy = (lorieEvent*) calloc(1, sizeof(lorieEvent));
                 memcpy(copy, &e, sizeof(e));

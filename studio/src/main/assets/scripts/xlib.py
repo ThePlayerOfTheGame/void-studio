@@ -147,20 +147,38 @@ class Display:
         XT.XTestFakeButtonEvent(self.d, 1, 0, 0)
         X.XFlush(self.d)
 
-    def press(self, keysym, shift=False):
-        """Press and release a keysym (XK_F5 = 0xffc2), optionally with Shift held."""
+    def click_paced(self, x, y):
+        """A click Studio's Qt widgets under Wine take: a small move, then press and release apart.
+        (An instant move+press+release on the Client/Server tabs was ignored.)"""
         if XT is None:
             return
-        shift_code = X.XKeysymToKeycode(self.d, 0xffe1)
+        import time
+        for px in (int(x) - 4, int(x)):
+            XT.XTestFakeMotionEvent(self.d, -1, px, int(y), 0)
+            X.XFlush(self.d)
+            time.sleep(0.06)
+        XT.XTestFakeButtonEvent(self.d, 1, 1, 0)
+        X.XFlush(self.d)
+        time.sleep(0.09)
+        XT.XTestFakeButtonEvent(self.d, 1, 0, 0)
+        X.XFlush(self.d)
+
+    def press(self, keysym, shift=False, ctrl=False, alt=False):
+        """Press and release a keysym (XK_F5 = 0xffc2), optionally with Ctrl, Alt and/or Shift held
+        (Control_L, Alt_L, Shift_L; released in reverse order)."""
+        if XT is None:
+            return
         code = X.XKeysymToKeycode(self.d, keysym)
         if not code:
             return
-        if shift:
-            XT.XTestFakeKeyEvent(self.d, shift_code, 1, 0)
+        mods = [X.XKeysymToKeycode(self.d, sym) for sym, held in ((0xffe3, ctrl), (0xffe9, alt), (0xffe1, shift)) if held]
+        mods = [m for m in mods if m]
+        for m in mods:
+            XT.XTestFakeKeyEvent(self.d, m, 1, 0)
         XT.XTestFakeKeyEvent(self.d, code, 1, 0)
         XT.XTestFakeKeyEvent(self.d, code, 0, 0)
-        if shift:
-            XT.XTestFakeKeyEvent(self.d, shift_code, 0, 0)
+        for m in reversed(mods):
+            XT.XTestFakeKeyEvent(self.d, m, 0, 0)
         X.XFlush(self.d)
 
     def lower(self, win):

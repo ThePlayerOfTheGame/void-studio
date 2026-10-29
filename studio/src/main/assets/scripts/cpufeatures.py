@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Print a FEX_HOSTFEATURES value for this phone's CPU (empty when nothing needs forcing).
+
+FEX under Wine learns the CPU's features from registry values Wine fills by reading the CPU's ID
+registers. Kernels before 4.11 (no HWCAP_CPUID) don't let programs read them, so Wine leaves them
+empty and FEX assumes a bare ARMv8.0 CPU: no LSE atomics (every x86 lock becomes a slow
+exclusive-load loop), no LRCPC (x86 memory ordering costs full barriers), no CRC/AES/SHA.
+
+Crypto is taken from the kernel's own feature list. Atomics and LRCPC come from it too, or, where
+an old kernel doesn't list them, from running LDADD / LDAPR on every core in a throwaway child process: a CPU
+without it dies with SIGILL there, never in Studio. Big.LITTLE phones can mix cores, so a feature
+is only used when every core has it.
+"""
+import ctypes
+import mmap
+import os
+import struct
+import sys
+
+LDAPR_X1_X0 = 0xF8BFC001  # ldapr x1, [x0]
+LDADD_W1_W2_X0 = 0xB8210002  # ldadd w1, w2, [x0] (LSE)
+RET = 0xD65F03C0
+
+
+def cpu_flags():
+    """Feature names every core reports (the intersection of the per-processor lists)."""
+    common = None
+    try:
+        with open('/proc/cpuinfo') as f:
+            for line in f:
+                if line.startswith('Features'):
+                    flags = set(line.split(':', 1)[1].split())
+                    common = flags if common is None else common & flags
+    except OSError:
+        pass
+    return common or set()
+
+
+def runs_on_all_cores(word):
+    """True when the instruction runs (no SIGILL) on every core this process may use."""
+    code = struct.pack('<II', word, RET)
+    try:
+        cpus = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = [None]
+    try:
+        for cpu in cpus:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    if cpu is not None:
+                        os.sched_setaffinity(0, {cpu})
+                    buf = mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+                    buf.write(code)
+                    addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+                    fn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(addr)
+                    data = ctypes.create_string_buffer(64)
+                    fn(ctypes.addressof(data))
+                    os._exit(0)
+                except BaseException:
+                    os._exit(2)
+            _, status = os.waitpid(pid, 0)
+            if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                return False
+    except BaseException:
+        # PRoot/Android can refuse fork, affinity or executable anonymous memory. A failed probe
+        # must not take the whole feature list down with it: the caller still has /proc/cpuinfo.
+        return False
+    return True
+
+
+def main():
+    if os.uname().machine != 'aarch64':
+        return ''
+    flags = cpu_flags()
+    enable = []
+    if 'atomics' in flags or runs_on_all_cores(LDADD_W1_W2_X0):
+        enable.append('enableatomics')
+    if 'lrcpc' in flags or runs_on_all_cores(LDAPR_X1_X0):
+        enable.append('enablelrcpc')
+    if {'aes', 'pmull', 'sha1', 'sha2', 'crc32'} <= flags:
+        enable.append('enablecrypto')
+    return ','.join(enable)
+
+
+if __name__ == '__main__':
+    sys.stdout.write(main() + '\n')

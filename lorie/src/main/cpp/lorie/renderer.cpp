@@ -25,6 +25,8 @@
 #include <dlfcn.h>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#include <ctime>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -268,7 +270,25 @@ void* Renderer::initThread() {
         eglChooseConfig(egl_display, configAttribs, &cfg, 1, &numConfigs) != EGL_TRUE)
         return printEglError("eglChooseConfig failed", __LINE__);
 
-    ctx = eglCreateContext(egl_display, cfg, nullptr, ctxattribs);
+    // A high-priority context: the screen draw is one textured quad, but at normal priority it
+    // queued behind the X client's own GPU work (Roblox Studio's frames) while holding the X server's
+    // lock, and the screen updated at ~28 frames/s whatever the client managed (Adreno 630).
+    const char* eglExtensions = eglQueryString(egl_display, EGL_EXTENSIONS);
+    if (eglExtensions && strstr(eglExtensions, "EGL_IMG_context_priority")) {
+        static const EGLint highPriorityAttribs[] = {
+                EGL_CONTEXT_CLIENT_VERSION, 2,
+                0x3100 /* EGL_CONTEXT_PRIORITY_LEVEL_IMG */, 0x3101 /* EGL_CONTEXT_PRIORITY_HIGH_IMG */,
+                EGL_NONE
+        };
+        ctx = eglCreateContext(egl_display, cfg, nullptr, highPriorityAttribs);
+        if (ctx != EGL_NO_CONTEXT) {
+            EGLint priority = 0;
+            eglQueryContext(egl_display, ctx, 0x3100, &priority);
+            log("Xlorie: renderer context priority 0x%x\n", priority);
+        }
+    }
+    if (ctx == EGL_NO_CONTEXT)
+        ctx = eglCreateContext(egl_display, cfg, nullptr, ctxattribs);
     if (ctx == EGL_NO_CONTEXT)
         return printEglError("eglCreateContext failed", __LINE__);
 
@@ -1111,14 +1131,24 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     if (eglSwapBuffers(egl_display, sfc) != EGL_TRUE)
         printEglError("Failed to swap buffers", __LINE__);
 
-    // Perform a little drawing operation to make sure the next buffer is ready on the next invocation of drawing
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, 0, 1, 1);
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glDisable(GL_SCISSOR_TEST);
-    fence = eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
-    waitForFence(egl_display, fence, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR);
+    // The 1x1 scissor clear + fence + wait used to follow the swap. It costs 0.5-1.5 ms, but it
+    // also makes the next buffer ready, so removing it can cost presented frames on this driver.
+    // Keep the old behaviour by default; LORIE_POST_SWAP_CLEAR=0 is the experiment.
+    static int postSwapClear = -1;
+    if (postSwapClear < 0) {
+        const char *value = getenv("LORIE_POST_SWAP_CLEAR");
+        postSwapClear = !value || atoi(value) != 0;
+    }
+    if (postSwapClear) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, 1, 1);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        fence = eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
+        waitForFence(egl_display, fence, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &lastDraw);
 
     state->renderedFrames++;
 }
@@ -1145,9 +1175,29 @@ bool Renderer::shouldWait(bool *waitingForBuffers) {
         lastRequestedBufferId = state->rootWindowTextureID;
     }
 
-    if (!state || !state->surfaceAvailable || state->waitForNextFrame || *waitingForBuffers)
+    if (!state || !state->surfaceAvailable || *waitingForBuffers)
         // Even in the case if there are pending changes, we can not draw it without rendering surface
         return true;
+
+    if (state->waitForNextFrame) {
+        // Draw-on-demand: the X server clears waitForNextFrame on the Choreographer tick. Waiting
+        // for that tick adds up to 16.7 ms to input-to-photon latency. Allow a frame to start as
+        // soon as the previous swap is 16 ms old, still capped to one per 60 Hz period.
+        // LORIE_DRAW_ON_DEMAND=0 restores the old tick-only behaviour.
+        static int drawOnDemand = -1;
+        if (drawOnDemand < 0) {
+            const char *value = getenv("LORIE_DRAW_ON_DEMAND");
+            drawOnDemand = !value || atoi(value) != 0;
+        }
+        if (!drawOnDemand)
+            return true;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long elapsed = lastDraw.tv_sec == 0 ? 0 :
+            (now.tv_sec - lastDraw.tv_sec) * 1000000000L + (now.tv_nsec - lastDraw.tv_nsec);
+        if (lastDraw.tv_sec == 0 || elapsed < 16000000L)
+            return true;
+    }
 
     if (state->drawRequested || state->cursor.moved || state->cursor.updated)
         // X server reported drawing or cursor changes, no need to wait.
