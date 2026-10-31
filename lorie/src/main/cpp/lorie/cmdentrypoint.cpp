@@ -377,7 +377,8 @@ void handleLorieEvents(int fd, __unused int ready, __unused void *ignored) {
             }
             case EVENT_MOUSE: {
                 int flags;
-                lorieSetCursorVisible(TRUE);
+                // Edit mode sends its panel taps as mouse clicks; the cursor stays hidden while touch drives it.
+                if (!touchEmulatePointer) lorieSetCursorVisible(TRUE);
                 switch(e.mouse.detail) {
                     case 0: // BUTTON_UNDEFINED
                         flags = (e.mouse.relative) ? POINTER_RELATIVE | POINTER_ACCELERATE : POINTER_ABSOLUTE | POINTER_SCREEN | POINTER_NORAW;

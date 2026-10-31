@@ -143,7 +143,7 @@ static int inspect_modules(DWORD pid, const char *dll, const char *owner,
         return 0;
     }
     do {
-        if (!_stricmp(entry.szModule, "studiomultitouch.dll")) {
+        if (!_stricmp(entry.szModule, basename_of(dll))) {
             char normalized[PATH_CAPACITY];
             if (full_path(entry.szExePath, normalized) && !_stricmp(normalized, dll))
                 out->dll_loaded = 1;
@@ -172,7 +172,7 @@ static int inspect_modules(DWORD pid, const char *dll, const char *owner,
 static int usage(int code) {
     fprintf(code ? stderr : stdout,
         "Usage: studiomultitouch-load.exe --studio <full Windows RobloxStudioBeta.exe path> "
-        "--dll <full Windows studiomultitouch.dll path>\n");
+        "--dll <full Windows studiomultitouch.dll or studiomenu.dll path>\n");
     return code;
 }
 
@@ -201,7 +201,8 @@ int main(int argc, char **argv) {
     }
     if (!studio_arg || !dll_arg || !full_path(studio_arg, studio) || !full_path(dll_arg, dll)
         || _stricmp(basename_of(studio), "RobloxStudioBeta.exe")
-        || _stricmp(basename_of(dll), "studiomultitouch.dll")) return usage(2);
+        || (_stricmp(basename_of(dll), "studiomultitouch.dll")
+            && _stricmp(basename_of(dll), "studiomenu.dll"))) return usage(2);
     attributes = GetFileAttributesA(studio);
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
         fprintf(stderr, "studiomultitouch-load: expected Studio file is not accessible\n");

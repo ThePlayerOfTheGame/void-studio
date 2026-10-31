@@ -4,18 +4,20 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.LightingColorFilter;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.os.SystemClock;
 import android.view.View;
 import com.termux.x11.input.StudioControls;
 import java.io.File;
 
 /**
- * The game's thumbstick and jump button, drawn by the app in Play. They are driven by keys (Wine gives
- * Studio one finger), so the game's own never react; these follow the fingers at once, with Roblox's
- * own images (the installed Studio's ui/Input/TouchControlsSheetV2.png) and PlayerModule's behaviour:
- * a dynamic stick rests faintly bottom-left and jumps under the thumb, its knob follows within the
- * ring with a trail of dots; the jump button shows its pressed image while held. Touches pass through.
+ * The dynamic thumbstick (and any jump button laid out with it) drawn by the app with Roblox's own images
+ * (the installed Studio's ui/Input/TouchControlsSheetV2.png). The dynamic stick is PlayerModule's
+ * DynamicThumbstick.lua (legacy style) 1:1: the same sprite, tints, sizes, middle-image layout, tweens and
+ * background fade, in game units. The editor's camera stick is drawn this way; in Play the game draws its
+ * own. Touches pass through.
  */
 final class TouchVisuals extends View {
     interface Mapper { float[] toView(float x, float y); }
@@ -24,11 +26,62 @@ final class TouchVisuals extends View {
     private final Mapper mapper;
     private Bitmap sheet;
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private final Paint shade = new Paint();
     private final RectF dst = new RectF();
     private final android.graphics.Rect src = new android.graphics.Rect();
-    // Sprites on TouchControlsSheetV2 (x, y, w, h): ring, knob, trail dot, jump, jump pressed.
-    private static final int[] RING = {1, 1, 144, 144}, KNOB = {146, 2, 120, 120}, DOT = {267, 1, 18, 18},
+    // Sprites on TouchControlsSheetV2 (x, y, w, h): ring, knob, jump, jump pressed. DynamicThumbstick draws
+    // its start, end and middle images all from RING (ImageRectOffset 1,1, ImageRectSize 144,144).
+    private static final int[] RING = {1, 1, 144, 144}, KNOB = {146, 2, 120, 120},
             JUMP = {1, 146, 144, 144}, JUMP_DOWN = {146, 146, 144, 144};
+
+    // DynamicThumbstick.lua constants.
+    private static final float[] MIDDLE_TRANSPARENCIES = {1 - 0.89f, 1 - 0.70f, 1 - 0.60f, 1 - 0.50f,
+            1 - 0.40f, 1 - 0.30f, 1 - 0.25f};
+    private static final int NUM_MIDDLE_IMAGES = MIDDLE_TRANSPARENCIES.length;
+    private static final float FADE_IN_OUT_MAX_ALPHA = 0.35f, SAFE_AREA_INSET_MAX = 100;
+    private static final float FADE_TWEEN = 0.15f, FIRST_TOUCH_TWEEN = 0.5f;
+
+    /** A TweenService tween of one number: Quad Out (the first-touch tweens) or Quad InOut (the fades). */
+    private static final class Tween {
+        float from, to, duration;
+        long start;
+        boolean inOut, running;
+        float value;
+
+        Tween(float v) { value = v; }
+
+        void play(float target, float seconds, boolean quadInOut) {
+            from = value(); to = target; duration = seconds; inOut = quadInOut;
+            start = SystemClock.uptimeMillis(); running = true;
+        }
+
+        void set(float v) { value = v; running = false; }
+
+        float value() {
+            if (!running) return value;
+            float t = Math.min(1, (SystemClock.uptimeMillis() - start) / 1000f / duration);
+            float e = inOut ? (t < 0.5f ? 2 * t * t : 1 - (-2 * t + 2) * (-2 * t + 2) / 2) : 1 - (1 - t) * (1 - t);
+            value = from + (to - from) * e;
+            if (t >= 1) running = false;
+            return value;
+        }
+    }
+
+    // The thumbstick's state, as DynamicThumbstick keeps it.
+    private boolean isFirstTouch = true, isTouchActive, moveTouchFirstChanged;
+    private int lastTouch;
+    private float startX, startY, endX, endY;   // the start/end images' centres, game units
+    private boolean placed;                     // positions set from a touch (else the resting corner)
+    private final Tween startSize = new Tween(-1), endSize = new Tween(-1), endColor = new Tween(1),
+            startT = new Tween(0), endT = new Tween(0);
+    private final Tween[] middleT = new Tween[NUM_MIDDLE_IMAGES];
+    private final boolean[] middleVisible = new boolean[NUM_MIDDLE_IMAGES];
+    private final float[] middleX = new float[NUM_MIDDLE_IMAGES], middleY = new float[NUM_MIDDLE_IMAGES],
+            middleSize = new float[NUM_MIDDLE_IMAGES];
+    // The thumbstick frame's black background fade (longShowBackground / DoFadeInBackground).
+    private long tweenInAlphaStart = -1, tweenOutAlphaStart = -1;
+    private float fadeHalf, fadeBalance, frameTransparency = 1;
+    private boolean fadedLandscape, fadedPortrait;
 
     TouchVisuals(Context ctx, StudioControls controls, Mapper mapper) {
         super(ctx);
@@ -37,6 +90,8 @@ final class TouchVisuals extends View {
         setClickable(false);
         setFocusable(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        shade.setColor(0xff000000);
+        for (int i = 0; i < NUM_MIDDLE_IMAGES; i++) middleT[i] = new Tween(MIDDLE_TRANSPARENCIES[i]);
         File versions = new File(Runtime.rootfs(ctx), "root/prefix/drive_c/users/user/AppData/Local/Roblox/Versions");
         File[] dirs = versions.listFiles(f -> f.isDirectory() && f.getName().startsWith("version-"));
         if (dirs != null) {
@@ -46,14 +101,27 @@ final class TouchVisuals extends View {
                 if (sheet != null) break;
             }
         }
+        // longShowBackground(): shown once when the thumbstick is created in a loaded game.
+        fadeFrame(2.5f, 0.05f);
     }
 
     private void sprite(Canvas c, int[] r, float cx, float cy, float diameter, int alpha) {
+        sprite(c, r, cx, cy, diameter, alpha, 1);
+    }
+
+    /** One ImageLabel: {@code tint} is ImageColor3 as a grey level (it multiplies the image). */
+    private void sprite(Canvas c, int[] r, float cx, float cy, float diameter, int alpha, float tint) {
+        if (diameter <= 0 || alpha <= 0) return;
         src.set(r[0], r[1], r[0] + r[2], r[1] + r[3]);
         dst.set(cx - diameter / 2, cy - diameter / 2, cx + diameter / 2, cy + diameter / 2);
         paint.setAlpha(alpha);
+        int g = Math.round(Math.max(0, Math.min(1, tint)) * 255);
+        paint.setColorFilter(g == 255 ? null : new LightingColorFilter(0xff000000 | g << 16 | g << 8 | g, 0));
         c.drawBitmap(sheet, src, dst, paint);
+        paint.setColorFilter(null);
     }
+
+    private static int alpha(float transparency) { return Math.round(255 * Math.max(0, Math.min(1, 1 - transparency))); }
 
     /** A game-space length in this view's pixels. */
     private float length(float x, float y, float d) {
@@ -61,33 +129,152 @@ final class TouchVisuals extends View {
         return Math.abs(b[0] - a[0]);
     }
 
+    private void fadeFrame(float halfDuration, float balance) {
+        fadeHalf = halfDuration;
+        fadeBalance = balance;
+        tweenInAlphaStart = SystemClock.uptimeMillis();
+        tweenOutAlphaStart = -1;
+    }
+
+    /** DynamicThumbstick:FadeThumbstick: start 0, end 0.2, middles their transparencies, or all 1. */
+    private void fadeThumbstick(boolean visible) {
+        if (!visible && isTouchActive) return;
+        if (isFirstTouch) return;
+        startT.play(visible ? 0 : 1, FADE_TWEEN, true);
+        endT.play(visible ? 0.2f : 1, FADE_TWEEN, true);
+        for (int i = 0; i < NUM_MIDDLE_IMAGES; i++) middleT[i].play(visible ? MIDDLE_TRANSPARENCIES[i] : 1, FADE_TWEEN, true);
+    }
+
+    /** DynamicThumbstick:LayoutMiddleImages, in game units. */
+    private void layoutMiddleImages(float sx, float sy, float ex, float ey, float s) {
+        float thumbstickSize = 45 * s, thumbstickRingSize = 20 * s, size = 10 * s, spacing = (10 + 4) * s;
+        float startDist = thumbstickSize / 2 + size;
+        float vx = ex - sx, vy = ey - sy, length = (float) Math.hypot(vx, vy);
+        float distAvailable = length - thumbstickRingSize / 2 - size;
+        float dx = length > 0 ? vx / length : Float.NaN, dy = length > 0 ? vy / length : Float.NaN;
+        if (spacing * NUM_MIDDLE_IMAGES < distAvailable) spacing = distAvailable / NUM_MIDDLE_IMAGES;
+        for (int i = 0; i < NUM_MIDDLE_IMAGES; i++) {
+            float distWithout = startDist + spacing * (i - 1), currentDist = startDist + spacing * i;
+            if (distWithout < distAvailable && length > 0) {
+                float exposed = Math.max(0, Math.min(1, 1 - (currentDist - distAvailable) / spacing));
+                middleVisible[i] = true;
+                middleX[i] = ex - dx * currentDist;
+                middleY[i] = ey - dy * currentDist;
+                middleSize[i] = size * exposed;
+            } else {
+                middleVisible[i] = false;
+            }
+        }
+    }
+
+    /** Follows the stick finger the way DynamicThumbstick's onStateChanged does. */
+    private void track(float s, float frameW, float frameH) {
+        float[] touch = controls.stickTouch();
+        int touches = controls.stickTouches();
+        if (touch != null && (!isTouchActive || touches != lastTouch)) {
+            lastTouch = touches;
+            isTouchActive = true;
+            if (isFirstTouch) {
+                isFirstTouch = false;
+                startSize.play(0, FIRST_TOUCH_TWEEN, false);
+                endSize.play(45 * s, FIRST_TOUCH_TWEEN, false);
+                endColor.play(0, FIRST_TOUCH_TWEEN, false);
+            }
+            moveTouchFirstChanged = true;
+            // DoFadeInBackground: once per orientation.
+            boolean landscape = frameW >= frameH;
+            boolean faded = landscape ? fadedLandscape : fadedPortrait;
+            if (landscape) fadedLandscape = true; else fadedPortrait = true;
+            if (!faded) fadeFrame(0.3f, 0.5f);
+        } else if (touch != null) {
+            if (moveTouchFirstChanged && (touch[2] != touch[0] || touch[3] != touch[1])) {
+                moveTouchFirstChanged = false;
+                startX = endX = touch[0];
+                startY = endY = touch[1];
+                placed = true;
+                fadeThumbstick(true);
+                layoutMiddleImages(touch[0], touch[1], touch[0], touch[1], s);
+            }
+            // MoveStick only when the finger is off its start (direction.Magnitude > 0).
+            if (!moveTouchFirstChanged && (touch[2] != touch[0] || touch[3] != touch[1])) {
+                endX = touch[2];
+                endY = touch[3];
+                layoutMiddleImages(startX, startY, endX, endY, s);
+            }
+        } else if (isTouchActive) {
+            isTouchActive = false;   // OnInputEnded
+            fadeThumbstick(false);
+        }
+    }
+
+    private boolean animating() {
+        if (tweenInAlphaStart >= 0 || tweenOutAlphaStart >= 0) return true;
+        if (startSize.running || endSize.running || endColor.running || startT.running || endT.running) return true;
+        for (Tween t : middleT) if (t.running) return true;
+        return false;
+    }
+
+    private void drawDynamic(Canvas c) {
+        float s = controls.unit(), w = controls.screenWidth(), h = controls.screenHeight();
+        float[] rest = controls.stickRest();
+        if (rest == null) return;
+        track(s, w, h);
+        // ResizeThumbstick: the start image rests at the corner, 74 units, the end image 0.8 of 45 on it.
+        if (startSize.value < 0) startSize.set(74 * s);
+        if (endSize.value < 0) endSize.set(45 * s * 0.8f);
+        float sx = placed ? startX : rest[0], sy = placed ? startY : rest[1];
+        float ex = placed ? endX : rest[0], ey = placed ? endY : rest[1];
+
+        // The thumbstick frame: black, 0.4 of the width (landscape) from the left edge minus the safe-area
+        // inset, from a third of the height down past the bottom; its transparency is the background fade.
+        long now = SystemClock.uptimeMillis();
+        if (tweenInAlphaStart >= 0) {
+            float delta = (now - tweenInAlphaStart) / 1000f, fadeIn = fadeHalf * 2 * fadeBalance;
+            frameTransparency = 1 - FADE_IN_OUT_MAX_ALPHA * Math.min(delta / fadeIn, 1);
+            if (delta > fadeIn) { tweenOutAlphaStart = now; tweenInAlphaStart = -1; }
+        } else if (tweenOutAlphaStart >= 0) {
+            float delta = (now - tweenOutAlphaStart) / 1000f, fadeOut = fadeHalf * 2 - fadeHalf * 2 * fadeBalance;
+            frameTransparency = 1 - FADE_IN_OUT_MAX_ALPHA + FADE_IN_OUT_MAX_ALPHA * Math.min(delta / fadeOut, 1);
+            if (delta > fadeOut) tweenOutAlphaStart = -1;
+        }
+        if (frameTransparency < 1 && w > 0 && h > 0) {
+            boolean portrait = w < h;
+            float fx = -SAFE_AREA_INSET_MAX, fy = portrait ? h * 0.6f : h / 3;
+            float fw = (portrait ? w : w * 0.4f) + SAFE_AREA_INSET_MAX, fh = (portrait ? h * 0.4f : h * 2 / 3f) + SAFE_AREA_INSET_MAX;
+            float[] a = mapper.toView(fx, fy), b = mapper.toView(fx + fw, fy + fh);
+            shade.setAlpha(alpha(frameTransparency));
+            c.drawRect(a[0], a[1], b[0], b[1], shade);
+        }
+
+        // ZIndex 9: the middle images (white), then ZIndex 10: start (black) and end, in creation order.
+        for (int i = 0; i < NUM_MIDDLE_IMAGES; i++) {
+            if (!middleVisible[i]) continue;
+            float[] m = mapper.toView(middleX[i], middleY[i]);
+            sprite(c, RING, m[0], m[1], length(middleX[i], middleY[i], middleSize[i]), alpha(middleT[i].value()));
+        }
+        float[] start = mapper.toView(sx, sy), end = mapper.toView(ex, ey);
+        sprite(c, RING, start[0], start[1], length(sx, sy, startSize.value()), alpha(startT.value()), 0);
+        sprite(c, RING, end[0], end[1], length(ex, ey, endSize.value()), alpha(endT.value()), endColor.value());
+        if (animating()) postInvalidateOnAnimation();
+    }
+
     @Override
     protected void onDraw(Canvas c) {
         if (sheet == null) return;
         StudioControls.Rect stick = controls.stickRect(), jump = controls.jumpRect();
-        float[] touch = controls.stickTouch();
-        if (stick != null && stick.w > 0) {
+        if (stick != null && stick.w > 0 && controls.dynamicStick()) {
+            drawDynamic(c);
+        } else if (stick != null && stick.w > 0) {
+            // The classic TouchThumbstick: its ring, and the knob held within half its size.
+            float[] touch = controls.stickTouch();
             float[] at = touch != null ? touch : controls.stickRest();
-            float cx = at[0], cy = at[1];
-            float[] centre = mapper.toView(cx, cy);
-            float ring = length(cx, cy, at[touch != null ? 4 : 2]);
-            float knobSize = length(cx, cy, at[touch != null ? 5 : 3]);
+            float[] centre = mapper.toView(at[0], at[1]);
+            float ring = length(at[0], at[1], at[touch != null ? 4 : 2]);
+            float knobSize = length(at[0], at[1], at[touch != null ? 5 : 3]);
             int idle = touch == null ? 90 : 255;
             sprite(c, RING, centre[0], centre[1], ring, idle);
-            if (touch != null) {
-                float[] knob = mapper.toView(touch[2], touch[3]);
-                if (controls.dynamicStick()) {
-                    // DynamicThumbstick's middle images: 10-unit dots between the ring and the knob.
-                    for (int k = 1; k <= 6; k++) {
-                        float t = k / 7f;
-                        sprite(c, DOT, centre[0] + (knob[0] - centre[0]) * t,
-                                centre[1] + (knob[1] - centre[1]) * t, ring * 10 / 74f, 200);
-                    }
-                }
-                sprite(c, KNOB, knob[0], knob[1], knobSize, 255);
-            } else {
-                sprite(c, KNOB, centre[0], centre[1], knobSize, idle);
-            }
+            float[] knob = touch != null ? mapper.toView(touch[2], touch[3]) : centre;
+            sprite(c, KNOB, knob[0], knob[1], knobSize, touch != null ? 255 : idle);
         }
         if (jump != null && jump.w > 0) {
             float[] centre = mapper.toView(jump.x + jump.w / 2, jump.y + jump.h / 2);

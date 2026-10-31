@@ -437,6 +437,19 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                 if (!r || r->destroyed) return;
                 r->renderer.setCrop(x, y, w, h, dx, dy, dw, dh);
             }},
+            {"setRendererRegions", "(J[I)V", (void *) +[](JNIEnv *env, __unused jobject thiz, jlong ptr, jintArray data) {
+                auto* r = (LorieViewResources*) ptr;
+                if (!r || r->destroyed) return;
+                jsize n = data ? env->GetArrayLength(data) : 0;
+                jint *values = n ? env->GetIntArrayElements(data, nullptr) : nullptr;
+                r->renderer.setRegions((const int *) values, n / 8);
+                if (values) env->ReleaseIntArrayElements(data, values, JNI_ABORT);
+            }},
+            {"setRendererClearColor", "(JI)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint rgb) {
+                auto* r = (LorieViewResources*) ptr;
+                if (!r || r->destroyed) return;
+                r->renderer.setClearColor(rgb);
+            }},
             {"setZoomAnchor", "(JFFFF)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jfloat sourceX, jfloat sourceY, jfloat fracX, jfloat fracY) {
                 auto* r = (LorieViewResources*) ptr;
                 if (!r || r->destroyed) return;

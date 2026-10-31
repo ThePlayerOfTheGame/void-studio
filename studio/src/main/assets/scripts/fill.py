@@ -25,6 +25,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xlib  # noqa: E402
 from controlbridge import Controls  # noqa: E402
+from studiomenu import StudioMenus  # noqa: E402
 
 MODE = '/tmp/studio-droid-mode'
 REQUEST = '/tmp/studio-droid-request'   # for the app: "places" (the touch layout asks for the place picker)
@@ -40,6 +41,14 @@ SCREEN = '/tmp/studio-droid-screen'
 XD = None
 LAST_SCREEN = None
 TESTING = False
+# While the app shows Studio's sign-in page (it creates this file), the page's card for the app's portrait
+# layout: "signin X Y W H" in X pixels, else ''.
+SIGNIN = '/tmp/studio-droid-signin'
+SIGNIN_CARD = ''
+MENUS = StudioMenus()
+MENUS_CHECK = [0.0]
+SCRIPT = False      # a script is open in Studio's editor (the touch plugin's "script"/"noscript")
+SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
 
 
 def display():
@@ -143,16 +152,21 @@ def picture_rect(view, main):
     return x + main.x, y + main.y, w, h
 
 
+def is_dialog(w, main):
+    """A Studio window other than the main one that someone has to see: dialogs, not Qt's popups (menus, which
+    the app shows itself and studiomenu.dll keeps off screen; the script editor's autocomplete, shown where it
+    is; tooltips)."""
+    return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
+            and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000)
+
+
 def dialog_open(tree, main):
-    """A Studio window other than the main one that someone has to see (dialogs, not tooltips)."""
-    return any(w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
-               and w.w >= 200 and w.h >= 90 for w in tree)
+    return any(is_dialog(w, main) for w in tree)
 
 
 def dialog_window(tree, main):
     """The dialog someone has to answer (Auto Recovery, save prompts...): the largest one open."""
-    found = [w for w in tree if w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_')
-             and w.name is not None and w.w >= 200 and w.h >= 90]
+    found = [w for w in tree if is_dialog(w, main)]
     return max(found, key=lambda w: w.w * w.h, default=None)
 
 
@@ -181,21 +195,29 @@ class DialogMirror:
             return None
 
     def read(self, dlg):
+        """The dialog's contents if read, else None; a read runs in the background (UI Automation takes seconds
+        under Wine): the loop keeps reporting meanwhile, so the app learns at once when the dialog closes
+        (a place opening behind a "Save changes?" prompt got its loading cover back seconds late)."""
         key = (dlg.id, dlg.name, dlg.w, dlg.h)
         if key != self.key:
             self.key, self.info, self.tries, self.next = key, None, 0, 0.0
         now = time.monotonic()
-        if self.info is None and self.tries < 4 and now >= self.next:
+        busy = getattr(self, 'thread', None) is not None and self.thread.is_alive()
+        if self.info is None and self.tries < 4 and now >= self.next and not busy:
             self.tries += 1
             self.next = now + 1.5
-            done = self.helper('read', dlg.name, dlg.w, dlg.h)
-            try:
-                info = json.loads(done.stdout.strip().splitlines()[-1]) if done and done.returncode == 0 else None
-            except (ValueError, IndexError):
-                info = None
-            if info and info.get('buttons'):
-                info['window'] = dlg.id
-                self.info = info
+
+            def work(key=key, name=dlg.name, w=dlg.w, h=dlg.h, window=dlg.id):
+                done = self.helper('read', name, w, h)
+                try:
+                    info = json.loads(done.stdout.strip().splitlines()[-1]) if done and done.returncode == 0 else None
+                except (ValueError, IndexError):
+                    info = None
+                if info and info.get('buttons') and self.key == key:
+                    info['window'] = window
+                    self.info = info
+            self.thread = threading.Thread(target=work, name='dialog read', daemon=True)
+            self.thread.start()
         return self.info
 
     def answer(self, cmd):
@@ -257,7 +279,7 @@ def clear_command():
 
 def plugin_command(cmd):
     """Commands the touch plugin handles (the rest are Studio-level, handled here)."""
-    return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject') \
+    return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject', 'closescript') \
         or cmd.startswith(('tool:', 'tab:', 'play:'))
 
 
@@ -285,9 +307,14 @@ class StudioLog:
         self.pos += len(data)
         # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
         events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|\w+)', data)
+        # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
+        # auth code arriving). Studio's page turns white from here until the app leaves it.
+        if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
+            events.append(b'signedin')
         if fresh:
             # Recover layout/play readiness on helper restart, but never replay old file/place actions.
             keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
+            keep.extend([e for e in events if e in (b'script', b'noscript')][-1:])
             keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
             events = keep
         return events
@@ -311,6 +338,21 @@ def report(text):
     os.replace(CROP + '.part', CROP)
 
 
+def signin_card(tree, win):
+    """Studio's sign-in page is one fixed-size card (880 x 494 at 96 DPI) centred in Studio's main window
+    below its 26-pixel top strip (measured at 2264x943 and 1920x1080). The app shows its pieces stacked."""
+    global SIGNED_IN
+    if not os.path.exists(SIGNIN):
+        SIGNED_IN = False
+        return ''
+    if SIGNED_IN:
+        return 'signin done\n'
+    scale = int(os.environ.get('SD_DPI', '96') or 96) / 96
+    cw, ch, strip = round(880 * scale), round(494 * scale), round(26 * scale)
+    x, y, w, h = win.geometry()
+    return 'signin %d %d %d %d\n' % (x + (w - cw) // 2, y + strip + (h - strip - ch) // 2, cw, ch)
+
+
 def report_page(screen, crop, page, ui, dialog=None):
     """The app's crop report. "ui" is the touch layout being on screen: until then, while a place is
     opening, the app keeps its loading cover instead of showing Studio's desktop UI. "play" lets the
@@ -318,6 +360,8 @@ def report_page(screen, crop, page, ui, dialog=None):
     report('screen %d %d\n%s\npage %s\nui %d\nplay %d\ntesting %d\n' % (screen[0], screen[1], crop, page,
                                                               1 if ui else 0, 1 if PLAY else 0,
                                                               1 if TESTING else 0)
+           + SIGNIN_CARD
+           + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else ''))
 
 
@@ -364,6 +408,11 @@ class MobileFit:
                 # Zoom the phone onto the dialog (Auto Recovery and the like) so its buttons are big
                 # enough to tap, instead of showing all of Studio's window with the dialog tiny in it.
                 other = dialog_window(tree, main)
+                # Qt can place a dialog partly off the X screen (near where the pointer was): its buttons
+                # were cut off. Fully on screen, centred, before the app zooms onto it.
+                if other and (other.x < 0 or other.y < 0 or other.x + other.w > size[0] or other.y + other.h > size[1]) \
+                        and other.w <= size[0] and other.h <= size[1]:
+                    display().move(other.id, (size[0] - other.w) // 2, (size[1] - other.h) // 2)
                 # Read through UI Automation, it becomes the app's own sheet (Studio's stays behind it).
                 info = DIALOG.read(other) if other else None
                 report_page(size, dialog_crop(other, size) if other else 'crop off dialog', page, ui, info)
@@ -642,7 +691,7 @@ def handle_command(tree):
 
 
 def main():
-    global PLAY, TESTING
+    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SCRIPT
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
@@ -672,6 +721,10 @@ def main():
                     or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
                 PLAY = False
                 request(what.decode())
+            elif what in (b'script', b'noscript'):
+                SCRIPT = what == b'script'
+            elif what == b'signedin':
+                SIGNED_IN = True
             elif what == b'play':
                 PLAY, TESTING = True, True
             elif what == b'playstarting':
@@ -683,6 +736,12 @@ def main():
                 ui = what == b'ui'
             else:
                 studio_key(what.decode(errors='replace'))   # File > Save / Publish (STUDIO_KEYS)
+        SIGNIN_CARD = signin_card(tree, win)
+        # The app reads Studio's menus straight from studiomenu.dll (127.0.0.1:8793); load it into this Studio.
+        if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0]:
+            MENUS_CHECK[0] = time.monotonic() + 5
+            # Loading takes a Wine process (seconds): never in this loop.
+            threading.Thread(target=MENUS.ask, args=('menubar',), daemon=True).start()
         CONTROLS.mode_changed(TESTING or PLAY)
         handle_command(tree)
         try:

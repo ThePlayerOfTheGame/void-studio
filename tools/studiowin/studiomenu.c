@@ -1,0 +1,435 @@
+/*
+ * studiomenu.dll: Roblox Studio's Qt menus for the app's native menus (the Plugins bar, and the menus
+ * plugins show with PluginMenu:ShowAsync). Loaded into Studio by studiomultitouch-load.exe; Studio's own
+ * menu stays out of sight behind the app, which shows the same items and answers with a click on the item
+ * Studio drew (so Studio sees an ordinary click on its own menu).
+ *
+ * One request per connection on 127.0.0.1:8793 (loopback only), a line answered with one JSON line:
+ *   read      the open popup menus, topmost first: {"menus":[{"hwnd":N,"rect":[x,y,w,h],"items":[...]}]}
+ *   menubar   the main window's menu bar: {"items":[...]} (File, Edit, View, Plugins, ...)
+ *   click HWND X Y         a left click at screen point X,Y of that menu window (mouse messages posted to it,
+ *                          so it works wherever the window is)
+ *   clickmenubar NAME      a click on that menu bar item (opens its menu)
+ *   focus                  the widget with keyboard focus: {"rect":[x,y,w,h],"role":N,"parents":[[x,y,w,h],...]}
+ *                          (Studio's script editor when a script is open: the app shows that area)
+ *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
+ *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
+ * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true]} or {"separator":true,...}.
+ * Rectangles are the X screen's pixels.
+ *
+ * The items are read through Qt's accessibility interface (QAccessibleInterface), called directly on
+ * Studio's UI thread. UI Automation reads the same tree but, under Wine, took about a second per element,
+ * from inside Studio as much as from outside (30-50 s for the Plugins menu).
+ * Qt is used only through functions Qt5Core/Qt5Gui/Qt5Widgets export, and virtual calls on the interface
+ * Qt returns (Qt 5.15's QAccessibleInterface layout); nothing in Studio is patched or hooked except one
+ * WH_GETMESSAGE hook on the UI thread, which runs a queued request there, and a WH_CALLWNDPROCRET hook that
+ * moves a menu off screen when Studio shows it (mobile mode only).
+ *
+ * Build: x86_64-w64-mingw32-gcc -O2 -shared -o studiomenu.dll studiomenu.c -lws2_32 -luser32 -static-libgcc -s
+ */
+#define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <windows.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Qt's exports (MSVC names). */
+typedef void *(*FindFn)(uintptr_t);                 /* QWidget::find(WId) */
+typedef void *(*QueryFn)(void *);                   /* QAccessible::queryAccessibleInterface(QObject *) */
+typedef const unsigned short *(*Utf16Fn)(const void *); /* QString::utf16() const */
+typedef void (*StringDtorFn)(void *);               /* QString::~QString() */
+typedef void *(*FocusFn)(void);                     /* QApplication::focusWidget() */
+typedef void *(*ParentFn)(const void *);            /* QWidget::parentWidget() const */
+static FocusFn qt_focus;
+static ParentFn qt_parent;
+static FindFn qt_find;
+static QueryFn qt_query;
+static Utf16Fn qt_utf16;
+static StringDtorFn qt_string_dtor;
+
+/* QAccessibleInterface's virtual functions (Qt 5.15, MSVC x64: the destructor is slot 0). Members that
+ * return a class return it through a hidden pointer passed after this. */
+enum { V_CHILD = 8, V_CHILDCOUNT = 9, V_TEXT = 11, V_RECT = 13, V_ROLE = 14, V_STATE = 15 };
+typedef void *(*ChildFn)(void *, int);
+typedef int (*CountFn)(void *);
+typedef void *(*TextFn)(void *, void *, int);
+typedef void *(*RectFn)(void *, void *);
+typedef int (*RoleFn)(void *);
+typedef void *(*StateFn)(void *, void *);
+#define VCALL(iface, slot, type) ((type)((*(void ***)(iface))[slot]))
+
+enum { ROLE_MENUBAR = 0x02, ROLE_POPUPMENU = 0x0B, ROLE_MENUITEM = 0x0C, ROLE_SEPARATOR = 0x15 };
+/* QAccessible::State bits. */
+enum { ST_DISABLED = 0, ST_CHECKABLE = 5, ST_CHECKED = 6, ST_HASPOPUP = 28 };
+
+static char out[1 << 20];
+static size_t outlen;
+
+static void emit(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out + outlen, sizeof out - outlen, fmt, ap);
+    va_end(ap);
+    if (n > 0) outlen = outlen + (size_t)n < sizeof out ? outlen + (size_t)n : sizeof out - 1;
+}
+
+static void emit_utf16(const unsigned short *s)
+{
+    emit("\"");
+    for (; s && *s; s++) {
+        unsigned c = *s;
+        if (c >= 0xd800 && c <= 0xdbff && s[1] >= 0xdc00 && s[1] <= 0xdfff) {
+            c = 0x10000 + ((c - 0xd800) << 10) + (s[1] - 0xdc00);
+            s++;
+        }
+        if (c == '&') continue;   /* Qt's mnemonic marker ("&Plugins") */
+        if (c == '"' || c == '\\') emit("\\%c", c);
+        else if (c == '\n') emit("\\n");
+        else if (c < 0x20) emit("\\u%04x", c);
+        else if (c < 0x80) emit("%c", c);
+        else if (c < 0x800) emit("%c%c", 0xc0 | c >> 6, 0x80 | (c & 63));
+        else if (c < 0x10000) emit("%c%c%c", 0xe0 | c >> 12, 0x80 | (c >> 6 & 63), 0x80 | (c & 63));
+        else emit("%c%c%c%c", 0xf0 | c >> 18, 0x80 | (c >> 12 & 63), 0x80 | (c >> 6 & 63), 0x80 | (c & 63));
+    }
+    emit("\"");
+}
+
+/* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
+static int emit_item(void *item, int first)
+{
+    int role = VCALL(item, V_ROLE, RoleFn)(item);
+    if (role != ROLE_MENUITEM && role != ROLE_SEPARATOR) return 0;
+    int r[4] = {0};   /* QRect: x1, y1, x2, y2 (inclusive) */
+    VCALL(item, V_RECT, RectFn)(item, r);
+    if (!first) emit(",");
+    if (role == ROLE_SEPARATOR) {
+        emit("{\"separator\":true,\"rect\":[%d,%d,%d,%d]}", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1);
+        return 1;
+    }
+    uint64_t state = 0;
+    VCALL(item, V_STATE, StateFn)(item, &state);
+    void *name = NULL;   /* QString (one pointer) */
+    VCALL(item, V_TEXT, TextFn)(item, &name, 0 /* QAccessible::Name */);
+    emit("{\"name\":");
+    emit_utf16(qt_utf16(&name));
+    qt_string_dtor(&name);
+    emit(",\"rect\":[%d,%d,%d,%d],\"enabled\":%s", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1,
+         state >> ST_DISABLED & 1 ? "false" : "true");
+    if (state >> ST_CHECKABLE & 1) emit(",\"checked\":%s", state >> ST_CHECKED & 1 ? "true" : "false");
+    if (state >> ST_HASPOPUP & 1 || VCALL(item, V_CHILDCOUNT, CountFn)(item) > 0) emit(",\"submenu\":true");
+    emit("}");
+    return 1;
+}
+
+static int emit_children(void *iface)
+{
+    int n = VCALL(iface, V_CHILDCOUNT, CountFn)(iface), shown = 0;
+    for (int i = 0; i < n && i < 500; i++) {
+        void *child = VCALL(iface, V_CHILD, ChildFn)(iface, i);
+        if (child) shown += emit_item(child, shown == 0);
+    }
+    return shown;
+}
+
+static HWND windows[64];
+static int nwindows;
+static HWND main_window;
+static long main_area;
+
+static BOOL CALLBACK collect(HWND hwnd, LPARAM unused)
+{
+    DWORD pid = 0;
+    RECT r;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &r)) return TRUE;
+    long area = (long)(r.right - r.left) * (r.bottom - r.top);
+    if (area > main_area) { main_area = area; main_window = hwnd; }
+    if (nwindows < 64) windows[nwindows++] = hwnd;
+    return TRUE;
+}
+
+static void *iface_of(HWND hwnd)
+{
+    void *widget = qt_find((uintptr_t)hwnd);
+    return widget ? qt_query(widget) : NULL;
+}
+
+/* Breadth-first, a few levels down from the main window: its menu bar. */
+static void *find_menubar(void *root)
+{
+    static void *level[512], *next[512];
+    int n = 1;
+    level[0] = root;
+    for (int depth = 0; depth < 4 && n; depth++) {
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            int count = VCALL(level[i], V_CHILDCOUNT, CountFn)(level[i]);
+            for (int k = 0; k < count && k < 128; k++) {
+                void *c = VCALL(level[i], V_CHILD, ChildFn)(level[i], k);
+                if (!c) continue;
+                if (VCALL(c, V_ROLE, RoleFn)(c) == ROLE_MENUBAR) return c;
+                if (m < 512) next[m++] = c;
+            }
+        }
+        memcpy(level, next, m * sizeof *level);
+        n = m;
+    }
+    return NULL;
+}
+
+/* Mobile mode keeps Studio's menus off screen (the app shows them). Off by default (desktop mode). */
+static volatile int hide_menus, hide_suspended;
+#define OFF_SCREEN (-30000)
+#define WM_STUDIOMENU (WM_APP + 0x5d1)
+
+static void hide_all_menus(void);
+static VOID CALLBACK rehide(HWND unused, UINT msg, UINT_PTR id, DWORD time)
+{
+    KillTimer(NULL, id);
+    hide_suspended = 0;
+    hide_all_menus();
+}
+
+/*
+ * A left click at screen point x,y of hwnd. Qt takes a mouse event's position from the cursor, and posted
+ * mouse messages were ignored, so the click is mouse input (SendInput) at the item, and the cursor cannot go
+ * off screen: a menu kept off screen comes back to where Studio put it first, and a posted message hides the
+ * menus again once Studio has handled the click (a submenu it opened included).
+ */
+static void post_click(HWND hwnd, int x, int y)
+{
+    RECT r;
+    if (GetWindowRect(hwnd, &r) && r.left <= OFF_SCREEN / 2) {
+        hide_suspended = 1;
+        SetWindowPos(hwnd, NULL, r.left - OFF_SCREEN, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        x -= OFF_SCREEN;
+    }
+    /* Input as from the mouse (Wine queues it like hardware input, with the cursor's position). */
+    SetCursorPos(x, y);
+    INPUT in[2] = {0};
+    in[0].type = in[1].type = INPUT_MOUSE;
+    in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(2, in, sizeof(INPUT));
+    /* Posted messages come before input: hide again on a timer, after Studio has taken the click. */
+    if (hide_suspended) SetTimer(NULL, 0, 300, rehide);
+}
+
+static void hide_if_menu(HWND hwnd)
+{
+    RECT r;
+    if (!hide_menus || hide_suspended || !GetWindowRect(hwnd, &r) || r.left <= OFF_SCREEN / 2) return;
+    if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_POPUP)) return;
+    void *iface = iface_of(hwnd);
+    if (!iface || VCALL(iface, V_ROLE, RoleFn)(iface) != ROLE_POPUPMENU) return;
+    SetWindowPos(hwnd, NULL, OFF_SCREEN + r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void hide_all_menus(void)
+{
+    nwindows = 0;
+    main_window = NULL;
+    main_area = 0;
+    EnumWindows(collect, 0);
+    for (int i = 0; i < nwindows; i++)
+        if (windows[i] != main_window) hide_if_menu(windows[i]);
+}
+
+static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp);
+static HHOOK window_hook;
+
+static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
+{
+    CWPRETSTRUCT *m = (CWPRETSTRUCT *)lp;
+    if (code == HC_ACTION && hide_menus && ((m->message == WM_SHOWWINDOW && m->wParam)
+            || (m->message == WM_WINDOWPOSCHANGED && (((WINDOWPOS *)m->lParam)->flags & SWP_SHOWWINDOW))))
+        hide_if_menu(m->hwnd);
+    return CallNextHookEx(window_hook, code, wp, lp);
+}
+
+/* Runs on Studio's UI thread. */
+static void run(const char *cmd)
+{
+    outlen = 0;
+    out[0] = 0;
+    nwindows = 0;
+    main_window = NULL;
+    main_area = 0;
+    EnumWindows(collect, 0);
+    if (!strcmp(cmd, "read")) {
+        int shown = 0;
+        emit("{\"menus\":[");
+        for (int i = 0; i < nwindows; i++) {
+            if (windows[i] == main_window) continue;
+            void *iface = iface_of(windows[i]);
+            if (!iface || VCALL(iface, V_ROLE, RoleFn)(iface) != ROLE_POPUPMENU) continue;
+            RECT r;
+            GetWindowRect(windows[i], &r);
+            emit("%s{\"hwnd\":%llu,\"rect\":[%ld,%ld,%ld,%ld],\"items\":[", shown ? "," : "",
+                 (unsigned long long)(uintptr_t)windows[i], r.left, r.top, r.right - r.left, r.bottom - r.top);
+            emit_children(iface);
+            emit("]}");
+            shown++;
+        }
+        emit("]}\n");
+    } else if (!strcmp(cmd, "menubar")) {
+        void *root = main_window ? iface_of(main_window) : NULL, *bar = root ? find_menubar(root) : NULL;
+        emit("{\"items\":[");
+        if (bar) emit_children(bar);
+        emit("]}\n");
+    } else if (!strncmp(cmd, "click ", 6)) {
+        unsigned long long hwnd = 0;
+        int x = 0, y = 0;
+        if (sscanf(cmd + 6, "%llu %d %d", &hwnd, &x, &y) == 3 && IsWindow((HWND)(uintptr_t)hwnd)) {
+            post_click((HWND)(uintptr_t)hwnd, x, y);
+            emit("{\"ok\":true}\n");
+        } else {
+            emit("{\"ok\":false}\n");
+        }
+    } else if (!strncmp(cmd, "clickmenubar ", 13)) {
+        void *root = main_window ? iface_of(main_window) : NULL, *bar = root ? find_menubar(root) : NULL;
+        int done = 0, n = bar ? VCALL(bar, V_CHILDCOUNT, CountFn)(bar) : 0;
+        for (int i = 0; i < n && !done; i++) {
+            void *item = VCALL(bar, V_CHILD, ChildFn)(bar, i);
+            if (!item) continue;
+            void *name = NULL;
+            VCALL(item, V_TEXT, TextFn)(item, &name, 0);
+            char utf8[256] = {0};
+            int k = 0;
+            for (const unsigned short *c = qt_utf16(&name); c && *c && k < 250; c++)
+                if (*c != '&' && *c < 0x80) utf8[k++] = (char)*c;
+            qt_string_dtor(&name);
+            if (!strcmp(utf8, cmd + 13)) {
+                int r[4] = {0};
+                VCALL(item, V_RECT, RectFn)(item, r);
+                post_click(main_window, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2);
+                done = 1;
+            }
+        }
+        emit("{\"ok\":%s}\n", done ? "true" : "false");
+    } else if (!strcmp(cmd, "focus")) {
+        void *w = qt_focus();
+        void *iface = w ? qt_query(w) : NULL;
+        if (!iface) {
+            emit("{}\n");
+            return;
+        }
+        int r[4] = {0};
+        VCALL(iface, V_RECT, RectFn)(iface, r);
+        emit("{\"rect\":[%d,%d,%d,%d],\"role\":%d,\"parents\":[", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1,
+             VCALL(iface, V_ROLE, RoleFn)(iface));
+        int k = 0;
+        for (void *p = qt_parent(w); p && k < 8; p = qt_parent(p), k++) {
+            void *pi = qt_query(p);
+            if (!pi) break;
+            VCALL(pi, V_RECT, RectFn)(pi, r);
+            emit("%s[%d,%d,%d,%d,%d]", k ? "," : "", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1, VCALL(pi, V_ROLE, RoleFn)(pi));
+        }
+        emit("]}\n");
+    } else if (!strncmp(cmd, "hide ", 5)) {
+        hide_menus = cmd[5] == '1';
+        if (hide_menus)
+            for (int i = 0; i < nwindows; i++)
+                if (windows[i] != main_window) hide_if_menu(windows[i]);
+        emit("{\"ok\":true}\n");
+    } else {
+        emit("{}\n");
+    }
+}
+
+/* A request handed to the UI thread: the hook sees the posted message and runs it there. */
+static char pending[512];
+static HANDLE done_event;
+static HHOOK hook;
+static DWORD hooked_thread;
+
+static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
+{
+    MSG *msg = (MSG *)lp;
+    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == 0x5d1) {
+        run(pending);
+        SetEvent(done_event);
+    }
+    return CallNextHookEx(hook, code, wp, lp);
+}
+
+static int request(const char *cmd)
+{
+    nwindows = 0;
+    main_window = NULL;
+    main_area = 0;
+    EnumWindows(collect, 0);
+    if (!main_window) return 0;
+    DWORD ui = GetWindowThreadProcessId(main_window, NULL);
+    if (ui != hooked_thread) {
+        if (hook) UnhookWindowsHookEx(hook);
+        hook = SetWindowsHookExW(WH_GETMESSAGE, on_message, NULL, ui);
+        hooked_thread = hook ? ui : 0;
+        if (!hook) return 0;
+        if (window_hook) UnhookWindowsHookEx(window_hook);
+        window_hook = SetWindowsHookExW(WH_CALLWNDPROCRET, on_window, NULL, ui);
+    }
+    snprintf(pending, sizeof pending, "%s", cmd);
+    ResetEvent(done_event);
+    PostMessageW(main_window, WM_STUDIOMENU, 0, 0x5d1);
+    return WaitForSingleObject(done_event, 3000) == WAIT_OBJECT_0;
+}
+
+static int resolve(void)
+{
+    HMODULE core = GetModuleHandleW(L"Qt5Core.dll"), gui = GetModuleHandleW(L"Qt5Gui.dll"),
+            widgets = GetModuleHandleW(L"Qt5Widgets.dll");
+    if (!core || !gui || !widgets) return 0;
+    qt_find = (FindFn)(void *)GetProcAddress(widgets, "?find@QWidget@@SAPEAV1@_K@Z");
+    qt_query = (QueryFn)(void *)GetProcAddress(gui, "?queryAccessibleInterface@QAccessible@@SAPEAVQAccessibleInterface@@PEAVQObject@@@Z");
+    qt_utf16 = (Utf16Fn)(void *)GetProcAddress(core, "?utf16@QString@@QEBAPEBGXZ");
+    qt_string_dtor = (StringDtorFn)(void *)GetProcAddress(core, "??1QString@@QEAA@XZ");
+    qt_focus = (FocusFn)(void *)GetProcAddress(widgets, "?focusWidget@QApplication@@SAPEAVQWidget@@XZ");
+    qt_parent = (ParentFn)(void *)GetProcAddress(widgets, "?parentWidget@QWidget@@QEBAPEAV1@XZ");
+    return qt_find && qt_query && qt_utf16 && qt_string_dtor && qt_focus && qt_parent;
+}
+
+static DWORD WINAPI serve(LPVOID unused)
+{
+    WSADATA wsa;
+    done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) || !resolve() || !done_event) return 1;
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in at = {0};
+    at.sin_family = AF_INET;
+    at.sin_port = htons(8793);
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    BOOL exclusive = TRUE;
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&exclusive, sizeof exclusive);
+    if (listener == INVALID_SOCKET || bind(listener, (struct sockaddr *)&at, sizeof at) || listen(listener, 4))
+        return 1;
+    for (;;) {
+        SOCKET c = accept(listener, NULL, NULL);
+        if (c == INVALID_SOCKET) { Sleep(100); continue; }
+        DWORD timeout = 2000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof timeout);
+        char line[512] = {0};
+        int got = 0;
+        while (got < (int)sizeof line - 1 && recv(c, line + got, 1, 0) == 1 && line[got] != '\n') got++;
+        line[got] = 0;
+        if (got && line[got - 1] == '\r') line[got - 1] = 0;
+        if (request(line)) send(c, out, (int)outlen, 0);
+        else send(c, "{}\n", 3, 0);
+        closesocket(c);
+    }
+}
+
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID unused)
+{
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(self);
+        /* Once per process, whoever loads it. */
+        HANDLE once = CreateMutexW(NULL, TRUE, L"Local\\StudioDroidMenuServer");
+        if (once && GetLastError() != ERROR_ALREADY_EXISTS)
+            CloseHandle(CreateThread(NULL, 0, serve, NULL, 0, NULL));
+    }
+    return TRUE;
+}

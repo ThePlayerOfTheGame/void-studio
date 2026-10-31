@@ -716,6 +716,20 @@ void Renderer::setCrop(int x, int y, int w, int h, int dx, int dy, int dw, int d
     });
 }
 
+void Renderer::setRegions(const int *data, int count) {
+    if (count > MAX_REGIONS) count = MAX_REGIONS;
+    withStateLock({
+        for (int i = 0; i < count; i++)
+            for (int j = 0; j < 8; j++)
+                regions[i][j] = data[i * 8 + j];
+        regionCount = count;
+    });
+}
+
+void Renderer::setClearColor(int rgb) {
+    withStateLock({ clearRgb = rgb; });
+}
+
 void Renderer::setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY) {
     withStateLock({
         pinchAnchorSourceX = sourceX;
@@ -1082,7 +1096,8 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
 
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, surfaceW, surfaceH);
-    glClearColor(0.f, 0.f, 0.f, 1.f);
+    int rgb = clearRgb;
+    glClearColor((float) ((rgb >> 16) & 0xff) / 255.f, (float) ((rgb >> 8) & 0xff) / 255.f, (float) (rgb & 0xff) / 255.f, 1.f);
     glClear(GL_COLOR_BUFFER_BIT);
     glViewport(renderViewportX, surfaceH - renderViewportY - renderViewportH, renderViewportW, renderViewportH);
 
@@ -1103,6 +1118,19 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
                (sourceLeft + sourceWidth) / (float) desc->width * xfactor,
                (sourceTop + sourceHeight) / (float) desc->height,
                LorieBuffer_isRgba(buffer));
+    for (int i = 0; i < regionCount; i++) {
+        const int *g = regions[i];
+        if (g[2] <= 0 || g[3] <= 0 || g[6] <= 0 || g[7] <= 0 || g[0] < 0 || g[1] < 0 ||
+            g[0] + g[2] > desc->width || g[1] + g[3] > desc->height)
+            continue;
+        glViewport(g[4], surfaceH - g[5] - g[7], g[6], g[7]);
+        drawRegion(0, -1.f, -1.f, 1.f, 1.f,
+                   (float) g[0] / (float) desc->width * xfactor, (float) g[1] / (float) desc->height,
+                   (float) (g[0] + g[2]) / (float) desc->width * xfactor, (float) (g[1] + g[3]) / (float) desc->height,
+                   LorieBuffer_isRgba(buffer));
+    }
+    if (regionCount > 0)
+        glViewport(renderViewportX, surfaceH - renderViewportY - renderViewportH, renderViewportW, renderViewportH);
     fence = eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
     glFlush();
 

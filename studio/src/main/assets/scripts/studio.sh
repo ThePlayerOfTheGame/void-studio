@@ -15,8 +15,13 @@ install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open 2>/dev
 # Applied before Studio starts; Wine reads it when the session starts.
 set_dpi() {
     local dpi=${SD_DPI:-96}
+    # Mobile mode: no Windows double-clicks. Two quick taps on the touch layout reached Studio as a press,
+    # then a double-click message, which Roblox's input never reports as a press (only its release), so a
+    # second tap within half a second was lost. The touch plugin detects its own double taps.
+    local dblclick=500
+    case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in mobile\ *) dblclick=1 ;; esac
     local stamp="$WINEPREFIX/.studio-droid-dpi"
-    local stamp_value="$dpi-perf1"   # bump to re-apply the Wine performance keys once
+    local stamp_value="$dpi-perf1-dbl$dblclick"   # bump to re-apply the Wine performance keys once
     # The registry write is a full Wine process. Keep it only for a new DPI or a new prefix.
     if [ "${1:-}" != force ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$stamp_value" ] \
             && [ -f /tmp/studio-droid-dpi.reg ]; then
@@ -45,6 +50,7 @@ set_dpi() {
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebth]
 "Start"=dword:00000004
 REG
+    printf '\n[HKEY_CURRENT_USER\\Control Panel\\Mouse]\n"DoubleClickSpeed"="%s"\n' "$dblclick" >> /tmp/studio-droid-dpi.reg
     $WINE regedit /S /tmp/studio-droid-dpi.reg
     printf '%s' "$stamp_value" > "$stamp"
     say "UI scale: $dpi DPI"

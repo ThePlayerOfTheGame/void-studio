@@ -48,6 +48,9 @@ public final class StudioControls {
     private float scale = 1, moveX, moveY, span;
     /** PlayerModule's size factor: 2 when the game screen's shorter side is over 500 units, else 1. */
     private float unit = 1;
+    private float screenWidth, screenHeight;
+    /** Counts stick touches, so the drawn stick can tell a new touch from a continued one. */
+    private int stickTouches;
     private int moveId = -1, rawId = -1;
     private boolean lastJump, lastActive, rawStick, dynamicStick;
     private float lastMoveX, lastMoveY, lastStickX, lastStickY;
@@ -72,7 +75,7 @@ public final class StudioControls {
     public void rest(float[] r) { rest = r; }
 
     /** The game screen in game units (PlayerModule sizes its sticks from it). */
-    public void screen(float width, float height) { unit = Math.min(width, height) > 500 ? 2 : 1; }
+    public void screen(float width, float height) { unit = Math.min(width, height) > 500 ? 2 : 1; screenWidth = width; screenHeight = height; }
 
     /** Pass stick touches through as the real contact instead of keys (unused: it costs the one finger). */
     public void toolMode(boolean on) {
@@ -95,7 +98,7 @@ public final class StudioControls {
         finger.y = finger.startY = y;
         if (stick != null && stick.contains(x, y) && moveId < 0 && !(rawStick && rawId >= 0)) {
             if (rawStick) finger.role = RAW;
-            else { finger.role = MOVE; moveId = id; }
+            else { finger.role = MOVE; moveId = id; stickTouches++; }
         } else if (jump != null && jump.contains(x, y)) {
             finger.role = JUMP;
         } else {
@@ -266,6 +269,10 @@ public final class StudioControls {
     public Rect jumpRect() { return jump; }
     public boolean dynamicStick() { return dynamicStick; }
     public float scale() { return scale; }
+    public float unit() { return unit; }
+    public float screenWidth() { return screenWidth; }
+    public float screenHeight() { return screenHeight; }
+    public int stickTouches() { return stickTouches; }
     /**
      * {centreX, centreY, knobX, knobY, ringDiameter, knobDiameter} while the stick finger is down, else
      * null. Dynamic: a 74-unit ring with a 36-unit knob that follows the finger freely; classic: the
@@ -286,10 +293,10 @@ public final class StudioControls {
         if (stick == null) return null;
         if (!dynamicStick) return new float[] {stick.x + stick.w / 2, stick.y + stick.h / 2, stick.w, stick.w / 2};
         if (rest != null && rest[2] > 0) return new float[] {rest[0], rest[1], rest[2], rest[2] * 36 / 74};
-        // Roblox's frame reaches past the screen's left and bottom edges by its safe-area inset (it
-        // starts at x = -inset); the ring is placed from the visible corner, not the frame's.
-        float inset = Math.max(0, -stick.x);
-        return new float[] {stick.x + inset + 66 * unit, stick.y + stick.h - inset - 56 * unit, 74 * unit, 36 * unit};
+        // Roblox's default: 66 units in from the screen's left edge and 56 up from its bottom, wherever the
+        // stick region is (the editor's pad is smaller than the game's). Without a screen size, the region's.
+        float bottom = screenHeight > 0 ? screenHeight : stick.y + stick.h;
+        return new float[] {66 * unit, bottom - 56 * unit, 74 * unit, 36 * unit};
     }
 
     public boolean jumpDown() {

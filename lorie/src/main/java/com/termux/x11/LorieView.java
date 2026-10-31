@@ -733,6 +733,21 @@ public class LorieView extends SurfaceView implements InputStub {
             updateViewport();
         }
     }
+    @FastNative private native void setRendererRegions(long ptr, int[] data);
+    @FastNative private native void setRendererClearColor(long ptr, int rgb);
+
+    /** More rectangles of the X screen drawn next to the crop: {x, y, w, h, dstX, dstY, dstW, dstH} per region
+     * (view pixels for dst), null for none. Touches are not mapped into them (the caller handles them). */
+    public void setRegions(int[] data) {
+        if (mNativeContext != 0)
+            setRendererRegions(mNativeContext, data != null ? data : new int[0]);
+    }
+
+    /** The colour around the picture (0xRRGGBB). */
+    public void setClearColor(int rgb) {
+        if (mNativeContext != 0)
+            setRendererClearColor(mNativeContext, rgb & 0xffffff);
+    }
     @FastNative private native void setZoomAnchor(long ptr, float sourceX, float sourceY, float fracX, float fracY);
     @FastNative private native void clearZoomAnchor(long ptr);
     @FastNative private native void setFollowCursorPan(long ptr, boolean enabled);

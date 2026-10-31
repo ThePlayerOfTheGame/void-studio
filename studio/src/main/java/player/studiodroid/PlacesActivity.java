@@ -111,10 +111,14 @@ public class PlacesActivity extends Activity {
         file.setBackground(pressable());
         file.setOnClickListener(v -> showFileMenu(v));
         fileBar.addView(file, new LinearLayout.LayoutParams(-2, -1));
+        // Keep the popup anchor around the account label, rather than the whole remaining bar.
+        fileBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         subtitle = text("", 12, TEXT2, false);
         subtitle.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         subtitle.setPadding(0, 0, px(12), 0);
-        fileBar.addView(subtitle, new LinearLayout.LayoutParams(0, -1, 1));
+        // The account: switch between the accounts Studio is signed in with, or add another.
+        subtitle.setOnClickListener(this::showAccounts);
+        fileBar.addView(subtitle, new LinearLayout.LayoutParams(-2, -1));
         root.addView(fileBar, new LinearLayout.LayoutParams(-1, px(32)));
 
         LinearLayout bar = new LinearLayout(this);
@@ -277,6 +281,86 @@ public class PlacesActivity extends Activity {
         });
     }
 
+    // ---------------------------------------------------------------- accounts
+
+    /** Studio's signed-in accounts (Studio keeps several; one is active) and "Add another account". */
+    private void showAccounts(View anchor) {
+        // Its own thread: the page's loading (places.py list, thumbnails) can hold the pool for many seconds.
+        accountsThread(() -> {
+            JSONObject found = null;
+            try {
+                found = new JSONObject(run("accounts"));
+            } catch (JSONException ignored) {
+            }
+            JSONObject result = found;
+            handler.post(() -> {
+                if (dead) return;
+                android.widget.PopupMenu menu = new android.widget.PopupMenu(this, anchor, Gravity.END);
+                JSONArray list = result != null ? result.optJSONArray("accounts") : null;
+                long active = result != null ? result.optLong("active", 0) : 0;
+                for (int i = 0; list != null && i < list.length(); i++) {
+                    JSONObject a = list.optJSONObject(i);
+                    if (a == null) continue;
+                    long id = a.optLong("id");
+                    android.view.MenuItem item = menu.getMenu().add(0, i, i, "@" + a.optString("name"));
+                    item.setCheckable(true);
+                    item.setChecked(id == active);
+                    item.setOnMenuItemClickListener(m -> {
+                        if (id != active) switchAccount(id, a.optString("name"));
+                        return true;
+                    });
+                }
+                menu.getMenu().add(1, 1000, 1000, "Add another account").setOnMenuItemClickListener(m -> {
+                    addAccount();
+                    return true;
+                });
+                menu.show();
+            });
+        });
+    }
+
+    /** Studio reads its active account when it starts: close it, switch, and reload the places. */
+    private void switchAccount(long id, String name) {
+        Toast.makeText(this, "Switching to @" + name + "…", Toast.LENGTH_SHORT).show();
+        accountsThread(() -> {
+            closeStudioAndWait();
+            run("switch", String.valueOf(id));
+            handler.post(() -> {
+                if (dead) return;
+                data = null;
+                load();
+            });
+        });
+    }
+
+    /** No active account: Studio's sign-in page adds the next one (the others stay signed in). */
+    private void addAccount() {
+        Toast.makeText(this, "Opening the sign-in page…", Toast.LENGTH_SHORT).show();
+        accountsThread(() -> {
+            closeStudioAndWait();
+            run("addaccount");
+            handler.post(() -> {
+                if (dead) return;
+                MobileOverlay.beginSignIn(this);
+                startActivity(new Intent(this, com.termux.x11.MainActivity.class));
+                finish();
+            });
+        });
+    }
+
+    private static void accountsThread(Runnable work) {
+        new Thread(work, "accounts").start();
+    }
+
+    private void closeStudioAndWait() {
+        if (!RuntimeService.studioRunning()) return;
+        startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_CLOSE));
+        long end = System.currentTimeMillis() + 30_000;
+        while (RuntimeService.studioRunning() && System.currentTimeMillis() < end) {
+            try { Thread.sleep(300); } catch (InterruptedException e) { return; }
+        }
+    }
+
     /** scripts/places.sh in the rootfs; its JSON output. */
     private String run(String... args) {
         try {
@@ -337,6 +421,8 @@ public class PlacesActivity extends Activity {
             state.setText("Sign in to Roblox to load your experiences. The sign-in page will appear here.");
             list.addView(state);
             Button signIn = new Button(this);
+            // Accounts Studio is still signed in with (after "Add another account" was cancelled) stay reachable.
+            subtitle.setText("Accounts  \u25be");
             signIn.setText("Sign in to Roblox");
             signIn.setAllCaps(false);
             signIn.setTextSize(16);
@@ -355,7 +441,7 @@ public class PlacesActivity extends Activity {
         }
         JSONObject user = data.optJSONObject("user");
         if (user != null)
-            subtitle.setText(user.optString("displayName", user.optString("name")) + "  @" + user.optString("name"));
+            subtitle.setText(user.optString("displayName", user.optString("name")) + "  @" + user.optString("name") + "  \u25be");
         if (page.equals("home")) drawHome();
         else if (page.equals("files")) drawFiles(false);
         else if (page.equals("templates")) drawGrid(filtered(data.optJSONArray("templates")), true);

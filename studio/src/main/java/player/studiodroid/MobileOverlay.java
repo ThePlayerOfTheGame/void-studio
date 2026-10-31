@@ -70,6 +70,14 @@ final class MobileOverlay {
     /** The place being opened, for the cover ("Opening MIC [DEV]…"). */
     static volatile String opening;
     private static long openingSince;
+    /** The place being opened (last seen), whether Studio has left the previous place for it (its start page
+     * or the touch layout going away), and since when its view has been ready (it settles before the cover
+     * lifts). Without these the cover lifted at once on the old place's state, showing Studio's splash and
+     * blank panels between the tab bars, then came back over them. */
+    private static String lastOpening;
+    private static boolean openingLeft;
+    private static long openingReadySince;
+    private static final long OPENING_SETTLE = 2500;
     /** Studio is on its start page (no place open): nothing to go back to from the place picker. */
     static volatile boolean atHome;
     private static final long OPENING_TIMEOUT = 360_000;   // a big cloud place takes minutes on a phone
@@ -80,6 +88,14 @@ final class MobileOverlay {
 
     /** Showing Studio's own sign-in page until the account is authenticated. */
     static volatile boolean signingIn;
+    /** A script is open in Studio's editor: it is on screen instead of the 3D view. */
+    private static boolean scriptOpen;
+    private static TextView chromeScript;
+    /** Studio's script editor on the X screen (the focused editable text, from studiomenu.dll), or null. */
+    private static volatile int[] editorCrop;
+    private static Runnable editorWatch;
+    /** The sign-in went through: the cover stays up until the places screen opens. */
+    private static boolean signInComplete;
 
     /** The touch plugin has reported its layout on screen (fill.py's "ui 1"). */
     static volatile boolean uiReady;
@@ -296,8 +312,14 @@ final class MobileOverlay {
             addPill(activity, root);
         if (signingIn)
             startSignInWatch(activity);
-        else
+        else {
             stopSignInWatch();
+            SignInLayer.clear(activity);
+        }
+        if (enabled && !signingIn)
+            PluginMenus.startWatching(activity);
+        else
+            PluginMenus.stopWatching();
         if (!enabled || opening != null)
             startStudioWatch(activity);
         else
@@ -631,6 +653,45 @@ final class MobileOverlay {
         return BitmapFactory.decodeFile(file.getPath(), opts);
     }
 
+    /** While a script is open: where Studio's editor is (asked again every 2 s: Studio may relayout). */
+    private static void watchEditor(MainActivity activity) {
+        if (editorWatch != null) handler.removeCallbacks(editorWatch);
+        editorWatch = null;
+        if (!scriptOpen) {
+            editorCrop = null;
+            applyCrop(activity);
+            return;
+        }
+        editorWatch = new Runnable() {
+            @Override public void run() {
+                if (!scriptOpen || activity.isFinishing()) return;
+                new Thread(() -> {
+                    org.json.JSONObject f = PluginMenus.ask("focus");
+                    org.json.JSONArray r = f != null && f.optInt("role") == 42 ? f.optJSONArray("rect") : null;
+                    int[] next = r != null && r.length() == 4 && r.optInt(2) > 100 && r.optInt(3) > 100
+                            ? new int[] {r.optInt(0), r.optInt(1), r.optInt(2), r.optInt(3)} : null;
+                    handler.post(() -> {
+                        if (next != null && !java.util.Arrays.equals(next, editorCrop) && scriptOpen) {
+                            editorCrop = next;
+                            applyCrop(activity);
+                        }
+                    });
+                }, "editor rect").start();
+                handler.postDelayed(this, 2000);
+            }
+        };
+        handler.post(editorWatch);
+    }
+
+    private static void hideCoverKeepOpening(MainActivity activity) {
+        String pending = opening;
+        long since = openingSince;
+        showCover(activity, false);
+        opening = pending;
+        openingSince = since;
+        lastOpening = pending;
+    }
+
     private static void showCover(MainActivity activity, boolean show) {
         View cover = activity.getWindow().getDecorView().findViewWithTag(COVER);
         if (cover == null)
@@ -658,6 +719,8 @@ final class MobileOverlay {
     }
 
     private static String loadingText() {
+        if (signingIn)
+            return "Signing in…";
         // A play test is loading the game, not starting Studio.
         if (playStarting && !playReady)
             return "Loading game…";
@@ -672,6 +735,7 @@ final class MobileOverlay {
     /** Show Studio's own sign-in page (QR/code) in the mobile display, then return to the picker. */
     static void beginSignIn(Context ctx) {
         signingIn = true;
+        signInComplete = false;
         enabled = true;
         uiReady = false;
         playReady = false;
@@ -752,7 +816,14 @@ final class MobileOverlay {
         try {
             File reg = new File(Runtime.rootfs(ctx), "root/prefix/user.reg");
             String text = new String(Files.readAllBytes(reg.toPath()));
-            return text.contains("RobloxStudioAuth.ROBLOSECURITY") && text.contains("\"Password\"=hex:");
+            // The active account's credential: adding an account clears only it, while the other accounts'
+            // cookies stay, so their presence alone says nothing about this sign-in.
+            int at = text.indexOf("Generic: https://www.roblox.com:RobloxStudioAuthuserid]");
+            if (at < 0)
+                return false;
+            int end = text.indexOf("\n[", at);
+            String body = end < 0 ? text.substring(at) : text.substring(at, end);
+            return body.contains("\"Password\"=hex:");
         } catch (IOException | RuntimeException e) {
             return false;
         }
@@ -794,7 +865,7 @@ final class MobileOverlay {
         // The extra-keys bar sits below the picture instead of over it, so the picture is what can be seen.
         // Only changed values are written: a write re-lays the view out, which calls this again.
         SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(activity);
-        String orientation = signingIn ? "landscape" : enabled ? "auto" : desktopOrientation(activity);
+        String orientation = signingIn ? "portrait" : enabled ? "auto" : desktopOrientation(activity);
         if (!orientation.equals(prefs.getString("forceOrientation", "")) || !prefs.getBoolean("adjustHeightForEK", false))
             prefs.edit().putString("forceOrientation", orientation).putBoolean("adjustHeightForEK", true).apply();
         // The size the 3D view must have: the view minus the bars over it (the extra-keys bar).
@@ -821,7 +892,8 @@ final class MobileOverlay {
         int[] crop = null;
         String screen = null;
         boolean dialog = false, home = false, stopped = false;
-        int[] dialogCrop = null;
+        int[] dialogCrop = null, signinCard = null;
+        boolean signedIn = false, script = false;
         String dialogInfo = null;
         for (String line : text.split("\n")) {
             if (line.startsWith("dialog {")) {   // the dialog read through UI Automation (fill.py)
@@ -849,14 +921,42 @@ final class MobileOverlay {
                     playStarting = f[1].equals("1");
                 else if (f.length == 2 && f[0].equals("studio") && f[1].equals("stopped"))
                     stopped = true;
+                else if (f[0].equals("script") && f.length == 2)
+                    script = f[1].equals("1");
+                else if (f[0].equals("signin") && f.length == 2 && f[1].equals("done"))
+                    signedIn = true;
+                else if (f[0].equals("signin") && f.length == 5)
+                    signinCard = new int[] {Integer.parseInt(f[1]), Integer.parseInt(f[2]), Integer.parseInt(f[3]), Integer.parseInt(f[4])};
                 else if (f[0].equals("crop") && f.length == 5)
                     crop = new int[] {Integer.parseInt(f[1]), Integer.parseInt(f[2]), Integer.parseInt(f[3]), Integer.parseInt(f[4])};
             } catch (NumberFormatException ignored) {
             }
         }
-        if (screen != null)
+        // While signing in the X screen is the sign-in page's own fixed landscape size (a report written before
+        // that size applied would otherwise put the old one back).
+        if (signingIn)
+            setResolution(activity, SignInLayer.SCREEN);
+        else if (screen != null)
             setResolution(activity, screen);
         showDialogSheet(activity, dialog ? dialogInfo : null);
+        if (script != scriptOpen) {
+            scriptOpen = script;
+            refreshChrome(activity);
+            watchEditor(activity);
+        }
+        if (signingIn) {
+            if (signedIn) {
+                // Signed in: Studio's page turns white while it finishes, so the loading cover hides it until
+                // the app moves on to the places screen.
+                signInComplete = true;
+                showCover(activity, true);
+                return;
+            }
+            // Studio's own sign-in page is the content, its two columns stacked for the upright phone.
+            SignInLayer.apply(activity, signinCard);
+            showCover(activity, signInComplete);
+            return;
+        }
         // When Play starts, Studio opens the game in a desktop tab. Crop to the play surface and
         // switch back to mobile so the game fills the phone instead of sitting in the desktop frame.
         if (playReady && crop != null && !enabled) {
@@ -875,7 +975,16 @@ final class MobileOverlay {
             // catches up. Keep the last view cropped: re-showing the loading cover for a frame is far
             // worse than showing the previous frame's crop until the new one arrives.
             crop = lastViewportCrop;
-        if (dialogCrop != null && dialogCrop[2] > 0 && dialogCrop[3] > 0) {
+        int[] editor = editorCrop;
+        if (scriptOpen && editor != null && dialogCrop == null && !playReady) {
+            // The script editor, whole and as wide as the screen (text is never trimmed off the sides like the
+            // 3D view's edges); what is left below it stays empty.
+            Rect area = view.getAvailableRect();
+            float k = area.width() / (float) editor[2];
+            int h = Math.min(area.height(), Math.round(editor[3] * k));
+            int srcH = Math.round(h / k);
+            view.setCrop(editor[0], editor[1], editor[2], srcH, new Rect(area.left, area.top, area.right, area.top + h));
+        } else if (dialogCrop != null && dialogCrop[2] > 0 && dialogCrop[3] > 0) {
             // A dialog is fitted whole (letterboxed, centred), never trimmed like the 3D view: every
             // button stays on the screen, as large as the space allows. Touches map through the same rect.
             Rect area = view.getAvailableRect();
@@ -895,8 +1004,14 @@ final class MobileOverlay {
             // Also with a tool on (two fingers move the camera then); only the View tab, not a panel.
             boolean camera = "view".equals(chromeTab)
                     && (!playReady || (chromeClient || !playBarsShown));
-            controls.configure(activity, input, crop, enabled && !signingIn && !dialog && !stopped && !home
-                    && camera && (playReady || (!playStarting && uiReady)), playReady, chromeClient, chromeTool != null);
+            boolean base = enabled && !signingIn && !dialog && !stopped && !home
+                    && (playReady || (!playStarting && uiReady));
+            // An editor panel tab (Explorer, Properties, Output) is all plugin UI: the app still takes the
+            // touches, as one mouse contact. Left to the X view, every tap was a touch that the X server's
+            // pointer emulation and Wine both turned into a click (each tap a double-click).
+            boolean panels = base && !camera && !playReady;
+            controls.configure(activity, input, crop, base && (camera || panels || script), playReady, chromeClient,
+                    chromeTool != null, panels, script && !playReady);
         } catch (IOException error) {
             controls.cancel();
         }
@@ -922,7 +1037,27 @@ final class MobileOverlay {
         // The mobile surface is ready only after fill.py has produced the viewport crop, Studio is
         // on a place rather than its start page, and the touch plugin has drawn its controls. Keeping this
         // gate independent of the opening name prevents desktop Studio frames flashing during startup.
-        boolean viewportReady = (crop != null && !home && uiReady) || playReady;
+        if (opening != lastOpening) {
+            lastOpening = opening;
+            openingLeft = false;
+            openingReadySince = 0;
+        }
+        if (opening != null && (home || !uiReady))
+            openingLeft = true;
+        boolean viewportReady = (crop != null && !home && uiReady && (opening == null || openingLeft)) || playReady;
+        if (viewportReady && opening != null && !playReady) {
+            // The new place's view: give it a moment (Studio's loading dialogs, the first frames) under the cover.
+            long now = System.currentTimeMillis();
+            if (openingReadySince == 0)
+                openingReadySince = now;
+            long left = OPENING_SETTLE - (now - openingReadySince);
+            if (left > 0) {
+                viewportReady = false;
+                handler.postDelayed(() -> applyCrop(activity), left + 50);
+            }
+        } else if (!viewportReady) {
+            openingReadySince = 0;
+        }
         atHome = home;
         if (stopped && !PlacesActivity.active) {
             signingIn = false;
@@ -940,7 +1075,12 @@ final class MobileOverlay {
             Log.i(TAG, "sign-in: crop " + (crop != null) + " home " + home + " ui " + uiReady);
             return;
         }
-        showCover(activity, ((!viewportReady || (playStarting && !playReady)) && !dialog));
+        if (dialog)
+            // A dialog to answer (Auto Recovery, Save changes): shown, but the place being opened stays pending,
+            // so the cover comes back until it is ready instead of showing half-drawn frames after the dialog.
+            hideCoverKeepOpening(activity);
+        else
+            showCover(activity, !viewportReady || (playStarting && !playReady));
         Log.i(TAG, "mobile: crop " + (crop != null) + " dialog " + dialog + " home " + home + " opening " + opening
                 + " ui " + uiReady);
         if (!home)
@@ -1154,6 +1294,31 @@ final class MobileOverlay {
         chromeSegment = chromeView;
         bar.addView(chromeView);
 
+        // Plugins: the top bar becomes the plugins' toolbars (Studio's Plugins menu), with a back button.
+        View pluginsBar = PluginMenus.buildBar(activity, () -> {
+            View b = activity.getWindow().getDecorView().findViewWithTag("plugins-bar");
+            if (b != null) PluginMenus.hideBar(activity, b);
+        });
+        // A script open in Studio's editor: back to the 3D view (closes the script tabs; edits stay in the place).
+        chromeScript = classicText(activity, "\u2715 SCRIPT", 12, C_TAB_TEXT_SELECTED);
+        chromeScript.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
+        chromeScript.setPadding(dp(activity, 8), 0, dp(activity, 6), 0);
+        chromeScript.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
+        chromeScript.setOnClickListener(v -> sendCommand(activity, "closescript"));
+        chromeScript.setVisibility(scriptOpen ? View.VISIBLE : View.GONE);
+        bar.addView(chromeScript);
+
+        TextView plugins = classicText(activity, "PLUGINS", 12, C_TAB_TEXT);
+        plugins.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
+        plugins.setPadding(dp(activity, 8), 0, dp(activity, 6), 0);
+        plugins.setClickable(true);
+        plugins.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
+        plugins.setOnClickListener(v -> {
+            if (playReady || playStarting) return;   // plugins act on the edit DataModel
+            PluginMenus.showBar(activity, pluginsBar);
+        });
+        bar.addView(plugins);
+
         chromeToggle = classicText(activity, "TOOLS", 12, C_TAB_TEXT);
         chromeToggle.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
         chromeToggle.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
@@ -1183,7 +1348,16 @@ final class MobileOverlay {
         ImageView more = studioButton(activity, "more", "More", v -> showMore(activity, v));
         more.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 28), dp(activity, 40)));
         bar.addView(more);
-        return bar;
+        FrameLayout frame = new FrameLayout(activity);
+        frame.addView(bar, new FrameLayout.LayoutParams(-1, -1));
+        frame.addView(pluginsBar, new FrameLayout.LayoutParams(-1, -1));
+        if (PluginMenus.barShown) PluginMenus.showBar(activity, pluginsBar);
+        return frame;
+    }
+
+    /** Studio's own menus become the app's while the editor is on screen (not signing in, not in a test). */
+    static boolean watchMenus() {
+        return enabled && !signingIn && uiReady && !playReady && !playStarting && !atHome;
     }
 
     /** A fill with a 1 px classic border line along its top or bottom edge. */
@@ -1471,6 +1645,8 @@ final class MobileOverlay {
             return;
         chromeTitle.setText(placeName != null ? placeName : "Roblox Studio");
         boolean test = playReady || playStarting;
+        if (chromeScript != null)
+            chromeScript.setVisibility(scriptOpen && !test ? View.VISIBLE : View.GONE);
         // A test hides the editor's tools; coming back must restore the editor as it was, not leave the
         // tools hidden until the Tools button is tapped again.
         if (chromeTesting && !test) {
@@ -1559,7 +1735,29 @@ final class MobileOverlay {
         pill.setTag(PILL);
         pill.setAlpha(0.8f);
         if (signingIn) {
-            pill.addView(button(activity, "Cancel", v -> leaveSignIn(activity)));
+            // A plain text action like Android's own (a toolbar's), in the sign-in page's greys.
+            TextView cancel = new TextView(activity);
+            cancel.setText("Cancel");
+            cancel.setTextColor(0xFFC4C4CA);
+            cancel.setTextSize(15);
+            cancel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            cancel.setLetterSpacing(0.02f);
+            cancel.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+            GradientDrawable mask = new GradientDrawable();
+            mask.setColor(0xffffffff);
+            mask.setCornerRadius(dp(activity, 20));
+            cancel.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, mask));
+            cancel.setClickable(true);
+            cancel.setOnClickListener(v -> leaveSignIn(activity));
+            pill.setAlpha(1f);
+            pill.addView(cancel);
+            FrameLayout.LayoutParams at = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+            at.topMargin = dp(activity, 8);
+            at.rightMargin = dp(activity, 8);
+            root.addView(pill, at);
+            pill.setElevation(1000f);
+            pill.bringToFront();
+            return;
         } else if (enabled) {
             pill.addView(button(activity, "Desktop", v -> {
                 enabled = false;

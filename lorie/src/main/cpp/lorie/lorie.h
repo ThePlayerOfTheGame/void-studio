@@ -300,6 +300,12 @@ struct Renderer {
     // mode shows only Studio's 3D view). Zero width = off.
     volatile int cropX = 0, cropY = 0, cropW = 0, cropH = 0;
     volatile int cropDstX = 0, cropDstY = 0, cropDstW = 0, cropDstH = 0; // where on the surface; zero = all of it
+    // More rectangles of the X screen drawn alongside the crop, each over its own part of the surface
+    // (the sign-in page rearranged for a phone): x, y, w, h, dx, dy, dw, dh per region.
+    static const int MAX_REGIONS = 12;
+    int regions[MAX_REGIONS][8] = {};
+    volatile int regionCount = 0;
+    volatile int clearRgb = 0;   // the surface around the picture, 0xRRGGBB (black by default)
     // Source point a pinch wants kept at a given viewport fraction. Negative sourceX = no pinch.
     volatile float pinchAnchorSourceX = -1.f, pinchAnchorSourceY = -1.f;
     volatile float pinchAnchorFracX = 0.5f, pinchAnchorFracY = 0.5f;
@@ -369,6 +375,8 @@ struct Renderer {
     void setViewport(int x, int y, int w, int h, int ew, int eh, int hidden);
     void setZoom(int percent);
     void setCrop(int x, int y, int w, int h, int dx, int dy, int dw, int dh);
+    void setRegions(const int *data, int count);
+    void setClearColor(int rgb);
     void setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY);
     void clearZoomAnchor();
     void setFollowCursorPan(bool enabled);

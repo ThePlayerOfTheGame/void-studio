@@ -24,6 +24,7 @@ X.XTranslateCoordinates.argtypes = [D, W, W, I, I, ctypes.POINTER(I), ctypes.POI
 X.XFetchName.argtypes = [D, W, ctypes.POINTER(ctypes.c_char_p)]
 X.XLowerWindow.argtypes = [D, W]
 X.XRaiseWindow.argtypes = [D, W]
+X.XMoveWindow.argtypes = [D, W, I, I]
 X.XInternAtom.argtypes = [D, ctypes.c_char_p, I]
 X.XInternAtom.restype = W
 X.XGetWindowProperty.argtypes = [D, W, W, ctypes.c_long, ctypes.c_long, I, W, ctypes.POINTER(W), ctypes.POINTER(I),
@@ -62,7 +63,7 @@ X.XSetErrorHandler(_ignore)
 
 
 class Window:
-    __slots__ = ('id', 'name', 'cls', 'x', 'y', 'w', 'h', 'viewable', 'depth')
+    __slots__ = ('id', 'name', 'cls', 'x', 'y', 'w', 'h', 'viewable', 'depth', 'popup')
 
     def geometry(self):
         return self.x, self.y, self.w, self.h
@@ -118,6 +119,8 @@ class Display:
         out.id, out.name, out.cls = win, self._name(win), self._class(win)
         out.x, out.y, out.w, out.h = ax.value, ay.value, a.width, a.height
         out.viewable, out.depth = a.map_state == 2, depth
+        # Override-redirect: Qt's popups (menus, autocomplete, tooltips), not dialogs a window manager places.
+        out.popup = bool(a.override_redirect)
         return out
 
     def tree(self):
@@ -179,6 +182,10 @@ class Display:
         XT.XTestFakeKeyEvent(self.d, code, 0, 0)
         for m in reversed(mods):
             XT.XTestFakeKeyEvent(self.d, m, 0, 0)
+        X.XFlush(self.d)
+
+    def move(self, win, x, y):
+        X.XMoveWindow(self.d, win, x, y)
         X.XFlush(self.d)
 
     def lower(self, win):

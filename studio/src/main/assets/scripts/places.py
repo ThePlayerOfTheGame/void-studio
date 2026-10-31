@@ -9,6 +9,11 @@
     places.py settings UNIVERSE   JSON: the experience's settings (basic info, audience, avatar, places)
     places.py setsettings UNIVERSE CHANGES
                                   applies CHANGES (a JSON object of changed settings); JSON {ok, errors, settings}
+    places.py accounts            JSON: the accounts Studio is signed in with ({active, accounts: [{id, name,
+                                  picture}]}), from Studio's own list of signed-in users
+    places.py switch USERID       makes that account Studio's active one (Studio must not be running)
+    places.py addaccount          no active account: Studio shows its sign-in page and adds the next account
+                                  to the list (the others stay signed in)
 
 It uses the account Studio signed in with: Studio keeps the .ROBLOSECURITY cookie in Wine's Credential
 Manager (the prefix's user.reg; Wine encrypts each password with RC4 under a key stored next to it).
@@ -64,11 +69,82 @@ def rc4(key, data):
     return bytes(out)
 
 
+CREDENTIALS = r'Software\\\\Wine\\\\Credential Manager'
+ACTIVE = 'https://www.roblox.com:RobloxStudioAuthuserid'
+
+
+def active_user(text):
+    """The account Studio signs in with: its RobloxStudioAuthuserid credential (the user id as text)."""
+    key = hexvalue(section(text, CREDENTIALS), 'EncryptionKey')
+    blob = hexvalue(section(text, CREDENTIALS + r'\\\\Generic: ' + re.escape(ACTIVE)), 'Password')
+    if not (key and blob):
+        return None
+    raw = rc4(key, blob)
+    for encoding in ('ascii', 'utf-16-le'):
+        try:
+            value = raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if value.isdigit():
+            return int(value)
+    return None
+
+
+def accounts():
+    """Studio's signed-in accounts (LoggedInUsersStore: id -> username, picture) and the active one."""
+    text = registry()
+    body = section(text, r'Software\\\\Roblox\\\\RobloxStudio\\\\LoggedInUsersStore\\\\https:\\\\www\.roblox\.com')
+    m = re.search(r'^"users"="(.*)"$', body, re.M)
+    users = {}
+    if m:
+        raw = m[1].replace('\\"', '"').replace('\\\\', '\\').rstrip(';')
+        try:
+            users = json.loads(raw)
+        except ValueError:
+            users = {}
+    signed = set(int(i) for i in re.findall(r'RobloxStudioAuth\.ROBLOSECURITY(\d+)\]', text))
+    listed = [{'id': int(uid), 'name': info.get('username', uid), 'picture': info.get('profilePicUrl', '')}
+              for uid, info in users.items() if uid.isdigit() and int(uid) in signed]
+    return {'active': active_user(text), 'accounts': listed}
+
+
+def set_active(user_id):
+    """Writes (or with None removes) Studio's active-account credential through Wine's reg.exe, encrypted
+    the way Wine's Credential Manager stores it. Wine's registry server owns user.reg while it runs, so the
+    file is never edited directly."""
+    import subprocess
+    import shlex
+    wine = shlex.split(os.environ.get('WINE', 'wine'))
+    path = 'HKCU\\Software\\Wine\\Credential Manager\\Generic: ' + ACTIVE
+    if user_id is None:
+        subprocess.run(wine + ['reg', 'delete', path, '/f'], capture_output=True, timeout=60)
+        return {'ok': True}
+    key = hexvalue(section(registry(), CREDENTIALS), 'EncryptionKey')
+    if not key:
+        return {'ok': False, 'error': 'no credential key'}
+    blob = rc4(key, str(int(user_id)).encode('ascii')).hex()
+    stamp = (int(time.time() * 10_000_000) + 116444736000000000).to_bytes(8, 'little').hex()
+    for args in (['/ve', '/t', 'REG_SZ', '/d', ACTIVE], ['/v', 'Type', '/t', 'REG_DWORD', '/d', '1'],
+                 ['/v', 'Flags', '/t', 'REG_DWORD', '/d', '0'], ['/v', 'Persist', '/t', 'REG_DWORD', '/d', '2'],
+                 ['/v', 'LastWritten', '/t', 'REG_BINARY', '/d', stamp],
+                 ['/v', 'Password', '/t', 'REG_BINARY', '/d', blob]):
+        done = subprocess.run(wine + ['reg', 'add', path] + args + ['/f'], capture_output=True, timeout=60)
+        if done.returncode:
+            return {'ok': False, 'error': (done.stderr or b'').decode(errors='replace')[-200:]}
+    return {'ok': True}
+
+
 def account():
     """(user id, cookie) of the account Studio is signed in with, or (None, None)."""
     text = registry()
     key = hexvalue(section(text, r'Software\\\\Wine\\\\Credential Manager'), 'EncryptionKey')
-    m = re.search(r'^\[Software\\\\Wine\\\\Credential Manager\\\\Generic: https://www\.roblox\.com:RobloxStudioAuth\.ROBLOSECURITY(\d+)\]', text, re.M)
+    active = active_user(text)
+    if active is None:
+        # No active account (after "Add another account"): Studio shows its sign-in page, so does the picker,
+        # with the other signed-in accounts still in the account menu.
+        return None, None
+    pattern = str(active)
+    m = re.search(r'^\[Software\\\\Wine\\\\Credential Manager\\\\Generic: https://www\.roblox\.com:RobloxStudioAuth\.ROBLOSECURITY(' + pattern + r')\]', text, re.M)
     if not (key and m):
         return None, None
     blob = hexvalue(section(text, re.escape(m[0][1:-1])), 'Password')
@@ -617,7 +693,13 @@ def refresh_local_mic():
 def main():
     global USER_ID, COOKIE
     USER_ID, COOKIE = account()
-    if sys.argv[1:2] == ['check']:   # for testing: whether the sign-in can be read (never prints it)
+    if sys.argv[1:2] == ['accounts']:
+        print(json.dumps(accounts()))
+    elif sys.argv[1:2] == ['switch'] and len(sys.argv) == 3 and sys.argv[2].isdigit():
+        print(json.dumps(set_active(int(sys.argv[2]))))
+    elif sys.argv[1:2] == ['addaccount']:
+        print(json.dumps(set_active(None)))
+    elif sys.argv[1:2] == ['check']:   # for testing: whether the sign-in can be read (never prints it)
         print(json.dumps({'user': USER_ID, 'cookie': bool(COOKIE) and len(COOKIE)}))
     elif sys.argv[1:2] == ['places'] and len(sys.argv) == 3:
         print(json.dumps(places(int(sys.argv[2]))))

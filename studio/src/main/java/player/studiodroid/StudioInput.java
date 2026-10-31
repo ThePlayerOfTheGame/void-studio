@@ -8,6 +8,7 @@ import android.util.Log;
 import android.view.MotionEvent;
 import com.termux.x11.LorieView;
 import com.termux.x11.MainActivity;
+import com.termux.x11.input.InputStub;
 import com.termux.x11.input.StudioControls;
 import com.termux.x11.input.TouchContactState;
 import org.json.JSONArray;
@@ -36,9 +37,32 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
     private final ArrayDeque<String> stateQueue = new ArrayDeque<>();
     private final Object cameraLock = new Object();
     private WeakReference<MainActivity> owner = new WeakReference<>(null);
+    /** The last edit-mode release (time, place) and the offset of the current press (see the raw sink). */
+    private long rawUpAt;
+    private int rawUpX, rawUpY, rawNudge;
     private final TouchContactState raw = new TouchContactState((a, id, x, y) -> {
         MainActivity activity = owner.get();
-        if (activity != null && !activity.isDestroyed()) activity.getLorieView().sendTouchEvent(a, id, x, y);
+        if (activity == null || activity.isDestroyed()) return;
+        LorieView view = activity.getLorieView();
+        if (StudioInput.this.play) { view.sendTouchEvent(a, id, x, y); return; }
+        // Edit: the one raw contact (a panel tap, a tool drag) is the left mouse button. As an X touch,
+        // the X server's pointer emulation and Wine's own touch handling each made a click, so every
+        // tap reached Studio twice (a toggle undid itself, any tap counted as a double-click).
+        // A second press right after a release on the same spot reached Studio as a double-click, whose
+        // press Roblox's input never reports (only its release): the touch plugin's double tap lost its second
+        // tap. Moved a few pixels it is an ordinary press (the plugin tells double taps apart itself).
+        long now = android.os.SystemClock.uptimeMillis();
+        if (a == TouchContactState.BEGIN)
+            rawNudge = now - rawUpAt < 600 && Math.hypot(x - rawUpX, y - rawUpY) < 8 ? 8 : 0;
+        int px = x + rawNudge;
+        view.sendMouseEvent(px, y, InputStub.BUTTON_UNDEFINED, false, false);
+        if (a == TouchContactState.BEGIN) view.sendMouseEvent(px, y, InputStub.BUTTON_LEFT, true, false);
+        else if (a == TouchContactState.END) {
+            view.sendMouseEvent(px, y, InputStub.BUTTON_LEFT, false, false);
+            rawUpAt = now;
+            rawUpX = x;
+            rawUpY = y;
+        }
     });
     private boolean enabled, play, sendingStates, sendingCamera;
     /** Null until the view has been told which touch→mouse mode it should use. */
@@ -57,6 +81,7 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
     private int[] crop;
     /** The thumbstick and jump button the app draws in Play (the game's own are hidden). */
     private TouchVisuals visuals;
+    private LorieView visualsView;   // the X view the drawn controls are laid over
     private double lookX, lookY, zoom;
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
@@ -73,8 +98,12 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
     private boolean client = true;
 
     /** {@code client}: a play test's Client view is on screen (the Server view has no jump button). */
+    /** A script is open in Studio's editor (on screen instead of the 3D view): touches edit text. */
+    private boolean script;
+
     void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
-                   boolean tool) {
+                   boolean tool, boolean panelTab, boolean scriptOpen) {
+        if (script != scriptOpen) { script = scriptOpen; scriptGesture = NONE; }
         owner = new WeakReference<>(activity);
         try {
             // The Server view reuses the Client's layout: the hidden client's GUI isn't laid out for
@@ -85,7 +114,13 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
             JSONObject data = new JSONObject(text);
             boolean ready = allowed && nextCrop != null && data.optBoolean("ready")
                     && data.optString("mode").equals(play ? "play" : "edit");
-            if (!ready) {
+            // Edit with only panels on screen (Explorer, Properties...): the layout is "not ready" because
+            // there is no 3D view, but taps must still be ours. Left to the X view's own touch handling,
+            // each tap became a touch that both the X server's pointer emulation and Wine turned into a
+            // click, so every tap was a double-click. Here the whole screen is panel: one mouse contact.
+            boolean panels = allowed && nextCrop != null && !play && data.optString("mode").equals("edit")
+                    && (panelTab || scriptOpen || (!ready && !data.optString("session").isEmpty()));
+            if (!ready && !panels) {
                 cancel(); nativeTouch.configure(false, ""); nativeToken = "";
                 enabled = false; showVisuals(activity, false); emulatePointer(activity, true); return;
             }
@@ -103,17 +138,20 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
                 JSONArray list = data.optJSONArray("blocks");
                 StudioControls.Rect[] blocks = new StudioControls.Rect[list == null ? 0 : list.length()];
                 for (int i = 0; i < blocks.length; i++) blocks[i] = rect(list.getJSONArray(i));
+                if (panels) blocks = new StudioControls.Rect[] {new StudioControls.Rect(0, 0, width, height)};
                 StudioControls.Rect stick = rect(data.getJSONArray("stick"));
                 stickRect = stick;
                 jumpRect = data.has("jump") ? rect(data.getJSONArray("jump")) : null;
-                dynamicStick = play && stick.w > width * 0.4f;
+                // The editor's camera stick behaves like Play's dynamic stick, only the camera moves.
+                boolean dynamic = !play || stick.w > width * 0.4f;
+                dynamicStick = dynamic;
                 unit = Math.min(width, height) > 500 ? 2 : 1;
                 // WebStudio's method: the stick and jump become keys and the camera its own channel,
                 // so the single finger Wine passes on stays free for the game's GUI buttons.
                 // Without the game's thumbstick the stick rectangle is a region (Roblox's dynamic stick).
                 // Server view: the stick flies the camera and there is nothing to jump.
                 controls.layout(stick, client || !play ? rect(data.getJSONArray("jump")) : null, blocks,
-                        (float) data.optDouble("scale", 1), play && stick.w > width * 0.4f);
+                        (float) data.optDouble("scale", 1), dynamic);
                 controls.screen(width, height);
                 JSONArray rest = data.optJSONArray("rest");
                 controls.rest(rest != null && rest.length() == 4 ? new float[] {(float) rest.getDouble(0),
@@ -125,7 +163,7 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
             crop = nextCrop.clone();
             this.play = play;
             // A transform tool on: one finger is the tool's, two fingers turn and zoom the camera.
-            controls.toolMode(tool);
+            controls.toolMode(tool && !panels);
             enabled = true;
             JSONObject touch = data.optJSONObject("nativeTouch");
             String nextToken = play && client && touch != null && touch.optBoolean("ready")
@@ -135,8 +173,9 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
             nativeToken = nextToken;
             nativeTouch.configure(!nativeToken.isEmpty(), nativeToken);
             // The game's own PlayerModule draws its thumbstick/jump button; firing its InputActions
-            // keeps those textures and animations, so the app adds no second control layer.
-            showVisuals(activity, false);
+            // keeps those textures and animations, so the app adds no second control layer. The editor's
+            // stick has no game behind it, so the app draws it.
+            showVisuals(activity, !play && !panels);
             // A game must receive exactly one stream per finger. Pointer emulation adds a second,
             // mouse-derived contact for the same touch, which Studio never releases.
             emulatePointer(activity, !play);
@@ -153,26 +192,34 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
         if (!activity.isDestroyed()) activity.getLorieView().setTouchEmulation(enabled);
     }
 
-    /** Adds the drawn controls over the game's picture (same parent and bounds as the X view). */
+    /**
+     * Shows the drawn controls over the game's picture (same parent and bounds as the X view). The view is
+     * created once and only hidden after that, so a layout refresh (switching tabs, re-cropping) keeps the
+     * stick's state instead of starting over from its first-touch look and background fade.
+     */
     private void showVisuals(MainActivity activity, boolean show) {
         LorieView view = activity.getLorieView();
         if (!(view.getParent() instanceof android.view.ViewGroup)) return;
         android.view.ViewGroup parent = (android.view.ViewGroup) view.getParent();
+        visualsView = view;
         if (show && visuals == null) {
             visuals = new TouchVisuals(activity, controls, (x, y) -> {
                 // Game coordinates -> X screen (crop) -> this view (the renderer's source/viewport).
                 float sx = crop[0] + x * crop[2] / width, sy = crop[1] + y * crop[3] / height;
-                Rect viewport = view.getInputViewport();
-                RectF source = view.getInputSourceRect();
+                Rect viewport = visualsView.getInputViewport();
+                RectF source = visualsView.getInputSourceRect();
                 return new float[] {viewport.left + (sx - source.left) * viewport.width() / Math.max(1f, source.width()),
                         viewport.top + (sy - source.top) * viewport.height() / Math.max(1f, source.height())};
             });
-            parent.addView(visuals, parent.indexOfChild(view) + 1, view.getLayoutParams());
-        } else if (!show && visuals != null) {
-            parent.removeView(visuals);
-            visuals = null;
         }
-        if (visuals != null) visuals.invalidate();
+        if (visuals == null) return;
+        if (show && visuals.getParent() != parent) {
+            if (visuals.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) visuals.getParent()).removeView(visuals);
+            parent.addView(visuals, parent.indexOfChild(view) + 1, view.getLayoutParams());
+        }
+        visuals.setVisibility(show ? android.view.View.VISIBLE : android.view.View.GONE);
+        if (show) visuals.invalidate();
     }
 
     private static StudioControls.Rect rect(JSONArray a) throws JSONException {
@@ -198,6 +245,10 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
             playTouch(event, view, action);
             return true;
         }
+        if (script) {
+            scriptTouch(activity, event, view, action);
+            return true;
+        }
         int present = 0;
         for (int i = 0; i < event.getPointerCount(); i++) present |= 1 << event.getPointerId(i);
         controls.retain(present);
@@ -218,6 +269,112 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
         if (action == MotionEvent.ACTION_UP) cancel();
         if (visuals != null) visuals.invalidate();
         return true;
+    }
+
+    // ---- Studio's script editor ---------------------------------------------------------------------
+    // A tap places the caret (a click) and brings up the keyboard; one finger dragging scrolls; a press held
+    // still selects (the button stays down while the finger moves); two fingers pinching change the text size
+    // the way Studio does on the desktop, Ctrl + mouse wheel. Studio's own editor and its autocomplete do the rest.
+    private static final int NONE = 0, TAP = 1, SCROLL = 2, SELECT = 3, PINCH = 4;
+    private int scriptGesture = NONE;
+    private float scriptDownX, scriptDownY, scriptLastY, scriptSpan;
+    private final Runnable scriptHold = () -> {
+        if (scriptGesture != TAP) return;
+        scriptGesture = SELECT;
+        MainActivity activity = owner.get();
+        if (activity == null) return;
+        float[] p = toX(scriptDownX, scriptDownY);
+        LorieView v = activity.getLorieView();
+        v.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+        v.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
+    };
+
+    /** View coordinates to X screen coordinates (through the crop). */
+    private float[] toX(float x, float y) {
+        MainActivity activity = owner.get();
+        if (activity == null) return new float[] {x, y};
+        float[] g = point(activity.getLorieView(), x, y);
+        return new float[] {crop[0] + g[0] * crop[2] / width, crop[1] + g[1] * crop[3] / height};
+    }
+
+    private void scriptTouch(MainActivity activity, MotionEvent event, LorieView view, int action) {
+        float slop = 10 * activity.getResources().getDisplayMetrics().density;
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                scriptGesture = TAP;
+                scriptDownX = event.getX();
+                scriptDownY = scriptLastY = event.getY();
+                handler.postDelayed(scriptHold, 450);
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                handler.removeCallbacks(scriptHold);
+                if (scriptGesture == SELECT) releaseSelect(view, event.getX(0), event.getY(0));
+                scriptGesture = PINCH;
+                scriptSpan = span(event);
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (scriptGesture == PINCH && event.getPointerCount() >= 2) {
+                    float now = span(event);
+                    // One wheel step per 12% of spread: Ctrl + wheel up is a bigger font in Studio's editor.
+                    while (now > scriptSpan * 1.12f) { ctrlWheel(view, -1); scriptSpan *= 1.12f; }
+                    while (now < scriptSpan / 1.12f) { ctrlWheel(view, 1); scriptSpan /= 1.12f; }
+                } else if (scriptGesture == TAP && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
+                    handler.removeCallbacks(scriptHold);
+                    scriptGesture = SCROLL;
+                } else if (scriptGesture == SELECT) {
+                    float[] p = toX(event.getX(), event.getY());
+                    view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+                }
+                if (scriptGesture == SCROLL) {
+                    float[] at = toX(event.getX(), event.getY());
+                    view.sendMouseEvent(at[0], at[1], InputStub.BUTTON_UNDEFINED, false, false);
+                    // A wheel notch per ~40 dp of finger travel; the text follows the finger.
+                    float step = 40 * activity.getResources().getDisplayMetrics().density;
+                    while (event.getY() - scriptLastY > step) { view.sendMouseWheelEvent(0, -120); scriptLastY += step; }
+                    while (scriptLastY - event.getY() > step) { view.sendMouseWheelEvent(0, 120); scriptLastY -= step; }
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+                handler.removeCallbacks(scriptHold);
+                if (scriptGesture == TAP) {
+                    float[] p = toX(event.getX(), event.getY());
+                    view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+                    view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
+                    view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
+                    showKeyboard(activity, view);
+                } else if (scriptGesture == SELECT) {
+                    releaseSelect(view, event.getX(), event.getY());
+                }
+                scriptGesture = NONE;
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                handler.removeCallbacks(scriptHold);
+                if (scriptGesture == SELECT) releaseSelect(view, event.getX(), event.getY());
+                scriptGesture = NONE;
+                break;
+        }
+    }
+
+    private void releaseSelect(LorieView view, float x, float y) {
+        float[] p = toX(x, y);
+        view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
+    }
+
+    private static float span(MotionEvent e) {
+        return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
+    }
+
+    private static void ctrlWheel(LorieView view, int notches) {
+        view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, true);
+        view.sendMouseWheelEvent(0, notches * 120);
+        view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, false);
+    }
+
+    private static void showKeyboard(MainActivity activity, LorieView view) {
+        view.requestFocus();
+        android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager) activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(view, 0);
     }
 
     /** In a supported build, send actual per-finger snapshots directly to Roblox's native input.

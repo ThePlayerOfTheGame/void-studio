@@ -1514,13 +1514,15 @@ on(UIS.InputEnded, function(input)
 		(not cameraDrag.input and input.UserInputType == Enum.UserInputType.MouseButton1)) then cameraDrag = nil end
 end)
 
--- A fixed movement stick: forward/back follows the camera's look direction, left/right strafes.
+-- The editor's camera stick: forward/back follows the camera's look direction, left/right strafes. The app
+-- draws it (TouchVisuals) and routes the touches by this rectangle, so the pad itself shows nothing.
 local stick = make("TextButton", { Name = "CameraMove", Text = "", AutoButtonColor = false,
 	Size = UDim2.fromOffset(88, 88), Visible = false, Active = true, ZIndex = 5, Parent = root },
-	{ corner(44), stroke("padLine") })
+	{ corner(44) })
 bg(stick, "pad")
+stick.BackgroundTransparency = 1
 local stickKnob = make("Frame", { Size = UDim2.fromOffset(34, 34), AnchorPoint = Vector2.new(0.5, 0.5),
-	Position = UDim2.fromScale(0.5, 0.5), ZIndex = 6, Parent = stick }, { corner(17) })
+	Position = UDim2.fromScale(0.5, 0.5), ZIndex = 6, Visible = false, Parent = stick }, { corner(17) })
 bg(stickKnob, "btn")
 local stickTouch = nil
 local stickAxis = Vector2.zero
@@ -1883,12 +1885,31 @@ function explorerRow(i, depth, order, match)
 	onTap(r, function()
 		local now = os.clock()
 		if lastTap.inst == i and now - lastTap.at < 0.45 then
+			-- A double tap opens a script, or Insert Object for a child of this instance (the chevron
+			-- is what expands a row).
 			lastTap.inst = nil
-			if isScript(i) then openScript(i) else toggle() end
+			Selection:Set({ i })
+			if isScript(i) then openScript(i)
+			else
+				objectMenu.Visible = false   -- showMenu toggles: always open it
+				showMenu(objectMenu)
+			end
 			return
 		end
 		lastTap.inst, lastTap.at = i, now
-		Selection:Set({ i })
+		if sel then
+			-- A tap on the selected row unselects it, once the double-tap window has passed without a
+			-- second tap (which opens Insert Object instead).
+			task.delay(0.45, function()
+				if lastTap.inst == i and lastTap.at == now then
+					local list = selected()
+					local at = table.find(list, i)
+					if at then table.remove(list, at); Selection:Set(list) end
+				end
+			end)
+		else
+			Selection:Set({ i })
+		end
 	end)
 end
 
@@ -1952,6 +1973,12 @@ function renderExplorer()
 	if count == 0 then
 		text({ text = "Nothing open matches.", color = "dim", frame = UDim2.new(1, 0, 0, 44) }).Parent = body
 	end
+	-- Empty space under the tree: a tap there unselects everything, as in Studio's Explorer.
+	onTap(make("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, LayoutOrder = order + 1,
+		Size = UDim2.new(1, 0, 0, 160), Parent = body }), function()
+		lastTap.inst = nil
+		Selection:Set({})
+	end)
 end
 
 ---------------------------------------------------------------- properties
@@ -2730,6 +2757,8 @@ function unmount()
 	_G.__sdTouch = nil
 end
 _G.__sdTouch = unmount
+-- The plugin object for the app's MCP side (plugin components such as the Tools list need it).
+_G.__sdPlugin = plugin
 
 function mount()
 	gui.Parent = CoreGui
@@ -2919,6 +2948,11 @@ elseif plugin then
 					elseif cmd == "redo" then CHS:Redo()
 					elseif cmd == "parts" then showMenu(partMenu)
 					elseif cmd == "insertobject" then showMenu(objectMenu)
+					elseif cmd == "closescript" then
+						-- Back to the 3D view: close the open script tabs (Studio keeps unsaved edits in the place).
+						for _, doc in game:GetService("ScriptEditorService"):GetScriptDocuments() do
+							if not doc:IsCommandBar() then doc:CloseAsync() end
+						end
 					elseif cmd == "file" then
 						fileMenu.Visible = not fileMenu.Visible
 						colorMenu.Visible, insertMenu.Visible, modeMenu.Visible = false, false, false
@@ -2942,6 +2976,13 @@ elseif plugin then
 			task.wait(0.25)
 		end
 	end)
+	-- A script open in Studio's editor: the app shows the editor instead of the 3D view (fill.py follows
+	-- these lines in Studio's log).
+	local function reportScript()
+		print("[StudioDroid] " .. (StudioService.ActiveScript and "script" or "noscript"))
+	end
+	on(StudioService:GetPropertyChangedSignal("ActiveScript"), reportScript)
+	if StudioService.ActiveScript then reportScript() end
 	update()
 else
 	mount()
