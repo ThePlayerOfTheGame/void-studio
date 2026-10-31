@@ -28,6 +28,7 @@ from controlbridge import Controls  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
 
 MODE = '/tmp/studio-droid-mode'
+CLOSING = '/tmp/studio-droid-closing'  # studio.sh close: when Studio was last asked to close
 REQUEST = '/tmp/studio-droid-request'   # for the app: "places" (the touch layout asks for the place picker)
 COMMAND = '/tmp/studio-droid-command'    # native mobile chrome: play/pause/stop/client/server, plugin actions
 LOGS = os.path.expanduser(os.environ.get('WINEPREFIX', '/root/prefix')) + '/drive_c/users/' + os.environ.get('USER', 'user') \
@@ -49,6 +50,7 @@ MENUS = StudioMenus()
 MENUS_CHECK = [0.0]
 SCRIPT = False      # a script is open in Studio's editor (the touch plugin's "script"/"noscript")
 SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
+SIGNIN_READY_AT = 0.0  # login plugin started; allow its first frames to render before revealing it
 
 
 def display():
@@ -194,7 +196,7 @@ class DialogMirror:
         except (OSError, subprocess.TimeoutExpired):
             return None
 
-    def read(self, dlg):
+    def read(self, dlg, main_name=None):
         """The dialog's contents if read, else None; a read runs in the background (UI Automation takes seconds
         under Wine): the loop keeps reporting meanwhile, so the app learns at once when the dialog closes
         (a place opening behind a "Save changes?" prompt got its loading cover back seconds late)."""
@@ -208,11 +210,19 @@ class DialogMirror:
             self.next = now + 1.5
 
             def work(key=key, name=dlg.name, w=dlg.w, h=dlg.h, window=dlg.id):
-                done = self.helper('read', name, w, h)
-                try:
-                    info = json.loads(done.stdout.strip().splitlines()[-1]) if done and done.returncode == 0 else None
-                except (ValueError, IndexError):
-                    info = None
+                # Qt's own accessibility first (studiomenu.dll): UI Automation under Wine is slow and
+                # finds nothing in some of Studio's dialogs.
+                info = MENUS.ask('dialog %d %d' % (w, h))
+                if info and info.get('buttons'):
+                    info['via'] = 'qt'
+                else:
+                    info = save_prompt(dlg, main_name) if info is not None else None
+                if not info:
+                    done = self.helper('read', name, w, h)
+                    try:
+                        info = json.loads(done.stdout.strip().splitlines()[-1]) if done and done.returncode == 0 else None
+                    except (ValueError, IndexError):
+                        info = None
                 if info and info.get('buttons') and self.key == key:
                     info['window'] = window
                     self.info = info
@@ -227,12 +237,13 @@ class DialogMirror:
         if not info or len(parts) != 3 or parts[1] not in ('press', 'toggle') or not parts[2].isdigit():
             return
         n = int(parts[2])
-        done = self.helper(parts[1], info['title'], info['rect'][2], info['rect'][3], n)
-        if parts[1] == 'press' and (not done or done.returncode != 0):
-            # No Invoke pattern: click the button where Studio drew it.
-            buttons = info.get('buttons', [])
-            if n < len(buttons):
-                x, y, w, h = buttons[n]['rect']
+        # Read through Qt (no UI Automation patterns): a click where Studio drew it, as for a missing Invoke.
+        done = None if info.get('via') == 'qt' else \
+            self.helper(parts[1], info['title'], info['rect'][2], info['rect'][3], n)
+        if not done or done.returncode != 0:
+            items = info.get('buttons' if parts[1] == 'press' else 'checks', [])
+            if n < len(items):
+                x, y, w, h = items[n]['rect']
                 display().click(x + w // 2, y + h // 2)
         if parts[1] == 'toggle':
             self.key = None   # read again: the checkbox changed
@@ -242,6 +253,75 @@ class DialogMirror:
 
 
 DIALOG = DialogMirror()
+
+
+def button_row(x, y, w, h):
+    """The buttons along the bottom of a dialog Studio draws as one surface, as [x, y, w, h] in X pixels,
+    left to right: runs of non-background pixels on the lower rows, apart by a background gap."""
+    xd = xlib.Display()
+    try:
+        top = y + h // 2
+        rows = xd.pixels(x, top, w, h - h // 2)
+    finally:
+        xd.close()
+    if not rows:
+        return []
+    counts = {}
+    for row in rows:
+        for px in row:
+            counts[px] = counts.get(px, 0) + 1
+    bg = max(counts, key=counts.get)   # the content's own colour, around the buttons
+    margin = max(4, w // 40)
+
+    def runs(row):
+        out, start = [], None
+        for i in range(margin, w - margin):
+            on = sum(abs(a - b) for a, b in zip(row[i], bg)) > 24
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                out.append((start, i - start))
+                start = None
+        return [r for r in out if r[1] >= 24]   # buttons, not text specks or a frame line
+
+    found = [runs(row) for row in rows]
+    best_y = max(range(len(rows)), key=lambda k: len(found[k]))   # the first row with the most runs
+    best = found[best_y]
+    if not best:
+        return []
+    # The buttons' height: the rows around best_y where the first button's left edge is still filled
+    # (its label breaks the runs on the rows it crosses).
+    edge = best[0][0] + 3
+
+    def filled(k):
+        return sum(abs(a - b) for a, b in zip(rows[k][edge], bg)) > 24
+    first = last = best_y
+    while first > 0 and filled(first - 1):
+        first -= 1
+    while last < len(rows) - 1 and filled(last + 1):
+        last += 1
+    return [[x + bx, top + first, bw, last - first + 1] for bx, bw in best]
+
+
+def save_prompt(dlg, main_name):
+    """Studio's "Save changes?" prompt when the app asked Studio to close: it is drawn as one surface
+    (no text or buttons for UI Automation or Qt's accessibility), so its known contents with the
+    buttons where they are drawn. None for anything else (shown zoomed, as before)."""
+    try:
+        with open(CLOSING) as f:
+            asked = float(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if dlg.name != 'RobloxStudio' or not 0 <= time.time() - asked <= 120:
+        return None
+    buttons = button_row(dlg.x, dlg.y, dlg.w, dlg.h)
+    if len(buttons) != 3:
+        return None
+    place = re.split(r'[\\/]', (main_name or '').replace(' - Roblox Studio', '').strip())[-1]
+    return {'title': 'Save changes?', 'rect': [dlg.x, dlg.y, dlg.w, dlg.h], 'via': 'qt',
+            'text': ['Save changes to %s?' % place if place else 'Save your changes before closing?'],
+            'buttons': [{'name': n, 'rect': r, 'enabled': True} for n, r in zip(("Save", "Don't Save", "Cancel"), buttons)],
+            'checks': []}
 
 
 def plugin_init_dialog(tree, main):
@@ -311,11 +391,18 @@ class StudioLog:
         # auth code arriving). Studio's page turns white from here until the app leaves it.
         if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
             events.append(b'signedin')
+        if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
+            try:
+                if os.path.getmtime(newest) >= os.path.getmtime(SIGNIN):
+                    events.append(b'signinready')
+            except OSError:
+                pass
         if fresh:
             # Recover layout/play readiness on helper restart, but never replay old file/place actions.
             keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
             keep.extend([e for e in events if e in (b'script', b'noscript')][-1:])
             keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
+            keep.extend(e for e in events if e in (b'signinready', b'signedin'))
             events = keep
         return events
 
@@ -341,12 +428,15 @@ def report(text):
 def signin_card(tree, win):
     """Studio's sign-in page is one fixed-size card (880 x 494 at 96 DPI) centred in Studio's main window
     below its 26-pixel top strip (measured at 2264x943 and 1920x1080). The app shows its pieces stacked."""
-    global SIGNED_IN
+    global SIGNED_IN, SIGNIN_READY_AT
     if not os.path.exists(SIGNIN):
         SIGNED_IN = False
+        SIGNIN_READY_AT = 0.0
         return ''
     if SIGNED_IN:
         return 'signin done\n'
+    if not SIGNIN_READY_AT or time.monotonic() < SIGNIN_READY_AT:
+        return 'signin loading\n'
     scale = int(os.environ.get('SD_DPI', '96') or 96) / 96
     cw, ch, strip = round(880 * scale), round(494 * scale), round(26 * scale)
     x, y, w, h = win.geometry()
@@ -414,7 +504,7 @@ class MobileFit:
                         and other.w <= size[0] and other.h <= size[1]:
                     display().move(other.id, (size[0] - other.w) // 2, (size[1] - other.h) // 2)
                 # Read through UI Automation, it becomes the app's own sheet (Studio's stays behind it).
-                info = DIALOG.read(other) if other else None
+                info = DIALOG.read(other, main.name) if other else None
                 report_page(size, dialog_crop(other, size) if other else 'crop off dialog', page, ui, info)
             return
         view = view_window(tree)
@@ -691,7 +781,7 @@ def handle_command(tree):
 
 
 def main():
-    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SCRIPT
+    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SCRIPT
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
@@ -717,7 +807,7 @@ def main():
             log_path, ui = log.path, False
             PLAY, TESTING = False, False
         for what in events:
-            if what in (b'places', b'openfile', b'import', b'importmodel', b'desktop') \
+            if what in (b'places', b'closeplace', b'openfile', b'import', b'importmodel', b'desktop') \
                     or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
                 PLAY = False
                 request(what.decode())
@@ -725,6 +815,8 @@ def main():
                 SCRIPT = what == b'script'
             elif what == b'signedin':
                 SIGNED_IN = True
+            elif what == b'signinready':
+                SIGNIN_READY_AT = time.monotonic() + 2.0
             elif what == b'play':
                 PLAY, TESTING = True, True
             elif what == b'playstarting':

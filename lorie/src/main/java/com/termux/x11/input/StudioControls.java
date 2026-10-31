@@ -53,6 +53,10 @@ public final class StudioControls {
     private int stickTouches;
     private int moveId = -1, rawId = -1;
     private boolean lastJump, lastActive, rawStick, dynamicStick;
+    private boolean protectStickBlocks;
+
+    /** Editor buttons remain clickable even when the dynamic stick's touch region overlaps them. */
+    public void protectStickBlocks(boolean protect) { protectStickBlocks = protect; }
     private float lastMoveX, lastMoveY, lastStickX, lastStickY;
     private boolean lastStickActive;
     private long lastTapAt;
@@ -96,7 +100,9 @@ public final class StudioControls {
         Finger finger = new Finger();
         finger.x = finger.startX = x;
         finger.y = finger.startY = y;
-        if (stick != null && stick.contains(x, y) && moveId < 0 && !(rawStick && rawId >= 0)) {
+        boolean blocked = false;
+        if (protectStickBlocks) for (Rect block : blocks) if (block.contains(x, y)) { blocked = true; break; }
+        if (stick != null && stick.contains(x, y) && !blocked && moveId < 0 && !(rawStick && rawId >= 0)) {
             if (rawStick) finger.role = RAW;
             else { finger.role = MOVE; moveId = id; stickTouches++; }
         } else if (jump != null && jump.contains(x, y)) {

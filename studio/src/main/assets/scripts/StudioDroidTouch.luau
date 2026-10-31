@@ -623,9 +623,11 @@ local TOOLS = { { "select", Enum.RibbonTool.Select }, { "move", Enum.RibbonTool.
 	{ "rotate", Enum.RibbonTool.Rotate } }
 local currentTool = nil -- camera navigation is the default; tapping an active tool turns it off
 local cameraSurface
-function selectTool(name)
+function selectTool(name, absolute)
 	if name == "none" then name = nil end
-	if name == currentTool then name = nil end
+	-- Android sends the desired state, while the plugin's own buttons toggle on a repeated tap.
+	-- Treating a repeated Android command as a toggle desynchronizes Studio from the highlighted button.
+	if not absolute and name == currentTool then name = nil end
 	for _, t in TOOLS do
 		if t[1] == name then
 			if plugin then
@@ -651,7 +653,9 @@ toolPill.Parent, toolPill.LayoutOrder = topBar, 6
 
 local openPalette -- forward: the selection strip's Color button (the BrickColor palette)
 local chip = padFrame({ size = UDim2.fromOffset(0, 48), auto = Enum.AutomaticSize.X, radius = 24 })
-chip.AnchorPoint, chip.Visible = Vector2.zero, false
+-- CameraNavigation is a full-viewport transparent button created later. With equal ZIndex it
+-- intercepts the selection strip even though the selected part and its buttons remain visible.
+chip.AnchorPoint, chip.Visible, chip.ZIndex = Vector2.zero, false, 10
 padding(0, 4, 0, 14).Parent = chip
 row(2).Parent = chip
 local chipIcon = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(18, 18), LayoutOrder = 1, Parent = chip })
@@ -804,9 +808,10 @@ function fileMenuItems()
 	fileItem("Open from Roblox", "places")
 	fileItem("Recent", nil, "Recent places are in the app's place list")
 	fileSeparator()
+	-- Local files have PlaceId 0 too; they must be closable with Studio's save prompt.
+	fileItem("Close Place", "closeplace")
+	fileSeparator()
 	if game.PlaceId ~= 0 then
-		fileItem("Close Place", "places")
-		fileSeparator()
 		fileItem("Import", "import")
 		fileItem("Import Roblox Model", "importmodel")
 		fileItem("Export as .obj", nil, "OBJ export is not available in mobile mode yet")
@@ -839,7 +844,7 @@ function fileMenuItems()
 	fileItem("Customize Shortcuts", nil, "Customize Shortcuts are available in desktop mode")
 	fileItem("Open Auto Saves", nil, "Auto Saves are available in desktop mode")
 	fileItem("About Roblox Studio", nil, "Roblox Studio")
-	fileItem("Exit", nil, "Use Android back to leave Studio")
+	fileItem("Exit", "closeplace")
 end
 fileMenuItems()
 local fileButton = make("TextButton", { AutoButtonColor = false, Text = "File", TextSize = 13, FontFace = Font.new(FONT, W.Bold),
@@ -2833,7 +2838,7 @@ if plugin and PLAY_DM then
 		gui.Enabled = true
 		topBarFrame.Visible, nav.Visible = false, false
 		if cmd:sub(1, 4) == "tab:" then setTab(cmd:sub(5))
-		elseif cmd:sub(1, 5) == "tool:" then selectTool(cmd:sub(6))
+		elseif cmd:sub(1, 5) == "tool:" then selectTool(cmd:sub(6), true)
 		elseif cmd ~= "showui" then return "unknown" end
 		return "ok"
 	end
@@ -2965,7 +2970,7 @@ elseif plugin then
 					elseif cmd:sub(1, 5) == "tool:" then
 						-- A tool picked from a panel tab brings back the 3D view it works in.
 						if current ~= nil then setTab("view") end
-						selectTool(cmd:sub(6))
+						selectTool(cmd:sub(6), true)
 					elseif cmd:sub(1, 4) == "tab:" then gui.Enabled = true; setTab(cmd:sub(5))
 					end
 				end)

@@ -37,6 +37,7 @@ public class RuntimeService extends Service {
     static final String ACTION_LINK = "link";            // pass a roblox-studio(-auth): link to Studio
     static final String ACTION_OPEN = "open";            // open a place (link or file) from the place picker
     static final String ACTION_CLOSE = "close";          // close the current Studio session
+    static final String ACTION_CLOSE_PLACE = "close_place"; // ask Studio to close; never force unsaved work
     private static final String TAG = "StudioDroid";
     private static final String CHANNEL = "runtime";
 
@@ -185,6 +186,21 @@ public class RuntimeService extends Service {
         }, "close Studio").start();
     }
 
+    /** Request Studio's own close, without a timeout that could discard unsaved changes or ignore Cancel. */
+    private void closePlace() {
+        new Thread(() -> {
+            if (!studioRunning()) return;
+            try {
+                Process closer = Runtime.script(this, false, "studio.sh", "close")
+                        .redirectOutput(Runtime.logFile(this, "close")).start();
+                if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
+                    closer.destroyForcibly(); // Only the helper, never the Studio process or its save dialog.
+            } catch (IOException | InterruptedException e) {
+                Log.e(TAG, "cannot request close of the place", e);
+            }
+        }, "request close place").start();
+    }
+
     private void passLink(String uri) {
         if (uri == null || !(uri.startsWith("roblox-studio:") || uri.startsWith("roblox-studio-auth:")) || !ready(this))
             return;
@@ -226,6 +242,8 @@ public class RuntimeService extends Service {
             passLink(intent.getStringExtra("uri"));
         else if (ACTION_CLOSE.equals(action))
             closeStudio();
+        else if (ACTION_CLOSE_PLACE.equals(action))
+            closePlace();
         else if (ACTION_OPEN.equals(action))
             open(intent.getStringExtra("target"));
         return START_NOT_STICKY;

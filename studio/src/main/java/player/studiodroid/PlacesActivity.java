@@ -24,6 +24,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.PopupMenu;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -84,6 +85,13 @@ public class PlacesActivity extends Activity {
     private FrameLayout frame;
     private View drawer, scrim;
     private LinearLayout drawerItems;
+    private int loadGeneration;
+    private long switchingTo;
+    private View switchingScreen;
+    private JSONObject accountList;
+    private boolean accountsLoading;
+    private PopupWindow accountPopup;
+    private LinearLayout accountMenu;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -183,7 +191,8 @@ public class PlacesActivity extends Activity {
         state = text("Loading your places…", 15, DIM, true);
         state.setPadding(px(12), px(16), px(12), px(16));
         File cache = cacheFile();
-        if (cache.exists()) {
+        // Sign-in can change the account while an older account's picker cache still exists.
+        if (!getIntent().getBooleanExtra("refreshAccount", false) && cache.exists()) {
             try {
                 data = new JSONObject(new String(Files.readAllBytes(cache.toPath())));
             } catch (IOException | JSONException ignored) {
@@ -197,6 +206,7 @@ public class PlacesActivity extends Activity {
         fresh = data != null;
         draw();
         load();
+        refreshAccounts();
     }
 
     @Override
@@ -235,10 +245,10 @@ public class PlacesActivity extends Activity {
     }
 
     private void load() {
-        load(0);
+        load(0, loadGeneration);
     }
 
-    private void load(int attempt) {
+    private void load(int attempt, int generation) {
         pool.execute(() -> {
             if (attempt == 0) {
                 try {
@@ -249,10 +259,14 @@ public class PlacesActivity extends Activity {
             }
             String json = run("list");
             handler.post(() -> {
-                if (dead)
+                if (dead || generation != loadGeneration)
                     return;
                 try {
                     JSONObject fresh = new JSONObject(json);
+                    JSONObject user = fresh.optJSONObject("user");
+                    if (switchingTo != 0 && (!fresh.optBoolean("signedIn") || user == null
+                            || user.optLong("id") != switchingTo))
+                        throw new JSONException("account not ready");
                     data = fresh;
                     if (fresh.optBoolean("signedIn")) {
                         this.fresh = true;
@@ -261,20 +275,29 @@ public class PlacesActivity extends Activity {
                         // Studio may finish login between two reads of user.reg. Retry only while a
                         // credential exists; a genuinely signed-out account should see the sign-in
                         // button on the first result instead of waiting through four retries.
-                        handler.postDelayed(() -> load(attempt + 1), 2500);
+                        handler.postDelayed(() -> load(attempt + 1, generation), 2500);
                         return;
                     } else {
                         this.fresh = true;
                     }
                 } catch (JSONException | IOException e) {
                     if (attempt < 4) {
-                        handler.postDelayed(() -> load(attempt + 1), 2500);
+                        handler.postDelayed(() -> load(attempt + 1, generation), 2500);
                         return;
+                    }
+                    if (switchingTo != 0) {
+                        switchingTo = 0;
+                        hideSwitchingScreen();
+                        data = null;
                     }
                     if (data == null) {
                         this.fresh = true;
                         state.setText("Couldn't load your places. Check the connection and try again.");
                     }
+                }
+                if (switchingTo != 0) {
+                    switchingTo = 0;
+                    hideSwitchingScreen();
                 }
                 draw();
             });
@@ -283,58 +306,190 @@ public class PlacesActivity extends Activity {
 
     // ---------------------------------------------------------------- accounts
 
-    /** Studio's signed-in accounts (Studio keeps several; one is active) and "Add another account". */
+    /** Show immediately, even while Wine is still reading the account list. */
     private void showAccounts(View anchor) {
-        // Its own thread: the page's loading (places.py list, thumbnails) can hold the pool for many seconds.
+        if (accountPopup != null) accountPopup.dismiss();
+        accountMenu = new LinearLayout(this);
+        accountMenu.setOrientation(LinearLayout.VERTICAL);
+        accountMenu.setPadding(px(6), px(6), px(6), px(6));
+        accountMenu.setBackground(round(RAISE, px(8), LINE));
+        accountPopup = new PopupWindow(accountMenu, Math.min(px(300), getResources().getDisplayMetrics().widthPixels - px(16)),
+                ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        accountPopup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        accountPopup.setOutsideTouchable(true);
+        accountPopup.setElevation(px(12));
+        populateAccounts();
+        accountPopup.showAsDropDown(anchor, 0, 0, Gravity.END);
+        if (accountList == null) refreshAccounts();
+    }
+
+    private void refreshAccounts() {
+        if (accountsLoading || dead) return;
+        accountsLoading = true;
+        int generation = loadGeneration;
         accountsThread(() -> {
             JSONObject found = null;
             try {
+                // The picker also updates these scripts at startup. Wait for that update before executing
+                // places.py, rather than racing a partially written file on slower devices.
+                RuntimeService.installAssets(this, Runtime.rootfs(this));
                 found = new JSONObject(run("accounts"));
-            } catch (JSONException ignored) {
+            } catch (JSONException | IOException e) {
+                Log.w(TAG, "could not load account list", e);
             }
             JSONObject result = found;
             handler.post(() -> {
                 if (dead) return;
-                android.widget.PopupMenu menu = new android.widget.PopupMenu(this, anchor, Gravity.END);
-                JSONArray list = result != null ? result.optJSONArray("accounts") : null;
-                long active = result != null ? result.optLong("active", 0) : 0;
-                for (int i = 0; list != null && i < list.length(); i++) {
-                    JSONObject a = list.optJSONObject(i);
-                    if (a == null) continue;
-                    long id = a.optLong("id");
-                    android.view.MenuItem item = menu.getMenu().add(0, i, i, "@" + a.optString("name"));
-                    item.setCheckable(true);
-                    item.setChecked(id == active);
-                    item.setOnMenuItemClickListener(m -> {
-                        if (id != active) switchAccount(id, a.optString("name"));
-                        return true;
-                    });
+                accountsLoading = false;
+                if (generation != loadGeneration) {
+                    refreshAccounts();
+                    return;
                 }
-                menu.getMenu().add(1, 1000, 1000, "Add another account").setOnMenuItemClickListener(m -> {
-                    addAccount();
-                    return true;
-                });
-                menu.show();
+                accountList = result;
+                if (accountPopup != null && accountPopup.isShowing()) populateAccounts();
             });
         });
     }
 
+    private void populateAccounts() {
+        if (accountMenu == null) return;
+        accountMenu.removeAllViews();
+        JSONObject result = accountList;
+        if (result == null) {
+            TextView loading = text(accountsLoading ? "Loading accounts…" : "Couldn't load accounts. Tap to retry.", 14, DIM, false);
+            loading.setPadding(px(12), px(14), px(12), px(14));
+            if (!accountsLoading) loading.setOnClickListener(v -> { refreshAccounts(); populateAccounts(); });
+            accountMenu.addView(loading);
+        }
+        JSONArray list = result != null ? result.optJSONArray("accounts") : null;
+        long active = result != null ? result.optLong("active", 0) : 0;
+        JSONObject previous = null;
+        for (int i = 0; list != null && i < list.length(); i++) {
+            JSONObject account = list.optJSONObject(i);
+            if (account != null && account.optLong("id") == active) previous = account;
+        }
+        final JSONObject from = previous;
+        for (int i = 0; list != null && i < list.length(); i++) {
+            JSONObject a = list.optJSONObject(i);
+            if (a == null) continue;
+            long id = a.optLong("id");
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(px(10), px(5), px(10), px(5));
+            row.setBackground(pressable());
+            ImageView avatar = new ImageView(this);
+            avatar.setBackground(round(PANEL, px(18), 0));
+            avatar.setClipToOutline(true);
+            avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            avatar.setImageResource(android.R.drawable.ic_menu_myplaces);
+            row.addView(avatar, new LinearLayout.LayoutParams(px(36), px(36)));
+            loadIcon(avatar, a.optString("picture"));
+            TextView label = text("@" + a.optString("name"), 15, TEXT, false);
+            label.setPadding(px(12), 0, px(8), 0);
+            row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+            if (id == active) row.addView(text("✓", 18, ACCENT, true));
+            row.setOnClickListener(v -> {
+                if (accountPopup != null) accountPopup.dismiss();
+                if (id != active) switchAccount(id, from, a);
+            });
+            accountMenu.addView(row, new LinearLayout.LayoutParams(-1, px(52)));
+        }
+        View separator = new View(this);
+        separator.setBackgroundColor(LINE);
+        accountMenu.addView(separator, new LinearLayout.LayoutParams(-1, Math.max(1, px(1))));
+        TextView add = text("+   Add another account", 15, TEXT2, false);
+        add.setGravity(Gravity.CENTER_VERTICAL);
+        add.setPadding(px(12), 0, px(12), 0);
+        add.setBackground(pressable());
+        add.setOnClickListener(v -> {
+            if (accountPopup != null) accountPopup.dismiss();
+            addAccount();
+        });
+        accountMenu.addView(add, new LinearLayout.LayoutParams(-1, px(50)));
+        if (accountPopup != null && accountPopup.isShowing()) accountPopup.update();
+    }
+
     /** Studio reads its active account when it starts: close it, switch, and reload the places. */
-    private void switchAccount(long id, String name) {
-        Toast.makeText(this, "Switching to @" + name + "…", Toast.LENGTH_SHORT).show();
+    private void switchAccount(long id, JSONObject from, JSONObject to) {
+        if (switchingTo != 0) return;
+        int generation = ++loadGeneration;
+        switchingTo = id;
+        showSwitchingScreen(from, to);
+        // This cache belongs to the old account, including across an interrupted switch.
+        if (cacheFile().exists() && !cacheFile().delete()) Log.w(TAG, "could not invalidate places cache");
         accountsThread(() -> {
             closeStudioAndWait();
-            run("switch", String.valueOf(id));
+            String result = RuntimeService.studioRunning() ? "" : run("switch", String.valueOf(id));
             handler.post(() -> {
-                if (dead) return;
+                if (dead || generation != loadGeneration) return;
+                try {
+                    if (!new JSONObject(result).optBoolean("ok")) throw new JSONException("switch failed");
+                } catch (JSONException e) {
+                    switchingTo = 0;
+                    hideSwitchingScreen();
+                    Toast.makeText(this, "Couldn't switch accounts. Please try again.", Toast.LENGTH_LONG).show();
+                    return;
+                }
                 data = null;
+                fresh = false;
+                page = "home";
+                accountList = null;
+                refreshAccounts();
                 load();
             });
         });
     }
 
+    private void showSwitchingScreen(JSONObject from, JSONObject to) {
+        FrameLayout cover = new FrameLayout(this);
+        cover.setBackgroundColor(0xff121215);
+        cover.setClickable(true);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER);
+        LinearLayout avatars = new LinearLayout(this);
+        avatars.setGravity(Gravity.CENTER);
+        avatars.addView(accountAvatar(from));
+        TextView arrow = text("→", 30, TEXT2, false);
+        arrow.setGravity(Gravity.CENTER);
+        avatars.addView(arrow, new LinearLayout.LayoutParams(px(70), px(80)));
+        avatars.addView(accountAvatar(to));
+        content.addView(avatars);
+        TextView title = text("Switching accounts…", 21, TEXT, true);
+        title.setGravity(Gravity.CENTER);
+        title.setPadding(0, px(24), 0, px(8));
+        content.addView(title);
+        TextView name = text("@" + to.optString("name"), 15, TEXT2, false);
+        name.setGravity(Gravity.CENTER);
+        content.addView(name);
+        ProgressBar progress = new ProgressBar(this);
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(px(36), px(36));
+        progressParams.topMargin = px(24);
+        content.addView(progress, progressParams);
+        cover.addView(content, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        frame.addView(cover, new FrameLayout.LayoutParams(-1, -1));
+        switchingScreen = cover;
+    }
+
+    private View accountAvatar(JSONObject account) {
+        ImageView image = new ImageView(this);
+        image.setBackground(round(RAISE, px(40), LINE));
+        image.setClipToOutline(true);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setImageResource(android.R.drawable.ic_menu_myplaces);
+        image.setLayoutParams(new LinearLayout.LayoutParams(px(80), px(80)));
+        if (account != null) loadIcon(image, account.optString("picture"));
+        return image;
+    }
+
+    private void hideSwitchingScreen() {
+        if (switchingScreen != null) frame.removeView(switchingScreen);
+        switchingScreen = null;
+    }
+
     /** No active account: Studio's sign-in page adds the next one (the others stay signed in). */
     private void addAccount() {
+        if (cacheFile().exists() && !cacheFile().delete()) Log.w(TAG, "could not invalidate places cache");
         Toast.makeText(this, "Opening the sign-in page…", Toast.LENGTH_SHORT).show();
         accountsThread(() -> {
             closeStudioAndWait();

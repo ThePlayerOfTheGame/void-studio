@@ -297,11 +297,14 @@ start_fill() {
 }
 
 # Studio doesn't add places it is handed on the command line to its own recent list (its registry
-# list stays empty on the phone), so the app keeps one: newest first, at most 40 experiences.
+# list stays empty on the phone), so the app keeps one per account: newest first, at most 40 experiences.
 remember_recent() {
-    local u f=/root/.studio-droid-recent
+    local u id f
     u=$(printf '%s' "$1" | sed -n 's/.*universeId:\([0-9][0-9]*\).*/\1/p')
     [ -n "$u" ] || return 0
+    id=$(PYTHONPATH=/opt/studio-droid/scripts python3 -c 'import places; print(places.active_user(places.registry()) or "")')
+    [ -n "$id" ] || return 0
+    f=/root/.studio-droid-recent.$id
     { echo "$u"; grep -vx "$u" "$f" 2>/dev/null; } | head -40 > "$f.part" && mv -f "$f.part" "$f"
 }
 
@@ -414,7 +417,9 @@ open)
     exit 0
     ;;
 close)
-    # Close Studio like its close button (it asks about unsaved changes first).
+    # Close Studio like its close button (it asks about unsaved changes first). fill.py mirrors the
+    # resulting save prompt, which nothing can read, only while this marker is fresh.
+    date +%s > /tmp/studio-droid-closing
     $WINE "$STUDIOWIN" close
     exit 0
     ;;

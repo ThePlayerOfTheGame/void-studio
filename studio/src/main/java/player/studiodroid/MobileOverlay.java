@@ -260,8 +260,7 @@ final class MobileOverlay {
         if (enabled) {
             // Put the cover in the decor before changing X11's resolution. The preference change can
             // trigger a relayout immediately, so the first intermediate Studio frame must already be masked.
-            if (!signingIn)
-                addCover(activity, root);
+            addCover(activity, root);
             // The view's size decides the 3D view's size; rotation changes it.
             pendingLayout = () -> {
                 if (!enabled || activity.isDestroyed())
@@ -348,6 +347,11 @@ final class MobileOverlay {
             activity.getLorieView().setKeyboardVisible("keyboard show".equals(action));
         } else if ("places".equals(action)) {
             activity.startActivity(new Intent(activity, PlacesActivity.class));
+        } else if ("closeplace".equals(action)) {
+            // Keep the editor visible for Studio's save/discard/cancel dialog. Only go to the picker
+            // after Studio actually exits; Cancel leaves the current place and its edits untouched.
+            activity.startForegroundService(new Intent(activity, RuntimeService.class).setAction(RuntimeService.ACTION_CLOSE_PLACE));
+            startStudioWatch(activity);
         } else if ("openfile".equals(action) || "import".equals(action) || "importmodel".equals(action)) {
             activity.startActivity(new Intent(activity, FilePickerActivity.class)
                     .putExtra(FilePickerActivity.EXTRA_ACTION, action));
@@ -478,6 +482,7 @@ final class MobileOverlay {
             dismissedKey = answeredKey;
             root.removeView(sheet);
             sheetKey = null;
+            applyCrop(activity);   // Studio's dialog, zoomed, in place of the sheet
         });
         card.addView(studio, new LinearLayout.LayoutParams(-1, -2));
 
@@ -523,14 +528,14 @@ final class MobileOverlay {
         icon.setImageResource(R.drawable.studio_logo);
         card.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
 
-        String name = opening != null ? opening : placeName != null ? placeName : "Roblox Studio";
+        String name = signingIn ? "Roblox Studio" : opening != null ? opening : placeName != null ? placeName : "Roblox Studio";
         TextView title = coverText(activity, name, 20, TEXT, true);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setPadding(0, (int) (14 * density), 0, 0);
         card.addView(title);
 
-        String creator = openingCreator;
+        String creator = signingIn ? null : openingCreator;
         if (creator != null && !creator.isEmpty()) {
             TextView by = coverText(activity, creator, 14, TEXT2, false);
             by.setSingleLine(true);
@@ -573,7 +578,8 @@ final class MobileOverlay {
         root.addView(cover, new FrameLayout.LayoutParams(-1, -1));
         cover.setElevation(999f);
         cover.bringToFront();
-        loadCoverArt(activity, art, icon, openingIcon);
+        if (!signingIn)
+            loadCoverArt(activity, art, icon, openingIcon);
     }
 
     private static TextView coverText(Context ctx, String text, float size, int color, boolean bold) {
@@ -720,7 +726,7 @@ final class MobileOverlay {
 
     private static String loadingText() {
         if (signingIn)
-            return "Signing in…";
+            return signInComplete ? "Signing in…" : "Loading sign-in…";
         // A play test is loading the game, not starting Studio.
         if (playStarting && !playReady)
             return "Loading game…";
@@ -764,7 +770,7 @@ final class MobileOverlay {
         //noinspection ResultOfMethodCallIgnored
         new File(XServerService.tmpDir(activity), SIGNIN).delete();
         activity.startForegroundService(new Intent(activity, RuntimeService.class).setAction(RuntimeService.ACTION_CLOSE));
-        activity.startActivity(new Intent(activity, PlacesActivity.class));
+        activity.startActivity(new Intent(activity, PlacesActivity.class).putExtra("refreshAccount", true));
         activity.finish();
     }
 
@@ -954,7 +960,7 @@ final class MobileOverlay {
             }
             // Studio's own sign-in page is the content, its two columns stacked for the upright phone.
             SignInLayer.apply(activity, signinCard);
-            showCover(activity, signInComplete);
+            showCover(activity, signInComplete || signinCard == null);
             return;
         }
         // When Play starts, Studio opens the game in a desktop tab. Crop to the play surface and
@@ -975,6 +981,7 @@ final class MobileOverlay {
             // catches up. Keep the last view cropped: re-showing the loading cover for a frame is far
             // worse than showing the previous frame's crop until the new one arrives.
             crop = lastViewportCrop;
+        view.setClearColor(0);
         int[] editor = editorCrop;
         if (scriptOpen && editor != null && dialogCrop == null && !playReady) {
             // The script editor, whole and as wide as the screen (text is never trimmed off the sides like the
@@ -984,6 +991,11 @@ final class MobileOverlay {
             int h = Math.min(area.height(), Math.round(editor[3] * k));
             int srcH = Math.round(h / k);
             view.setCrop(editor[0], editor[1], editor[2], srcH, new Rect(area.left, area.top, area.right, area.top + h));
+        } else if (dialogCrop != null && dialogCrop[2] > 0 && sheetKey != null) {
+            // The dialog is the app's own sheet: nothing behind it but a plain dark background (Studio's dialog,
+            // zoomed and cropped, showed through around the sheet). "Show Studio's dialog" brings it back.
+            view.setClearColor(0x16171a);
+            view.setCrop(dialogCrop[0], dialogCrop[1], 1, 1, new Rect(0, 0, 1, 1));
         } else if (dialogCrop != null && dialogCrop[2] > 0 && dialogCrop[3] > 0) {
             // A dialog is fitted whole (letterboxed, centred), never trimmed like the 3D view: every
             // button stays on the screen, as large as the space allows. Touches map through the same rect.
@@ -1466,6 +1478,9 @@ final class MobileOverlay {
                 }
                 sendCommand(activity, "tool:" + (chromeTool == null ? "none" : chromeTool));
                 updateChrome(activity);
+                // The plugin's layout may not change when a tool changes, so its file observer may
+                // never fire. Update touch routing now instead of leaving the previous tool mode active.
+                applyCrop(activity);
             });
             chromeTools[i] = cell;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1);

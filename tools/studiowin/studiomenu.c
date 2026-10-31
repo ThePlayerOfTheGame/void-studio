@@ -12,6 +12,10 @@
  *   clickmenubar NAME      a click on that menu bar item (opens its menu)
  *   focus                  the widget with keyboard focus: {"rect":[x,y,w,h],"role":N,"parents":[[x,y,w,h],...]}
  *                          (Studio's script editor when a script is open: the app shows that area)
+ *   dialog W H             the Studio dialog of about that size: {"title":..,"rect":..,"text":[..],
+ *                          "buttons":[{"name","rect","enabled"}],"checks":[..+"on"]}
+ *   popupat X Y            whether screen point X,Y is on one of Studio's popups other than a menu (the script
+ *                          editor's autocomplete): {"popup":true|false}
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
  * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true]} or {"separator":true,...}.
@@ -132,6 +136,56 @@ static int emit_children(void *iface)
         if (child) shown += emit_item(child, shown == 0);
     }
     return shown;
+}
+
+/*
+ * A dialog's texts, buttons or checkboxes, in tree order. UI Automation under Wine reads Studio's
+ * QMessageBox ("Save changes?") as an empty tree; Qt's own interface has its labels and buttons.
+ */
+enum { ROLE_STATICTEXT = 0x29, ROLE_PUSHBUTTON = 0x2B, ROLE_CHECKBOX = 0x2C, ST_INVISIBLE = 17 };
+static int dialog_shown;
+
+static int dialog_items(void *iface, int want, int depth)
+{
+    if (depth == 0) dialog_shown = 0;
+    int n = VCALL(iface, V_CHILDCOUNT, CountFn)(iface);
+    for (int i = 0; i < n && i < 200; i++) {
+        void *c = VCALL(iface, V_CHILD, ChildFn)(iface, i);
+        if (!c) continue;
+        uint64_t state = 0;
+        VCALL(c, V_STATE, StateFn)(c, &state);
+        if (state >> ST_INVISIBLE & 1) continue;
+        int role = VCALL(c, V_ROLE, RoleFn)(c);
+        if (role == want) {
+            void *name = NULL;
+            VCALL(c, V_TEXT, TextFn)(c, &name, 0 /* QAccessible::Name */);
+            const unsigned short *s = qt_utf16(&name);
+            if (!s || !*s) {   /* a label without a name: its value */
+                qt_string_dtor(&name);
+                name = NULL;
+                VCALL(c, V_TEXT, TextFn)(c, &name, 2 /* QAccessible::Value */);
+                s = qt_utf16(&name);
+            }
+            if (s && *s) {
+                int r[4] = {0};
+                VCALL(c, V_RECT, RectFn)(c, r);
+                if (dialog_shown++) emit(",");
+                if (want == ROLE_STATICTEXT) emit_utf16(s);
+                else {
+                    emit("{\"name\":");
+                    emit_utf16(s);
+                    emit(",\"rect\":[%d,%d,%d,%d],\"enabled\":%s", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1,
+                         state >> ST_DISABLED & 1 ? "false" : "true");
+                    if (want == ROLE_CHECKBOX) emit(",\"on\":%s", state >> ST_CHECKED & 1 ? "true" : "false");
+                    emit("}");
+                }
+            }
+            qt_string_dtor(&name);
+        } else if (depth < 8) {
+            dialog_items(c, want, depth + 1);
+        }
+    }
+    return dialog_shown;
 }
 
 static HWND windows[64];
@@ -329,6 +383,48 @@ static void run(const char *cmd)
             emit("%s[%d,%d,%d,%d,%d]", k ? "," : "", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1, VCALL(pi, V_ROLE, RoleFn)(pi));
         }
         emit("]}\n");
+    } else if (!strncmp(cmd, "dialog ", 7)) {
+        int w = 0, h = 0;
+        HWND best = NULL;
+        long best_score = -1;
+        if (sscanf(cmd + 7, "%d %d", &w, &h) == 2)
+            for (int i = 0; i < nwindows; i++) {
+                RECT r;
+                if (windows[i] == main_window || !GetWindowRect(windows[i], &r)) continue;
+                long score = labs((r.right - r.left) - w) + labs((r.bottom - r.top) - h);
+                if (best_score < 0 || score < best_score) { best = windows[i]; best_score = score; }
+            }
+        void *iface = best ? iface_of(best) : NULL;
+        if (!iface) {
+            emit("{}\n");
+            return;
+        }
+        WCHAR title[512] = {0};
+        RECT r;
+        GetWindowTextW(best, title, 512);
+        GetWindowRect(best, &r);
+        emit("{\"hwnd\":%llu,\"title\":", (unsigned long long)(uintptr_t)best);
+        emit_utf16((const unsigned short *)title);
+        emit(",\"rect\":[%ld,%ld,%ld,%ld]", r.left, r.top, r.right - r.left, r.bottom - r.top);
+        emit(",\"text\":[");
+        dialog_items(iface, ROLE_STATICTEXT, 0);
+        emit("],\"buttons\":[");
+        dialog_items(iface, ROLE_PUSHBUTTON, 0);
+        emit("],\"checks\":[");
+        dialog_items(iface, ROLE_CHECKBOX, 0);
+        emit("]}\n");
+    } else if (!strncmp(cmd, "popupat ", 8)) {
+        POINT pt = {0, 0};
+        int popup = 0;
+        if (sscanf(cmd + 8, "%ld %ld", &pt.x, &pt.y) == 2) {
+            HWND at = WindowFromPoint(pt), root = at ? GetAncestor(at, GA_ROOT) : NULL;
+            if (root && root != main_window && (GetWindowLongW(root, GWL_STYLE) & WS_POPUP)
+                    && !(GetWindowLongW(root, GWL_STYLE) & WS_CAPTION)) {
+                void *iface = iface_of(root);
+                popup = !iface || VCALL(iface, V_ROLE, RoleFn)(iface) != ROLE_POPUPMENU;
+            }
+        }
+        emit("{\"popup\":%s}\n", popup ? "true" : "false");
     } else if (!strncmp(cmd, "hide ", 5)) {
         hide_menus = cmd[5] == '1';
         if (hide_menus)

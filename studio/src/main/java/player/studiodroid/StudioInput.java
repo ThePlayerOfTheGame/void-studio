@@ -141,6 +141,12 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
                 if (panels) blocks = new StudioControls.Rect[] {new StudioControls.Rect(0, 0, width, height)};
                 StudioControls.Rect stick = rect(data.getJSONArray("stick"));
                 stickRect = stick;
+                if (!play && !panels && stick.w > 0 && stick.h > 0) {
+                    // The Luau pad is only the small resting icon, not the dynamic stick's touch region.
+                    // Accept a comfortable lower-left area while keeping the ring and sensitivity unchanged.
+                    float top = Math.min(stick.y, height * 0.65f);
+                    stick = new StudioControls.Rect(0, top, Math.max(stick.x + stick.w, width * 0.4f), height - top);
+                }
                 jumpRect = data.has("jump") ? rect(data.getJSONArray("jump")) : null;
                 // The editor's camera stick behaves like Play's dynamic stick, only the camera moves.
                 boolean dynamic = !play || stick.w > width * 0.4f;
@@ -152,6 +158,7 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
                 // Server view: the stick flies the camera and there is nothing to jump.
                 controls.layout(stick, client || !play ? rect(data.getJSONArray("jump")) : null, blocks,
                         (float) data.optDouble("scale", 1), dynamic);
+                controls.protectStickBlocks(!play);
                 controls.screen(width, height);
                 JSONArray rest = data.optJSONArray("rest");
                 controls.rest(rest != null && rest.length() == 4 ? new float[] {(float) rest.getDouble(0),
@@ -342,6 +349,16 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
                     showKeyboard(activity, view);
+                    // A tap on the autocomplete list only highlights the suggestion in Studio; Enter inserts it.
+                    final int ax = Math.round(p[0]), ay = Math.round(p[1]);
+                    new Thread(() -> {
+                        org.json.JSONObject at = PluginMenus.ask("popupat " + ax + " " + ay);
+                        if (at != null && at.optBoolean("popup"))
+                            handler.postDelayed(() -> {
+                                view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, true);
+                                view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, false);
+                            }, 120);
+                    }, "autocomplete tap").start();
                 } else if (scriptGesture == SELECT) {
                     releaseSelect(view, event.getX(), event.getY());
                 }

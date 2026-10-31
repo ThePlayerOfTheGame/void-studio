@@ -97,11 +97,20 @@ def accounts():
     m = re.search(r'^"users"="(.*)"$', body, re.M)
     users = {}
     if m:
-        raw = m[1].replace('\\"', '"').replace('\\\\', '\\').rstrip(';')
-        try:
-            users = json.loads(raw)
-        except ValueError:
-            users = {}
+        raw = m[1].replace('\\"', '"').replace('\\\\', '\\')
+        # Studio appends separate JSON objects delimited by semicolons, not one JSON object.
+        decoder = json.JSONDecoder()
+        while raw:
+            raw = raw.lstrip(' ;\t\r\n')
+            if not raw:
+                break
+            try:
+                entry, end = decoder.raw_decode(raw)
+            except ValueError:
+                break
+            if isinstance(entry, dict):
+                users.update(entry)
+            raw = raw[end:]
     signed = set(int(i) for i in re.findall(r'RobloxStudioAuth\.ROBLOSECURITY(\d+)\]', text))
     listed = [{'id': int(uid), 'name': info.get('username', uid), 'picture': info.get('profilePicUrl', '')}
               for uid, info in users.items() if uid.isdigit() and int(uid) in signed]
@@ -189,7 +198,8 @@ def recent_universes(text):
     """Experiences opened lately, newest first: the app's own list (studio.sh remember_recent; Studio
     doesn't record places it is handed), then Studio's, for ones opened from Studio itself."""
     try:
-        with open(RECENT) as f:
+        # The old shared history has no owner, so leave it untouched rather than showing it to another account.
+        with open(RECENT + '.' + str(USER_ID)) as f:
             mine = [int(line) for line in f if line.strip().isdigit()]
     except OSError:
         mine = []

@@ -12,6 +12,7 @@ X = ctypes.CDLL('libX11.so.6')
 D, W, I, U = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint
 X.XOpenDisplay.restype = D
 X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X.XCloseDisplay.argtypes = [D]
 X.XDefaultRootWindow.argtypes = [D]
 X.XDefaultRootWindow.restype = W
 X.XFree.argtypes = [D]
@@ -41,6 +42,16 @@ class Attributes(ctypes.Structure):
 
 
 X.XGetWindowAttributes.argtypes = [D, W, ctypes.POINTER(Attributes)]
+
+
+class Image(ctypes.Structure):
+    _fields_ = [('width', I), ('height', I), ('xoffset', I), ('format', I), ('data', ctypes.POINTER(ctypes.c_ubyte)),
+                ('byte_order', I), ('bitmap_unit', I), ('bitmap_bit_order', I), ('bitmap_pad', I), ('depth', I),
+                ('bytes_per_line', I), ('bits_per_pixel', I)]
+
+
+X.XGetImage.argtypes = [D, W, I, I, U, U, W, I]
+X.XGetImage.restype = ctypes.POINTER(Image)
 # XTest is how fill.py dismisses Studio's modal plugin-initialization dialog. It lives in libXtst,
 # not libX11; keep it optional so a rootfs without XTest still runs the display helper.
 try:
@@ -76,6 +87,11 @@ class Display:
             raise OSError('cannot open the X display')
         self.root = X.XDefaultRootWindow(self.d)
         self.wm_class = X.XInternAtom(self.d, b'WM_CLASS', 0)
+
+    def close(self):
+        if self.d:
+            X.XCloseDisplay(self.d)
+            self.d = None
 
     def size(self):
         r, x, y, w, h, b, depth = W(), I(), I(), U(), U(), U(), U()
@@ -183,6 +199,22 @@ class Display:
         for m in reversed(mods):
             XT.XTestFakeKeyEvent(self.d, m, 0, 0)
         X.XFlush(self.d)
+
+    def pixels(self, x, y, w, h):
+        """The screen's pixels in that rectangle as rows of (r, g, b), or None (32-bit TrueColor only)."""
+        img = X.XGetImage(self.d, self.root, int(x), int(y), int(w), int(h), 0xffffffff, 2)   # ZPixmap
+        if not img:
+            return None
+        try:
+            i = img.contents
+            if i.bits_per_pixel != 32:
+                return None
+            raw = ctypes.string_at(i.data, i.bytes_per_line * i.height)
+            return [[(raw[o + 2], raw[o + 1], raw[o]) for o in range(row * i.bytes_per_line, row * i.bytes_per_line + 4 * i.width, 4)]
+                    for row in range(i.height)]
+        finally:
+            X.XFree(img.contents.data)
+            X.XFree(img)
 
     def move(self, win, x, y):
         X.XMoveWindow(self.d, win, x, y)
