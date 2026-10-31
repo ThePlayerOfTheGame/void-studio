@@ -14,6 +14,7 @@
     places.py switch USERID       makes that account Studio's active one (Studio must not be running)
     places.py addaccount          no active account: Studio shows its sign-in page and adds the next account
                                   to the list (the others stay signed in)
+    places.py settheme THEME      Studio's theme (Default, Light, Dark); it is read when Studio starts
 
 It uses the account Studio signed in with: Studio keeps the .ROBLOSECURITY cookie in Wine's Credential
 Manager (the prefix's user.reg; Wine encrypts each password with RC4 under a key stored next to it).
@@ -140,6 +141,21 @@ def set_active(user_id):
         done = subprocess.run(wine + ['reg', 'add', path] + args + ['/f'], capture_output=True, timeout=60)
         if done.returncode:
             return {'ok': False, 'error': (done.stderr or b'').decode(errors='replace')[-200:]}
+    return {'ok': True}
+
+
+def set_theme(name):
+    """Studio's theme ("Default" follows Windows, "Light", "Dark"), read when Studio starts. Through reg.exe:
+    Wine's registry server owns user.reg while it runs."""
+    import subprocess
+    import shlex
+    if name not in ('Default', 'Light', 'Dark'):
+        return {'ok': False, 'error': 'unknown theme'}
+    done = subprocess.run(shlex.split(os.environ.get('WINE', 'wine')) + [
+        'reg', 'add', 'HKCU\\Software\\Roblox\\RobloxStudio\\Themes', '/v', 'CurrentTheme', '/t', 'REG_SZ',
+        '/d', name, '/f'], capture_output=True, timeout=60)
+    if done.returncode:
+        return {'ok': False, 'error': (done.stderr or b'').decode(errors='replace')[-200:]}
     return {'ok': True}
 
 
@@ -707,6 +723,8 @@ def main():
         print(json.dumps(accounts()))
     elif sys.argv[1:2] == ['switch'] and len(sys.argv) == 3 and sys.argv[2].isdigit():
         print(json.dumps(set_active(int(sys.argv[2]))))
+    elif sys.argv[1:2] == ['settheme'] and len(sys.argv) == 3:
+        print(json.dumps(set_theme(sys.argv[2])))
     elif sys.argv[1:2] == ['addaccount']:
         print(json.dumps(set_active(None)))
     elif sys.argv[1:2] == ['check']:   # for testing: whether the sign-in can be read (never prints it)

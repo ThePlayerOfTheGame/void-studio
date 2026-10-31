@@ -54,6 +54,8 @@ import javax.xml.parsers.DocumentBuilderFactory;
  * written when it exits, so this screen edits that file. A running Studio would write its own copy over the
  * changes when it exits: saving closes it first. Which settings exist, their categories and their enums' names
  * come from scripts/settings_api.json (Roblox's API dump, tools/settings-api), as for the touch plugin's panel.
+ * The theme is not in that file: Studio keeps it in the registry (HKCU\Software\Roblox\RobloxStudio\Themes),
+ * written through scripts/places.py ("settheme").
  */
 public class StudioSettingsActivity extends Activity {
     private static final String TAG = "StudioDroid";
@@ -86,7 +88,9 @@ public class StudioSettingsActivity extends Activity {
 
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView title, save;
+    private TextView title, save, cancel;
+    /** Apply and Cancel, along the bottom while something is changed. */
+    private LinearLayout actions;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -116,11 +120,6 @@ public class StudioSettingsActivity extends Activity {
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setPadding(px(6), 0, px(8), 0);
         bar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        save = text("Save", 14, TEXT, true);
-        save.setGravity(Gravity.CENTER);
-        save.setPadding(px(18), 0, px(18), 0);
-        save.setOnClickListener(v -> save());
-        bar.addView(save, new LinearLayout.LayoutParams(-2, px(38)));
         root.addView(bar);
         root.addView(line());
 
@@ -130,6 +129,28 @@ public class StudioSettingsActivity extends Activity {
         body.setPadding(px(16), px(8), px(16), px(40));
         scroll.addView(body);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        actions = new LinearLayout(this);
+        actions.setBackgroundColor(NAV);
+        actions.setPadding(px(16), px(10), px(16), px(12));
+        actions.setVisibility(View.GONE);
+        cancel = text("Cancel", 15, TEXT, true);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setBackground(round(RAISE, px(10), 0));
+        cancel.setOnClickListener(v -> {
+            edits.clear();
+            draw();
+        });
+        actions.addView(cancel, new LinearLayout.LayoutParams(0, px(48), 1));
+        save = text("Apply", 15, TEXT, true);
+        save.setGravity(Gravity.CENTER);
+        save.setBackground(round(ACCENT, px(10), 0));
+        save.setOnClickListener(v -> save());
+        LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(0, px(48), 1);
+        action.leftMargin = px(10);
+        actions.addView(save, action);
+        root.addView(line());
+        root.addView(actions);
         setContentView(root);
 
         draw();
@@ -147,7 +168,7 @@ public class StudioSettingsActivity extends Activity {
         }
         if (!edits.isEmpty() && !saving) {
             PopupMenu ask = new PopupMenu(this, title);
-            ask.getMenu().add(0, 1, 0, "Save changes");
+            ask.getMenu().add(0, 1, 0, "Apply changes");
             ask.getMenu().add(0, 2, 1, "Discard changes");
             ask.setOnMenuItemClickListener(m -> {
                 if (m.getItemId() == 1) save();
@@ -236,6 +257,15 @@ public class StudioSettingsActivity extends Activity {
                 problem = "Couldn't read Studio's settings.";
             }
         }
+        if (found != null && problem == null) {
+            Setting theme = new Setting();
+            theme.section = "Studio";
+            theme.name = "Theme";
+            theme.tag = "theme";
+            theme.cat = "General";
+            theme.value = theme();
+            got.computeIfAbsent("Studio", k -> new ArrayList<>()).add(0, theme);
+        }
         JSONObject names = api != null && api.optJSONObject("enums") != null ? api.optJSONObject("enums") : new JSONObject();
         String failed = problem;
         handler.post(() -> {
@@ -248,6 +278,25 @@ public class StudioSettingsActivity extends Activity {
             loaded = true;
             draw();
         });
+    }
+
+    /** Studio's theme as the registry has it ("Default" when it was never changed); read from user.reg. */
+    private String theme() {
+        try {
+            String reg = new String(Files.readAllBytes(new File(Runtime.rootfs(this), "root/prefix/user.reg").toPath()),
+                    StandardCharsets.UTF_8);
+            String key = "[Software\\\\Roblox\\\\RobloxStudio\\\\Themes]";
+            int at = reg.indexOf(key);
+            if (at >= 0) {
+                int end = reg.indexOf("\n[", at + key.length());
+                Matcher m = Pattern.compile("\"CurrentTheme\"=\"([^\"]*)\"")
+                        .matcher(end < 0 ? reg.substring(at) : reg.substring(at, end));
+                if (m.find()) return m.group(1);
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "cannot read the theme", e);
+        }
+        return "Default";
     }
 
     /** The stored value as text: "true", "3", "0.5", the text, or "r g b" (0..1) for a colour. */
@@ -271,6 +320,8 @@ public class StudioSettingsActivity extends Activity {
                 return true;
             case "token":
                 return s.enumName != null;
+            case "theme":
+                return true;
             default:
                 return false;   // folders (QDir), fonts (QFont) and binary data stay as Studio has them
         }
@@ -299,7 +350,7 @@ public class StudioSettingsActivity extends Activity {
         }
         if (RuntimeService.studioRunning()) {
             PopupMenu ask = new PopupMenu(this, save);
-            ask.getMenu().add(0, 1, 0, "Close Studio and save");
+            ask.getMenu().add(0, 1, 0, "Close Studio and apply");
             ask.getMenu().add(0, 2, 1, "Cancel");
             ask.setOnMenuItemClickListener(m -> {
                 if (m.getItemId() == 1) write(true);
@@ -330,6 +381,8 @@ public class StudioSettingsActivity extends Activity {
                     while (RuntimeService.studioRunning() && System.currentTimeMillis() < end) Thread.sleep(300);
                     if (RuntimeService.studioRunning()) throw new IOException("Studio didn't close");
                 }
+                String theme = changes.remove("Studio\nTheme");
+                if (theme != null) setTheme(theme);
                 String xml = new String(Files.readAllBytes(target.toPath()), StandardCharsets.UTF_8);
                 for (Map.Entry<String, String> c : changes.entrySet()) {
                     String[] key = c.getKey().split("\n", 2);
@@ -352,10 +405,27 @@ public class StudioSettingsActivity extends Activity {
                     return;
                 }
                 edits.clear();
-                Toast.makeText(this, "Saved. Studio uses them the next time it opens.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Applied. Studio uses them the next time it opens.", Toast.LENGTH_SHORT).show();
                 pool.execute(this::load);
             });
         });
+    }
+
+    /** The theme through Wine's reg.exe (scripts/places.py), which owns user.reg while its server runs. */
+    private void setTheme(String name) throws IOException, InterruptedException {
+        RuntimeService.installAssets(this, Runtime.rootfs(this));   // places.py may be newer than the rootfs
+        Process p = Runtime.script(this, false, "places.sh", "settheme", name).redirectErrorStream(true).start();
+        String out;
+        try (InputStream in = p.getInputStream()) {
+            out = new String(readAll(in), StandardCharsets.UTF_8).trim();
+        }
+        p.waitFor();
+        try {
+            JSONObject got = new JSONObject(out.substring(Math.max(0, out.lastIndexOf('{'))));
+            if (!got.optBoolean("ok")) throw new IOException("theme: " + got.optString("error"));
+        } catch (JSONException e) {
+            throw new IOException("theme: " + out);
+        }
     }
 
     /** One setting's value changed in the file's text, inside its section's item; everything else kept as it is. */
@@ -392,11 +462,11 @@ public class StudioSettingsActivity extends Activity {
     // ---------------------------------------------------------------- screen
 
     private void updateSave() {
-        boolean on = !edits.isEmpty() && !saving;
-        save.setText(saving ? "Saving…" : "Save");
-        save.setTextColor(on ? TEXT : DIM);
-        save.setBackground(round(on ? ACCENT : RAISE, px(8), 0));
-        save.setEnabled(on);
+        actions.setVisibility(!edits.isEmpty() || saving ? View.VISIBLE : View.GONE);
+        save.setText(saving ? "Applying…" : "Apply");
+        save.setEnabled(!saving);
+        cancel.setEnabled(!saving);
+        cancel.setTextColor(saving ? DIM : TEXT);
     }
 
     private void draw() {
@@ -504,7 +574,25 @@ public class StudioSettingsActivity extends Activity {
         TextView name = text(s.name, 15, TEXT, false);
         name.setPadding(0, 0, 0, px(6));
         row.addView(name);
-        if (s.tag.equals("token")) {
+        if (s.tag.equals("theme")) {
+            String[] themes = {"Default", "Light", "Dark"};
+            String[] labels = {"Default (follows the system)", "Light", "Dark"};
+            TextView pick = text(labels[Math.max(0, java.util.Arrays.asList(themes).indexOf(v))] + "  ▾", 15, TEXT2, false);
+            pick.setGravity(Gravity.CENTER_VERTICAL);
+            pick.setPadding(px(12), 0, px(12), 0);
+            pick.setBackground(round(FIELD, px(8), LINE));
+            pick.setOnClickListener(x -> {
+                PopupMenu menu = new PopupMenu(this, pick);
+                for (int i = 0; i < themes.length; i++) menu.getMenu().add(0, i, i, labels[i]);
+                menu.setOnMenuItemClickListener(m -> {
+                    set(s, themes[m.getItemId()]);
+                    pick.setText(labels[m.getItemId()] + "  ▾");
+                    return true;
+                });
+                menu.show();
+            });
+            row.addView(pick, new LinearLayout.LayoutParams(-1, px(44)));
+        } else if (s.tag.equals("token")) {
             TextView pick = text(enumLabel(s, v) + "  ▾", 15, TEXT2, false);
             pick.setGravity(Gravity.CENTER_VERTICAL);
             pick.setPadding(px(12), 0, px(12), 0);
