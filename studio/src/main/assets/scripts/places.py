@@ -165,6 +165,11 @@ def set_theme(name):
     import shlex
     if name not in ('Default', 'Light', 'Dark'):
         return {'ok': False, 'error': 'unknown theme'}
+    # Studio's wineserver can outlive Studio by a few seconds; while it does, it owns the file.
+    for _ in range(50):
+        if not wineserver_running():
+            break
+        time.sleep(0.1)
     if not wineserver_running():
         try:
             with open(REG, encoding='utf-8', errors='replace') as stream:
