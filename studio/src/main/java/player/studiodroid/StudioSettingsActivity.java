@@ -606,6 +606,9 @@ public class StudioSettingsActivity extends Activity {
                 menu.show();
             });
             row.addView(pick, new LinearLayout.LayoutParams(-1, px(44)));
+            TextView hint = text("Studio reads this when it starts.", 12, DIM, false);
+            hint.setPadding(0, px(5), 0, 0);
+            row.addView(hint);
         } else if (s.tag.equals("token")) {
             TextView pick = text(enumLabel(s, v) + "  ▾", 15, TEXT2, false);
             pick.setGravity(Gravity.CENTER_VERTICAL);

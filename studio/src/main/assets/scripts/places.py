@@ -144,13 +144,53 @@ def set_active(user_id):
     return {'ok': True}
 
 
+def wineserver_running():
+    """A running Wine server owns user.reg; while it does, only reg.exe may change it."""
+    for pid in os.listdir('/proc'):
+        if pid.isdigit():
+            try:
+                with open('/proc/%s/cmdline' % pid, 'rb') as stream:
+                    if b'wineserver' in stream.read():
+                        return True
+            except OSError:
+                pass
+    return False
+
+
 def set_theme(name):
-    """Studio's theme ("Default" follows Windows, "Light", "Dark"), read when Studio starts. Through reg.exe:
-    Wine's registry server owns user.reg while it runs."""
+    """Studio's theme ("Default" follows Windows, "Light", "Dark"), read when Studio starts. With no Wine
+    server (Studio closed) user.reg is edited directly: reg.exe under box64 takes tens of seconds on a
+    phone. While a server runs it owns the file, so use reg.exe as for the account credentials."""
     import subprocess
     import shlex
     if name not in ('Default', 'Light', 'Dark'):
         return {'ok': False, 'error': 'unknown theme'}
+    if not wineserver_running():
+        try:
+            with open(REG, encoding='utf-8', errors='replace') as stream:
+                text = stream.read()
+        except OSError as error:
+            return {'ok': False, 'error': str(error)}
+        header = 'Software\\\\Roblox\\\\RobloxStudio\\\\Themes'
+        found = re.search(r'^\[' + re.escape(header) + r'\][^\n]*\n(?:(?!\[).*\n)*', text, re.M)
+        value = '"CurrentTheme"="%s"' % name
+        if found:
+            block = found.group(0)
+            if re.search(r'^"CurrentTheme"=.*$', block, re.M):
+                block = re.sub(r'^"CurrentTheme"=.*$', value, block, count=1, flags=re.M)
+            else:
+                block += value + '\n'
+            text = text[:found.start()] + block + text[found.end():]
+        else:
+            text += '\n[%s] %d\n%s\n' % (header, int(time.time()), value)
+        part = REG + '.part'
+        try:
+            with open(part, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+            os.replace(part, REG)
+            return {'ok': True}
+        except OSError as error:
+            return {'ok': False, 'error': str(error)}
     done = subprocess.run(shlex.split(os.environ.get('WINE', 'wine')) + [
         'reg', 'add', 'HKCU\\Software\\Roblox\\RobloxStudio\\Themes', '/v', 'CurrentTheme', '/t', 'REG_SZ',
         '/d', name, '/f'], capture_output=True, timeout=60)
