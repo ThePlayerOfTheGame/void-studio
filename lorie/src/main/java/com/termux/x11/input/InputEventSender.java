@@ -280,6 +280,14 @@ public final class InputEventSender {
                 { KEYCODE_PLUS, '+', KEYCODE_EQUALS }
         };
 
+        // Gboard's ( and ) are the keypad's paren keys. X has them (KP_LeftParen), but Wine makes no
+        // character of them, so Studio's script editor got nothing: send Shift+9 / Shift+0 instead.
+        if (keyCode == KEYCODE_NUMPAD_LEFT_PAREN || keyCode == KEYCODE_NUMPAD_RIGHT_PAREN) {
+            mInjector.sendKeyEvent(0, KEYCODE_SHIFT_LEFT, pressed);
+            mInjector.sendKeyEvent(0, keyCode == KEYCODE_NUMPAD_LEFT_PAREN ? KEYCODE_9 : KEYCODE_0, pressed);
+            return true;
+        }
+
         for (char[] i: chars) {
             if (e.getKeyCode() != i[0])
                 continue;

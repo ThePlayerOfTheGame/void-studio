@@ -54,6 +54,15 @@ static const KeyCode fakeKeys[] = {
     92, 203, 204, 205, 206, 207
 };
 
+/*
+ * Keys never used for text: Wine makes no character of the keypad's
+ * parentheses (KP_LeftParen, KP_RightParen), so a "(" typed on them never
+ * reached Windows programs. Shift+9 / Shift+0 are found instead.
+ */
+static const KeyCode textlessKeys[] = {
+    187, 188
+};
+
 typedef struct
 {
     KeySym keysym;
@@ -511,6 +520,12 @@ KeyCode lorieKeysymToKeycode(KeySym keysym, unsigned state, unsigned *new_state)
 			XkbConvertCase(ks, &dummy, &ks);
 
 		if (ks != keysym)
+			continue;
+
+		for (fakeIdx = 0; fakeIdx < ARRAY_SIZE(textlessKeys); fakeIdx++)
+			if (key == textlessKeys[fakeIdx])
+				break;
+		if (fakeIdx < ARRAY_SIZE(textlessKeys))
 			continue;
 
 		/*
