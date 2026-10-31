@@ -230,6 +230,11 @@ class DialogMirror:
             self.thread.start()
         return self.info
 
+    def reading(self):
+        """Still trying to read the dialog: the app shows a plain background, not Studio's dialog, meanwhile."""
+        busy = getattr(self, 'thread', None) is not None and self.thread.is_alive()
+        return self.info is None and (busy or self.tries < 4)
+
     def answer(self, cmd):
         """"dialog press N" / "dialog toggle N" from the app's sheet, on the dialog last read."""
         parts = cmd.split()
@@ -360,7 +365,7 @@ def clear_command():
 def plugin_command(cmd):
     """Commands the touch plugin handles (the rest are Studio-level, handled here)."""
     return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject', 'closescript') \
-        or cmd.startswith(('tool:', 'tab:', 'play:'))
+        or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat '))
 
 
 class StudioLog:
@@ -443,7 +448,7 @@ def signin_card(tree, win):
     return 'signin %d %d %d %d\n' % (x + (w - cw) // 2, y + strip + (h - strip - ch) // 2, cw, ch)
 
 
-def report_page(screen, crop, page, ui, dialog=None):
+def report_page(screen, crop, page, ui, dialog=None, reading=False):
     """The app's crop report. "ui" is the touch layout being on screen: until then, while a place is
     opening, the app keeps its loading cover instead of showing Studio's desktop UI. "play" lets the
     cover stay up until the play client has actually loaded the game."""
@@ -452,7 +457,8 @@ def report_page(screen, crop, page, ui, dialog=None):
                                                               1 if TESTING else 0)
            + SIGNIN_CARD
            + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
-           + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else ''))
+           + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
+           + ('dialogread 1\n' if reading and not dialog else ''))
 
 
 class MobileFit:
@@ -505,7 +511,8 @@ class MobileFit:
                     display().move(other.id, (size[0] - other.w) // 2, (size[1] - other.h) // 2)
                 # Read through UI Automation, it becomes the app's own sheet (Studio's stays behind it).
                 info = DIALOG.read(other, main.name) if other else None
-                report_page(size, dialog_crop(other, size) if other else 'crop off dialog', page, ui, info)
+                report_page(size, dialog_crop(other, size) if other else 'crop off dialog', page, ui, info,
+                            bool(other) and DIALOG.reading())
             return
         view = view_window(tree)
         if not view:

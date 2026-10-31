@@ -53,6 +53,13 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
+        <!-- File > Studio Settings on the places screen: GlobalSettings_*.xml, edited natively. -->
+        <activity
+            android:name=".StudioSettingsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
         <!-- Roblox's own links: after a browser sign-in the site opens roblox-studio-auth:. -->
         <activity
             android:name=".LinkActivity"

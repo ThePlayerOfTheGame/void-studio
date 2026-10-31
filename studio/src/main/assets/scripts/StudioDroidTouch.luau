@@ -2377,15 +2377,19 @@ function studioSettings.render()
 			if count > 0 then
 				order += 1
 				local r = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.new(1, 0, 0, CLASSIC and 34 or 44),
-					LayoutOrder = order, BackgroundTransparency = 1, Parent = body }, { padding(0, 10, 0, 14), row(8) })
+					LayoutOrder = order, BackgroundTransparency = 1, Parent = body })
+				-- The line goes on the button and the texts in a frame of their own: inside the row layout the
+				-- line counted as its first item and pushed the name and count off the row (empty rows).
 				edge(r, "bottom", CLASSIC and "stroke" or "strokeMuted")
 				if CLASSIC then bg(r, "bg2") end
+				local line = make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = r },
+					{ padding(0, 10, 0, 14), row(8) })
 				local name = text({ text = sec.Name, weight = CLASSIC and W.Regular or W.SemiBold, size = 16, color = "text", order = 1 })
-				name.Parent = r
+				name.Parent = line
 				fill().Parent = name
-				text({ text = count .. (count == 1 and " setting" or " settings"), size = 13, color = "dim", order = 2 }).Parent = r
+				text({ text = count .. (count == 1 and " setting" or " settings"), size = 13, color = "dim", order = 2 }).Parent = line
 				local chevron = icon("right", 14, "dim")
-				chevron.LayoutOrder, chevron.Parent = 3, r
+				chevron.LayoutOrder, chevron.Parent = 3, line
 				onTap(r, function()
 					s.section = sec
 					body.CanvasPosition = Vector2.zero
@@ -2934,6 +2938,53 @@ elseif plugin then
 	-- compatibility with older builds, but normal mobile taps use these Studio-native controls directly.
 	task.spawn(function()
 		local http = game:GetService("HttpService")
+		-- "tapat X Y": a tap on the 3D view (its click goes to Studio too). Tapping what is already selected
+		-- unselects it. Studio would keep it, or move the selection onto a Decal on the tapped face: whatever
+		-- the click did, a tap on the object selected before it (or a part of it) ends with nothing selected.
+		-- The command and Studio's click arrive in either order, so "before" is the selection before both.
+		local before, beforeAt, selected = {}, 0, Selection:Get()
+		on(Selection.SelectionChanged, function()
+			before, beforeAt, selected = selected, os.clock(), Selection:Get()
+		end)
+		local function tapAt(x, y)
+			if currentTool == "select" and not testing and RunService:IsEdit() then
+				-- Studio's Select tool doesn't select on a click here (a real X click neither), so the tap does:
+				-- the tapped part, or the top-level Model it is in, as Studio picks; nothing, or a locked part
+				-- (the Baseplate), unselects; the selected object tapped again unselects too.
+				local ray = cam():ViewportPointToRay(x, y)
+				local hit = workspace:Raycast(ray.Origin, ray.Direction * 5000)
+				local target = hit and hit.Instance
+				if target and (not target:IsA("BasePart") or target.Locked or target:IsA("Terrain")) then target = nil end
+				if target then
+					local up = target.Parent
+					while up and up ~= workspace do
+						if up:IsA("Model") then target = up end
+						up = up.Parent
+					end
+				end
+				local list = Selection:Get()
+				if target == nil or (#list == 1 and list[1] == target) then Selection:Set({})
+				else Selection:Set({ target }) end
+				return
+			end
+			local at = os.clock()
+			task.delay(0.35, function()
+				if testing or not RunService:IsEdit() then return end
+				-- The selection this tap started from: the one replaced by a change around the tap, else the current one.
+				local list = beforeAt > at - 0.6 and before or Selection:Get()
+				if #list == 0 then return end
+				local ray = cam():ViewportPointToRay(x, y)
+				local hit = workspace:Raycast(ray.Origin, ray.Direction * 5000)
+				if not hit then return end
+				for _, o in list do
+					if typeof(o) == "Instance" and o.Parent and (hit.Instance == o or hit.Instance:IsDescendantOf(o)
+						or o:IsDescendantOf(hit.Instance)) then
+						Selection:Set({})
+						return
+					end
+				end
+			end)
+		end
 		while alive do
 			local ok, body = pcall(function() return http:GetAsync("http://127.0.0.1:8791/plugincmd", true) end)
 			local cmd = ok and (string.match(body, "^[^\r\n]*") or "") or ""
@@ -2953,6 +3004,9 @@ elseif plugin then
 					elseif cmd == "redo" then CHS:Redo()
 					elseif cmd == "parts" then showMenu(partMenu)
 					elseif cmd == "insertobject" then showMenu(objectMenu)
+					elseif cmd:sub(1, 6) == "tapat " then
+						local x, y = cmd:match("^tapat ([%d%.]+) ([%d%.]+)$")
+						if x then tapAt(tonumber(x), tonumber(y)) end
 					elseif cmd == "closescript" then
 						-- Back to the 3D view: close the open script tabs (Studio keeps unsaved edits in the place).
 						for _, doc in game:GetService("ScriptEditorService"):GetScriptDocuments() do

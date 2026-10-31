@@ -648,6 +648,13 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
         if (!play && activity != null) MobileOverlay.sendCommand(activity, "insertobject");
     }
 
+    @Override public void tap(float x, float y) {
+        // Edit: the plugin unselects when the tap lands on what is already selected (Studio keeps it selected).
+        MainActivity activity = owner.get();
+        if (!play && activity != null) MobileOverlay.sendCommand(activity, String.format(java.util.Locale.ROOT,
+                "tapat %.1f %.1f", x, y));
+    }
+
     private void queueState(String body) {
         synchronized (stateQueue) {
             // Only the newest state matters (each is the whole stick): a FIFO of every finger move

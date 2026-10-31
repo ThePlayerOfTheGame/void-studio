@@ -1,0 +1,701 @@
+package player.studiodroid;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.Window;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.PopupMenu;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import javax.xml.parsers.DocumentBuilderFactory;
+
+/**
+ * File > Studio Settings without a place open: Studio's settings (settings().Studio, Rendering, Physics...) as
+ * a native screen. Studio keeps them in %LOCALAPPDATA%\Roblox\GlobalSettings_*.xml, read when it starts and
+ * written when it exits, so this screen edits that file. A running Studio would write its own copy over the
+ * changes when it exits: saving closes it first. Which settings exist, their categories and their enums' names
+ * come from scripts/settings_api.json (Roblox's API dump, tools/settings-api), as for the touch plugin's panel.
+ */
+public class StudioSettingsActivity extends Activity {
+    private static final String TAG = "StudioDroid";
+
+    // Studio's dark colours (as PlacesActivity).
+    private static final int NAV = 0xff1f2024, PANEL = 0xff1f2024, RAISE = 0xff2b2d33, LINE = 0xff303136,
+            TEXT = 0xffffffff, TEXT2 = 0xffd5d7dd, DIM = 0xffa2a4ab, ACCENT = 0xff335fff, WASH = 0xff3a3c44,
+            FIELD = 0xff16171a, BAD = 0xffff6b6b;
+    /** The settings() sections, in Studio's order: the XML item's class and the name Studio shows. */
+    private static final String[][] SECTIONS = {{"Studio", "Studio"}, {"RenderSettings", "Rendering"},
+            {"PhysicsSettings", "Physics"}, {"NetworkSettings", "Network"}, {"DebugSettings", "Diagnostics"},
+            {"LuaSettings", "Lua"}};
+
+    /** One setting: its XML element ("bool", "token", "Color3"...), category, enum and value as stored. */
+    private static final class Setting {
+        String section, name, tag, cat, enumName, value;
+    }
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private ExecutorService pool;
+    private volatile boolean dead;
+    private float dp;
+    private File file;
+    /** Per section, the settings that can be changed, by name; and the edits ("section\nname" -> value). */
+    private final Map<String, List<Setting>> settings = new LinkedHashMap<>();
+    private final Map<String, String> edits = new LinkedHashMap<>();
+    private JSONObject enums = new JSONObject();
+    private String section, filter = "", error;
+    private boolean loaded, saving;
+
+    private LinearLayout body;
+    private ScrollView scroll;
+    private TextView title, save;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        getWindow().setStatusBarColor(NAV);
+        getWindow().setNavigationBarColor(NAV);
+        dp = getResources().getDisplayMetrics().density;
+        pool = Executors.newSingleThreadExecutor();
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(PANEL);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(NAV);
+        bar.setPadding(px(4), px(6), px(10), px(6));
+        TextView back = text("←", 22, TEXT, false);
+        back.setGravity(Gravity.CENTER);
+        back.setBackground(pressable());
+        back.setContentDescription("Back");
+        back.setOnClickListener(v -> onBackPressed());
+        bar.addView(back, new LinearLayout.LayoutParams(px(48), px(48)));
+        title = text("Studio Settings", 20, TEXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setPadding(px(6), 0, px(8), 0);
+        bar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        save = text("Save", 14, TEXT, true);
+        save.setGravity(Gravity.CENTER);
+        save.setPadding(px(18), 0, px(18), 0);
+        save.setOnClickListener(v -> save());
+        bar.addView(save, new LinearLayout.LayoutParams(-2, px(38)));
+        root.addView(bar);
+        root.addView(line());
+
+        scroll = new ScrollView(this);
+        body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(px(16), px(8), px(16), px(40));
+        scroll.addView(body);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(root);
+
+        draw();
+        pool.execute(this::load);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (section != null) {
+            section = null;
+            filter = "";
+            draw();
+            scroll.scrollTo(0, 0);
+            return;
+        }
+        if (!edits.isEmpty() && !saving) {
+            PopupMenu ask = new PopupMenu(this, title);
+            ask.getMenu().add(0, 1, 0, "Save changes");
+            ask.getMenu().add(0, 2, 1, "Discard changes");
+            ask.setOnMenuItemClickListener(m -> {
+                if (m.getItemId() == 1) save();
+                else finish();
+                return true;
+            });
+            ask.show();
+            return;
+        }
+        finish();
+    }
+
+    @Override
+    protected void onDestroy() {
+        dead = true;
+        handler.removeCallbacksAndMessages(null);
+        pool.shutdownNow();
+        super.onDestroy();
+    }
+
+    // ---------------------------------------------------------------- GlobalSettings_*.xml
+
+    /** The newest GlobalSettings_N.xml Studio has written, or null before Studio's first run. */
+    private File settingsFile() {
+        File dir = new File(Runtime.rootfs(this), "root/prefix/drive_c/users/user/AppData/Local/Roblox");
+        File[] found = dir.listFiles((d, n) -> n.matches("GlobalSettings_\\d+\\.xml"));
+        File best = null;
+        for (File f : found == null ? new File[0] : found)
+            if (best == null || number(f) > number(best)) best = f;
+        return best;
+    }
+
+    private static int number(File f) {
+        return Integer.parseInt(f.getName().replaceAll("\\D", ""));
+    }
+
+    private void load() {
+        Map<String, List<Setting>> got = new LinkedHashMap<>();
+        String problem = null;
+        File found = settingsFile();
+        JSONObject api = null;
+        try (InputStream in = getAssets().open("scripts/settings_api.json")) {
+            api = new JSONObject(new String(readAll(in), StandardCharsets.UTF_8));
+        } catch (IOException | JSONException e) {
+            Log.e(TAG, "settings_api.json", e);
+        }
+        if (found == null) {
+            problem = "Studio hasn't saved its settings yet. Open Studio once, then come back.";
+        } else if (api == null) {
+            problem = "The list of Studio's settings is missing from the app.";
+        } else {
+            try {
+                Element doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(found).getDocumentElement();
+                NodeList items = doc.getElementsByTagName("Item");
+                for (String[] s : SECTIONS) {
+                    JSONArray known = api.optJSONArray(s[0]);
+                    Element item = null;
+                    for (int i = 0; i < items.getLength() && item == null; i++)
+                        if (s[0].equals(((Element) items.item(i)).getAttribute("class"))) item = (Element) items.item(i);
+                    if (known == null || item == null)
+                        continue;
+                    Map<String, Element> stored = new LinkedHashMap<>();
+                    NodeList props = item.getElementsByTagName("Properties");
+                    if (props.getLength() > 0)
+                        for (Node n = props.item(0).getFirstChild(); n != null; n = n.getNextSibling())
+                            if (n instanceof Element) stored.put(((Element) n).getAttribute("name"), (Element) n);
+                    List<Setting> list = new ArrayList<>();
+                    for (int i = 0; i < known.length(); i++) {
+                        JSONObject d = known.getJSONObject(i);
+                        Element e = stored.get(d.optString("name"));
+                        if (e == null || !d.optBoolean("write"))
+                            continue;
+                        Setting st = new Setting();
+                        st.section = s[0];
+                        st.name = d.optString("name");
+                        st.tag = e.getTagName();
+                        st.cat = d.optString("cat", "General");
+                        st.enumName = d.optString("enum", null);
+                        st.value = value(e);
+                        if (st.value != null && editable(st)) list.add(st);
+                    }
+                    if (!list.isEmpty()) got.put(s[0], list);
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "cannot read " + found, e);
+                problem = "Couldn't read Studio's settings.";
+            }
+        }
+        JSONObject names = api != null && api.optJSONObject("enums") != null ? api.optJSONObject("enums") : new JSONObject();
+        String failed = problem;
+        handler.post(() -> {
+            if (dead) return;
+            file = found;
+            settings.clear();
+            settings.putAll(got);
+            enums = names;
+            error = failed;
+            loaded = true;
+            draw();
+        });
+    }
+
+    /** The stored value as text: "true", "3", "0.5", the text, or "r g b" (0..1) for a colour. */
+    private static String value(Element e) {
+        if (e.getTagName().equals("Color3")) {
+            String[] rgb = new String[3];
+            String[] parts = {"R", "G", "B"};
+            for (int i = 0; i < 3; i++) {
+                NodeList c = e.getElementsByTagName(parts[i]);
+                if (c.getLength() == 0) return null;
+                rgb[i] = c.item(0).getTextContent().trim();
+            }
+            return String.join(" ", rgb);
+        }
+        return e.getTextContent().trim();
+    }
+
+    private boolean editable(Setting s) {
+        switch (s.tag) {
+            case "bool": case "int": case "int64": case "float": case "double": case "string": case "Color3":
+                return true;
+            case "token":
+                return s.enumName != null;
+            default:
+                return false;   // folders (QDir), fonts (QFont) and binary data stay as Studio has them
+        }
+    }
+
+    private String current(Setting s) {
+        String edited = edits.get(s.section + "\n" + s.name);
+        return edited != null ? edited : s.value;
+    }
+
+    private void set(Setting s, String v) {
+        String key = s.section + "\n" + s.name;
+        if (v.equals(s.value)) edits.remove(key);
+        else edits.put(key, v);
+        updateSave();
+    }
+
+    private void save() {
+        if (saving || edits.isEmpty() || file == null)
+            return;
+        if (RuntimeService.studioRunning() && !MobileOverlay.atHome) {
+            // A place is open: closing Studio could stop on its unsaved-changes prompt, which this screen hides.
+            Toast.makeText(this, "A place is open in Studio. Close it (File > Close Place), then save.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (RuntimeService.studioRunning()) {
+            PopupMenu ask = new PopupMenu(this, save);
+            ask.getMenu().add(0, 1, 0, "Close Studio and save");
+            ask.getMenu().add(0, 2, 1, "Cancel");
+            ask.setOnMenuItemClickListener(m -> {
+                if (m.getItemId() == 1) write(true);
+                return true;
+            });
+            Toast.makeText(this, "Studio rewrites its settings when it closes, so it has to close first.",
+                    Toast.LENGTH_LONG).show();
+            ask.show();
+            return;
+        }
+        write(false);
+    }
+
+    private void write(boolean closeStudio) {
+        saving = true;
+        updateSave();
+        Map<String, String> changes = new LinkedHashMap<>(edits);
+        Map<String, String> tags = new LinkedHashMap<>();
+        for (List<Setting> list : settings.values())
+            for (Setting s : list) tags.put(s.section + "\n" + s.name, s.tag);
+        File target = file;
+        pool.execute(() -> {
+            String problem = null;
+            try {
+                if (closeStudio) {
+                    startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_CLOSE));
+                    long end = System.currentTimeMillis() + 30_000;
+                    while (RuntimeService.studioRunning() && System.currentTimeMillis() < end) Thread.sleep(300);
+                    if (RuntimeService.studioRunning()) throw new IOException("Studio didn't close");
+                }
+                String xml = new String(Files.readAllBytes(target.toPath()), StandardCharsets.UTF_8);
+                for (Map.Entry<String, String> c : changes.entrySet()) {
+                    String[] key = c.getKey().split("\n", 2);
+                    xml = replace(xml, key[0], tags.get(c.getKey()), key[1], c.getValue());
+                }
+                File part = new File(target.getPath() + ".part");
+                Files.write(part.toPath(), xml.getBytes(StandardCharsets.UTF_8));
+                if (!part.renameTo(target)) throw new IOException("cannot replace " + target);
+            } catch (IOException | InterruptedException e) {
+                Log.e(TAG, "cannot save Studio's settings", e);
+                problem = e.getMessage();
+            }
+            String failed = problem;
+            handler.post(() -> {
+                if (dead) return;
+                saving = false;
+                if (failed != null) {
+                    Toast.makeText(this, "Couldn't save the settings: " + failed, Toast.LENGTH_LONG).show();
+                    updateSave();
+                    return;
+                }
+                edits.clear();
+                Toast.makeText(this, "Saved. Studio uses them the next time it opens.", Toast.LENGTH_SHORT).show();
+                pool.execute(this::load);
+            });
+        });
+    }
+
+    /** One setting's value changed in the file's text, inside its section's item; everything else kept as it is. */
+    private static String replace(String xml, String section, String tag, String name, String value) throws IOException {
+        Matcher item = Pattern.compile("<Item class=\"" + Pattern.quote(section) + "\"[^>]*>").matcher(xml);
+        if (!item.find()) throw new IOException("no " + section + " section");
+        int start = item.end(), end = xml.indexOf("</Properties>", start);
+        if (end < 0) throw new IOException("bad " + section + " section");
+        String props = xml.substring(start, end);
+        String open = "<" + tag + " name=\"" + escape(name) + "\">";
+        int at = props.indexOf(open);
+        if (at < 0) throw new IOException("no " + name);
+        int close = props.indexOf("</" + tag + ">", at);
+        if (close < 0) throw new IOException("bad " + name);
+        String inner;
+        if (tag.equals("Color3")) {
+            String[] rgb = value.split(" ");
+            inner = props.substring(at + open.length(), close);
+            String[] parts = {"R", "G", "B"};
+            for (int i = 0; i < 3; i++)
+                inner = inner.replaceFirst("<" + parts[i] + ">[^<]*</" + parts[i] + ">",
+                        Matcher.quoteReplacement("<" + parts[i] + ">" + rgb[i] + "</" + parts[i] + ">"));
+        } else {
+            inner = escape(value);
+        }
+        props = props.substring(0, at + open.length()) + inner + props.substring(close);
+        return xml.substring(0, start) + props + xml.substring(end);
+    }
+
+    private static String escape(String s) {
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+    }
+
+    // ---------------------------------------------------------------- screen
+
+    private void updateSave() {
+        boolean on = !edits.isEmpty() && !saving;
+        save.setText(saving ? "Saving…" : "Save");
+        save.setTextColor(on ? TEXT : DIM);
+        save.setBackground(round(on ? ACCENT : RAISE, px(8), 0));
+        save.setEnabled(on);
+    }
+
+    private void draw() {
+        body.removeAllViews();
+        updateSave();
+        title.setText(section == null ? "Studio Settings" : label(section));
+        if (!loaded) {
+            body.addView(note("Loading Studio's settings…", DIM));
+            return;
+        }
+        if (error != null) {
+            body.addView(note(error, BAD));
+            return;
+        }
+        if (section == null) {
+            if (RuntimeService.studioRunning())
+                body.addView(note(MobileOverlay.atHome
+                        ? "Studio is open. Saving closes it, because it rewrites these settings when it exits."
+                        : "A place is open in Studio. Close it before saving: Studio rewrites these settings when it exits.", DIM));
+            for (String[] s : SECTIONS) {
+                List<Setting> list = settings.get(s[0]);
+                if (list == null) continue;
+                LinearLayout row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setMinimumHeight(px(56));
+                row.setBackground(pressable());
+                row.setPadding(px(4), 0, px(4), 0);
+                row.addView(text(s[1], 16, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+                int changed = 0;
+                for (Setting st : list) if (edits.containsKey(st.section + "\n" + st.name)) changed++;
+                row.addView(text((changed > 0 ? changed + " changed · " : "") + list.size()
+                        + (list.size() == 1 ? " setting" : " settings"), 13, changed > 0 ? TEXT2 : DIM, false));
+                TextView chevron = text("  ›", 20, DIM, false);
+                row.addView(chevron);
+                row.setOnClickListener(v -> {
+                    section = s[0];
+                    draw();
+                    scroll.scrollTo(0, 0);
+                });
+                body.addView(row);
+                body.addView(line());
+            }
+            return;
+        }
+        EditText search = field(filter, false);
+        search.setHint("Filter settings");
+        search.setHintTextColor(DIM);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                filter = s.toString().trim().toLowerCase(Locale.ROOT);
+                drawRows();
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, px(44));
+        lp.topMargin = px(6);
+        body.addView(search, lp);
+        rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        body.addView(rows);
+        drawRows();
+    }
+
+    private LinearLayout rows;
+
+    /** The open section's settings under their category headings (Studio's Properties-style grouping). */
+    private void drawRows() {
+        rows.removeAllViews();
+        Map<String, List<Setting>> groups = new LinkedHashMap<>();
+        List<Setting> list = settings.get(section);
+        for (Setting s : list == null ? new ArrayList<Setting>() : list)
+            if (filter.isEmpty() || s.name.toLowerCase(Locale.ROOT).contains(filter))
+                groups.computeIfAbsent(s.cat, k -> new ArrayList<>()).add(s);
+        List<String> cats = new ArrayList<>(groups.keySet());
+        cats.sort(String::compareTo);
+        for (String cat : cats) {
+            rows.addView(heading(cat));
+            for (Setting s : groups.get(cat)) {
+                rows.addView(row(s));
+                rows.addView(line());
+            }
+        }
+        if (cats.isEmpty())
+            rows.addView(note("No settings match.", DIM));
+    }
+
+    private View row(Setting s) {
+        String v = current(s);
+        if (s.tag.equals("bool")) {
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(px(50));
+            row.addView(text(s.name, 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            Switch sw = new Switch(this);
+            sw.setChecked(v.equals("true"));
+            sw.setOnCheckedChangeListener((b, on) -> set(s, on ? "true" : "false"));
+            row.addView(sw);
+            row.setOnClickListener(x -> sw.toggle());
+            return row;
+        }
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(0, px(8), 0, px(10));
+        TextView name = text(s.name, 15, TEXT, false);
+        name.setPadding(0, 0, 0, px(6));
+        row.addView(name);
+        if (s.tag.equals("token")) {
+            TextView pick = text(enumLabel(s, v) + "  ▾", 15, TEXT2, false);
+            pick.setGravity(Gravity.CENTER_VERTICAL);
+            pick.setPadding(px(12), 0, px(12), 0);
+            pick.setBackground(round(FIELD, px(8), LINE));
+            pick.setOnClickListener(x -> {
+                PopupMenu menu = new PopupMenu(this, pick);
+                JSONArray items = enums.optJSONArray(s.enumName);
+                for (int i = 0; items != null && i < items.length(); i++) {
+                    JSONArray it = items.optJSONArray(i);
+                    menu.getMenu().add(0, i, i, spaced(it.optString(0)));
+                }
+                menu.setOnMenuItemClickListener(m -> {
+                    JSONArray it = items.optJSONArray(m.getItemId());
+                    set(s, String.valueOf(it.optInt(1)));
+                    pick.setText(enumLabel(s, current(s)) + "  ▾");
+                    return true;
+                });
+                menu.show();
+            });
+            row.addView(pick, new LinearLayout.LayoutParams(-1, px(44)));
+        } else if (s.tag.equals("Color3")) {
+            LinearLayout line = new LinearLayout(this);
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            View swatch = new View(this);
+            swatch.setBackground(round(color(v), px(6), LINE));
+            line.addView(swatch, new LinearLayout.LayoutParams(px(36), px(36)));
+            EditText hex = field(hex(v), false);
+            hex.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            hex.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence t, int a, int b, int c) {}
+                @Override public void onTextChanged(CharSequence t, int a, int b, int c) {}
+                @Override public void afterTextChanged(Editable t) {
+                    String h = t.toString().trim().replace("#", "");
+                    if (!h.matches("[0-9a-fA-F]{6}")) return;
+                    int c = Integer.parseInt(h, 16);
+                    set(s, String.format(Locale.ROOT, "%s %s %s", unit(c >> 16), unit(c >> 8), unit(c)));
+                    swatch.setBackground(round(0xff000000 | c, px(6), LINE));
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, px(44), 1);
+            lp.leftMargin = px(10);
+            line.addView(hex, lp);
+            row.addView(line);
+        } else {
+            boolean number = !s.tag.equals("string");
+            EditText f = field(number ? plain(v) : v, number);
+            if (number && (s.tag.equals("int") || s.tag.equals("int64")))
+                f.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+            f.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence t, int a, int b, int c) {}
+                @Override public void onTextChanged(CharSequence t, int a, int b, int c) {}
+                @Override public void afterTextChanged(Editable t) {
+                    String text = t.toString().trim();
+                    if (number) {
+                        try {
+                            if (s.tag.startsWith("int")) Long.parseLong(text);
+                            else Double.parseDouble(text);
+                        } catch (NumberFormatException e) {
+                            return;   // half-typed: kept as it was until it is a number
+                        }
+                        if (plain(s.value).equals(text)) text = s.value;
+                    }
+                    set(s, text);
+                }
+            });
+            row.addView(f, new LinearLayout.LayoutParams(-1, px(44)));
+        }
+        return row;
+    }
+
+    private String label(String cls) {
+        for (String[] s : SECTIONS) if (s[0].equals(cls)) return s[1];
+        return cls;
+    }
+
+    /** An enum value's item name as Studio shows it ("AutoIndentRule" 1 -> "Absolute"). */
+    private String enumLabel(Setting s, String v) {
+        JSONArray items = enums.optJSONArray(s.enumName);
+        for (int i = 0; items != null && i < items.length(); i++) {
+            JSONArray it = items.optJSONArray(i);
+            if (String.valueOf(it.optInt(1)).equals(v)) return spaced(it.optString(0));
+        }
+        return v;
+    }
+
+    /** "KeepLocalFiles" -> "Keep Local Files". */
+    private static String spaced(String s) {
+        return s.replaceAll("(?<=[a-z])(?=[A-Z])", " ");
+    }
+
+    /** "1.000000" -> "1", for a number field. */
+    private static String plain(String v) {
+        try {
+            double d = Double.parseDouble(v);
+            if (d == Math.rint(d) && Math.abs(d) < 1e15) return String.valueOf((long) d);
+            return String.valueOf(d);
+        } catch (NumberFormatException e) {
+            return v;
+        }
+    }
+
+    private static int color(String rgb) {
+        String[] p = rgb.split(" ");
+        try {
+            return Color.rgb(channel(p[0]), channel(p[1]), channel(p[2]));
+        } catch (RuntimeException e) {
+            return Color.BLACK;
+        }
+    }
+
+    private static int channel(String v) {
+        return Math.max(0, Math.min(255, Math.round(Float.parseFloat(v) * 255)));
+    }
+
+    private static String hex(String rgb) {
+        return String.format(Locale.ROOT, "#%06X", color(rgb) & 0xffffff);
+    }
+
+    private static String unit(int c) {
+        float v = (c & 0xff) / 255f;
+        return v == 0 || v == 1 ? String.valueOf((int) v) : String.valueOf(v);
+    }
+
+    private EditText field(String value, boolean number) {
+        EditText f = new EditText(this);
+        f.setText(value);
+        f.setSingleLine(true);
+        f.setTextSize(15);
+        f.setTextColor(TEXT);
+        f.setPadding(px(12), 0, px(12), 0);
+        f.setBackground(round(FIELD, px(8), LINE));
+        if (number)
+            f.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        return f;
+    }
+
+    private TextView heading(String s) {
+        TextView t = text(s, 17, TEXT, true);
+        t.setPadding(0, px(18), 0, px(6));
+        return t;
+    }
+
+    private TextView note(String s, int color) {
+        TextView t = text(s, 14, color, false);
+        t.setPadding(0, px(14), 0, px(6));
+        return t;
+    }
+
+    // ---------------------------------------------------------------- bits
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        for (int n; (n = in.read(buf)) > 0; )
+            out.write(buf, 0, n);
+        return out.toByteArray();
+    }
+
+    private TextView text(String s, float size, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        t.setTypeface(bold ? Typeface.create("sans-serif", Typeface.BOLD) : Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        return t;
+    }
+
+    private View line() {
+        View v = new View(this);
+        v.setBackgroundColor(LINE);
+        v.setLayoutParams(new LinearLayout.LayoutParams(-1, Math.max(1, px(1) / 2)));
+        return v;
+    }
+
+    private GradientDrawable round(int fill, int radius, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(radius);
+        if (stroke != 0)
+            d.setStroke(Math.max(1, px(1)), stroke);
+        return d;
+    }
+
+    private android.graphics.drawable.Drawable pressable() {
+        android.graphics.drawable.StateListDrawable s = new android.graphics.drawable.StateListDrawable();
+        s.addState(new int[] {android.R.attr.state_pressed}, round(WASH, px(6), 0));
+        s.addState(new int[] {}, round(Color.TRANSPARENT, px(6), 0));
+        return s;
+    }
+
+    private int px(float v) {
+        return Math.round(v * dp);
+    }
+}

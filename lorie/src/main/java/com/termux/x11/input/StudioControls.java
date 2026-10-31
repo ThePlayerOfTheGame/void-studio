@@ -16,6 +16,8 @@ public final class StudioControls {
         void raw(int action, int id, float x, float y);
         /** Two quick taps on the same spot of the camera area (a touch screen's right-click). */
         void doubleTap(float x, float y);
+        /** A single tap on the camera area, just before its click (the editor unselects a tapped selection). */
+        default void tap(float x, float y) {}
     }
 
     public static final class Rect {
@@ -223,6 +225,7 @@ public final class StudioControls {
                 lastTapAt = now;
                 lastTapX = x;
                 lastTapY = y;
+                sink.tap(x, y);
                 sink.raw(TouchContactState.BEGIN, id, x, y);
                 sink.raw(TouchContactState.END, id, x, y);
             }

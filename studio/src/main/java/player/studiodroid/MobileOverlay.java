@@ -899,7 +899,7 @@ final class MobileOverlay {
         String screen = null;
         boolean dialog = false, home = false, stopped = false;
         int[] dialogCrop = null, signinCard = null;
-        boolean signedIn = false, script = false;
+        boolean signedIn = false, script = false, dialogReading = false;
         String dialogInfo = null;
         for (String line : text.split("\n")) {
             if (line.startsWith("dialog {")) {   // the dialog read through UI Automation (fill.py)
@@ -929,6 +929,8 @@ final class MobileOverlay {
                     stopped = true;
                 else if (f[0].equals("script") && f.length == 2)
                     script = f[1].equals("1");
+                else if (f[0].equals("dialogread") && f.length == 2)
+                    dialogReading = true;
                 else if (f[0].equals("signin") && f.length == 2 && f[1].equals("done"))
                     signedIn = true;
                 else if (f[0].equals("signin") && f.length == 5)
@@ -991,9 +993,10 @@ final class MobileOverlay {
             int h = Math.min(area.height(), Math.round(editor[3] * k));
             int srcH = Math.round(h / k);
             view.setCrop(editor[0], editor[1], editor[2], srcH, new Rect(area.left, area.top, area.right, area.top + h));
-        } else if (dialogCrop != null && dialogCrop[2] > 0 && sheetKey != null) {
+        } else if (dialogCrop != null && dialogCrop[2] > 0 && (sheetKey != null || dialogReading)) {
             // The dialog is the app's own sheet: nothing behind it but a plain dark background (Studio's dialog,
-            // zoomed and cropped, showed through around the sheet). "Show Studio's dialog" brings it back.
+            // zoomed and cropped, showed through around the sheet), also while fill.py is still reading it.
+            // Studio's dialog is shown only when it can't be read, or with "Show Studio's dialog".
             view.setClearColor(0x16171a);
             view.setCrop(dialogCrop[0], dialogCrop[1], 1, 1, new Rect(0, 0, 1, 1));
         } else if (dialogCrop != null && dialogCrop[2] > 0 && dialogCrop[3] > 0) {
@@ -1022,8 +1025,10 @@ final class MobileOverlay {
             // touches, as one mouse contact. Left to the X view, every tap was a touch that the X server's
             // pointer emulation and Wine both turned into a click (each tap a double-click).
             boolean panels = base && !camera && !playReady;
+            // The Select tool keeps one-finger camera drags (a tap still selects); the transform tools take the
+            // finger for their handles, and two fingers move the camera.
             controls.configure(activity, input, crop, base && (camera || panels || script), playReady, chromeClient,
-                    chromeTool != null, panels, script && !playReady);
+                    chromeTool != null && !"select".equals(chromeTool), panels, script && !playReady);
         } catch (IOException error) {
             controls.cancel();
         }

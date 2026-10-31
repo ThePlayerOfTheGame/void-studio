@@ -6,6 +6,8 @@ plugin's Studio Settings panel takes them from this list (fill.py serves it at /
 
   gen.py API-DUMP.json OUT.json
 The dump: https://setup.rbxcdn.com/<version>-API-Dump.json (version from clientsettingscdn).
+"enums" holds the items ([name, value]) of the enums those properties use: the app's native Studio Settings
+screen shows them by name, and GlobalSettings_*.xml stores them by value.
 """
 import json
 import sys
@@ -42,6 +44,10 @@ def main(dump, out):
         if c:
             props = [e for e in (entry(m) for m in c['Members'] if m['MemberType'] == 'Property') if e]
             result[name] = sorted(props, key=lambda e: e['name'])
+    used = {e['enum'] for props in result.values() for e in props if 'enum' in e}
+    result['enums'] = {e['Name']: [[i['Name'], i['Value']] for i in e['Items']
+                                   if not set(i.get('Tags') or []) & {'Deprecated', 'Hidden'}]
+                       for e in json.load(open(dump))['Enums'] if e['Name'] in used}
     with open(out, 'w') as f:
         json.dump(result, f, separators=(',', ':'), sort_keys=True)
         f.write('\n')

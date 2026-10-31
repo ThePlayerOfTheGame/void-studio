@@ -990,8 +990,9 @@ public class PlacesActivity extends Activity {
         menu.getMenu().add(0, 3, 2, "Open from Roblox");
         menu.getMenu().add(0, 4, 3, "On this phone");
         menu.getMenu().add(0, 5, 4, "Refresh places");
-        menu.getMenu().add(0, 6, 5, "Desktop mode");
-        menu.getMenu().add(0, 7, 6, "Home");
+        menu.getMenu().add(0, 8, 5, "Studio Settings");
+        menu.getMenu().add(0, 6, 6, "Desktop mode");
+        menu.getMenu().add(0, 7, 7, "Home");
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 1: createPlace(null); break;
@@ -1009,6 +1010,9 @@ public class PlacesActivity extends Activity {
                     startActivity(new Intent(this, com.termux.x11.MainActivity.class)
                             .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
                     finish();
+                    break;
+                case 8:
+                    startActivity(new Intent(this, StudioSettingsActivity.class));
                     break;
                 case 7:
                     startActivity(new Intent(this, HomeActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
