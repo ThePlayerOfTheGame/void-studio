@@ -250,6 +250,20 @@ public class StudioSettingsActivity extends Activity {
                         st.value = value(e);
                         if (st.value != null && editable(st)) list.add(st);
                     }
+                    if ("Studio".equals(s[0])) {
+                        // Not in the API dump's writable list (RobloxScriptSecurity), but Studio keeps
+                        // it in the same XML: AI completion's HTTP requests are a real hitch on a phone.
+                        Element e = stored.get("Automatically trigger AI Code Completion");
+                        if (e != null && "bool".equals(e.getTagName())) {
+                            Setting st = new Setting();
+                            st.section = s[0];
+                            st.name = "Automatically trigger AI Code Completion";
+                            st.tag = "bool";
+                            st.cat = "Script Editor";
+                            st.value = value(e);
+                            if (st.value != null) list.add(st);
+                        }
+                    }
                     if (!list.isEmpty()) got.put(s[0], list);
                 }
             } catch (Exception e) {
