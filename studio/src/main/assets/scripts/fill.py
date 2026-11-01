@@ -51,6 +51,7 @@ MENUS_CHECK = [0.0]
 SCRIPT = False      # a script is open in Studio's editor (the touch plugin's "script"/"noscript")
 SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
 SIGNIN_READY_AT = 0.0  # login plugin started; allow its first frames to render before revealing it
+SIGNED_OUT = False  # Studio's own login failed (e.g. Roblox revoked the account's token): its sign-in page is up
 
 
 def display():
@@ -397,6 +398,8 @@ class StudioLog:
         # auth code arriving). Studio's page turns white from here until the app leaves it.
         if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
             events.append(b'signedin')
+        if re.search(rb'login \[end\]\[failure\]', data):
+            events.append(b'signedout')
         if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
             try:
                 if os.path.getmtime(newest) >= os.path.getmtime(SIGNIN):
@@ -408,7 +411,7 @@ class StudioLog:
             keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
             keep.extend([e for e in events if e in (b'script', b'noscript')][-1:])
             keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
-            keep.extend(e for e in events if e in (b'signinready', b'signedin'))
+            keep.extend(e for e in events if e in (b'signinready', b'signedin', b'signedout'))
             events = keep
         return events
 
@@ -438,9 +441,13 @@ def signin_card(tree, win):
     if not os.path.exists(SIGNIN):
         SIGNED_IN = False
         SIGNIN_READY_AT = 0.0
-        return ''
+        # Not a sign-in the app asked for: Studio fell back to its sign-in page (a place opened with it waits
+        # forever), so the app switches to its sign-in screen.
+        return 'signin out\n' if SIGNED_OUT else ''
     if SIGNED_IN:
         return 'signin done\n'
+    if SIGNED_OUT and not SIGNIN_READY_AT:
+        SIGNIN_READY_AT = time.monotonic() + 2.0   # the page was already up before the app's marker
     if not SIGNIN_READY_AT or time.monotonic() < SIGNIN_READY_AT:
         return 'signin loading\n'
     scale = int(os.environ.get('SD_DPI', '96') or 96) / 96
@@ -789,7 +796,7 @@ def handle_command(tree):
 
 
 def main():
-    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SCRIPT
+    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
@@ -813,7 +820,7 @@ def main():
         events = log.poll()
         if log.path != log_path:
             log_path, ui = log.path, False
-            PLAY, TESTING = False, False
+            PLAY, TESTING, SIGNED_OUT = False, False, False
         for what in events:
             if what in (b'places', b'closeplace', b'openfile', b'import', b'importmodel', b'desktop') \
                     or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
@@ -822,7 +829,9 @@ def main():
             elif what in (b'script', b'noscript'):
                 SCRIPT = what == b'script'
             elif what == b'signedin':
-                SIGNED_IN = True
+                SIGNED_IN, SIGNED_OUT = True, False
+            elif what == b'signedout':
+                SIGNED_OUT = True
             elif what == b'signinready':
                 SIGNIN_READY_AT = time.monotonic() + 2.0
             elif what == b'play':

@@ -740,6 +740,16 @@ final class MobileOverlay {
 
     /** Show Studio's own sign-in page (QR/code) in the mobile display, then return to the picker. */
     static void beginSignIn(Context ctx) {
+        enterSignIn(ctx);
+        // Start Studio in mobile mode before it launches, so its heavy plugin profile is applied too.
+        android.graphics.Point size = Runtime.realSize(ctx);
+        lastMode = "";
+        recordMode(ctx, "mobile " + Runtime.mobilePixels(ctx, size.x) + " " + Runtime.mobilePixels(ctx, size.y));
+        ctx.startForegroundService(new Intent(ctx, RuntimeService.class).setAction(RuntimeService.ACTION_STUDIO));
+    }
+
+    /** The sign-in state and fill.py's marker, for a Studio about to start or already on its sign-in page. */
+    private static void enterSignIn(Context ctx) {
         signingIn = true;
         signInComplete = false;
         enabled = true;
@@ -753,11 +763,6 @@ final class MobileOverlay {
         } catch (IOException e) {
             Log.e(TAG, "cannot mark sign-in", e);
         }
-        // Start Studio in mobile mode before it launches, so its heavy plugin profile is applied too.
-        android.graphics.Point size = Runtime.realSize(ctx);
-        lastMode = "";
-        recordMode(ctx, "mobile " + Runtime.mobilePixels(ctx, size.x) + " " + Runtime.mobilePixels(ctx, size.y));
-        ctx.startForegroundService(new Intent(ctx, RuntimeService.class).setAction(RuntimeService.ACTION_STUDIO));
     }
 
     private static void leaveSignIn(MainActivity activity) {
@@ -824,15 +829,60 @@ final class MobileOverlay {
             String text = new String(Files.readAllBytes(reg.toPath()));
             // The active account's credential: adding an account clears only it, while the other accounts'
             // cookies stay, so their presence alone says nothing about this sign-in.
-            int at = text.indexOf("Generic: https://www.roblox.com:RobloxStudioAuthuserid]");
-            if (at < 0)
+            byte[] key = hexValue(regSection(text, "Software\\\\Wine\\\\Credential Manager]"), "EncryptionKey");
+            byte[] blob = hexValue(regSection(text, "Generic: https://www.roblox.com:RobloxStudioAuthuserid]"), "Password");
+            if (key == null || blob == null)
                 return false;
-            int end = text.indexOf("\n[", at);
-            String body = end < 0 ? text.substring(at) : text.substring(at, end);
-            return body.contains("\"Password\"=hex:");
+            // When Roblox revokes the active account's login, Studio deletes its cookie but keeps this credential:
+            // Studio then shows its sign-in page, so a place opened now would wait behind the cover forever.
+            String id = new String(rc4(key, blob), java.nio.charset.StandardCharsets.US_ASCII);
+            if (!id.matches("\\d+"))
+                id = new String(rc4(key, blob), java.nio.charset.StandardCharsets.UTF_16LE);
+            return id.matches("\\d+")
+                    && text.contains("Generic: https://www.roblox.com:RobloxStudioAuth.ROBLOSECURITY" + id + "]");
         } catch (IOException | RuntimeException e) {
             return false;
         }
+    }
+
+    /** A user.reg section's body (continuation lines joined), named by the end of its header; "" if absent. */
+    private static String regSection(String text, String nameEnd) {
+        int at = text.indexOf(nameEnd);
+        if (at < 0)
+            return "";
+        int end = text.indexOf("\n[", at);
+        return (end < 0 ? text.substring(at) : text.substring(at, end)).replace("\\\n", "");
+    }
+
+    private static byte[] hexValue(String body, String name) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^\"" + name + "\"=hex:([0-9a-f,\\s]*)$",
+                java.util.regex.Pattern.MULTILINE).matcher(body);
+        if (!m.find())
+            return null;
+        String hex = m.group(1).replaceAll("[^0-9a-f]", "");
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++)
+            out[i] = (byte) Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16);
+        return out;
+    }
+
+    /** Wine's Credential Manager encrypts each password with RC4 under the key stored beside them. */
+    private static byte[] rc4(byte[] key, byte[] data) {
+        int[] s = new int[256];
+        for (int i = 0; i < 256; i++)
+            s[i] = i;
+        for (int i = 0, j = 0; i < 256; i++) {
+            j = (j + s[i] + (key[i % key.length] & 0xff)) & 0xff;
+            int t = s[i]; s[i] = s[j]; s[j] = t;
+        }
+        byte[] out = new byte[data.length];
+        for (int n = 0, i = 0, j = 0; n < data.length; n++) {
+            i = (i + 1) & 0xff;
+            j = (j + s[i]) & 0xff;
+            int t = s[i]; s[i] = s[j]; s[j] = t;
+            out[n] = (byte) (data[n] ^ s[(s[i] + s[j]) & 0xff]);
+        }
+        return out;
     }
 
     /** Desktop mode chosen before the display exists (the place picker starts Studio directly). */
@@ -899,7 +949,7 @@ final class MobileOverlay {
         String screen = null;
         boolean dialog = false, home = false, stopped = false;
         int[] dialogCrop = null, signinCard = null;
-        boolean signedIn = false, script = false, dialogReading = false;
+        boolean signedIn = false, signedOut = false, script = false, dialogReading = false;
         String dialogInfo = null;
         for (String line : text.split("\n")) {
             if (line.startsWith("dialog {")) {   // the dialog read through UI Automation (fill.py)
@@ -933,12 +983,24 @@ final class MobileOverlay {
                     dialogReading = true;
                 else if (f[0].equals("signin") && f.length == 2 && f[1].equals("done"))
                     signedIn = true;
+                else if (f[0].equals("signin") && f.length == 2 && f[1].equals("out"))
+                    signedOut = true;
                 else if (f[0].equals("signin") && f.length == 5)
                     signinCard = new int[] {Integer.parseInt(f[1]), Integer.parseInt(f[2]), Integer.parseInt(f[3]), Integer.parseInt(f[4])};
                 else if (f[0].equals("crop") && f.length == 5)
                     crop = new int[] {Integer.parseInt(f[1]), Integer.parseInt(f[2]), Integer.parseInt(f[3]), Integer.parseInt(f[4])};
             } catch (NumberFormatException ignored) {
             }
+        }
+        if (signedOut && enabled && !signingIn) {
+            // Studio's own login failed (Roblox revoked the active account's token) and its sign-in page is up: a
+            // place it was started with never opens, so show the sign-in screen instead of the loading cover.
+            Log.i(TAG, "Studio is signed out; showing its sign-in page");
+            enterSignIn(activity);
+            FrameLayout content = activity.findViewById(android.R.id.content);
+            if (content != null && content.getChildCount() > 0)
+                attach(activity, (FrameLayout) content.getChildAt(0));
+            return;
         }
         // While signing in the X screen is the sign-in page's own fixed landscape size (a report written before
         // that size applied would otherwise put the old one back).
