@@ -38,9 +38,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -83,11 +85,15 @@ public class StudioSettingsActivity extends Activity {
     private final Map<String, List<Setting>> settings = new LinkedHashMap<>();
     private final Map<String, String> edits = new LinkedHashMap<>();
     private JSONObject enums = new JSONObject();
-    private String section, filter = "", error;
+    private String filter = "", error;
     private boolean loaded, saving;
+    /** The sections opened downward; search results ignore it and show every match. */
+    private final Set<String> expanded = new LinkedHashSet<>();
 
     private LinearLayout body;
     private ScrollView scroll;
+    /** The section headers and their settings, rebuilt when a section opens or the filter changes. */
+    private LinearLayout settingsList;
     private TextView title, save, cancel;
     /** Apply and Cancel, along the bottom while something is changed. */
     private LinearLayout actions;
@@ -159,11 +165,14 @@ public class StudioSettingsActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (section != null) {
-            section = null;
+        if (!filter.isEmpty()) {
             filter = "";
             draw();
-            scroll.scrollTo(0, 0);
+            return;
+        }
+        if (!expanded.isEmpty()) {
+            expanded.clear();
+            draw();
             return;
         }
         if (!edits.isEmpty() && !saving) {
@@ -486,7 +495,7 @@ public class StudioSettingsActivity extends Activity {
     private void draw() {
         body.removeAllViews();
         updateSave();
-        title.setText(section == null ? "Studio Settings" : label(section));
+        title.setText("Studio Settings");
         if (!loaded) {
             body.addView(note("Loading Studio's settings…", DIM));
             return;
@@ -495,77 +504,100 @@ public class StudioSettingsActivity extends Activity {
             body.addView(note(error, BAD));
             return;
         }
-        if (section == null) {
-            if (RuntimeService.studioRunning())
-                body.addView(note(MobileOverlay.atHome
-                        ? "Studio is open. Saving closes it, because it rewrites these settings when it exits."
-                        : "A place is open in Studio. Close it before saving: Studio rewrites these settings when it exits.", DIM));
-            for (String[] s : SECTIONS) {
-                List<Setting> list = settings.get(s[0]);
-                if (list == null) continue;
-                LinearLayout row = new LinearLayout(this);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setMinimumHeight(px(56));
-                row.setBackground(pressable());
-                row.setPadding(px(4), 0, px(4), 0);
-                row.addView(text(s[1], 16, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
-                int changed = 0;
-                for (Setting st : list) if (edits.containsKey(st.section + "\n" + st.name)) changed++;
-                row.addView(text((changed > 0 ? changed + " changed · " : "") + list.size()
-                        + (list.size() == 1 ? " setting" : " settings"), 13, changed > 0 ? TEXT2 : DIM, false));
-                TextView chevron = text("  ›", 20, DIM, false);
-                row.addView(chevron);
-                row.setOnClickListener(v -> {
-                    section = s[0];
-                    draw();
-                    scroll.scrollTo(0, 0);
-                });
-                body.addView(row);
-                body.addView(line());
-            }
-            return;
-        }
+        if (RuntimeService.studioRunning())
+            body.addView(note(MobileOverlay.atHome
+                    ? "Studio is open. Saving closes it, because it rewrites these settings when it exits."
+                    : "A place is open in Studio. Close it before saving: Studio rewrites these settings when it exits.", DIM));
         EditText search = field(filter, false);
-        search.setHint("Filter settings");
+        search.setHint("Search all settings");
         search.setHintTextColor(DIM);
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void afterTextChanged(Editable s) {
                 filter = s.toString().trim().toLowerCase(Locale.ROOT);
-                drawRows();
+                drawList();
             }
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, px(44));
         lp.topMargin = px(6);
         body.addView(search, lp);
-        rows = new LinearLayout(this);
-        rows.setOrientation(LinearLayout.VERTICAL);
-        body.addView(rows);
-        drawRows();
+        settingsList = new LinearLayout(this);
+        settingsList.setOrientation(LinearLayout.VERTICAL);
+        body.addView(settingsList);
+        drawList();
     }
 
-    private LinearLayout rows;
+    /** All sections on one page: a header opens its settings downward; a search shows matches everywhere. */
+    private void drawList() {
+        settingsList.removeAllViews();
+        if (!filter.isEmpty()) {
+            int found = 0;
+            for (String[] sec : SECTIONS) {
+                List<Setting> list = settings.get(sec[0]);
+                List<Setting> matches = new ArrayList<>();
+                for (Setting s : list == null ? new ArrayList<Setting>() : list)
+                    if (matches(s, filter)) matches.add(s);
+                if (matches.isEmpty()) continue;
+                found += matches.size();
+                TextView summary = text(sec[1] + " · " + matches.size()
+                        + (matches.size() == 1 ? " match" : " matches"), 18, TEXT, true);
+                summary.setPadding(0, px(20), 0, px(4));
+                settingsList.addView(summary);
+                addGroups(matches);
+            }
+            if (found == 0)
+                settingsList.addView(note("No settings match.", DIM));
+            return;
+        }
+        for (String[] sec : SECTIONS) {
+            List<Setting> list = settings.get(sec[0]);
+            if (list == null) continue;
+            settingsList.addView(sectionRow(sec, list));
+            settingsList.addView(line());
+            if (expanded.contains(sec[0])) addGroups(list);
+        }
+    }
 
-    /** The open section's settings under their category headings (Studio's Properties-style grouping). */
-    private void drawRows() {
-        rows.removeAllViews();
+    /** A setting matches by its name, its category or its section ("Script Editor" finds that group). */
+    private boolean matches(Setting s, String query) {
+        return s.name.toLowerCase(Locale.ROOT).contains(query)
+                || s.cat.toLowerCase(Locale.ROOT).contains(query)
+                || label(s.section).toLowerCase(Locale.ROOT).contains(query);
+    }
+
+    private View sectionRow(String[] sec, List<Setting> list) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(px(56));
+        row.setBackground(pressable());
+        row.setPadding(px(4), 0, px(4), 0);
+        row.addView(text(sec[1], 16, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        int changed = 0;
+        for (Setting st : list) if (edits.containsKey(st.section + "\n" + st.name)) changed++;
+        row.addView(text((changed > 0 ? changed + " changed · " : "") + list.size()
+                + (list.size() == 1 ? " setting" : " settings"), 13, changed > 0 ? TEXT2 : DIM, false));
+        row.addView(text(expanded.contains(sec[0]) ? "  ⌄" : "  ›", 20, DIM, false));
+        row.setOnClickListener(v -> {
+            if (!expanded.remove(sec[0])) expanded.add(sec[0]);
+            drawList();
+        });
+        return row;
+    }
+
+    /** Settings under their category headings (Studio's Properties-style grouping). */
+    private void addGroups(List<Setting> list) {
         Map<String, List<Setting>> groups = new LinkedHashMap<>();
-        List<Setting> list = settings.get(section);
-        for (Setting s : list == null ? new ArrayList<Setting>() : list)
-            if (filter.isEmpty() || s.name.toLowerCase(Locale.ROOT).contains(filter))
-                groups.computeIfAbsent(s.cat, k -> new ArrayList<>()).add(s);
+        for (Setting s : list) groups.computeIfAbsent(s.cat, k -> new ArrayList<>()).add(s);
         List<String> cats = new ArrayList<>(groups.keySet());
         cats.sort(String::compareTo);
         for (String cat : cats) {
-            rows.addView(heading(cat));
+            settingsList.addView(heading(cat));
             for (Setting s : groups.get(cat)) {
-                rows.addView(row(s));
-                rows.addView(line());
+                settingsList.addView(row(s));
+                settingsList.addView(line());
             }
         }
-        if (cats.isEmpty())
-            rows.addView(note("No settings match.", DIM));
     }
 
     private View row(Setting s) {
