@@ -322,9 +322,12 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
             case MotionEvent.ACTION_MOVE:
                 if (scriptGesture == PINCH && event.getPointerCount() >= 2) {
                     float now = span(event);
-                    // One wheel step per 12% of spread: Ctrl + wheel up is a bigger font in Studio's editor.
-                    while (now > scriptSpan * 1.12f) { ctrlWheel(view, -1); scriptSpan *= 1.12f; }
-                    while (now < scriptSpan / 1.12f) { ctrlWheel(view, 1); scriptSpan /= 1.12f; }
+                    // One wheel notch per 6% of spread, sent as one Ctrl+wheel event per move (a loop of
+                    // them made each pinch sluggish: three X events per notch, a burst on fast pinches).
+                    int steps = 0;
+                    while (now > scriptSpan * 1.06f && steps < 4) { steps++; scriptSpan *= 1.06f; }
+                    while (now < scriptSpan / 1.06f && steps > -4) { steps--; scriptSpan /= 1.06f; }
+                    if (steps != 0) ctrlWheel(view, -steps);
                 } else if (scriptGesture == TAP && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
                     handler.removeCallbacks(scriptHold);
                     scriptGesture = SCROLL;
