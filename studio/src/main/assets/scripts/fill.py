@@ -45,6 +45,7 @@ TESTING = False
 # While the app shows Studio's sign-in page (it creates this file), the page's card for the app's portrait
 # layout: "signin X Y W H" in X pixels, else ''.
 SIGNIN = '/tmp/studio-droid-signin'
+STUDIO_START = '/tmp/studio-droid-studio-start'   # touched by studio.sh as it starts Studio
 SIGNIN_CARD = ''
 MENUS = StudioMenus()
 MENUS_CHECK = [0.0]
@@ -370,6 +371,14 @@ def plugin_command(cmd):
         or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat '))
 
 
+def studio_log(path):
+    """Whether the log was started by the current Studio (studio.sh stamps each start)."""
+    try:
+        return os.path.getctime(path) >= os.path.getmtime(STUDIO_START) - 2
+    except OSError:
+        return False
+
+
 class StudioLog:
     """Requests the touch plugin prints ("[StudioDroid] places"): Studio writes its output to its log."""
     def __init__(self):
@@ -398,7 +407,8 @@ class StudioLog:
         # auth code arriving). Studio's page turns white from here until the app leaves it.
         if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
             events.append(b'signedin')
-        if re.search(rb'login \[end\]\[failure\]', data):
+        # Only this Studio's log: until it creates one, the newest is the previous session's.
+        if re.search(rb'login \[end\]\[failure\]', data) and studio_log(newest):
             events.append(b'signedout')
         if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
             try:
@@ -834,6 +844,8 @@ def main():
                 SIGNED_OUT = True
             elif what == b'signinready':
                 SIGNIN_READY_AT = time.monotonic() + 2.0
+            elif what in (b'keyboardshow', b'keyboardhide'):
+                request('keyboard ' + what.decode()[8:])   # a play client's text box (StudioDroidTouch)
             elif what == b'play':
                 PLAY, TESTING = True, True
             elif what == b'playstarting':

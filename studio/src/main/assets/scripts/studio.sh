@@ -384,6 +384,7 @@ run)
     mark "fill watchers"
     [ -n "${TU_DEBUG_FILE:-}" ] && reset_tudebug
     say "starting $(basename "$dir")"
+    touch /tmp/studio-droid-studio-start   # fill.py: Studio logs from before this are the previous session's
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"
     # Studio's helpers (WebView2, StudioMCP) can outlive it and keep the session (and the app's idea that

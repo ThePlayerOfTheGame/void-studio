@@ -96,6 +96,9 @@ final class MobileOverlay {
     private static Runnable editorWatch;
     /** The sign-in went through: the cover stays up until the places screen opens. */
     private static boolean signInComplete;
+    /** Studio dropped the account itself: user.reg keeps the deleted cookie until Wine writes it out, so only
+     *  Studio's log ("signin done") says the new sign-in went through. */
+    private static boolean signInByLog;
 
     /** The touch plugin has reported its layout on screen (fill.py's "ui 1"). */
     static volatile boolean uiReady;
@@ -752,6 +755,7 @@ final class MobileOverlay {
     private static void enterSignIn(Context ctx) {
         signingIn = true;
         signInComplete = false;
+        signInByLog = false;
         enabled = true;
         uiReady = false;
         playReady = false;
@@ -801,7 +805,7 @@ final class MobileOverlay {
         }
         signInPolling = true;
         new Thread(() -> {
-            boolean signed = credentialsPresent(activity);
+            boolean signed = (!signInByLog || signInComplete) && credentialsPresent(activity);
             handler.post(() -> {
                 signInPolling = false;
                 if (signInCheck == null || !signingIn || activity.isFinishing() || activity.isDestroyed())
@@ -997,6 +1001,7 @@ final class MobileOverlay {
             // place it was started with never opens, so show the sign-in screen instead of the loading cover.
             Log.i(TAG, "Studio is signed out; showing its sign-in page");
             enterSignIn(activity);
+            signInByLog = true;
             FrameLayout content = activity.findViewById(android.R.id.content);
             if (content != null && content.getChildCount() > 0)
                 attach(activity, (FrameLayout) content.getChildAt(0));

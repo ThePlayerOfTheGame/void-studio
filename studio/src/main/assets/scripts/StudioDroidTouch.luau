@@ -106,6 +106,10 @@ if not RunService:IsEdit() then
 			end
 		end)
 		print("[StudioDroid] play input touch=" .. tostring(UIS.TouchEnabled))
+		-- The game's text boxes (the chat bar): the app shows the phone's keyboard while one has focus. A play
+		-- client cannot make HTTP requests, so it asks through Studio's log, which fill.py follows.
+		UIS.TextBoxFocused:Connect(function() print("[StudioDroid] keyboardshow") end)
+		UIS.TextBoxFocusReleased:Connect(function() print("[StudioDroid] keyboardhide") end)
 		-- The app's top bar holds Stop (Shift+F5 in Studio), Pause and Client/Server: no floating controls.
 		-- The app keeps its loading cover until this arrives. Wait for the game data and the local
 		-- character, not just the plugin load, so Play does not uncover a half-loaded client.
