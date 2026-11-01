@@ -16,9 +16,16 @@
  *                          "buttons":[{"name","rect","enabled"}],"checks":[..+"on"]}
  *   popupat X Y            whether screen point X,Y is on one of Studio's popups other than a menu (the script
  *                          editor's autocomplete): {"popup":true|false}
+ *   find TITLE             a plugin's panel, by its title (docked or floating): {"rect":[x,y,w,h],"floating":b}
+ *                          or {"rect":null}
+ *   float W H TITLE        floats the panel (dragged off by its title bar) and sizes it W x H at the screen's top
+ *                          right; answers as find
+ *   dock TITLE             docks a floating panel back at the right of the viewport; answers as find
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
- * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true]} or {"separator":true,...}.
+ * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true][,"icon":KEY]} or
+ * {"separator":true,...}. KEY names the item's icon, saved once as a 64-pixel PNG in Z:\tmp\studio-droid-icons
+ * (the app's tmp directory), KEY.png (Qt's cache key of the icon, so a changed icon gets a new file).
  * Rectangles are the X screen's pixels.
  *
  * The items are read through Qt's accessibility interface (QAccessibleInterface), called directly on
@@ -53,9 +60,28 @@ static QueryFn qt_query;
 static Utf16Fn qt_utf16;
 static StringDtorFn qt_string_dtor;
 
+/* Icons (the Plugins bar shows each button's icon, as Studio's Plugins tab does). Classes returned by value
+ * come back through a hidden pointer: after this for members, first for static functions. */
+typedef void *(*ObjectFn)(void *);                            /* QAccessibleInterface::object() */
+typedef void *(*ActionIconFn)(const void *, void *);          /* QAction::icon() const */
+typedef char (*IconNullFn)(const void *);                     /* QIcon::isNull() const */
+typedef long long (*IconKeyFn)(const void *);                 /* QIcon::cacheKey() const */
+typedef void *(*IconPixmapFn)(const void *, void *, int, int, int, int); /* QIcon::pixmap(w, h, Mode, State) */
+typedef char (*PixmapSaveFn)(const void *, const void *, const char *, int); /* QPixmap::save(QString, fmt, q) */
+typedef void *(*FromUtf8Fn)(void *, const char *, int);       /* QString::fromUtf8(const char *, int) */
+typedef void (*DtorFn)(void *);
+static ActionIconFn qt_action_icon;
+static IconNullFn qt_icon_null;
+static IconKeyFn qt_icon_key;
+static IconPixmapFn qt_icon_pixmap;
+static PixmapSaveFn qt_pixmap_save;
+static FromUtf8Fn qt_from_utf8;
+static DtorFn qt_icon_dtor, qt_pixmap_dtor;
+#define ICON_DIR "Z:\\tmp\\studio-droid-icons"
+
 /* QAccessibleInterface's virtual functions (Qt 5.15, MSVC x64: the destructor is slot 0). Members that
  * return a class return it through a hidden pointer passed after this. */
-enum { V_CHILD = 8, V_CHILDCOUNT = 9, V_TEXT = 11, V_RECT = 13, V_ROLE = 14, V_STATE = 15 };
+enum { V_OBJECT = 2, V_CHILD = 8, V_CHILDCOUNT = 9, V_TEXT = 11, V_RECT = 13, V_ROLE = 14, V_STATE = 15 };
 typedef void *(*ChildFn)(void *, int);
 typedef int (*CountFn)(void *);
 typedef void *(*TextFn)(void *, void *, int);
@@ -101,6 +127,38 @@ static void emit_utf16(const unsigned short *s)
     emit("\"");
 }
 
+/* A menu item's icon (its QAction's), saved as a PNG the first time it is seen. */
+static void emit_icon(void *item)
+{
+    if (!qt_action_icon || !qt_icon_null || !qt_icon_key || !qt_icon_pixmap || !qt_pixmap_save || !qt_from_utf8
+            || !qt_icon_dtor || !qt_pixmap_dtor)
+        return;
+    void *action = VCALL(item, V_OBJECT, ObjectFn)(item);   /* a menu item's object is its QAction */
+    if (!action) return;
+    void *icon[2] = {0};   /* QIcon: one pointer */
+    qt_action_icon(action, icon);
+    if (!qt_icon_null(icon)) {
+        unsigned long long key = (unsigned long long)qt_icon_key(icon);
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, ICON_DIR "\\%016llx.png", key);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+            CreateDirectoryA(ICON_DIR, NULL);
+            char tmp[MAX_PATH + 16];
+            snprintf(tmp, sizeof tmp, "%s.part.png", path);
+            void *pixmap[8] = {0};   /* QPixmap: 32 bytes */
+            qt_icon_pixmap(icon, pixmap, 64, 64, 0 /* Normal */, 1 /* Off */);
+            void *name = NULL;
+            qt_from_utf8(&name, tmp, -1);
+            char saved = qt_pixmap_save(pixmap, &name, "PNG", -1);
+            qt_string_dtor(&name);
+            qt_pixmap_dtor(pixmap);
+            if (saved) MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
+        }
+        emit(",\"icon\":\"%016llx\"", key);
+    }
+    qt_icon_dtor(icon);
+}
+
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
 static int emit_item(void *item, int first)
 {
@@ -124,6 +182,7 @@ static int emit_item(void *item, int first)
          state >> ST_DISABLED & 1 ? "false" : "true");
     if (state >> ST_CHECKABLE & 1) emit(",\"checked\":%s", state >> ST_CHECKED & 1 ? "true" : "false");
     if (state >> ST_HASPOPUP & 1 || VCALL(item, V_CHILDCOUNT, CountFn)(item) > 0) emit(",\"submenu\":true");
+    emit_icon(item);
     emit("}");
     return 1;
 }
@@ -234,6 +293,59 @@ static void *find_menubar(void *root)
     return NULL;
 }
 
+/* Whether a QString (UTF-16) equals a UTF-8 string, ASCII-only beyond that (titles are compared as given). */
+static int same_text(const unsigned short *a, const char *b)
+{
+    if (!a) return 0;
+    for (; *a && *b; a++, b++)
+        if (*a != (unsigned char)*b) return 0;
+    return !*a && !*b;
+}
+
+/* Breadth-first through the main window: the largest element named title (a docked plugin panel). Only the
+ * dock's title bar is named after the panel, so a match short enough to be one stands for its parent (the dock,
+ * title bar and content), or the grandparent when the parent is the title bar itself. */
+static int find_named(void *root, const char *title, int out_rect[4])
+{
+    static void *level[2048], *next[2048], *up[2048], *next_up[2048];
+    int n = 1, found = 0;
+    long best = 0;
+    level[0] = root;
+    up[0] = NULL;
+    for (int depth = 0; depth < 10 && n; depth++) {
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            int count = VCALL(level[i], V_CHILDCOUNT, CountFn)(level[i]);
+            for (int k = 0; k < count && k < 256; k++) {
+                void *c = VCALL(level[i], V_CHILD, ChildFn)(level[i], k);
+                if (!c) continue;
+                void *name = NULL;
+                VCALL(c, V_TEXT, TextFn)(c, &name, 0 /* QAccessible::Name */);
+                int match = same_text(qt_utf16(&name), title);
+                qt_string_dtor(&name);
+                if (match) {
+                    int r[4] = {0};
+                    VCALL(c, V_RECT, RectFn)(c, r);
+                    void *anc[2] = {level[i], up[i]};
+                    for (int a = 0; a < 2 && r[3] - r[1] < 40 && anc[a] && anc[a] != root; a++) {
+                        int p[4] = {0};
+                        VCALL(anc[a], V_RECT, RectFn)(anc[a], p);
+                        if (p[0] <= r[0] && p[1] <= r[1] && p[2] >= r[2] && p[3] >= r[3])
+                            memcpy(r, p, sizeof r);
+                    }
+                    long area = (long)(r[2] - r[0] + 1) * (r[3] - r[1] + 1);
+                    if (area > best) { best = area; memcpy(out_rect, r, sizeof r); found = 1; }
+                }
+                if (m < 2048) { next[m] = c; next_up[m] = level[i]; m++; }
+            }
+        }
+        memcpy(level, next, m * sizeof *level);
+        memcpy(up, next_up, m * sizeof *up);
+        n = m;
+    }
+    return found;
+}
+
 /* Mobile mode keeps Studio's menus off screen (the app shows them). Off by default (desktop mode). */
 static volatile int hide_menus, hide_suspended;
 #define OFF_SCREEN (-30000)
@@ -253,6 +365,41 @@ static VOID CALLBACK rehide(HWND unused, UINT msg, UINT_PTR id, DWORD time)
  * off screen: a menu kept off screen comes back to where Studio put it first, and a posted message hides the
  * menus again once Studio has handled the click (a submenu it opened included).
  */
+/* A left-button drag between two screen points, as from the mouse. Runs on its own thread: Studio's UI thread
+ * has to run (Qt tracks the drag through its messages) while the drag moves. */
+static DWORD WINAPI drag_thread(LPVOID arg)
+{
+    int *p = arg;
+    SetCursorPos(p[0], p[1]);
+    INPUT in = {0};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    SendInput(1, &in, sizeof in);
+    Sleep(60);
+    for (int k = 1; k <= 24; k++) {
+        SetCursorPos(p[0] + (p[2] - p[0]) * k / 24, p[1] + (p[3] - p[1]) * k / 24);
+        in.mi.dwFlags = MOUSEEVENTF_MOVE;
+        in.mi.dx = in.mi.dy = 0;
+        SendInput(1, &in, sizeof in);
+        Sleep(30);
+    }
+    Sleep(500);   /* over a dock marker long enough for Qtitan to take it */
+    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof in);
+    HeapFree(GetProcessHeap(), 0, p);
+    return 0;
+}
+
+static void drag(int x, int y, int x2, int y2)
+{
+    int *p = HeapAlloc(GetProcessHeap(), 0, 4 * sizeof *p);
+    if (!p) return;
+    p[0] = x, p[1] = y, p[2] = x2, p[3] = y2;
+    HANDLE t = CreateThread(NULL, 0, drag_thread, p, 0, NULL);
+    if (t) CloseHandle(t);
+    else HeapFree(GetProcessHeap(), 0, p);
+}
+
 static void post_click(HWND hwnd, int x, int y)
 {
     RECT r;
@@ -364,6 +511,62 @@ static void run(const char *cmd)
             }
         }
         emit("{\"ok\":%s}\n", done ? "true" : "false");
+    } else if (!strncmp(cmd, "find ", 5) || !strncmp(cmd, "float ", 6) || !strncmp(cmd, "dock ", 5)) {
+        /* find TITLE: the panel's rect. float W H TITLE: a docked panel is a strip beside the viewport, so it is
+         * floated (Studio docks with Qtitan, built into Studio: dragged off by its title bar) and its window sized
+         * W x H at the screen's top right. dock TITLE: docks a floating panel back at the right. */
+        int floating = cmd[1] == 'l', docking = *cmd == 'd', w = 0, h = 0, skip = 5;
+        if (floating && sscanf(cmd + 6, "%d %d %n", &w, &h, &skip) >= 2) skip += 6;
+        const char *title = cmd + skip;
+        int r[4], found = 0;
+        HWND where = NULL;
+        long best = 0;
+        for (int i = 0; i < nwindows; i++) {   /* a floating panel is a window of its own */
+            void *iface = iface_of(windows[i]);
+            int wr[4];
+            if (!iface || VCALL(iface, V_ROLE, RoleFn)(iface) == ROLE_POPUPMENU || !find_named(iface, title, wr))
+                continue;
+            long area = (long)(wr[2] - wr[0] + 1) * (wr[3] - wr[1] + 1);
+            if (area > best) { best = area; memcpy(r, wr, sizeof r); where = windows[i]; found = 1; }
+        }
+        int floated = found && where != main_window;
+        static DWORD dragging_until;
+        RECT screen;
+        GetWindowRect(GetDesktopWindow(), &screen);
+        if (found && GetTickCount() < dragging_until) {
+            /* a drag is still moving it */
+        } else if (found && floating && !floated) {
+            /* Dragged off by its title bar onto the viewport, away from Qtitan's dock markers. Only when the
+             * title bar is what is there (a blind drag pulled the viewport itself out of the window). */
+            POINT at = {r[0] + 40, r[1] + 11};
+            if (GetAncestor(WindowFromPoint(at), GA_ROOT) == main_window) {
+                drag(at.x, at.y, r[0] - 500 > 200 ? r[0] - 500 : 200, 300);
+                dragging_until = GetTickCount() + 2000;
+            }
+        } else if (found && docking && floated) {
+            /* Raised, then dragged by its title bar onto the right arm of the marker cross Qtitan shows at the
+             * middle of the area under the pointer (the viewport's, 12 px above the main window's middle). */
+            RECT win, main;
+            SetWindowPos(where, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            GetWindowRect(where, &win);
+            GetWindowRect(main_window, &main);
+            POINT at = {win.left + 60, win.top + 5};
+            if (GetAncestor(WindowFromPoint(at), GA_ROOT) == where) {
+                drag(at.x, at.y, (main.left + main.right) / 2 + 35, (main.top + main.bottom) / 2 - 12);
+                dragging_until = GetTickCount() + 2000;
+            }
+        } else if (found && floating && w > 40 && h > 40) {
+            int x = screen.right - w - 8, y = 28;
+            RECT now;
+            if (GetWindowRect(where, &now) && (now.left != x || now.top != y || now.right - now.left != w || now.bottom - now.top != h))
+                SetWindowPos(where, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+            r[0] = x, r[1] = y, r[2] = x + w - 1, r[3] = y + h - 1;
+        }
+        if (found)
+            emit("{\"rect\":[%d,%d,%d,%d],\"floating\":%s}", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1,
+                 floated ? "true" : "false");
+        else
+            emit("{\"rect\":null}");
     } else if (!strcmp(cmd, "focus")) {
         void *w = qt_focus();
         void *iface = w ? qt_query(w) : NULL;
@@ -485,6 +688,14 @@ static int resolve(void)
     qt_string_dtor = (StringDtorFn)(void *)GetProcAddress(core, "??1QString@@QEAA@XZ");
     qt_focus = (FocusFn)(void *)GetProcAddress(widgets, "?focusWidget@QApplication@@SAPEAVQWidget@@XZ");
     qt_parent = (ParentFn)(void *)GetProcAddress(widgets, "?parentWidget@QWidget@@QEBAPEAV1@XZ");
+    qt_action_icon = (ActionIconFn)(void *)GetProcAddress(widgets, "?icon@QAction@@QEBA?AVQIcon@@XZ");
+    qt_icon_null = (IconNullFn)(void *)GetProcAddress(gui, "?isNull@QIcon@@QEBA_NXZ");
+    qt_icon_key = (IconKeyFn)(void *)GetProcAddress(gui, "?cacheKey@QIcon@@QEBA_JXZ");
+    qt_icon_pixmap = (IconPixmapFn)(void *)GetProcAddress(gui, "?pixmap@QIcon@@QEBA?AVQPixmap@@HHW4Mode@1@W4State@1@@Z");
+    qt_pixmap_save = (PixmapSaveFn)(void *)GetProcAddress(gui, "?save@QPixmap@@QEBA_NAEBVQString@@PEBDH@Z");
+    qt_from_utf8 = (FromUtf8Fn)(void *)GetProcAddress(core, "?fromUtf8@QString@@SA?AV1@PEBDH@Z");
+    qt_icon_dtor = (DtorFn)(void *)GetProcAddress(gui, "??1QIcon@@QEAA@XZ");
+    qt_pixmap_dtor = (DtorFn)(void *)GetProcAddress(gui, "??1QPixmap@@UEAA@XZ");
     return qt_find && qt_query && qt_utf16 && qt_string_dtor && qt_focus && qt_parent;
 }
 

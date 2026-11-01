@@ -46,6 +46,9 @@ local NAME = "StudioDroidTouch"
 -- A play test's client or server. The layout is built here too, but only shows when the app asks
 -- (its bars' Tools/tabs in Play): Explorer, Properties and Output then show this side of the test.
 local PLAY_DM = not RunService:IsEdit()
+-- The plugin panel the app shows as its own screen (opened from its Plugins ribbon), and the ribbon's
+-- "a button is being pressed" window (set up by the edit-mode instance below).
+local shownWidget, allowPluginWidgets = nil, function() end
 
 -- During a play test: the game's own (touch) UI, plus a Stop button in the client that ends the test
 -- through the server (only a test's server may end it).
@@ -2738,6 +2741,10 @@ do
 		end)
 	end
 	on(UIS.TextBoxFocused, function(box)
+		if shownWidget and box:IsDescendantOf(shownWidget) then
+			if appMobile then keyboard(true) end
+			return
+		end
 		if not box:IsDescendantOf(gui) then return end
 		-- Fields focus only from a tap (field's TapToEdit cover). A focus that still arrives mid-scroll
 		-- or while a list coasts is let go without asking for the keyboard.
@@ -2748,7 +2755,7 @@ do
 		if appMobile then keyboard(true) end
 	end)
 	on(UIS.TextBoxFocusReleased, function(box)
-		if appMobile and box:IsDescendantOf(gui) then keyboard(false) end
+		if appMobile and (box:IsDescendantOf(gui) or (shownWidget and box:IsDescendantOf(shownWidget))) then keyboard(false) end
 	end)
 end
 on(Selection.SelectionChanged, function()
@@ -2861,17 +2868,38 @@ elseif plugin then
 	-- at every start) would take the view's width and squeeze the phone's picture. They are hidden
 	-- while in mobile mode, also when they reopen, and the ones hidden here come back in desktop mode.
 	local hiddenWidgets = setmetatable({}, { __mode = "k" })
+	-- A panel opened from the app's Plugins ribbon (it says "pluginpress" first) stays open: the app shows it
+	-- as its own screen (studiomenu.dll finds where Studio docked it by its title), one at a time.
+	local allowWidgetsUntil = 0
+	local function showWidget(g)
+		if shownWidget and shownWidget ~= g then
+			local old = shownWidget
+			pcall(function() old.Enabled = false end)
+		end
+		shownWidget = g
+		allowWidgetsUntil = 0
+		local title = g.Title ~= "" and g.Title or g.Name
+		print("[StudioDroid] pluginui " .. title:gsub("[\r\n]", " "))
+	end
 	local function hideWidget(g)
-		if appMobile and g:IsA("DockWidgetPluginGui") and g.Enabled then
+		if appMobile and g:IsA("DockWidgetPluginGui") and g.Enabled and g ~= shownWidget then
+			if os.clock() < allowWidgetsUntil then showWidget(g) return end
 			hiddenWidgets[g] = true
 			pcall(function() g.Enabled = false end)
 		end
 	end
 	local function watchWidget(g)
 		if not g:IsA("DockWidgetPluginGui") then return end
-		on(g:GetPropertyChangedSignal("Enabled"), function() hideWidget(g) end)
+		on(g:GetPropertyChangedSignal("Enabled"), function()
+			if g == shownWidget and not g.Enabled then
+				shownWidget = nil
+				print("[StudioDroid] pluginui0")
+			end
+			hideWidget(g)
+		end)
 		hideWidget(g)
 	end
+	allowPluginWidgets = function() allowWidgetsUntil = os.clock() + 8 end
 	local function syncWidgets()
 		local ok, guis = pcall(function() return game:GetService("PluginGuiService"):GetChildren() end)
 		if not ok then return end
@@ -3015,6 +3043,13 @@ elseif plugin then
 						-- Back to the 3D view: close the open script tabs (Studio keeps unsaved edits in the place).
 						for _, doc in game:GetService("ScriptEditorService"):GetScriptDocuments() do
 							if not doc:IsCommandBar() then doc:CloseAsync() end
+						end
+					elseif cmd == "pluginpress" then
+						allowPluginWidgets()
+					elseif cmd == "closepluginui" then
+						if shownWidget then
+							local g = shownWidget
+							pcall(function() g.Enabled = false end)
 						end
 					elseif cmd == "pluginui" then
 						-- The app switches to the whole Studio window for these (its mobile crop only shows

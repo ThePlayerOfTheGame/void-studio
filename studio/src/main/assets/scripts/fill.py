@@ -50,6 +50,7 @@ SIGNIN_CARD = ''
 MENUS = StudioMenus()
 MENUS_CHECK = [0.0]
 SCRIPT = False      # a script is open in Studio's editor (the touch plugin's "script"/"noscript")
+PLUGIN_UI = ''      # title of the plugin panel opened from the app's Plugins ribbon ("pluginui TITLE"/"pluginui0")
 SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
 SIGNIN_READY_AT = 0.0  # login plugin started; allow its first frames to render before revealing it
 SIGNED_OUT = False  # Studio's own login failed (e.g. Roblox revoked the account's token): its sign-in page is up
@@ -161,7 +162,14 @@ def is_dialog(w, main):
     the app shows itself and studiomenu.dll keeps off screen; the script editor's autocomplete, shown where it
     is; tooltips)."""
     return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
-            and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000)
+            and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000 and not floating_panel(w, main))
+
+
+def floating_panel(w, main):
+    """The plugin panel the app shows, which studiomenu.dll floats at the screen's top right (8 px in, 28 down):
+    its own window, but not a dialog. The main window's frame overhangs the screen by 4 px."""
+    return bool(PLUGIN_UI) and w.name == 'RobloxStudio' and w.y == 28 \
+        and abs(w.x + w.w - (main.x + main.w - 4 - 8)) <= 4
 
 
 def dialog_open(tree, main):
@@ -367,7 +375,7 @@ def clear_command():
 def plugin_command(cmd):
     """Commands the touch plugin handles (the rest are Studio-level, handled here)."""
     return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject', 'closescript',
-                   'pluginui') \
+                   'pluginui', 'pluginpress', 'closepluginui') \
         or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat '))
 
 
@@ -402,7 +410,7 @@ class StudioLog:
             return []
         self.pos += len(data)
         # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
-        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|\w+)', data)
+        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|pluginui [^\r\n]+|\w+)', data)
         # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
         # auth code arriving). Studio's page turns white from here until the app leaves it.
         if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
@@ -420,6 +428,7 @@ class StudioLog:
             # Recover layout/play readiness on helper restart, but never replay old file/place actions.
             keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
             keep.extend([e for e in events if e in (b'script', b'noscript')][-1:])
+            keep.extend([e for e in events if e == b'pluginui0' or e.startswith(b'pluginui ')][-1:])
             keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
             keep.extend(e for e in events if e in (b'signinready', b'signedin', b'signedout'))
             events = keep
@@ -475,6 +484,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
                                                               1 if TESTING else 0)
            + SIGNIN_CARD
            + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
+           + ('pluginui %s\n' % PLUGIN_UI if PLUGIN_UI and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
            + ('dialogread 1\n' if reading and not dialog else ''))
 
@@ -806,7 +816,7 @@ def handle_command(tree):
 
 
 def main():
-    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT
+    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
@@ -830,7 +840,7 @@ def main():
         events = log.poll()
         if log.path != log_path:
             log_path, ui = log.path, False
-            PLAY, TESTING, SIGNED_OUT = False, False, False
+            PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
         for what in events:
             if what in (b'places', b'closeplace', b'openfile', b'import', b'importmodel', b'desktop') \
                     or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
@@ -838,6 +848,8 @@ def main():
                 request(what.decode())
             elif what in (b'script', b'noscript'):
                 SCRIPT = what == b'script'
+            elif what == b'pluginui0' or what.startswith(b'pluginui '):
+                PLUGIN_UI = what[9:].decode(errors='replace').strip()
             elif what == b'signedin':
                 SIGNED_IN, SIGNED_OUT = True, False
             elif what == b'signedout':

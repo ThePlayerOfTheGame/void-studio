@@ -94,6 +94,11 @@ final class MobileOverlay {
     /** Studio's script editor on the X screen (the focused editable text, from studiomenu.dll), or null. */
     private static volatile int[] editorCrop;
     private static Runnable editorWatch;
+    /** A plugin's panel opened from the Plugins ribbon (its title, from fill.py), shown as its own screen like the
+     *  script editor: where Studio docked it, found by its title (studiomenu.dll "find"). */
+    private static String pluginPanel;
+    private static volatile int[] pluginCrop;
+    private static Runnable pluginWatch;
     /** The sign-in went through: the cover stays up until the places screen opens. */
     private static boolean signInComplete;
     /** Studio dropped the account itself: user.reg keeps the deleted cookie until Wine writes it out, so only
@@ -692,6 +697,54 @@ final class MobileOverlay {
         handler.post(editorWatch);
     }
 
+    /** Follows where Studio drew the open plugin panel (it can move as Studio lays out its docks). */
+    /** The panel the app floated (it is docked back when it closes). */
+    private static String floatedPanel;
+
+    private static void watchPluginPanel(MainActivity activity) {
+        if (pluginWatch != null) handler.removeCallbacks(pluginWatch);
+        pluginWatch = null;
+        String floated = floatedPanel;
+        if (floated != null && !floated.equals(pluginPanel)) {
+            floatedPanel = null;
+            new Thread(() -> PluginMenus.ask("dock " + floated), "plugin panel dock").start();
+        }
+        if (pluginPanel == null) {
+            pluginCrop = null;
+            applyCrop(activity);
+            return;
+        }
+        final String title = pluginPanel;
+        // Docked, a panel is a strip beside the viewport (unreadable fitted to the phone): it floats at the
+        // proportions of the space it is shown in, as tall as Studio's screen allows.
+        Rect area = activity.getLorieView().getAvailableRect();
+        int floatH = 1000, floatW = area.height() > 0 ? Math.min(1800, floatH * area.width() / area.height()) : 600;
+        final long since = android.os.SystemClock.uptimeMillis();
+        pluginWatch = new Runnable() {
+            @Override public void run() {
+                if (!title.equals(pluginPanel) || activity.isFinishing()) return;
+                new Thread(() -> {
+                    org.json.JSONObject f = PluginMenus.ask("float " + floatW + " " + floatH + " " + title);
+                    boolean floating = f != null && f.optBoolean("floating");
+                    if (floating) floatedPanel = title;
+                    org.json.JSONArray r = f != null ? f.optJSONArray("rect") : null;
+                    // Shown once it floats (the docked strip only flashes by), or docked if it won't float.
+                    boolean show = floating || android.os.SystemClock.uptimeMillis() - since > 3000;
+                    int[] next = show && r != null && r.length() == 4 && r.optInt(2) > 40 && r.optInt(3) > 40
+                            ? new int[] {r.optInt(0), r.optInt(1), r.optInt(2), r.optInt(3)} : null;
+                    handler.post(() -> {
+                        if (next != null && !java.util.Arrays.equals(next, pluginCrop) && title.equals(pluginPanel)) {
+                            pluginCrop = next;
+                            applyCrop(activity);
+                        }
+                    });
+                }, "plugin panel rect").start();
+                handler.postDelayed(this, pluginCrop == null ? 500 : 2000);
+            }
+        };
+        handler.post(pluginWatch);
+    }
+
     private static void hideCoverKeepOpening(MainActivity activity) {
         String pending = opening;
         long since = openingSince;
@@ -954,10 +1007,15 @@ final class MobileOverlay {
         boolean dialog = false, home = false, stopped = false;
         int[] dialogCrop = null, signinCard = null;
         boolean signedIn = false, signedOut = false, script = false, dialogReading = false;
+        String panel = null;
         String dialogInfo = null;
         for (String line : text.split("\n")) {
             if (line.startsWith("dialog {")) {   // the dialog read through UI Automation (fill.py)
                 dialogInfo = line.substring(7);
+                continue;
+            }
+            if (line.startsWith("pluginui ")) {
+                panel = line.substring(9).trim();
                 continue;
             }
             String[] f = line.trim().split("\\s+");
@@ -1019,6 +1077,15 @@ final class MobileOverlay {
             refreshChrome(activity);
             watchEditor(activity);
         }
+        if (!java.util.Objects.equals(panel, pluginPanel)) {
+            pluginPanel = panel;
+            if (panel != null) {   // the panel replaces the ribbon it was opened from
+                View bar = activity.getWindow().getDecorView().findViewWithTag("plugins-bar");
+                if (bar != null && PluginMenus.barShown) PluginMenus.hideBar(activity, bar);
+            }
+            refreshChrome(activity);
+            watchPluginPanel(activity);
+        }
         if (signingIn) {
             if (signedIn) {
                 // Signed in: Studio's page turns white while it finishes, so the loading cover hides it until
@@ -1051,8 +1118,15 @@ final class MobileOverlay {
             // worse than showing the previous frame's crop until the new one arrives.
             crop = lastViewportCrop;
         view.setClearColor(0);
-        int[] editor = editorCrop;
-        if (scriptOpen && editor != null && dialogCrop == null && !playReady) {
+        int[] editor = scriptOpen ? editorCrop : null;
+        if (!scriptOpen && pluginPanel != null && pluginCrop != null && dialogCrop == null && !playReady) {
+            // A plugin's panel, fitted whole (it floats at the space's proportions, so it fills it).
+            Rect area = view.getAvailableRect();
+            float k = Math.min(area.width() / (float) pluginCrop[2], area.height() / (float) pluginCrop[3]);
+            int w = Math.round(pluginCrop[2] * k), h = Math.round(pluginCrop[3] * k);
+            int left = area.left + (area.width() - w) / 2;
+            view.setCrop(pluginCrop[0], pluginCrop[1], pluginCrop[2], pluginCrop[3], new Rect(left, area.top, left + w, area.top + h));
+        } else if (editor != null && dialogCrop == null && !playReady) {
             // The script editor, whole and as wide as the screen (text is never trimmed off the sides like the
             // 3D view's edges); what is left below it stays empty.
             Rect area = view.getAvailableRect();
@@ -1094,8 +1168,10 @@ final class MobileOverlay {
             boolean panels = base && !camera && !playReady;
             // The Select tool keeps one-finger camera drags (a tap still selects); the transform tools take the
             // finger for their handles, and two fingers move the camera.
-            controls.configure(activity, input, crop, base && (camera || panels || script), playReady, chromeClient,
-                    chromeTool != null && !"select".equals(chromeTool), panels, script && !playReady);
+            boolean panelShown = pluginPanel != null && pluginCrop != null;
+            controls.configure(activity, input, crop, base && (camera || panels || script || panelShown), playReady, chromeClient,
+                    chromeTool != null && !"select".equals(chromeTool), panels, (script || panelShown) && !playReady);
+            controls.keyboardOnTap = script;   // a plugin panel asks for the keyboard when one of its fields takes focus
         } catch (IOException error) {
             controls.cancel();
         }
@@ -1388,7 +1464,23 @@ final class MobileOverlay {
         chromeScript.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
         chromeScript.setPadding(dp(activity, 8), 0, dp(activity, 6), 0);
         chromeScript.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
-        chromeScript.setOnClickListener(v -> sendCommand(activity, "closescript"));
+        chromeScript.setOnClickListener(v -> {
+            String panel = pluginPanel;
+            if (scriptOpen || panel == null) {
+                sendCommand(activity, "closescript");
+                return;
+            }
+            // Docked back while it is still shown (a closed panel's window can't be dragged), then closed.
+            if (pluginWatch != null) handler.removeCallbacks(pluginWatch);   // or it floats it again
+            new Thread(() -> {
+                if (panel.equals(floatedPanel)) {
+                    floatedPanel = null;
+                    PluginMenus.ask("dock " + panel);
+                    try { Thread.sleep(1600); } catch (InterruptedException ignored) { }
+                }
+                sendCommand(activity, "closepluginui");
+            }, "plugin panel close").start();
+        });
         chromeScript.setVisibility(scriptOpen ? View.VISIBLE : View.GONE);
         bar.addView(chromeScript);
 
@@ -1735,8 +1827,11 @@ final class MobileOverlay {
             return;
         chromeTitle.setText(placeName != null ? placeName : "Roblox Studio");
         boolean test = playReady || playStarting;
-        if (chromeScript != null)
-            chromeScript.setVisibility(scriptOpen && !test ? View.VISIBLE : View.GONE);
+        if (chromeScript != null) {
+            chromeScript.setVisibility((scriptOpen || pluginPanel != null) && !test ? View.VISIBLE : View.GONE);
+            chromeScript.setText(scriptOpen || pluginPanel == null ? "\u2715 SCRIPT"
+                    : "\u2715 " + (pluginPanel.length() > 18 ? pluginPanel.substring(0, 17) + "\u2026" : pluginPanel).toUpperCase());
+        }
         // A test hides the editor's tools; coming back must restore the editor as it was, not leave the
         // tools hidden until the Tools button is tapped again.
         if (chromeTesting && !test) {

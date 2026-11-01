@@ -100,6 +100,8 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
     /** {@code client}: a play test's Client view is on screen (the Server view has no jump button). */
     /** A script is open in Studio's editor (on screen instead of the 3D view): touches edit text. */
     private boolean script;
+    /** A tap in the script editor brings up the keyboard; a plugin panel asks for it only for its text fields. */
+    boolean keyboardOnTap = true;
 
     void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
                    boolean tool, boolean panelTab, boolean scriptOpen) {
@@ -351,7 +353,7 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
-                    showKeyboard(activity, view);
+                    if (keyboardOnTap) showKeyboard(activity, view);
                     // A tap on the autocomplete list only highlights the suggestion in Studio; Enter inserts it.
                     final int ax = Math.round(p[0]), ay = Math.round(p[1]);
                     new Thread(() -> {

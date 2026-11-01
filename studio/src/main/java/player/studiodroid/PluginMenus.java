@@ -2,6 +2,8 @@ package player.studiodroid;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -15,6 +17,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.ScrollView;
@@ -25,11 +28,14 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -59,6 +65,12 @@ final class PluginMenus {
     private static volatile boolean busy;
     private static Runnable watcher;
     private static long lastMenuHwnd;
+    /** The ribbon under the top bar, laid out like Studio's Plugins tab: a group per plugin toolbar, its buttons
+     *  (icon over label) and the toolbar's name under them. */
+    private static PopupWindow ribbon;
+    private static LinearLayout ribbonGroups;
+    /** Each toolbar's buttons (its submenu in Studio's Plugins menu), read once per session. */
+    private static final Map<String, JSONArray> toolbarItems = new HashMap<>();
 
     // ---- the DLL -------------------------------------------------------------------------------------
 
@@ -195,30 +207,223 @@ final class PluginMenus {
         bar.setVisibility(View.VISIBLE);
         bar.bringToFront();
         fillChips(activity, pluginItems);
+        showRibbon(activity, bar);
         busy = true;
         io.execute(() -> {
             JSONArray open = openPluginsMenu(activity);
             JSONArray items = open != null && open.length() > 0 ? open.optJSONObject(open.length() - 1).optJSONArray("items") : null;
             closeAndWait(activity, open != null ? open.length() : 0);
-            busy = false;
+            Log.i(TAG, "Plugins menu: " + (items != null ? items.length() + " items" : "not read"));
             if (items != null)
                 ui.post(() -> {
                     pluginItems = items;
                     if (barShown) fillChips(activity, items);
                 });
+            // Each toolbar's buttons, from its submenu (read once; the ribbon fills in as they arrive).
+            for (int i = 0; items != null && i < items.length() && barShown; i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null || !item.optBoolean("submenu")) continue;
+                String name = clean(item.optString("name"));
+                synchronized (toolbarItems) {
+                    if (toolbarItems.containsKey(name)) continue;
+                }
+                JSONObject sub = openToolbarMenu(activity, name);
+                if (sub == null) continue;
+                closeAndWait(activity, sub.optInt("depth"));
+                synchronized (toolbarItems) {
+                    toolbarItems.put(name, sub.optJSONArray("items"));
+                }
+                ui.post(() -> { if (barShown) fillChips(activity, pluginItems); });
+            }
+            busy = false;
+            ui.post(() -> { if (barShown) fillChips(activity, pluginItems); });
         });
+    }
+
+    /** Opens Studio's Plugins menu and that toolbar's submenu; the submenu (with "depth", the number of Studio
+     *  menus open) or null, with nothing left open. Runs on {@code io}. */
+    private static JSONObject openToolbarMenu(MainActivity activity, String name) {
+        JSONArray open = openPluginsMenu(activity);
+        JSONObject root = open != null && open.length() > 0 ? open.optJSONObject(open.length() - 1) : null;
+        JSONObject target = root != null ? find(root.optJSONArray("items"), name) : null;
+        if (target == null || !target.optBoolean("submenu")) {
+            closeAndWait(activity, open != null ? open.length() : 0);
+            return null;
+        }
+        click(root.optLong("hwnd"), target.optJSONArray("rect"));
+        JSONObject got = waitForMenus(2, 2500);
+        JSONArray now = got != null ? got.optJSONArray("menus") : null;
+        if (now == null || now.length() < 2) {
+            closeAndWait(activity, now != null ? now.length() : 1);
+            return null;
+        }
+        try {
+            return new JSONObject(now.optJSONObject(0).toString()).put("depth", now.length());
+        } catch (JSONException e) {
+            closeAndWait(activity, now.length());
+            return null;
+        }
+    }
+
+    /** A ribbon button: the item in that toolbar's submenu (or the Plugins menu itself), clicked where Studio
+     *  drew it, so the plugin sees its own button pressed. */
+    private static void press(MainActivity activity, String toolbar, String button) {
+        // A panel the button opens stays open (the touch plugin hides other plugins' panels in mobile mode).
+        MobileOverlay.sendCommand(activity, "pluginpress");
+        busy = true;
+        io.execute(() -> {
+            try {
+                if (toolbar == null) {   // Manage Plugins, Plugins Folder
+                    JSONArray open = openPluginsMenu(activity);
+                    JSONObject root = open != null && open.length() > 0 ? open.optJSONObject(open.length() - 1) : null;
+                    JSONObject target = root != null ? find(root.optJSONArray("items"), button) : null;
+                    if (target == null) { closeAndWait(activity, open != null ? open.length() : 0); return; }
+                    click(root.optLong("hwnd"), target.optJSONArray("rect"));
+                    waitClosed();
+                    return;
+                }
+                JSONObject sub = openToolbarMenu(activity, toolbar);
+                if (sub == null) return;
+                JSONObject target = find(sub.optJSONArray("items"), button);
+                if (target == null || !target.optBoolean("enabled", true)) { closeAndWait(activity, sub.optInt("depth")); return; }
+                // The DLL moves Studio's menus off screen again 300 ms after a click (the submenu opened while they
+                // were back): read where the submenu is now, then click the button there.
+                sleep(400);
+                JSONArray now = menus();
+                JSONObject menu = now.length() > 0 ? now.optJSONObject(0) : null;
+                JSONObject moved = menu != null ? find(menu.optJSONArray("items"), button) : null;
+                if (moved == null) { closeAndWait(activity, now.length()); return; }
+                click(menu.optLong("hwnd"), moved.optJSONArray("rect"));
+                waitClosed();
+            } finally {
+                busy = false;
+            }
+        });
+    }
+
+    private static void showRibbon(MainActivity activity, View bar) {
+        if (ribbon != null && ribbon.isShowing()) return;
+        HorizontalScrollView scroll = new HorizontalScrollView(activity);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setBackgroundColor(C_BAR);
+        ribbonGroups = new LinearLayout(activity);
+        ribbonGroups.setOrientation(LinearLayout.HORIZONTAL);
+        ribbonGroups.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), 0);
+        scroll.addView(ribbonGroups, new FrameLayout.LayoutParams(-2, -1));
+        ribbon = new PopupWindow(scroll, ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 92), false);
+        ribbon.setOutsideTouchable(false);
+        ribbon.setClippingEnabled(false);
+        bar.post(() -> {
+            if (barShown && ribbon != null && !activity.isFinishing() && bar.getWindowToken() != null)
+                ribbon.showAsDropDown(bar, 0, 0);
+        });
+        fillChips(activity, pluginItems);
+    }
+
+    private static void hideRibbon() {
+        PopupWindow r = ribbon;
+        ribbon = null;
+        ribbonGroups = null;
+        if (r != null && r.isShowing()) r.dismiss();
+    }
+
+    /** One ribbon group: buttons in a row, the group's name under them, a rule after it. */
+    private static void addGroup(MainActivity activity, String title, String toolbar, JSONArray buttons) {
+        LinearLayout group = new LinearLayout(activity);
+        group.setOrientation(LinearLayout.VERTICAL);
+        group.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < buttons.length(); i++) {
+            JSONObject item = buttons.optJSONObject(i);
+            // Studio's Plugins tab leaves out what cannot be used here (Save as Local Plugin, Publish as Plugin).
+            if (item == null || item.optBoolean("separator") || item.optBoolean("submenu")
+                    || (toolbar == null && !item.optBoolean("enabled", true))) continue;
+            row.addView(ribbonButton(activity, toolbar, item));
+        }
+        if (row.getChildCount() == 0) return;
+        group.addView(row, new LinearLayout.LayoutParams(-2, 0, 1));
+        TextView label = text(activity, title, 10, C_DIM);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        label.setMaxWidth(Math.max(dp(activity, 64), row.getChildCount() * dp(activity, 64)));
+        group.addView(label, new LinearLayout.LayoutParams(-2, dp(activity, 16)));
+        ribbonGroups.addView(group, new LinearLayout.LayoutParams(-2, -1));
+        View rule = new View(activity);
+        rule.setBackgroundColor(C_LINE);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(activity, 1), -1);
+        lp.setMargins(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 8));
+        ribbonGroups.addView(rule, lp);
+    }
+
+    private static View ribbonButton(MainActivity activity, String toolbar, JSONObject item) {
+        String name = clean(item.optString("name"));
+        boolean enabled = item.optBoolean("enabled", true);
+        LinearLayout b = new LinearLayout(activity);
+        b.setOrientation(LinearLayout.VERTICAL);
+        b.setGravity(Gravity.CENTER_HORIZONTAL);
+        b.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 64), -1));
+        b.setPadding(dp(activity, 3), dp(activity, 4), dp(activity, 3), 0);
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, new ColorDrawable(0xffffffff)));
+        b.setEnabled(enabled);
+        b.setAlpha(enabled ? 1f : 0.45f);
+        Bitmap bitmap = icon(activity, item.optString("icon", null));
+        if (bitmap != null) {
+            ImageView image = new ImageView(activity);
+            image.setImageBitmap(bitmap);
+            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            b.addView(image, new LinearLayout.LayoutParams(dp(activity, 32), dp(activity, 32)));
+        } else {   // no icon: the name's first letter, as a tile
+            TextView tile = text(activity, name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(), 15, C_TEXT);
+            GradientDrawable shape = new GradientDrawable();
+            shape.setColor(C_CHIP);
+            shape.setCornerRadius(dp(activity, 6));
+            tile.setBackground(shape);
+            b.addView(tile, new LinearLayout.LayoutParams(dp(activity, 32), dp(activity, 32)));
+        }
+        // Two lines at most, as Studio wraps "Manage / Plugins".
+        TextView label = text(activity, name, 10, C_TEXT);
+        label.setSingleLine(false);
+        label.setMaxLines(2);
+        label.setLineSpacing(0, 0.9f);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        b.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        if (enabled) b.setOnClickListener(v -> press(activity, toolbar, name));
+        return b;
+    }
+
+    /** A button's icon, as studiomenu.dll saved it (tmp/studio-droid-icons/KEY.png). */
+    private static final Map<String, Bitmap> icons = new HashMap<>();
+    private static Bitmap icon(Context ctx, String key) {
+        if (key == null || !key.matches("[0-9a-f]{16}")) return null;
+        Bitmap b = icons.get(key);
+        if (b == null) {
+            File f = new File(new File(XServerService.tmpDir(ctx), "studio-droid-icons"), key + ".png");
+            b = f.isFile() ? BitmapFactory.decodeFile(f.getPath()) : null;
+            if (b != null) icons.put(key, b);
+        }
+        return b;
     }
 
     static void hideBar(MainActivity activity, View bar) {
         barShown = false;
         bar.setVisibility(View.GONE);
         dismissPopup();
+        hideRibbon();
         closeStudioMenus(activity);
     }
 
     private static void fillChips(MainActivity activity, JSONArray items) {
+        fillRibbon(activity, items);
         if (chips == null) return;
         chips.removeAllViews();
+        if (ribbonGroups != null) {   // the buttons are in the ribbon; the bar only says what is happening
+            if (items.length() == 0 || busy) {
+                TextView wait = text(activity, "Reading plugins…", 12, C_DIM);
+                wait.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
+                chips.addView(wait, new LinearLayout.LayoutParams(-2, -1));
+            }
+            return;
+        }
         if (items.length() == 0) {
             TextView wait = text(activity, "Reading plugins…", 12, C_DIM);
             wait.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
@@ -241,6 +446,28 @@ final class PluginMenus {
             lp.setMargins(dp(activity, 3), 0, dp(activity, 3), 0);
             chips.addView(chip, lp);
             chip.setOnClickListener(v -> openToolbar(activity, v, name));
+        }
+    }
+
+    private static void fillRibbon(MainActivity activity, JSONArray items) {
+        if (ribbonGroups == null) return;
+        ribbonGroups.removeAllViews();
+        // The Plugins menu's own items (Manage Plugins, Plugins Folder): Studio's "Tools" group.
+        JSONArray tools = new JSONArray();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item != null && !item.optBoolean("separator") && !item.optBoolean("submenu")) tools.put(item);
+        }
+        addGroup(activity, "Tools", null, tools);
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null || !item.optBoolean("submenu")) continue;
+            String name = clean(item.optString("name"));
+            JSONArray buttons;
+            synchronized (toolbarItems) {
+                buttons = toolbarItems.get(name);
+            }
+            if (buttons != null) addGroup(activity, name, name, buttons);
         }
     }
 
