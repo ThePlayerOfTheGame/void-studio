@@ -222,6 +222,9 @@ install_touch() {
     local scale
     scale=$(python3 -c "print(round(${SD_DENSITY:-160} / 160 / (${SD_DPI:-96} / 96), 3))")
     mkdir -p "$dir"
+    # The desktop-only build (native-edit) installs its own play plugin; with the touch layout it would
+    # add a second set of camera controls and force Studio's device emulation. It is not this build's.
+    rm -f "$dir/StudioDroidPlay.lua"
     local classic=nil
     [ -d "$(studio_dir)/content/studio_droid_classic" ] && classic=true
     # Theme + class index do not depend on the phone's current view size. Cache that output so a
@@ -234,12 +237,16 @@ install_touch() {
             > "$base.part" && mv "$base.part" "$base" || { rm -f "$base.part"; return; }
         printf '%s' "$basekey" > "$basestamp"
     fi
-    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}"
+    # The app's light/dark theme (StudioTheme) to start in; the plugin follows changes itself.
+    local theme
+    theme=$(cut -d' ' -f1 /tmp/studio-droid-theme 2>/dev/null || true)
+    [ "$theme" = light ] || theme=dark
+    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$theme"
     if [ -f "$dir/StudioDroidTouch.lua" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$key" ]; then
         return
     fi
     sed -e "s/--\[\[SD_CLASSIC\]\] nil/$classic/" -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
-        -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" "$base" > "$dir/StudioDroidTouch.lua.part" \
+        -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" -e "s/--\[\[SD_THEME\]\] nil/\"$theme\"/" "$base" > "$dir/StudioDroidTouch.lua.part" \
         && mv "$dir/StudioDroidTouch.lua.part" "$dir/StudioDroidTouch.lua"
     printf '%s' "$key" > "$stamp"
 }

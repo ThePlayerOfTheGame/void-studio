@@ -10,7 +10,7 @@ import java.util.Map;
 
 /**
  * Studio's own start-page look, read from the installed Studio (as TouchVisuals reads its thumbstick
- * sprite): Builder Sans, the Start page's icons (studio_svg_textures/Lua/StartPage/Dark) and its pictures
+ * sprite): Builder Sans, the Start page's icons (studio_svg_textures/Lua/StartPage/Dark or Light) and its pictures
  * (StudioContent/textures/StartPage: the quick-tour banner, the Discover Studio tiles, the logo lockup).
  * Anything missing (no Studio yet, a newer build that moved a file) is null and the caller keeps its own.
  */
@@ -49,12 +49,13 @@ final class StudioLook {
         return t;
     }
 
-    /** A Start page icon (Dark theme), e.g. "Medium/Home", at the density closest to the screen's. */
+    /** A Start page icon in the app's theme (StudioTheme), e.g. "Medium/Home", at the density closest to the screen's. */
     static Bitmap icon(Context ctx, String name) {
         float density = ctx.getResources().getDisplayMetrics().density;
         String suffix = density >= 2.5f ? "@3x" : density >= 1.5f ? "@2x" : "";
-        Bitmap b = image(ctx, "content/studio_svg_textures/Lua/StartPage/Dark/" + name + suffix + ".png", 0);
-        return b != null ? b : image(ctx, "content/studio_svg_textures/Lua/StartPage/Dark/" + name + ".png", 0);
+        String dir = "content/studio_svg_textures/Lua/StartPage/" + (StudioTheme.dark(ctx) ? "Dark/" : "Light/");
+        Bitmap b = image(ctx, dir + name + suffix + ".png", 0);
+        return b != null ? b : image(ctx, dir + name + ".png", 0);
     }
 
     /** A Start page picture (StudioContent/textures/StartPage/NAME.png), scaled down to maxWidth. */

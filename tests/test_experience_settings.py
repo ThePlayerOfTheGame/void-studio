@@ -192,6 +192,19 @@ class StudioLogTests(unittest.TestCase):
             self.assertEqual(log.poll(), [b'experiencesettings 12345', b'avatarsettings 7', b'audience 99',
                                           b'touch', b'places'])
 
+    def test_file_menu_requests_keep_the_item_name(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(fill, 'LOGS', directory):
+            path = Path(directory) / 'test_Studio_1_last.log'
+            path.write_text('[StudioDroid] ui\n')
+            log = fill.StudioLog()
+            log.poll()
+            with path.open('a') as stream:
+                stream.write('[StudioDroid] export Export as .obj\n[StudioDroid] menu About Roblox Studio\n'
+                             '[StudioDroid] newplace\n')
+            self.assertEqual(log.poll(), [b'export Export as .obj', b'menu About Roblox Studio', b'newplace'])
+            self.assertIn('Export as .obj', fill.STUDIO_EXPORTS)
+            self.assertIn('About Roblox Studio', fill.STUDIO_MENU)
+
     def test_settings_requests_are_not_replayed_on_restart(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(fill, 'LOGS', directory):
             (Path(directory) / 'test_Studio_1_last.log').write_text('[StudioDroid] experiencesettings 5\n[StudioDroid] ui\n')

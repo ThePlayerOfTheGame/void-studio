@@ -67,6 +67,8 @@ except OSError:
 
 X.XKeysymToKeycode.argtypes = [D, ctypes.c_ulong]
 X.XKeysymToKeycode.restype = U
+X.XkbKeycodeToKeysym.argtypes = [D, ctypes.c_ubyte, I, I]
+X.XkbKeycodeToKeysym.restype = ctypes.c_ulong
 
 # Windows vanish between calls; Xlib's default error handler would exit.
 _ignore = ctypes.CFUNCTYPE(I, D, D)(lambda d, e: 0)
@@ -199,6 +201,25 @@ class Display:
         for m in reversed(mods):
             XT.XTestFakeKeyEvent(self.d, m, 0, 0)
         X.XFlush(self.d)
+
+    def type_text(self, text):
+        """Type plain ASCII (a file path into a Windows file dialog): a printable character's keysym is its
+        code; Shift is held where the key's unshifted symbol is another (':' on ';', capitals)."""
+        if XT is None:
+            return
+        shift = X.XKeysymToKeycode(self.d, 0xffe1)
+        for ch in text:
+            code = X.XKeysymToKeycode(self.d, ord(ch))
+            if not code:
+                continue
+            shifted = X.XkbKeycodeToKeysym(self.d, code, 0, 0) != ord(ch)
+            if shifted and shift:
+                XT.XTestFakeKeyEvent(self.d, shift, 1, 0)
+            XT.XTestFakeKeyEvent(self.d, code, 1, 0)
+            XT.XTestFakeKeyEvent(self.d, code, 0, 0)
+            if shifted and shift:
+                XT.XTestFakeKeyEvent(self.d, shift, 0, 0)
+            X.XFlush(self.d)
 
     def pixels(self, x, y, w, h):
         """The screen's pixels in that rectangle as rows of (r, g, b), or None (32-bit TrueColor only)."""

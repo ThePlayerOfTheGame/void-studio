@@ -138,14 +138,17 @@ final class MobileOverlay {
     private static String chromeTab = "view";
     private static final View[] chromeTabCells = new View[TABS.length];
     private static View chromeToolsRow;
-    private static final int NAV = 0xff121215, TEXT = 0xfff7f7f8, TEXT2 = 0xffd5d7dd, DIM = 0xff8a8c95,
-            ACCENT = 0xff335fff, RAISE = 0xff202227, LINE = 0x1fd0d9fb, PLAY_GREEN = 0xff39c582,
-            PLAY_AMBER = 0xffffb02e, STOP_RED = 0xffdf281f;
-    /** Classic Studio (2019-2021) dark theme, from that era's DarkTheme.json (Ribbon/Colors sections). */
-    private static final int C_TITLEBAR = 0xff353535, C_MAIN = 0xff2e2e2e, C_TABBAR = 0xff353535,
-            C_TAB_SELECTED = 0xff2e2e2e, C_TAB_TOPBAR = 0xff35b5ff, C_TAB_TEXT = 0xffaaaaaa,
-            C_TAB_TEXT_SELECTED = 0xffe5e5e5, C_BUTTON_SELECTED = 0xff1c1c1c, C_BUTTON_BORDER = 0xff353535,
-            C_TEXT = 0xffcccccc, C_TITLE_TEXT = 0xffaaaaaa, C_BORDER = 0xff222222;
+    private static final int ACCENT = 0xff335fff, PLAY_GREEN = 0xff39c582, PLAY_AMBER = 0xffffb02e,
+            STOP_RED = 0xffdf281f;
+    /** Light or dark (StudioTheme), set by applyTheme: Foundation's tokens, as the plugin uses. */
+    private static int NAV, TEXT, TEXT2, DIM, RAISE, LINE, RIPPLE;
+    /** Classic Studio (2019-2021) bars, from that era's DarkTheme.json / LightTheme.json (Ribbon/Colors). */
+    private static int C_TITLEBAR, C_MAIN, C_TABBAR, C_TAB_SELECTED, C_TAB_TOPBAR, C_TAB_TEXT,
+            C_TAB_TEXT_SELECTED, C_BUTTON_SELECTED, C_BUTTON_BORDER, C_BUTTON_TEXT, C_TEXT, C_TITLE_TEXT, C_BORDER;
+    /** The theme the colours above are for; null before the first attach. */
+    private static Boolean themeDark;
+    private static MainActivity themeActivity;
+    private static boolean themeWatching;
     /** Ribbon icons that are drawn at 30% when unavailable (Ribbon/disabledIconOpacity). */
     private static final float C_DISABLED = 0.3f;
     private static final String COMMAND_FILE = "studio-droid-command";
@@ -241,7 +244,70 @@ final class MobileOverlay {
         MainActivity.overlayHook = MobileOverlay::attach;
     }
 
+    /** Set the colours for the current theme and tell the plugin (StudioTheme.record). True when it changed. */
+    private static boolean applyTheme(Context ctx) {
+        boolean dark = StudioTheme.dark(ctx);
+        StudioTheme.record(ctx);
+        if (themeDark != null && themeDark == dark)
+            return false;
+        themeDark = dark;
+        NAV = dark ? 0xff121215 : 0xffffffff;
+        TEXT = dark ? 0xfff7f7f8 : 0xff202227;
+        TEXT2 = dark ? 0xffd5d7dd : 0xff494d5a;
+        DIM = dark ? 0xff8a8c95 : 0xff6a6f81;
+        RAISE = dark ? 0xff202227 : 0xffeeeff1;
+        LINE = dark ? 0x1fd0d9fb : 0x1f1b254b;
+        RIPPLE = dark ? 0x33ffffff : 0x22000000;
+        C_TITLEBAR = dark ? 0xff353535 : 0xfff3f3f3;
+        C_MAIN = dark ? 0xff2e2e2e : 0xffffffff;
+        C_TABBAR = dark ? 0xff353535 : 0xfff3f3f3;
+        C_TAB_SELECTED = dark ? 0xff2e2e2e : 0xffffffff;
+        C_TAB_TOPBAR = dark ? 0xff35b5ff : 0xff00a2ff;
+        C_TAB_TEXT = dark ? 0xffaaaaaa : 0xff555555;
+        C_TAB_TEXT_SELECTED = dark ? 0xffe5e5e5 : 0xff1b1b1b;
+        C_BUTTON_SELECTED = dark ? 0xff1c1c1c : 0xffdbdbdb;
+        C_BUTTON_BORDER = dark ? 0xff353535 : 0xffb6b6b6;
+        C_BUTTON_TEXT = dark ? 0xffffffff : 0xff000000;
+        C_TEXT = dark ? 0xffcccccc : 0xff1b1b1b;
+        C_TITLE_TEXT = dark ? 0xffaaaaaa : 0xff555555;
+        C_BORDER = dark ? 0xff222222 : 0xffb6b6b6;
+        PluginMenus.applyTheme(dark);
+        ScriptEditor.applyTheme(dark);
+        return true;
+    }
+
+    /** Automatic follows the phone: Termux:X11's activity handles uiMode itself, so it is not recreated. */
+    private static void watchTheme(Context ctx) {
+        if (themeWatching)
+            return;
+        themeWatching = true;
+        ctx.getApplicationContext().registerComponentCallbacks(new android.content.ComponentCallbacks() {
+            @Override
+            public void onConfigurationChanged(android.content.res.Configuration config) {
+                handler.post(MobileOverlay::rethemeChrome);
+            }
+
+            @Override
+            public void onLowMemory() {}
+        });
+    }
+
+    /** Rebuild the bars in the new colours; the plugin follows through fill.py's /mode. */
+    private static void rethemeChrome() {
+        MainActivity activity = themeActivity;
+        if (activity == null || activity.isDestroyed() || !applyTheme(activity))
+            return;
+        StudioTheme.systemBars(activity, C_TITLEBAR);
+        removeChrome();
+        if (enabled && !signingIn)
+            updateChrome(activity);
+    }
+
     private static void attach(MainActivity activity, FrameLayout root) {
+        themeActivity = activity;
+        applyTheme(activity);
+        StudioTheme.systemBars(activity, C_TITLEBAR);
+        watchTheme(activity);
         View old = root.findViewWithTag(PILL);
         if (old != null)
             root.removeView(old);
@@ -353,8 +419,23 @@ final class MobileOverlay {
         } else if ("keyboard show".equals(action) || "keyboard hide".equals(action)) {
             // A property, filter or snap field in the touch layout took or lost focus.
             activity.getLorieView().setKeyboardVisible("keyboard show".equals(action));
+        } else if (action.matches("theme (auto|light|dark)")) {
+            // The touch layout's File > Theme.
+            StudioTheme.choose(activity, action.substring(6));
+            rethemeChrome();
         } else if ("places".equals(action)) {
             activity.startActivity(new Intent(activity, PlacesActivity.class));
+        } else if ("newplace".equals(action) || "recentplaces".equals(action)) {
+            // File > New / File > Recent: the place list, making a new place or on its Recents page.
+            activity.startActivity(new Intent(activity, PlacesActivity.class)
+                    .putExtra(PlacesActivity.EXTRA_START, "newplace".equals(action) ? "new" : "recent"));
+        } else if (action.startsWith("export /tmp/") && !action.contains("..")) {
+            // File > Export as .obj / glTF / Download a Copy: Studio wrote it; save it on the phone.
+            activity.startActivity(new Intent(activity, FilePickerActivity.class)
+                    .putExtra(FilePickerActivity.EXTRA_ACTION, "export")
+                    .putExtra(FilePickerActivity.EXTRA_FILE, action.substring(7)));
+        } else if (action.startsWith("toast ")) {
+            android.widget.Toast.makeText(activity, action.substring(6), android.widget.Toast.LENGTH_LONG).show();
         } else if ("closeplace".equals(action)) {
             // Keep the editor visible for Studio's save/discard/cancel dialog. Only go to the picker
             // after Studio actually exits; Cancel leaves the current place and its edits untouched.
@@ -507,7 +588,7 @@ final class MobileOverlay {
         float density = activity.getResources().getDisplayMetrics().density;
         FrameLayout cover = new FrameLayout(activity);
         cover.setTag(COVER);
-        cover.setBackgroundColor(0xff121215);
+        cover.setBackgroundColor(NAV);
         cover.setClickable(true);    // nothing reaches Studio through it
 
         // The place's own icon, enlarged and softened behind a dark scrim, like Roblox's loading screen.
@@ -515,7 +596,7 @@ final class MobileOverlay {
         art.setScaleType(ImageView.ScaleType.CENTER_CROP);
         cover.addView(art, new FrameLayout.LayoutParams(-1, -1));
         View scrim = new View(activity);
-        scrim.setBackgroundColor(0xb8121215);
+        scrim.setBackgroundColor(0xb8000000 | (NAV & 0xffffff));
         cover.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
 
         int pad = (int) (22 * density);
@@ -1310,7 +1391,7 @@ final class MobileOverlay {
     }
 
     /** A command for the touch plugin or for fill.py (play/pause, stop, Client/Server), read from the tmp folder. */
-    static void sendCommand(MainActivity activity, String command) {
+    static void sendCommand(Context activity, String command) {
         try {
             File tmp = XServerService.tmpDir(activity);
             File part = new File(tmp, COMMAND_FILE + ".part");
@@ -1432,7 +1513,7 @@ final class MobileOverlay {
         TextView file = classicText(activity, "FILE", 13, C_TEXT);
         file.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
         file.setPadding(dp(activity, 12), 0, dp(activity, 12), 0);
-        file.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
+        file.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
         file.setOnClickListener(v -> sendCommand(activity, "file"));
         bar.addView(file);
 
@@ -1482,7 +1563,7 @@ final class MobileOverlay {
         chromeScript = classicText(activity, "\u2715 SCRIPT", 12, C_TAB_TEXT_SELECTED);
         chromeScript.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
         chromeScript.setPadding(dp(activity, 8), 0, dp(activity, 6), 0);
-        chromeScript.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
+        chromeScript.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
         chromeScript.setOnClickListener(v -> {
             String panel = pluginPanel;
             if (scriptOpen || panel == null) {
@@ -1507,7 +1588,7 @@ final class MobileOverlay {
         plugins.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
         plugins.setPadding(dp(activity, 8), 0, dp(activity, 6), 0);
         plugins.setClickable(true);
-        plugins.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
+        plugins.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
         plugins.setOnClickListener(v -> {
             if (playReady || playStarting) return;   // plugins act on the edit DataModel
             PluginMenus.showBar(activity, pluginsBar);
@@ -1703,7 +1784,7 @@ final class MobileOverlay {
         cell.setGravity(Gravity.CENTER);
         cell.setClickable(true);
         cell.setContentDescription("Insert object");
-        cell.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
+        cell.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
         TextView plus = classicText(activity, "+", 26, C_TEXT);
         plus.setGravity(Gravity.CENTER);
         plus.setIncludeFontPadding(false);
@@ -1835,7 +1916,7 @@ final class MobileOverlay {
         button.setPadding(dp(activity, 7), dp(activity, 11), dp(activity, 7), dp(activity, 11));
         button.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 40)));
         button.setContentDescription(label);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
         button.setOnClickListener(onClick);
         return button;
     }
@@ -1904,9 +1985,9 @@ final class MobileOverlay {
             label.setTextColor(on ? C_TAB_TEXT_SELECTED : C_TAB_TEXT);
             cell.setBackground(on ? tabMarker(C_TAB_SELECTED, activity) : null);
         } else {
-            label.setTextColor(on ? 0xffffffff : C_TEXT);
+            label.setTextColor(on ? C_BUTTON_TEXT : C_TEXT);
             cell.setBackground(on ? round(C_BUTTON_SELECTED, dp(activity, 2), C_BUTTON_BORDER, dp(activity, 1))
-                    : new RippleDrawable(ColorStateList.valueOf(0x22ffffff), null, null));
+                    : new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
         }
     }
 

@@ -146,31 +146,63 @@ local FALLBACK_DARK = { bg0 = { Color3.fromRGB(18, 18, 21), 0 }, bg1 = { Color3.
 	warning = { Color3.fromRGB(242, 186, 42), 0 }, alert = { Color3.fromRGB(223, 40, 31), 0 },
 	overMedia = { Color3.fromRGB(25, 26, 31), 0.08 } }
 
--- Dark like WebStudio, whatever Studio's own theme. A few colours WebStudio mixes from the tokens.
-local T = table.clone((TOKENS and TOKENS.Dark) or FALLBACK_DARK)
-for k, v in FALLBACK_DARK do
-	if T[k] == nil then T[k] = v end
+-- Light or dark like the app (StudioTheme): SD_THEME is its theme when the plugin was written, and the
+-- /mode poll brings changes (the phone's dark theme, File > Theme) while editing; retheme() repaints.
+THEME_NAME = --[[SD_THEME]] nil or "dark"
+THEME_CHOICE = "auto"
+function palette(name)
+	local light = name == "light"
+	local P = table.clone((TOKENS and TOKENS[light and "Light" or "Dark"]) or FALLBACK_DARK)
+	for k, v in FALLBACK_DARK do
+		if P[k] == nil then P[k] = v end
+	end
+	-- A few colours WebStudio mixes from the tokens.
+	P.dim = { P.text3[1]:Lerp(P.bg1[1], 0.42), 0 }                -- WebStudio --text-3
+	P.wash = { P.bg1[1]:Lerp(P.emph[1], 0.22), 0 }                -- selected row
+	P.wash2 = { P.bg1[1]:Lerp(P.emph[1], 0.34), 0 }               -- selected row, focused list
+	if light then
+		P.pad = { Color3.fromRGB(247, 247, 248), 0.3 }            -- controls over the 3D view
+		P.padLine = { Color3.fromRGB(27, 37, 75), 0.8 }
+	else
+		P.pad = { Color3.fromRGB(29, 32, 39), 0.4 }
+		P.padLine = { Color3.fromRGB(255, 255, 255), 0.8 }
+	end
+	P.play = { Color3.fromRGB(255, 176, 46), 0 }                  -- play test (Studio's amber)
+	P.playInk = { Color3.fromRGB(42, 26, 0), 0 }
+	if CLASSIC then
+		-- Classic themes, from that era's DarkTheme.json / LightTheme.json (MainBackground, Titlebar, Item, MainText...).
+		local function c(hex, a) return { Color3.fromHex(hex), a or 0 } end
+		if light then
+			P.bg0, P.bg1, P.bg2, P.bg3, P.nav = c("FFFFFF"), c("FFFFFF"), c("F3F3F3"), c("EAEAEA"), c("F3F3F3")
+			P.text, P.text2, P.text3, P.dim = c("1B1B1B"), c("333333"), c("888888"), c("AAAAAA")
+			P.link, P.stroke, P.strokeMuted = c("0074BD"), c("B6B6B6"), c("D6D6D6")
+			P.hover, P.press, P.btn, P.btnText = c("E4EEFE"), c("DBDBDB"), c("F3F3F3"), c("1B1B1B")
+			P.emph, P.emphText, P.soft = c("00A2FF"), c("FFFFFF"), c("00A2FF", 0.6)
+			P.wash, P.wash2 = c("DAEBFF"), c("C5DFFF")
+			P.success, P.warning, P.alert = c("02B757"), c("D96B00"), c("D02B2B")
+			P.scrim, P.overMedia = c("000000", 0.5), c("FFFFFF", 0.08)
+			P.pad, P.padLine = c("F3F3F3", 0.25), c("B6B6B6")
+		else
+			P.bg0, P.bg1, P.bg2, P.bg3, P.nav = c("252525"), c("2E2E2E"), c("353535"), c("3C3C3C"), c("353535")
+			P.text, P.text2, P.text3, P.dim = c("CCCCCC"), c("AAAAAA"), c("666666"), c("666666")
+			P.link, P.stroke, P.strokeMuted = c("35B5FF"), c("222222"), c("222222")
+			P.hover, P.press, P.btn, P.btnText = c("424242"), c("1C1C1C"), c("3C3C3C"), c("CCCCCC")
+			P.emph, P.emphText, P.soft = c("00A2FF"), c("FFFFFF"), c("0B5AAF", 0.4)
+			P.wash, P.wash2 = c("0B5AAF"), c("0B5AAF")                     -- Item/Selected
+			P.success, P.warning, P.alert = c("80D7FF"), c("FF8E3C"), c("FF4444")
+			P.scrim, P.overMedia = c("000000", 0.5), c("2E2E2E", 0.08)
+			P.pad, P.padLine = c("2E2E2E", 0.25), c("222222")
+		end
+	end
+	-- Classic panels' own colours (borders, scrollbars, the Properties table, dropdowns), dark or light.
+	local function k(dark, lightHex) return { Color3.fromHex(light and lightHex or dark), 0 } end
+	P.cBorder, P.cGrid, P.cPressed, P.cMarker = k("1A1A1A", "B6B6B6"), k("222222", "D6D6D6"), k("1C1C1C", "DBDBDB"), k("35B5FF", "00A2FF")
+	P.cDrop, P.cThumb, P.cScroll, P.cTrack = k("2E2E2E", "FFFFFF"), k("5E5E5E", "C2C2C2"), k("555555", "C2C2C2"), k("292929", "F0F0F0")
+	P.cArrowBg, P.cArrow, P.cChevron, P.cTable = k("333333", "E6E6E6"), k("9A9A9A", "606060"), k("AAAAAA", "707070"), k("2A2A2A", "FFFFFF")
+	P.cItem, P.cSel = k("CCCCCC", "1B1B1B"), k("0B5AAF", "0074BD")
+	return P
 end
-T.dim = { T.text3[1]:Lerp(T.bg1[1], 0.42), 0 }                -- WebStudio --text-3
-T.wash = { T.bg1[1]:Lerp(T.emph[1], 0.22), 0 }                -- selected row
-T.wash2 = { T.bg1[1]:Lerp(T.emph[1], 0.34), 0 }               -- selected row, focused list
-T.pad = { Color3.fromRGB(29, 32, 39), 0.4 }                   -- controls over the 3D view
-T.padLine = { Color3.fromRGB(255, 255, 255), 0.8 }
-T.play = { Color3.fromRGB(255, 176, 46), 0 }                  -- play test (Studio's amber)
-T.playInk = { Color3.fromRGB(42, 26, 0), 0 }
-if CLASSIC then
-	-- Classic dark theme, from that era's DarkTheme.json (MainBackground, Titlebar, Item, MainText...).
-	local function c(hex, a) return { Color3.fromHex(hex), a or 0 } end
-	T.bg0, T.bg1, T.bg2, T.bg3, T.nav = c("252525"), c("2E2E2E"), c("353535"), c("3C3C3C"), c("353535")
-	T.text, T.text2, T.text3, T.dim = c("CCCCCC"), c("AAAAAA"), c("666666"), c("666666")
-	T.link, T.stroke, T.strokeMuted = c("35B5FF"), c("222222"), c("222222")
-	T.hover, T.press, T.btn, T.btnText = c("424242"), c("1C1C1C"), c("3C3C3C"), c("CCCCCC")
-	T.emph, T.emphText, T.soft = c("00A2FF"), c("FFFFFF"), c("0B5AAF", 0.4)
-	T.wash, T.wash2 = c("0B5AAF"), c("0B5AAF")                     -- Item/Selected
-	T.success, T.warning, T.alert = c("80D7FF"), c("FF8E3C"), c("FF4444")
-	T.scrim, T.overMedia = c("000000", 0.5), c("2E2E2E", 0.08)
-	T.pad, T.padLine = c("2E2E2E", 0.25), c("222222")
-end
+local T = palette(THEME_NAME)
 
 local FONT = CLASSIC and "rbxasset://fonts/families/SourceSansPro.json" or "rbxasset://fonts/families/BuilderSans.json"
 local MONO = "rbxasset://fonts/families/BuilderMono.json"
@@ -218,6 +250,7 @@ end
 -- Colours come in pairs (Color3, transparency); set both.
 function bg(inst, key)
 	inst.BackgroundColor3, inst.BackgroundTransparency = T[key][1], T[key][2]
+	inst:SetAttribute("sdBg", key)   -- for retheme()
 	return inst
 end
 -- Classic Studio is square-cornered (buttons 2-3 px); circles (the stick, round buttons) stay round.
@@ -239,8 +272,10 @@ function column(gap)
 		SortOrder = Enum.SortOrder.LayoutOrder })
 end
 function stroke(key, thickness)
-	return make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = thickness or 1,
+	local s = make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = thickness or 1,
 		Color = T[key][1], Transparency = T[key][2] })
+	s:SetAttribute("sdStroke", key)
+	return s
 end
 function fill() return make("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill }) end
 -- A 1-point separator line along one edge of a frame.
@@ -260,11 +295,14 @@ function text(props)
 		TextTruncate = Enum.TextTruncate.AtEnd, Size = props.frame or UDim2.new(0, 0, 1, 0),
 		AutomaticSize = props.frame and Enum.AutomaticSize.None or Enum.AutomaticSize.X, Text = props.text or "",
 		LayoutOrder = props.order or 0, TextColor3 = T[props.color or "text2"][1] })
+	t:SetAttribute("sdText", props.color or "text2")
 	return t
 end
 function icon(name, size, color)
-	return make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(size or 20, size or 20), Image = iconUrl(name),
+	local img = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(size or 20, size or 20), Image = iconUrl(name),
 		ImageColor3 = (CLASSIC and CLASSIC_ICONS[name]) and Color3.new(1, 1, 1) or T[color or "text2"][1] })
+	if not (CLASSIC and CLASSIC_ICONS[name]) then img:SetAttribute("sdImage", color or "text2") end
+	return img
 end
 
 -- Taps vs. drags: touches reach Studio as a mouse, so lists scroll by dragging them ourselves. A button
@@ -273,8 +311,11 @@ end
 -- same row it pressed (the row moved with it), and Activated can fire before UIS.InputEnded.
 local dragMovedAt = 0
 function tapped() return os.clock() - dragMovedAt > 0.25 end
+-- The app also sends a tap over the touch layout to the 3D view ("tapat"): one that landed on a button
+-- here must not select or unselect (File > Export lost its selection that way). uiTappedAt marks it.
+uiTappedAt = 0
 function onTap(b, fn)
-	b.Activated:Connect(function() if tapped() then fn(b) end end)
+	b.Activated:Connect(function() if tapped() then uiTappedAt = os.clock(); fn(b) end end)
 	return b
 end
 
@@ -301,6 +342,7 @@ function pillButton(label, props)
 		TextColor3 = T[props.color or "text"][1], Size = props.frame or UDim2.fromOffset(0, 36), AutomaticSize = props.frame and Enum.AutomaticSize.None or Enum.AutomaticSize.X,
 		LayoutOrder = props.order or 0 }, { corner(props.radius or 8), padding(0, 14) })
 	bg(b, props.bg or "btn")
+	b:SetAttribute("sdText", props.color or "text")
 	if props.onTap then onTap(b, props.onTap) end
 	return b
 end
@@ -314,7 +356,7 @@ function field(props)
 	bg(box, props.bg or "bg0")
 	if props.border ~= false then
 		if CLASSIC then
-			make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = Color3.fromHex("1A1A1A"), Parent = box })
+			make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = T.cBorder[1], Parent = box })
 		else stroke("stroke").Parent = box end
 	end
 	-- Classic filter boxes have no search glyph, only the placeholder.
@@ -350,6 +392,66 @@ local gui = make("ScreenGui", { Name = NAME, IgnoreGuiInset = true, ScreenInsets
 	DisplayOrder = 50, ResetOnSpawn = false, Archivable = false })
 local scaler = make("UIScale")
 local root = make("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = gui }, { scaler })
+
+-- Repaint the live layout in the other palette. Every colour a helper set carries its key (sdBg, sdText,
+-- sdImage, sdStroke); one set directly is matched by value against the old palette, in this order so the
+-- common keys win where two share a colour (text and emphText are both white in the dark theme).
+local THEME_KEYS = { "bg0", "bg1", "bg2", "bg3", "nav", "text", "text2", "text3", "dim", "link", "stroke", "strokeMuted",
+	"hover", "press", "btn", "btnText", "emph", "emphText", "soft", "wash", "wash2", "success", "warning", "alert",
+	"scrim", "shadow", "overMedia", "pad", "padLine", "play", "playInk", "cBorder", "cGrid", "cPressed", "cMarker",
+	"cDrop", "cThumb", "cScroll", "cTrack", "cArrowBg", "cArrow", "cChevron", "cTable", "cItem", "cSel" }
+function retheme(name)
+	if name == THEME_NAME then return end
+	local old, byColor = table.clone(T), {}
+	for _, k in THEME_KEYS do
+		local v = old[k]
+		if v then
+			local hex = v[1]:ToHex()
+			local pair = string.format("%s|%.2f", hex, v[2])
+			byColor[pair] = byColor[pair] or k
+			byColor[hex] = byColor[hex] or k
+		end
+	end
+	THEME_NAME = name
+	table.clear(T)
+	for k, v in palette(name) do T[k] = v end
+	local function same(a, b) return math.abs(a - b) < 0.005 end
+	-- colour (and transparency) property, with its tag
+	local function swap(inst, prop, alpha, tag)
+		local c = inst[prop]
+		local k = inst:GetAttribute(tag)
+		if not (k and old[k] and old[k][1]:ToHex() == c:ToHex()) then
+			k = (alpha and byColor[string.format("%s|%.2f", c:ToHex(), inst[alpha])]) or byColor[c:ToHex()]
+		end
+		if not k or not T[k] then return end
+		inst[prop] = T[k][1]
+		-- An off button (setOn) is fully transparent: only a transparency that is the key's own changes.
+		if alpha and same(inst[alpha], old[k][2]) then inst[alpha] = T[k][2] end
+	end
+	for _, inst in gui:GetDescendants() do
+		if inst:IsA("GuiObject") then
+			if inst.BackgroundTransparency < 1 or inst:GetAttribute("sdBg") then
+				swap(inst, "BackgroundColor3", "BackgroundTransparency", "sdBg")
+			end
+			if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+				swap(inst, "TextColor3", nil, "sdText")
+				if inst:IsA("TextBox") then swap(inst, "PlaceholderColor3", nil, "sdPlaceholder") end
+			elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+				if inst:GetAttribute("sdImage") or inst.ImageColor3 ~= Color3.new(1, 1, 1) then
+					swap(inst, "ImageColor3", nil, "sdImage")
+				end
+			end
+			if inst:IsA("ScrollingFrame") and not CLASSIC then swap(inst, "ScrollBarImageColor3", nil, "sdScroll") end
+		elseif inst:IsA("UIStroke") then
+			swap(inst, "Color", "Transparency", "sdStroke")
+		end
+	end
+	-- Not Studio's own theme (settings().Studio.Theme): set from this polling thread it hard-asserts
+	-- "UIContext::requireUIContext not on UI thread" and Studio hangs.
+	if retheme_hooks then
+		for _, fn in retheme_hooks do pcall(fn) end
+	end
+end
 
 -- An explicit mode flag: viewport area is unreliable at reduced render resolutions and while
 -- desktop docks are being resized. Only a tiny loopback request is made, once per second.
@@ -727,7 +829,7 @@ if CLASSIC then
 		end
 		on(b.InputBegan, function(input)
 			if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
-				b.BackgroundColor3, b.BackgroundTransparency = Color3.fromHex("1C1C1C"), 0 -- RibbonButton/Pressed
+				b.BackgroundColor3, b.BackgroundTransparency = T.cPressed[1], 0 -- RibbonButton/Pressed
 			end
 		end)
 		on(b.InputEnded, function() b.BackgroundTransparency = 1 end)
@@ -792,7 +894,12 @@ function fileAction(action, message)
 	fileMenu.Visible = false
 	-- A function opens a mobile view here; a word is a request for the helper (fill.py's StudioLog).
 	if type(action) == "function" then action()
-	elseif action then print("[StudioDroid] " .. action) end
+	elseif action then
+		-- Studio's own File items can open a panel (Open Configs, the glTF exporter's options): let it stay
+		-- up as the app's plugin screen instead of hiding it as a stray docked panel.
+		if (action:sub(1, 5) == "menu " or action:sub(1, 7) == "export ") and allowPluginWidgets then allowPluginWidgets() end
+		print("[StudioDroid] " .. action)
+	end
 	if message then say(message, "info") end
 end
 function fileItem(label, action, message)
@@ -807,13 +914,48 @@ function fileSeparator()
 	return make("Frame", { BorderSizePixel = 0, BackgroundColor3 = T.stroke[1], BackgroundTransparency = T.stroke[2],
 		Size = UDim2.new(1, 0, 0, 1), ZIndex = 41, Parent = fileMenu })
 end
+-- File > Theme: Auto (the phone's dark theme setting), Light or Dark. The app keeps the choice (fill.py
+-- /theme/...) and the new theme comes back through /mode, which repaints everything (retheme).
+THEME_TAPPED = 0
+function themeRow()
+	local r = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), ZIndex = 41, Parent = fileMenu }, { row(4) })
+	local label = text({ text = "Theme", size = 14, weight = W.SemiBold, frame = UDim2.new(0, 60, 1, 0) })
+	label.ZIndex, label.Parent = 41, r
+	make("UIPadding", { PaddingLeft = UDim.new(0, 10), Parent = label })
+	local buttons = {}
+	local function mark()
+		for choice, b in buttons do
+			local on = choice == THEME_CHOICE
+			setOn(b, on, "btn")
+			b.TextColor3 = T[on and "text" or "text2"][1]
+			b:SetAttribute("sdText", on and "text" or "text2")
+		end
+	end
+	for i, choice in { "auto", "light", "dark" } do
+		local b = make("TextButton", { AutoButtonColor = false, Text = ({ auto = "Auto", light = "Light", dark = "Dark" })[choice],
+			TextSize = 13, FontFace = Font.new(FONT, W.SemiBold), Size = UDim2.fromOffset(52, 26), LayoutOrder = i,
+			ZIndex = 41, Parent = r }, { corner(6) })
+		buttons[choice] = b
+		onTap(b, function()
+			THEME_CHOICE, THEME_TAPPED = choice, os.clock()
+			mark()
+			task.spawn(function()
+				pcall(function() game:GetService("HttpService"):GetAsync("http://127.0.0.1:8791/theme/" .. choice, true) end)
+			end)
+		end)
+	end
+	mark()
+	THEME_MARK = mark
+	retheme_hooks = retheme_hooks or {}
+	table.insert(retheme_hooks, mark)
+end
 function fileMenuItems()
 	fileItem("Desktop mode", "desktop")
 	fileSeparator()
-	fileItem("New", nil, "New place is available from the app's place list")
+	fileItem("New", "newplace")
 	fileItem("Open from File", "openfile")
 	fileItem("Open from Roblox", "places")
-	fileItem("Recent", nil, "Recent places are in the app's place list")
+	fileItem("Recent", "recentplaces")
 	fileSeparator()
 	-- Local files have PlaceId 0 too; they must be closable with Studio's save prompt.
 	fileItem("Close Place", "closeplace")
@@ -821,13 +963,22 @@ function fileMenuItems()
 	if game.PlaceId ~= 0 then
 		fileItem("Import", "import")
 		fileItem("Import Roblox Model", "importmodel")
-		fileItem("Export as .obj", nil, "OBJ export is not available in mobile mode yet")
-		fileItem("Export as glTF", nil, "glTF export is not available in mobile mode yet")
+		-- Studio's own commands through its menu (fill.py STUDIO_EXPORTS / STUDIO_MENU): an export is written
+		-- to the runtime's /tmp and then saved where the user picks on the phone.
+		for _, item in { "Export as .obj", "Export as glTF" } do
+			fileItem(item, function()   -- Studio exports the selection
+				if #Selection:Get() == 0 then say("Select what to export first", "info")
+				else
+					if allowPluginWidgets then allowPluginWidgets() end
+					print("[StudioDroid] export " .. item)
+				end
+			end)
+		end
 		fileSeparator()
 		-- Studio's own shortcuts, pressed on the X display by the helper (fill.py STUDIO_KEYS):
 		-- Ctrl+S, Ctrl+Shift+S, Alt+P and Alt+Shift+P. The dialogs they open are mirrored natively.
 		fileItem("Save to Roblox", "save")
-		fileItem("Save to Roblox with Notes", nil, "Use Studio's save command from desktop mode")
+		fileItem("Save to Roblox with Notes", "menu Save to Roblox with Notes")
 		fileItem("Save to Roblox As", "saveas")
 		fileSeparator()
 		fileItem("Publish", "publish")
@@ -837,20 +988,21 @@ function fileMenuItems()
 		fileItem("Manage Audience", published and ("audience " .. game.GameId) or nil,
 			not published and "Publish this place to Roblox to manage its audience" or nil)
 		fileSeparator()
-		fileItem("Download a Copy", "openfile", "Choose a place file to open")
+		fileItem("Download a Copy", "export Download a Copy")
 		fileItem("Experience Settings", published and ("experiencesettings " .. game.GameId) or nil,
 			not published and "Publish this place to Roblox to edit its experience settings" or nil)
 		fileItem("Avatar Settings", published and ("avatarsettings " .. game.GameId) or nil,
 			not published and "Publish this place to Roblox to edit its avatar settings" or nil)
-		fileItem("Open Configs", nil, "Use Studio's config editor from desktop mode")
+		fileItem("Open Configs", "menu Open Configs")
 		fileSeparator()
 	end
 	-- settings() through the Properties rows (studioSettings, with the panels; global at tap time).
 	fileItem("Studio Settings", function() studioSettings.open() end)
-	fileItem("Beta Features", nil, "Beta Features are available in desktop mode")
-	fileItem("Customize Shortcuts", nil, "Customize Shortcuts are available in desktop mode")
-	fileItem("Open Auto Saves", nil, "Auto Saves are available in desktop mode")
-	fileItem("About Roblox Studio", nil, "Roblox Studio")
+	themeRow()
+	fileItem("Beta Features", "menu Beta Features")
+	fileItem("Customize Shortcuts", "menu Customize Shortcuts")
+	fileItem("Open Auto Saves", "menu Open Auto Saves")
+	fileItem("About Roblox Studio", "menu About Roblox Studio")
 	fileItem("Exit", "closeplace")
 end
 fileMenuItems()
@@ -1070,7 +1222,7 @@ end
 for k, tab in { { "palette", "Palette" }, { "custom", "Custom" } } do
 	local b = make("TextButton", { AutoButtonColor = false, Text = tab[2], TextSize = 14.5, FontFace = Font.new(FONT, W.Regular),
 		Size = UDim2.new(0.5, 0, 1, 0), LayoutOrder = k, BorderSizePixel = 0, ZIndex = 42, Parent = paletteTabs })
-	make("Frame", { Name = "Marker", BorderSizePixel = 0, BackgroundColor3 = Color3.fromHex("35B5FF"), Size = UDim2.new(1, 0, 0, 2),
+	make("Frame", { Name = "Marker", BorderSizePixel = 0, BackgroundColor3 = T.cMarker[1], Size = UDim2.new(1, 0, 0, 2),
 		ZIndex = 43, Parent = b })
 	colorTabButtons[tab[1]] = b
 	onTap(b, function() showColorTab(tab[1]) end)
@@ -1087,7 +1239,7 @@ for index = 0, 127 do
 	local brick = BrickColor.palette(index)
 	local swatch = make("TextButton", { AutoButtonColor = false, Text = "", LayoutOrder = index, BackgroundColor3 = brick.Color,
 		BorderSizePixel = 0, ZIndex = 42, Parent = paletteGrid })
-	make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = Color3.fromHex("222222"), Parent = swatch })
+	make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = T.cGrid[1], Parent = swatch })
 	on(swatch.InputBegan, function() paletteName.Text = brick.Name end)
 	onTap(swatch, function() paint("Color " .. brick.Name, brick) end)
 end
@@ -1105,12 +1257,12 @@ local wheelMark = make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UD
 	make("UIStroke", { Color = Color3.new(1, 1, 1), Thickness = 2 }) })
 local valueBar = make("ImageButton", { AutoButtonColor = false, Size = UDim2.fromOffset(22, WHEEL), BackgroundColor3 = Color3.new(1, 1, 1),
 	BorderSizePixel = 0, LayoutOrder = 2, ZIndex = 42, Parent = pickRow },
-	{ make("UIStroke", { Color = Color3.fromHex("222222") }) })
+	{ make("UIStroke", { Color = T.cGrid[1] }) })
 local valueGradient = make("UIGradient", { Rotation = 90, Parent = valueBar })
 local valueMark = make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.new(1, 6, 0, 3), BackgroundColor3 = Color3.new(1, 1, 1),
 	BorderSizePixel = 0, ZIndex = 43, Parent = valueBar })
 local preview = make("Frame", { Size = UDim2.fromOffset(40, WHEEL), BorderSizePixel = 0, LayoutOrder = 3, ZIndex = 42, Parent = pickRow },
-	{ make("UIStroke", { Color = Color3.fromHex("222222") }) })
+	{ make("UIStroke", { Color = T.cGrid[1] }) })
 
 local fields = {}
 function fieldRow(order, label, keys)
@@ -1323,10 +1475,10 @@ do
 	-- Properties' enum dropdown (Material...): drops from the field like Studio's, scrolls when long.
 	-- A global: the plugin's top level is at Luau's local limit.
 	enumDropdown = make("ScrollingFrame", { Name = "EnumDropdown", Visible = false, Active = true, ZIndex = 45,
-		BorderSizePixel = 0, BackgroundColor3 = Color3.fromHex("2E2E2E"), ScrollBarThickness = 6,
-		ScrollBarImageColor3 = Color3.fromHex("5E5E5E"), CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		BorderSizePixel = 0, BackgroundColor3 = T.cDrop[1], ScrollBarThickness = 6,
+		ScrollBarImageColor3 = T.cThumb[1], CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
 		ScrollingDirection = Enum.ScrollingDirection.Y, ElasticBehavior = Enum.ElasticBehavior.Never, Parent = root }, { column(0) })
-	make("UIStroke", { Color = Color3.fromHex("1A1A1A"), ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = enumDropdown })
+	make("UIStroke", { Color = T.cBorder[1], ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = enumDropdown })
 	scrollers[enumDropdown] = true
 	local menus = { partMenu, objectMenu, fileMenu, colorMenu, insertMenu, modeMenu, paletteMenu, enumDropdown }
 	touchMenus = menus   -- a global, for the drag code: a touch on an open menu never drags the list under it
@@ -1711,7 +1863,7 @@ local panelTools = make("Frame", { Size = UDim2.fromOffset(0, 40), AutomaticSize
 local subhead = make("Frame", { Position = UDim2.fromOffset(0, HEAD), Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, Parent = panel },
 	{ CLASSIC and padding(0) or padding(0, 12, 0, 12) })
 local body = make("ScrollingFrame", { Active = true, Position = UDim2.fromOffset(0, HEAD), Size = UDim2.new(1, CLASSIC and -14 or 0, 1, -HEAD), BackgroundTransparency = 1,
-	BorderSizePixel = 0, ScrollBarThickness = CLASSIC and 8 or 3, ScrollBarImageColor3 = CLASSIC and Color3.fromHex("555555") or T.dim[1],
+	BorderSizePixel = 0, ScrollBarThickness = CLASSIC and 8 or 3, ScrollBarImageColor3 = CLASSIC and T.cScroll[1] or T.dim[1],
 	CanvasSize = UDim2.new(),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y, ElasticBehavior = Enum.ElasticBehavior.Never,
 	Parent = panel }, { column(0), CLASSIC and padding(2, 0, 14, 0) or padding(2, 6, 14, 6) })
@@ -1724,14 +1876,14 @@ if CLASSIC then do
 	local SCROLL_W = panelScroll.w
 	body.ScrollBarThickness = 0
 	local track = make("Frame", { Name = "Scrollbar", AnchorPoint = Vector2.new(1, 0), BorderSizePixel = 0,
-		BackgroundColor3 = Color3.fromHex("292929"), ZIndex = 3, Parent = panel })
+		BackgroundColor3 = T.cTrack[1], ZIndex = 3, Parent = panel })
 	local function arrow(down)
 		local b = make("TextButton", { AutoButtonColor = false, Text = "", BorderSizePixel = 0, ZIndex = 4,
-			BackgroundColor3 = Color3.fromHex("333333"), Size = UDim2.new(1, 0, 0, SCROLL_W),
+			BackgroundColor3 = T.cArrowBg[1], Size = UDim2.new(1, 0, 0, SCROLL_W),
 			AnchorPoint = Vector2.new(0, down and 1 or 0), Position = UDim2.fromScale(0, down and 1 or 0), Parent = track })
 		make("TextLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 5,
 			Text = down and "\u{25BC}" or "\u{25B2}", TextSize = 9, FontFace = Font.new(FONT, W.Regular),
-			TextColor3 = Color3.fromHex("9A9A9A"), Parent = b })
+			TextColor3 = T.cArrow[1], Parent = b })
 		onTap(b, function()
 			local max = math.max(0, body.AbsoluteCanvasSize.Y - body.AbsoluteWindowSize.Y)
 			local step = 3 * 34 * scaler.Scale   -- three rows, in screen pixels like CanvasPosition
@@ -1739,7 +1891,7 @@ if CLASSIC then do
 		end)
 	end
 	arrow(false); arrow(true)
-	local thumb = make("Frame", { BorderSizePixel = 0, BackgroundColor3 = Color3.fromHex("5E5E5E"), ZIndex = 4,
+	local thumb = make("Frame", { BorderSizePixel = 0, BackgroundColor3 = T.cThumb[1], ZIndex = 4,
 		Size = UDim2.new(1, -4, 0, 0), Position = UDim2.fromOffset(2, 0), Parent = track })
 	local function update()
 		local s = math.max(scaler.Scale, 0.01)
@@ -1853,7 +2005,7 @@ function explorerRow(i, depth, order, match)
 	if CLASSIC and kids then
 		-- Studio's thin chevron: ">" closed, turned down when open.
 		make("TextLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Text = "\u{203A}", TextSize = 24,
-			FontFace = Font.new(FONT, W.Regular), TextColor3 = Color3.fromHex("AAAAAA"), Rotation = expanded[i] and 90 or 0,
+			FontFace = Font.new(FONT, W.Regular), TextColor3 = T.cChevron[1], Rotation = expanded[i] and 90 or 0,
 			Parent = tw })
 	end
 	local ic = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(CLASSIC and 16 or 18, CLASSIC and 16 or 18),
@@ -2087,8 +2239,8 @@ function openEnumDropdown(anchor, inst, prop, enumName)
 	for k, item in items do
 		local on = item == current
 		local b = make("TextButton", { AutoButtonColor = false, Text = item.Name, TextSize = 15, FontFace = Font.new(FONT, W.Regular),
-			TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = on and Color3.new(1, 1, 1) or Color3.fromHex("CCCCCC"),
-			BackgroundColor3 = Color3.fromHex("0B5AAF"), BackgroundTransparency = on and 0 or 1, BorderSizePixel = 0,
+			TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = on and Color3.new(1, 1, 1) or T.cItem[1],
+			BackgroundColor3 = T.cSel[1], BackgroundTransparency = on and 0 or 1, BorderSizePixel = 0,
 			Size = UDim2.new(1, 0, 0, ROW), LayoutOrder = k, ZIndex = 46, Parent = enumDropdown }, { padding(0, 10) })
 		onTap(b, function()
 			record("Set " .. prop, function() inst[prop] = item end)
@@ -2125,11 +2277,11 @@ function propRow(i, d, order)
 	label.Parent = r
 	if CLASSIC then
 		-- Classic Properties: a two-column table (TableItem #2A2A2A) with thin #222222 grid lines.
-		r.BackgroundColor3, r.BackgroundTransparency = Color3.fromHex("2A2A2A"), 0
-		local line = make("Frame", { BorderSizePixel = 0, BackgroundColor3 = Color3.fromHex("222222"), Size = UDim2.new(1, 22, 0, 1),
+		r.BackgroundColor3, r.BackgroundTransparency = T.cTable[1], 0
+		local line = make("Frame", { BorderSizePixel = 0, BackgroundColor3 = T.cGrid[1], Size = UDim2.new(1, 22, 0, 1),
 			Position = UDim2.new(0, -18, 1, -1), Parent = r })
 		line.ZIndex = 2
-		make("Frame", { BorderSizePixel = 0, BackgroundColor3 = Color3.fromHex("222222"), Size = UDim2.new(0, 1, 1, 0),
+		make("Frame", { BorderSizePixel = 0, BackgroundColor3 = T.cGrid[1], Size = UDim2.new(0, 1, 1, 0),
 			Position = UDim2.new(0.42, -6, 0, 0), Parent = r })
 	end
 	local slot = make("Frame", { Position = UDim2.fromScale(0.42, 0), Size = UDim2.new(0.58, 0, 1, 0), BackgroundTransparency = 1, Parent = r },
@@ -2141,6 +2293,7 @@ function propRow(i, d, order)
 		-- WebStudio's checkbox (accent-coloured).
 		local box = make("TextButton", { AutoButtonColor = false, Text = v and "✓" or "", FontFace = Font.new(FONT, W.Bold), TextSize = 14,
 			TextColor3 = T.emphText[1], Size = UDim2.fromOffset(20, 20), Parent = slot }, { corner(4) })
+		box:SetAttribute("sdText", "emphText")
 		if v then bg(box, "emph") else
 			bg(box, "bg0")
 			stroke("stroke", 1.5).Parent = box
@@ -2609,7 +2762,8 @@ function relayout()
 	-- View controls live in the top bar; keep the remaining overlays limited to selection feedback and toast.
 	toolPill.AnchorPoint, toolPill.Position = Vector2.zero, UDim2.fromOffset(0, 0)
 	-- Top left, not over the thumbstick: the selection's name and its Duplicate/Delete actions.
-	local fileTop = top + 16
+	-- Mobile mode: flush under the app's own bar (y = 0), like a ribbon dropdown, not floating below it.
+	local fileTop = appMobile and top or top + 16
 	local selectionTop = fileMenu.Visible and fileTop + fileMenu.Size.Y.Offset + 8 or top + 24
 	-- Classic: the Snap to Grid strip flush under the bar, the selection strip flush under that, both
 	-- the view's full width (the File menu drops over them).
@@ -2661,9 +2815,9 @@ function snapRow(order, label, enabledProp, valueProp, unit, steps)
 	local check = make("TextButton", { AutoButtonColor = false, Text = "", Size = UDim2.fromOffset(18, 18), ZIndex = 32, Parent = r },
 		{ corner(2) })
 	bg(check, "bg0")
-	make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = Color3.fromHex("3A3A3A"), Parent = check })
+	make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = T.cGrid[1], Parent = check })
 	local mark = make("TextLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Text = "✓", TextSize = 15, ZIndex = 33,
-		FontFace = Font.new(FONT, W.Bold), TextColor3 = Color3.fromHex("35B5FF"), Parent = check })
+		FontFace = Font.new(FONT, W.Bold), TextColor3 = T.cMarker[1], Parent = check })
 	local name = text({ text = label, size = 14.5, color = "text", order = 2, frame = UDim2.fromOffset(40, 28) })
 	name.ZIndex, name.Parent = 32, r
 	local value = field({ text = "", size = 13.5, frame = UDim2.fromOffset(66, 26), order = 3 })
@@ -2952,6 +3106,13 @@ elseif plugin then
 				local w, h = string.match(result, "^mobile (%d+) (%d+)")
 				local dw, dh = string.match(result, "^mobile %d+ %d+ (%d+) (%d+)")
 				local display = dw and Vector2.new(tonumber(dw), tonumber(dh)) or nil
+				local themeName, themeChoice = string.match(result, "\ntheme (%a+) (%a+)")
+				-- A choice made on the places screen; just after a tap here the app may not have stored it yet.
+				if themeChoice and themeChoice ~= THEME_CHOICE and os.clock() - THEME_TAPPED > 3 then
+					THEME_CHOICE = themeChoice
+					if THEME_MARK then THEME_MARK() end
+				end
+				if themeName == "light" or themeName == "dark" then retheme(themeName) end
 				local area = w and Vector2.new(tonumber(w), tonumber(h)) or nil
 				if mobile ~= appMobile or area ~= appArea or display ~= displayArea then
 					displayArea = display
@@ -2979,10 +3140,14 @@ elseif plugin then
 			before, beforeAt, selected = selected, os.clock(), Selection:Get()
 		end)
 		local function tapAt(x, y)
+			if os.clock() - uiTappedAt < 0.8 then return end
 			if currentTool == "select" and not testing and RunService:IsEdit() then
 				-- Studio's Select tool doesn't select on a click here (a real X click neither), so the tap does:
 				-- the tapped part, or the top-level Model it is in, as Studio picks; nothing, or a locked part
 				-- (the Baseplate), unselects; the selected object tapped again unselects too.
+				-- A moment later, so a button of the layout under the finger is pressed first (uiTappedAt).
+				task.wait(0.15)
+				if os.clock() - uiTappedAt < 0.8 then return end
 				local ray = cam():ViewportPointToRay(x, y)
 				local hit = workspace:Raycast(ray.Origin, ray.Direction * 5000)
 				local target = hit and hit.Instance
@@ -2995,13 +3160,14 @@ elseif plugin then
 					end
 				end
 				local list = Selection:Get()
-				if target == nil or (#list == 1 and list[1] == target) then Selection:Set({})
+				if target == nil or (#list == 1 and list[1] == target) then
+					if #list > 0 then Selection:Set({}) end
 				else Selection:Set({ target }) end
 				return
 			end
 			local at = os.clock()
 			task.delay(0.35, function()
-				if testing or not RunService:IsEdit() then return end
+				if testing or not RunService:IsEdit() or os.clock() - uiTappedAt < 1 then return end
 				-- The selection this tap started from: the one replaced by a change around the tap, else the current one.
 				local list = beforeAt > at - 0.6 and before or Selection:Get()
 				if #list == 0 then return end
@@ -3038,7 +3204,7 @@ elseif plugin then
 					elseif cmd == "insertobject" then showMenu(objectMenu)
 					elseif cmd:sub(1, 6) == "tapat " then
 						local x, y = cmd:match("^tapat ([%d%.]+) ([%d%.]+)$")
-						if x then tapAt(tonumber(x), tonumber(y)) end
+						if x then task.spawn(tapAt, tonumber(x), tonumber(y)) end
 					elseif cmd == "closescript" then
 						-- Back to the 3D view: close the open script tabs (Studio keeps unsaved edits in the place).
 						for _, doc in game:GetService("ScriptEditorService"):GetScriptDocuments() do

@@ -145,7 +145,8 @@ class MobileDisplayTests(unittest.TestCase):
     def test_mode_endpoint_tracks_switches_and_exposes_only_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             mode = Path(directory) / 'mode'
-            with patch.object(fill, 'MODE', str(mode)):
+            theme = Path(directory) / 'theme'
+            with patch.object(fill, 'MODE', str(mode)), patch.object(fill, 'THEME', str(theme)):
                 server = fill.ThreadingHTTPServer(('127.0.0.1', 0), fill.ModeHandler)
                 thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
@@ -154,7 +155,11 @@ class MobileDisplayTests(unittest.TestCase):
                     for value in ('desktop', 'mobile 810 1521', 'desktop'):
                         mode.write_text(value)
                         with urlopen(url + '/mode', timeout=2) as response:
-                            self.assertEqual(response.read().decode().strip(), value)
+                            self.assertEqual(response.read().decode().strip(), value + '\ntheme dark auto')
+                    # The app's theme (StudioTheme.record) rides along on the second line.
+                    theme.write_text('light auto')
+                    with urlopen(url + '/mode', timeout=2) as response:
+                        self.assertEqual(response.read().decode().split('\n')[1], 'theme light auto')
                     with self.assertRaises(HTTPError) as error:
                         urlopen(url + '/etc/passwd', timeout=2)
                     self.assertEqual(error.exception.code, 404)
@@ -263,3 +268,13 @@ class PlayViewTests(unittest.TestCase):
         tree = [window(954, 1211, x=3, y=47, id=3), window(656, 1145, x=145, y=102, id=4)]
         self.assertEqual(fill.play_view(tree, [647, 1111]).id, 4)
         self.assertEqual(fill.play_view(tree).id, 3)
+
+    def test_the_surface_alone_before_a_switch_stays_the_clients(self):
+        with patch.object(fill, 'CLIENT_SURFACE', [None]):
+            client = window(768, 1471, x=149, y=134, id=4)
+            self.assertEqual(fill.play_view([client]).id, 4)
+            # Test > Toggle Client View: the server's surface appears (larger) and stays mapped after
+            # switching back, so the larger one is not the client's.
+            both = [window(1066, 1545, x=7, y=71, id=9), client]
+            self.assertEqual(fill.play_view(both, client=False).id, 9)
+            self.assertEqual(fill.play_view(both, client=True).id, 4)

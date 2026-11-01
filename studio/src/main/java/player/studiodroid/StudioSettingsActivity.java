@@ -63,9 +63,9 @@ public class StudioSettingsActivity extends Activity {
     private static final String TAG = "StudioDroid";
 
     // Studio's dark colours (as PlacesActivity).
-    private static final int NAV = 0xff1f2024, PANEL = 0xff1f2024, RAISE = 0xff2b2d33, LINE = 0xff303136,
-            TEXT = 0xffffffff, TEXT2 = 0xffd5d7dd, DIM = 0xffa2a4ab, ACCENT = 0xff335fff, WASH = 0xff3a3c44,
-            FIELD = 0xff16171a, BAD = 0xffff6b6b;
+    /** Studio's Start page colours, dark or light (StudioTheme; set in onCreate). */
+    private static int NAV, PANEL, RAISE, LINE, TEXT, TEXT2, DIM, ACCENT, WASH, FIELD, BAD;
+    private boolean builtDark;
     /** The settings() sections, in Studio's order: the XML item's class and the name Studio shows. */
     private static final String[][] SECTIONS = {{"Studio", "Studio"}, {"RenderSettings", "Rendering"},
             {"PhysicsSettings", "Physics"}, {"NetworkSettings", "Network"}, {"DebugSettings", "Diagnostics"},
@@ -98,12 +98,35 @@ public class StudioSettingsActivity extends Activity {
     /** Apply and Cancel, along the bottom while something is changed. */
     private LinearLayout actions;
 
+    private void applyTheme() {
+        builtDark = StudioTheme.dark(this);
+        NAV = StudioTheme.pick(this, 0xff1f2024, 0xfff2f2f4);
+        PANEL = StudioTheme.pick(this, 0xff1f2024, 0xffffffff);
+        RAISE = StudioTheme.pick(this, 0xff2b2d33, 0xffeeeff1);
+        LINE = StudioTheme.pick(this, 0xff303136, 0xffdcdde1);
+        TEXT = StudioTheme.pick(this, 0xffffffff, 0xff202227);
+        TEXT2 = StudioTheme.pick(this, 0xffd5d7dd, 0xff494d5a);
+        DIM = StudioTheme.pick(this, 0xffa2a4ab, 0xff6a6f81);
+        ACCENT = StudioTheme.pick(this, 0xff335fff, 0xff335fff);
+        WASH = StudioTheme.pick(this, 0xff3a3c44, 0xffdfe3f2);
+        FIELD = StudioTheme.pick(this, 0xff16171a, 0xfff7f7f8);
+        BAD = StudioTheme.pick(this, 0xffff6b6b, 0xffd0302a);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The theme was changed elsewhere (the touch layout's File menu) while this screen was behind.
+        if (builtDark != StudioTheme.dark(this))
+            recreate();
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applyTheme();
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        getWindow().setStatusBarColor(NAV);
-        getWindow().setNavigationBarColor(NAV);
+        StudioTheme.systemBars(this, NAV);
         dp = getResources().getDisplayMetrics().density;
         pool = Executors.newSingleThreadExecutor();
 

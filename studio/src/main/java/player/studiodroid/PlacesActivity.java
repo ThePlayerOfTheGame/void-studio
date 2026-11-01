@@ -55,15 +55,17 @@ import java.util.concurrent.Executors;
 public class PlacesActivity extends Activity {
     private static final String TAG = "StudioDroid";
     // Studio's start page (dark): page and side menu, cards, borders, the FILE bar.
-    private static final int NAV = 0xff1f2024, PANEL = 0xff1f2024, RAISE = 0xff2b2d33, LINE = 0xff303136,
-            TEXT = 0xffffffff, TEXT2 = 0xffd5d7dd, DIM = 0xffa2a4ab, ACCENT = 0xff335fff, WASH = 0xff3a3c44,
-            FILEBAR = 0xff353535;
+    /** Studio's Start page colours, dark or light (StudioTheme; set in onCreate). */
+    private static int NAV, PANEL, RAISE, LINE, TEXT, TEXT2, DIM, ACCENT, WASH, FILEBAR, FIELD, COVER, BADGE, PRESS;
+    private boolean builtDark;
 
     /** Prevent the Studio home-page watcher from putting a second picker above this one. */
     static volatile boolean active;
 
     /** Open the selected place in desktop mode instead of the touch layout. */
     static final String EXTRA_DESKTOP = "desktop";
+    /** The touch layout's File > New ("new") or File > Recent ("recent"). */
+    static final String EXTRA_START = "start";
     private boolean desktop;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -93,14 +95,40 @@ public class PlacesActivity extends Activity {
     private PopupWindow accountPopup;
     private LinearLayout accountMenu;
 
+    private void applyTheme() {
+        builtDark = StudioTheme.dark(this);
+        NAV = StudioTheme.pick(this, 0xff1f2024, 0xfff2f2f4);
+        PANEL = StudioTheme.pick(this, 0xff1f2024, 0xffffffff);
+        RAISE = StudioTheme.pick(this, 0xff2b2d33, 0xffeeeff1);
+        LINE = StudioTheme.pick(this, 0xff303136, 0xffdcdde1);
+        TEXT = StudioTheme.pick(this, 0xffffffff, 0xff202227);
+        TEXT2 = StudioTheme.pick(this, 0xffd5d7dd, 0xff494d5a);
+        DIM = StudioTheme.pick(this, 0xffa2a4ab, 0xff6a6f81);
+        ACCENT = StudioTheme.pick(this, 0xff335fff, 0xff335fff);
+        WASH = StudioTheme.pick(this, 0xff3a3c44, 0xffdfe3f2);
+        FILEBAR = StudioTheme.pick(this, 0xff353535, 0xfff3f3f3);
+        FIELD = StudioTheme.pick(this, 0xff16171a, 0xfff7f7f8);
+        COVER = StudioTheme.pick(this, 0xff121215, 0xffffffff);
+        BADGE = StudioTheme.pick(this, 0xff35373d, 0xffe4e5e8);
+        PRESS = StudioTheme.pick(this, 0x22ffffff, 0x14000000);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The theme was changed elsewhere (the touch layout's File menu) while this screen was behind.
+        if (builtDark != StudioTheme.dark(this))
+            recreate();
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applyTheme();
         active = true;
         desktop = getIntent().getBooleanExtra(EXTRA_DESKTOP, false);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        getWindow().setStatusBarColor(NAV);
-        getWindow().setNavigationBarColor(NAV);
+        StudioTheme.systemBars(this, NAV);
         dp = getResources().getDisplayMetrics().density;
         // Avoid four simultaneous downloads and full-size icon decodes while Studio is starting.
         pool = Executors.newFixedThreadPool(Runtime.lowMemoryDevice(this) ? 1 : 2);
@@ -151,7 +179,7 @@ public class PlacesActivity extends Activity {
         search.setTextColor(TEXT);
         search.setTextSize(15);
         search.setSingleLine(true);
-        search.setBackground(round(0xff16171a, px(8), LINE));
+        search.setBackground(round(FIELD, px(8), LINE));
         search.setPadding(px(14), px(9), px(14), px(9));
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
@@ -207,6 +235,11 @@ public class PlacesActivity extends Activity {
         draw();
         load();
         refreshAccounts();
+        String start = getIntent().getStringExtra(EXTRA_START);
+        if ("new".equals(start))
+            createPlace(null);
+        else if ("recent".equals(start))
+            goTo("recent");
     }
 
     @Override
@@ -442,7 +475,7 @@ public class PlacesActivity extends Activity {
 
     private void showSwitchingScreen(JSONObject from, JSONObject to) {
         FrameLayout cover = new FrameLayout(this);
-        cover.setBackgroundColor(0xff121215);
+        cover.setBackgroundColor(COVER);
         cover.setClickable(true);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -667,18 +700,19 @@ public class PlacesActivity extends Activity {
         LinearLayout words = new LinearLayout(this);
         words.setOrientation(LinearLayout.VERTICAL);
         words.setPadding(px(18), px(18), px(18), px(18));
-        words.addView(text("Take a quick tour", 21, TEXT, true));
-        TextView desc = body("Learn the basics of Studio by creating your first playable experience in this quick guided tour.", 13.5f, TEXT2);
+        // Over the picture's dark wash: white in both themes.
+        words.addView(text("Take a quick tour", 21, 0xffffffff, true));
+        TextView desc = body("Learn the basics of Studio by creating your first playable experience in this quick guided tour.", 13.5f, 0xffd5d7dd);
         desc.setPadding(0, px(6), 0, px(14));
         words.addView(desc, new LinearLayout.LayoutParams(px(230), -2));
-        TextView start = text("Start Learning", 14, TEXT, false);
+        TextView start = text("Start Learning", 14, 0xffffffff, false);
         start.setGravity(Gravity.CENTER);
         start.setPadding(px(14), px(9), px(14), px(9));
         start.setBackground(round(ACCENT, px(6), 0));
         start.setOnClickListener(v -> openUrl("https://create.roblox.com/docs/tutorials"));
         words.addView(start, new LinearLayout.LayoutParams(-2, -2));
         tile.addView(words, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
-        TextView close = text("✕", 14, TEXT, true);
+        TextView close = text("✕", 14, 0xffffffff, true);
         close.setGravity(Gravity.CENTER);
         close.setBackground(round(0x99000000, px(14), 0));
         close.setContentDescription("Close");
@@ -984,7 +1018,7 @@ public class PlacesActivity extends Activity {
         c.setClickable(true);
         c.setForeground(pressableForeground());
         ImageView picture = new ImageView(this);
-        picture.setBackground(round(0xff3a3c44, px(4), 0));
+        picture.setBackground(round(WASH, px(4), 0));
         picture.setClipToOutline(true);
         picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
         int inner = width - px(16);
@@ -998,7 +1032,7 @@ public class PlacesActivity extends Activity {
                 // PrivacyStatusBadge: a lock and the privacy, in a rounded chip.
                 LinearLayout badge = new LinearLayout(this);
                 badge.setGravity(Gravity.CENTER_VERTICAL);
-                badge.setBackground(round(0xff35373d, px(12), 0));
+                badge.setBackground(round(BADGE, px(12), 0));
                 badge.setPadding(px(7), px(2), px(9), px(3));
                 if (StudioLook.icon(this, "Large/LockFilled") != null) {
                     ImageView lock = iconView("Large/LockFilled", 11, TEXT2);
@@ -1154,10 +1188,24 @@ public class PlacesActivity extends Activity {
         menu.getMenu().add(0, 4, 3, "On this phone");
         menu.getMenu().add(0, 5, 4, "Refresh places");
         menu.getMenu().add(0, 8, 5, "Studio Settings");
-        menu.getMenu().add(0, 6, 6, "Desktop mode");
-        menu.getMenu().add(0, 7, 7, "Home");
+        android.view.SubMenu theme = menu.getMenu().addSubMenu(0, 9, 6, "Theme");
+        String chosen = StudioTheme.choice(this);
+        String[] choices = {StudioTheme.AUTO, StudioTheme.LIGHT, StudioTheme.DARK};
+        String[] names = {"Automatic (phone)", "Light", "Dark"};
+        for (int i = 0; i < choices.length; i++)
+            theme.add(1, 20 + i, i, names[i]).setChecked(choices[i].equals(chosen));
+        theme.setGroupCheckable(1, true, true);
+        menu.getMenu().add(0, 6, 7, "Desktop mode");
+        menu.getMenu().add(0, 7, 8, "Home");
         menu.setOnMenuItemClickListener(item -> {
-            switch (item.getItemId()) {
+            int id = item.getItemId();
+            if (id >= 20 && id < 20 + choices.length) {
+                StudioTheme.choose(this, choices[id - 20]);
+                if (builtDark != StudioTheme.dark(this))
+                    recreate();
+                return true;
+            }
+            switch (id) {
                 case 1: createPlace(null); break;
                 case 2:
                     startActivity(new Intent(this, FilePickerActivity.class)
@@ -1350,7 +1398,7 @@ public class PlacesActivity extends Activity {
 
     private android.graphics.drawable.Drawable pressableForeground() {
         android.graphics.drawable.StateListDrawable s = new android.graphics.drawable.StateListDrawable();
-        s.addState(new int[] {android.R.attr.state_pressed}, round(0x22ffffff, px(6), 0));
+        s.addState(new int[] {android.R.attr.state_pressed}, round(PRESS, px(6), 0));
         s.addState(new int[] {}, new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
         return s;
     }

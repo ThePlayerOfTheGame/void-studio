@@ -28,6 +28,7 @@ from controlbridge import Controls  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
 
 MODE = '/tmp/studio-droid-mode'
+THEME = '/tmp/studio-droid-theme'
 CLOSING = '/tmp/studio-droid-closing'  # studio.sh close: when Studio was last asked to close
 REQUEST = '/tmp/studio-droid-request'   # for the app: "places" (the touch layout asks for the place picker)
 COMMAND = '/tmp/studio-droid-command'    # native mobile chrome: play/pause/stop/client/server, plugin actions
@@ -50,7 +51,7 @@ SIGNIN = '/tmp/studio-droid-signin'
 STUDIO_START = '/tmp/studio-droid-studio-start'   # touched by studio.sh as it starts Studio
 SIGNIN_CARD = ''
 MENUS = StudioMenus()
-MENUS_CHECK = [0.0]
+MENUS_CHECK = [0.0, None]   # next check time, the running check
 SCRIPT = False      # a script is open in Studio's editor (the touch plugin's "script"/"noscript")
 PLUGIN_UI = ''      # title of the plugin panel opened from the app's Plugins ribbon ("pluginui TITLE"/"pluginui0")
 SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
@@ -96,6 +97,15 @@ def mode():
         return 'desktop'
 
 
+def theme():
+    """The app's theme (StudioTheme.record): "dark auto", "light light"... the effective one first."""
+    try:
+        with open(THEME) as stream:
+            return stream.read().strip() or 'dark auto'
+    except OSError:
+        return 'dark auto'
+
+
 LOWERED = set()   # surfaces put under the 3D view in mobile mode, raised again in desktop mode
 PLAY = False       # the play client reported that the game and local character are loaded
 
@@ -135,15 +145,29 @@ def view_window(tree):
     return best
 
 
-def play_view(tree, client_screen=None):
+CLIENT_SURFACE = [None]   # the play test's client view, seen while it was the only surface
+
+
+def play_view(tree, client_screen=None, client=True):
     """A play test's game view. The Client and Server views are both Direct3D surfaces, and after
-    switching tabs the other side's can stay mapped (even over this one): in the Client view take the
-    surface shaped like the client's screen (its emulated phone), else the largest."""
+    switching sides the other side's stays mapped (even over this one): the client's is the surface that
+    was alone before the first switch; else the one shaped like the client's screen (its emulated phone);
+    else the largest. The server's is the other one."""
     found = [w for w in surfaces(tree) if w.viewable and w.w * w.h >= 10000]
     if not found:
         return None
+    if len(found) == 1:
+        if client:
+            CLIENT_SURFACE[0] = found[0].id
+        return found[0]
+    known = [w for w in found if w.id == CLIENT_SURFACE[0]]
+    if known:
+        if client:
+            return known[0]
+        others = [w for w in found if w.id != CLIENT_SURFACE[0]]
+        return max(others, key=lambda w: w.w * w.h)
     largest = max(found, key=lambda w: w.w * w.h)
-    if not client_screen or min(client_screen) <= 0:
+    if not client or not client_screen or min(client_screen) <= 0:
         return largest
     want = client_screen[0] / client_screen[1]
     sized = [w for w in found if w.w * w.h >= largest.w * largest.h * 0.2]
@@ -412,7 +436,8 @@ class StudioLog:
             return []
         self.pos += len(data)
         # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
-        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|pluginui [^\r\n]+|\w+)', data)
+        # File > NAME through Studio's menu ("menu NAME", "export NAME") carries the item's name.
+        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export) [^\r\n]+|\w+)', data)
         # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
         # auth code arriving). Studio's page turns white from here until the app leaves it.
         if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
@@ -517,7 +542,7 @@ class MobileFit:
         # The app supplies Play's correct phone aspect explicitly in the play command.
         if PLAY or TESTING:
             client = CONTROLS.view == 'Client' and CONTROLS.layout.get('screen')
-            view = play_view(tree, client or None)
+            view = play_view(tree, client or None, CONTROLS.view == 'Client')
             if view:
                 report_page(size, 'crop %d %d %d %d' % picture_rect(view, main), page, ui)
                 return
@@ -648,7 +673,13 @@ class ModeHandler(BaseHTTPRequestHandler):
                     break
                 time.sleep(0.03)
         elif self.path == '/mode':
-            body = (mode() + '\n').encode()
+            # The second line is the app's light/dark theme, which the touch layout follows live.
+            body = (mode() + '\ntheme ' + theme() + '\n').encode()
+        elif self.path in ('/theme/auto', '/theme/light', '/theme/dark'):
+            # The touch layout's File > Theme: the app stores the choice and writes the new theme.
+            request('theme ' + self.path.rsplit('/', 1)[1])
+            body = b'ok\n'
+
         elif self.path == '/settings/api':
             # The settings() sections' properties (tools/settings-api): ReflectionService hides them.
             try:
@@ -810,6 +841,160 @@ def studio_key(name):
     return True
 
 
+# File menu items with no shortcut: the touch layout asks for Studio's own ("[StudioDroid] menu NAME") and
+# studiomenu.dll clicks File > NAME; whatever Studio opens shows like its other dialogs (DIALOG, the dialog
+# crop). Export as .obj / glTF and Download a Copy ("export ITEM|EXT") and the imports (the app's
+# "fileimport ITEM|PATH", after Android's picker) also answer Studio's file dialog: the path is typed into
+# it as a Windows path in the prefix (Z:\ is the runtime's /). An export is then handed to the app, which
+# saves it on the phone ("export /tmp/..." -> Android's save picker); several files (OBJ's .mtl and
+# textures) go as one zip.
+EXPORT_DIR = '/tmp/studio-droid-export'
+STUDIO_MENU = {'Save to Roblox with Notes', 'Open Configs', 'Beta Features', 'Customize Shortcuts',
+               'Open Auto Saves', 'About Roblox Studio'}
+STUDIO_EXPORTS = {'Export as .obj': 'obj', 'Export as glTF': 'glb', 'Download a Copy': 'rbxl'}
+FILE_JOB = [None]   # the running menu job: one at a time
+
+
+def windows_path(path):
+    return 'Z:' + path.replace('/', '\\')
+
+
+MENU_JOB_FLAG = '/tmp/studio-droid-menujob'   # the app does not show this menu as one Studio opened
+
+
+def click_studio_menu(name, menu='File'):
+    """Click MENU > NAME in Studio's menu bar (studiomenu.dll); False when it is not there or disabled.
+    NAME can be a tuple of names, the first one present is clicked."""
+    open(MENU_JOB_FLAG, 'w').close()
+    try:
+        return click_studio_menu_item(name, menu)
+    finally:
+        try:
+            os.remove(MENU_JOB_FLAG)
+        except OSError:
+            pass
+
+
+def click_studio_menu_item(name, menu):
+    names = name if isinstance(name, tuple) else (name,)
+    # Generous timeouts: in a play test Studio's UI thread can take seconds to answer studiomenu.dll.
+    if not (MENUS.ask('clickmenubar ' + menu, 15) or {}).get('ok'):
+        return False
+    for _ in range(20):
+        time.sleep(0.15)
+        for m in MENUS.menus(15):
+            for item in m.get('items', []):
+                if item.get('name') in names and not item.get('separator') and item.get('enabled', True):
+                    x, y, w, h = item['rect']
+                    MENUS.ask('click %d %d %d' % (m['hwnd'], x + w // 2, y + h // 2), 15)
+                    return True
+    xd = xlib.Display()
+    try:
+        xd.press(0xff1b)   # Escape: the menu is open without the item
+    finally:
+        xd.close()
+    return False
+
+
+def answer_file_dialog(xd, path, before, timeout=30):
+    """Type PATH into the file dialog Studio opened (a dialog that was not open before) and press Enter."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        time.sleep(0.5)
+        tree = xd.tree()
+        main = main_window(tree)
+        new = [w for w in tree if main and is_dialog(w, main) and w.id not in before]
+        if new:
+            dlg = new[0]
+            time.sleep(1.2)   # Wine fills the dialog in
+            # The dialog may not have the keyboard (the app's picture is over Studio): a click on its title
+            # bar gives it the focus, Alt+N goes to "File name:", Ctrl+A selects the name Studio suggests.
+            xd.click_paced(dlg.x + dlg.w // 2, dlg.y + 10)
+            time.sleep(0.4)
+            xd.press(0x6e, alt=True)
+            time.sleep(0.2)
+            xd.press(0x61, ctrl=True)
+            xd.type_text(windows_path(path))
+            time.sleep(0.2)
+            xd.press(0xff0d)   # Return
+            return True
+    return False
+
+
+def dialogs_now(xd):
+    tree = xd.tree()
+    main = main_window(tree)
+    return {w.id for w in tree if main and is_dialog(w, main)}
+
+
+def menu_job(item, path=None, export_ext=None):
+    """File > ITEM; with PATH, answer its file dialog; with EXPORT_EXT, PATH is a file to export and save."""
+    import shutil
+    import zipfile
+    xd = xlib.Display()
+    try:
+        if export_ext:
+            shutil.rmtree(EXPORT_DIR, ignore_errors=True)
+            for old in os.listdir('/tmp'):
+                if old.startswith('model-') and old.endswith('.zip'):
+                    os.remove(os.path.join('/tmp', old))
+            os.makedirs(EXPORT_DIR, exist_ok=True)
+            path = '%s/%s.%s' % (EXPORT_DIR, 'place' if export_ext == 'rbxl' else 'model', export_ext)
+        before = dialogs_now(xd)
+        if not click_studio_menu(item):
+            print('file menu: %s not found or disabled' % item, flush=True)
+            request('toast %s is not available now' % item)
+            return
+        print('file menu: clicked %s' % item, flush=True)
+        if path is None:
+            return
+        # An export can show its options first (the glTF exporter's panel): wait while they are answered.
+        if not answer_file_dialog(xd, path, before, timeout=180 if export_ext else 30):
+            print('file menu: no file dialog for %s' % item, flush=True)
+            return   # Studio showed something else first (nothing selected...): it is on screen to answer
+        print('file menu: answered the file dialog with %s' % path, flush=True)
+        if not export_ext:
+            return
+        # Wait for Studio to finish writing: files present and their sizes steady for two seconds.
+        end, last, steady = time.monotonic() + 300, None, 0
+        while time.monotonic() < end:
+            time.sleep(1)
+            try:
+                files = sorted(os.listdir(EXPORT_DIR))
+                sizes = [(f, os.path.getsize(os.path.join(EXPORT_DIR, f))) for f in files]
+            except OSError:
+                continue
+            if sizes and sizes == last:
+                steady += 1
+                if steady >= 2:
+                    break
+            else:
+                steady = 0
+            last = sizes
+        else:
+            return
+        if len(files) == 1:
+            out = os.path.join(EXPORT_DIR, files[0])
+        else:
+            out = '/tmp/model-%s.zip' % export_ext
+            with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+                for f in files:
+                    z.write(os.path.join(EXPORT_DIR, f), f)
+        print('file menu: exported %s' % out, flush=True)
+        request('export ' + out)
+    finally:
+        xd.close()
+
+
+def start_menu_job(*args, **kwargs):
+    if FILE_JOB[0] is not None and FILE_JOB[0].is_alive():
+        return
+    if TESTING or PLAY:
+        return   # the File menu acts on the edit session
+    FILE_JOB[0] = threading.Thread(target=menu_job, args=args, kwargs=kwargs, name='file menu', daemon=True)
+    FILE_JOB[0].start()
+
+
 def handle_command(tree):
     """Studio-level controls from the app's top bar. F5 plays or pauses, Shift+F5 stops (Studio's own
     shortcuts); Client and Server are the play test's tabs, above the 3D view."""
@@ -828,6 +1013,13 @@ def handle_command(tree):
         DIALOG.answer(cmd)
         clear_command()
         return
+    if cmd.startswith('fileimport ') and '|' in cmd:
+        # File > Import / Import Roblox Model, with the file the app copied in from Android's picker.
+        item, path = cmd[11:].split('|', 1)
+        if item in ('Import', 'Import Roblox Model') and path.startswith('/root/imports/') and '..' not in path:
+            start_menu_job(item, path)
+        clear_command()
+        return
     if cmd in ('pause', 'resume'):
         CONTROLS.set_paused(cmd == 'pause')
         display().press(0xffc2)           # F5: play/pause
@@ -838,15 +1030,13 @@ def handle_command(tree):
         studio_key(cmd)
     elif cmd in ('client', 'server'):
         CONTROLS.set_view(cmd)
-        # Studio's play test shows Client and Server as the first two document tabs, just above the
-        # document area. Its top-left corner is the device toolbar (Client) or the server's view
-        # (Server, no toolbar): the leftmost wide child below the menu bar. Tabs: Client at +32,
-        # Server at +112, 18 px above it.
-        # (Left edge anywhere: with docked panels hidden the document area starts at the window's edge.)
-        area = [w for w in tree if w.viewable and w.depth > 1 and w.w > 300 and 30 < w.y < 120]
-        if area:
-            a = min(area, key=lambda w: (w.y, w.x))
-            display().click_paced(a.x + (32 if cmd == 'client' else 112), max(0, a.y - 18))
+        # Studio's own switch, Test > Toggle Client View (the ribbon's "Current: Client/Server"); the app's
+        # button alternates with it. (Clicking the Client/Server document tabs by position stopped working
+        # when Studio drew the device bar above the view without an X window of its own to find them by.)
+        # Studio names it after the side on screen: Toggle Client View, or Toggle Server View on the server.
+        threading.Thread(target=click_studio_menu, args=(('Toggle Client View', 'Toggle Server View'), 'Test'),
+                         name='client/server',
+                         daemon=True).start()
     clear_command()
 
 
@@ -891,14 +1081,23 @@ def main():
                 SIGNED_OUT = True
             elif what == b'signinready':
                 SIGNIN_READY_AT = time.monotonic() + 2.0
+            elif what in (b'newplace', b'recentplaces'):
+                request(what.decode())
+            elif what.startswith(b'menu ') and what[5:].decode(errors='replace') in STUDIO_MENU:
+                start_menu_job(what[5:].decode())
+            elif what.startswith(b'export ') and what[7:].decode(errors='replace') in STUDIO_EXPORTS:
+                item = what[7:].decode()
+                start_menu_job(item, export_ext=STUDIO_EXPORTS[item])
             elif what in (b'keyboardshow', b'keyboardhide'):
                 request('keyboard ' + what.decode()[8:])   # a play client's text box (StudioDroidTouch)
             elif what == b'play':
                 PLAY, TESTING = True, True
             elif what == b'playstarting':
                 PLAY, TESTING = False, True
+                CLIENT_SURFACE[0] = None
             elif what == b'playend':
                 PLAY, TESTING = False, False
+                CLIENT_SURFACE[0] = None
             elif what in (b'ui', b'ui0'):
                 PLAY, TESTING = False, False
                 ui = what == b'ui'
@@ -906,10 +1105,14 @@ def main():
                 studio_key(what.decode(errors='replace'))   # File > Save / Publish (STUDIO_KEYS)
         SIGNIN_CARD = signin_card(tree, win)
         # The app reads Studio's menus straight from studiomenu.dll (127.0.0.1:8793); load it into this Studio.
-        if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0]:
+        if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0] \
+                and not (MENUS_CHECK[1] is not None and MENUS_CHECK[1].is_alive()):
             MENUS_CHECK[0] = time.monotonic() + 5
-            # Loading takes a Wine process (seconds): never in this loop.
-            threading.Thread(target=MENUS.ask, args=('menubar',), daemon=True).start()
+            # Loading takes a Wine process (seconds): never in this loop. One check at a time: in a play test
+            # Studio answers late, and checks started every 5 s queued up in the DLL ahead of real requests
+            # (Client/Server took a minute).
+            MENUS_CHECK[1] = threading.Thread(target=MENUS.ask, args=('menubar',), daemon=True)
+            MENUS_CHECK[1].start()
         CONTROLS.mode_changed(TESTING or PLAY)
         handle_command(tree)
         try:

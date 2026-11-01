@@ -49,10 +49,22 @@ import java.util.concurrent.Executors;
 final class PluginMenus {
     private static final String TAG = "studio-droid-menus";
     private static final int PORT = 8793;
-    private static final int C_BAR = 0xff353535, C_MENU = 0xff2b2b2b, C_TEXT = 0xffe5e5e5, C_DIM = 0xff7a7a7a,
-            C_LINE = 0xff444444, C_CHIP = 0xff404040;
+    /** Classic dark or light (MobileOverlay.applyTheme sets them before the bars are built). */
+    private static int C_BAR = 0xff353535, C_MENU = 0xff2b2b2b, C_TEXT = 0xffe5e5e5, C_DIM = 0xff7a7a7a,
+            C_LINE = 0xff444444, C_CHIP = 0xff404040, C_RIPPLE = 0x33ffffff;
+
+    static void applyTheme(boolean dark) {
+        C_BAR = dark ? 0xff353535 : 0xfff3f3f3;
+        C_MENU = dark ? 0xff2b2b2b : 0xffffffff;
+        C_TEXT = dark ? 0xffe5e5e5 : 0xff1b1b1b;
+        C_DIM = dark ? 0xff7a7a7a : 0xff8a8a8a;
+        C_LINE = dark ? 0xff444444 : 0xffd6d6d6;
+        C_CHIP = dark ? 0xff404040 : 0xffe4e4e4;
+        C_RIPPLE = dark ? 0x33ffffff : 0x22000000;
+    }
 
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
+    private static final java.util.concurrent.atomic.AtomicBoolean hiding = new java.util.concurrent.atomic.AtomicBoolean();
     private static final Handler ui = new Handler(Looper.getMainLooper());
 
     /** The Plugins bar is up (the top bar shows the plugins' toolbars). */
@@ -183,7 +195,7 @@ final class PluginMenus {
         TextView back = text(activity, "‹  PLUGINS", 13, C_TEXT);
         back.setPadding(dp(activity, 12), 0, dp(activity, 14), 0);
         back.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
-        back.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, null));
+        back.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, null));
         back.setOnClickListener(v -> onBack.run());
         bar.addView(back);
         View rule = new View(activity);
@@ -363,7 +375,7 @@ final class PluginMenus {
         b.setGravity(Gravity.CENTER_HORIZONTAL);
         b.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 64), -1));
         b.setPadding(dp(activity, 3), dp(activity, 4), dp(activity, 3), 0);
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, new ColorDrawable(0xffffffff)));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
         b.setEnabled(enabled);
         b.setAlpha(enabled ? 1f : 0.45f);
         Bitmap bitmap = icon(activity, item.optString("icon", null));
@@ -440,7 +452,7 @@ final class PluginMenus {
             GradientDrawable shape = new GradientDrawable();
             shape.setColor(C_CHIP);
             shape.setCornerRadius(dp(activity, 14));
-            chip.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), shape, null));
+            chip.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), shape, null));
             chip.setEnabled(item.optBoolean("enabled", true));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(activity, 30));
             lp.setMargins(dp(activity, 3), 0, dp(activity, 3), 0);
@@ -551,7 +563,7 @@ final class PluginMenus {
             row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
             row.setPadding(dp(activity, 16), 0, dp(activity, 24), 0);
             row.setMinHeight(dp(activity, 44));
-            row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, new ColorDrawable(0xffffffff)));
+            row.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
             row.setEnabled(enabled);
             final JSONObject pick = item;
             final long hwnd = menu.optLong("hwnd");
@@ -624,8 +636,14 @@ final class PluginMenus {
             @Override public void run() {
                 if (activity.isFinishing() || activity.isDestroyed()) { watcher = null; return; }
                 // The DLL is loaded after Studio starts (and again for a new Studio): keep it told.
-                if (ticks++ % 12 == 0) io.execute(() -> ask("hide 1"));
-                if (!busy && (popup == null || !popup.isShowing()) && MobileOverlay.watchMenus())
+                // Not queued again while the last one waits (Studio answers late in a play test, and the
+                // backlog delayed every other request to the DLL).
+                if (ticks++ % 12 == 0 && hiding.compareAndSet(false, true))
+                    io.execute(() -> { try { ask("hide 1"); } finally { hiding.set(false); } });
+                // fill.py clicking an item of Studio's own File menu (the touch layout's File > Export...) is
+                // not a menu to show: it opens and closes by itself.
+                boolean helperMenu = new java.io.File(XServerService.tmpDir(activity), "studio-droid-menujob").exists();
+                if (!busy && !helperMenu && (popup == null || !popup.isShowing()) && MobileOverlay.watchMenus())
                     io.execute(() -> {
                         JSONArray open = menus();
                         if (open.length() == 0) { lastMenuHwnd = 0; return; }

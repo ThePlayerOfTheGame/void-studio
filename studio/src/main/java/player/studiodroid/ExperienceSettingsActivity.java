@@ -49,9 +49,9 @@ public class ExperienceSettingsActivity extends Activity {
     static final String EXTRA_TAB = "tab";
 
     // Studio's dark colours (as PlacesActivity).
-    private static final int NAV = 0xff1f2024, PANEL = 0xff1f2024, RAISE = 0xff2b2d33, LINE = 0xff303136,
-            TEXT = 0xffffffff, TEXT2 = 0xffd5d7dd, DIM = 0xffa2a4ab, ACCENT = 0xff335fff, WASH = 0xff3a3c44,
-            FIELD = 0xff16171a, BAD = 0xffff6b6b;
+    /** Studio's Start page colours, dark or light (StudioTheme; set in onCreate). */
+    private static int NAV, PANEL, RAISE, LINE, TEXT, TEXT2, DIM, ACCENT, WASH, FIELD, BAD, CHOSEN;
+    private boolean builtDark;
 
     private static final String[] GENRES = {"All", "Adventure", "Tutorial", "Funny", "Ninja", "FPS", "Scary",
             "Fantasy", "War", "Pirate", "RPG", "SciFi", "Sports", "TownAndCity", "WildWest"};
@@ -84,12 +84,36 @@ public class ExperienceSettingsActivity extends Activity {
     private ScrollView scroll;
     private TextView title, save;
 
+    private void applyTheme() {
+        builtDark = StudioTheme.dark(this);
+        NAV = StudioTheme.pick(this, 0xff1f2024, 0xfff2f2f4);
+        PANEL = StudioTheme.pick(this, 0xff1f2024, 0xffffffff);
+        RAISE = StudioTheme.pick(this, 0xff2b2d33, 0xffeeeff1);
+        LINE = StudioTheme.pick(this, 0xff303136, 0xffdcdde1);
+        TEXT = StudioTheme.pick(this, 0xffffffff, 0xff202227);
+        TEXT2 = StudioTheme.pick(this, 0xffd5d7dd, 0xff494d5a);
+        DIM = StudioTheme.pick(this, 0xffa2a4ab, 0xff6a6f81);
+        ACCENT = StudioTheme.pick(this, 0xff335fff, 0xff335fff);
+        WASH = StudioTheme.pick(this, 0xff3a3c44, 0xffdfe3f2);
+        FIELD = StudioTheme.pick(this, 0xff16171a, 0xfff7f7f8);
+        BAD = StudioTheme.pick(this, 0xffff6b6b, 0xffd0302a);
+        CHOSEN = StudioTheme.pick(this, 0xff23284a, 0xffe3e9ff);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The theme was changed elsewhere (the touch layout's File menu) while this screen was behind.
+        if (builtDark != StudioTheme.dark(this))
+            recreate();
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applyTheme();
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        getWindow().setStatusBarColor(NAV);
-        getWindow().setNavigationBarColor(NAV);
+        StudioTheme.systemBars(this, NAV);
         dp = getResources().getDisplayMetrics().density;
         pool = Executors.newSingleThreadExecutor();
         universe = getIntent().getLongExtra(EXTRA_UNIVERSE, 0);
@@ -604,7 +628,7 @@ public class ExperienceSettingsActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(px(12), px(10), px(12), px(10));
-        row.setBackground(round(on ? 0xff23284a : RAISE, px(8), on ? ACCENT : 0));
+        row.setBackground(round(on ? CHOSEN : RAISE, px(8), on ? ACCENT : 0));
         TextView dot = text(on ? "◉" : "○", 18, on ? ACCENT : TEXT2, false);
         row.addView(dot, new LinearLayout.LayoutParams(px(30), -2));
         LinearLayout words = new LinearLayout(this);

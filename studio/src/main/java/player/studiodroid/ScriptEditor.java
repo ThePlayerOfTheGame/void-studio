@@ -48,9 +48,24 @@ import java.util.regex.Pattern;
  */
 final class ScriptEditor {
     private static final String DOC = "studio-droid-script.json", EDIT = "studio-droid-script-edit.json";
-    private static final int C_BG = 0xff1e1e1e, C_BAR = 0xff2b2b2b, C_TEXT = 0xffd4d4d4, C_DIM = 0xff858585,
+    /** Studio's script editor colours, dark or light (applyTheme, from MobileOverlay's). */
+    private static int C_BG = 0xff1e1e1e, C_BAR = 0xff2b2b2b, C_TEXT = 0xffd4d4d4, C_DIM = 0xff858585,
             C_KEY = 0xff569cd6, C_STRING = 0xffce9178, C_COMMENT = 0xff6a9955, C_NUMBER = 0xffb5cea8,
-            C_GLOBAL = 0xff4ec9b0, C_CHIP = 0xff3a3a3a;
+            C_GLOBAL = 0xff4ec9b0, C_CHIP = 0xff3a3a3a, C_SELECTION = 0x66264f78;
+
+    static void applyTheme(boolean dark) {
+        C_BG = dark ? 0xff1e1e1e : 0xffffffff;
+        C_BAR = dark ? 0xff2b2b2b : 0xfff3f3f3;
+        C_TEXT = dark ? 0xffd4d4d4 : 0xff000000;
+        C_DIM = dark ? 0xff858585 : 0xff8a8a8a;
+        C_KEY = dark ? 0xff569cd6 : 0xff0000ff;
+        C_STRING = dark ? 0xffce9178 : 0xffa31515;
+        C_COMMENT = dark ? 0xff6a9955 : 0xff008000;
+        C_NUMBER = dark ? 0xffb5cea8 : 0xff098658;
+        C_GLOBAL = dark ? 0xff4ec9b0 : 0xff267f99;
+        C_CHIP = dark ? 0xff3a3a3a : 0xffe4e4e4;
+        C_SELECTION = dark ? 0x66264f78 : 0x66add6ff;
+    }
     private static final Pattern TOKENS = Pattern.compile(
             "--\\[(=*)\\[[\\s\\S]*?(?:\\]\\1\\]|\\z)|--[^\\n]*"                        // comments
             + "|\\[(=*)\\[[\\s\\S]*?(?:\\]\\2\\]|\\z)|\"(?:\\\\.|[^\"\\\\\\n])*\"?|'(?:\\\\.|[^'\\\\\\n])*'?|`(?:\\\\.|[^`\\\\])*`?" // strings
@@ -452,7 +467,7 @@ final class ScriptEditor {
             setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
             setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
-            setHighlightColor(0x66264f78);
+            setHighlightColor(C_SELECTION);
             numbers.setTypeface(Typeface.MONOSPACE);
             numbers.setTextSize(getTextSize() * 0.9f);
             numbers.setColor(C_DIM);

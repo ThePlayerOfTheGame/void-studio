@@ -36,9 +36,23 @@ import java.util.regex.Pattern;
 public class HomeActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    // Void Linux's colours (from its logo) on its black.
-    private static final int BG = 0xff0d0e0f, CARD = 0xff16181a, CARD_EDGE = 0xff23272a, GREEN = 0xff478061,
-            LIGHT = 0xffabc2ab, TEXT = 0xffeef2ee, DIM = 0xff8d9a90, TRACK = 0xff242b27, DANGER = 0xffd06a5c;
+    // Void Linux's colours (from its logo) on its black, or on white in the light theme (StudioTheme).
+    private static final int GREEN = 0xff478061;
+    private static int BG, CARD, CARD_EDGE, LIGHT, TEXT, DIM, TRACK, DANGER, LOG;
+    private boolean builtDark;
+
+    private void applyTheme() {
+        builtDark = StudioTheme.dark(this);
+        BG = StudioTheme.pick(this, 0xff0d0e0f, 0xfff4f6f4);
+        CARD = StudioTheme.pick(this, 0xff16181a, 0xffffffff);
+        CARD_EDGE = StudioTheme.pick(this, 0xff23272a, 0xffdde3de);
+        LIGHT = StudioTheme.pick(this, 0xffabc2ab, 0xff2f5c43);
+        TEXT = StudioTheme.pick(this, 0xffeef2ee, 0xff1b211d);
+        DIM = StudioTheme.pick(this, 0xff8d9a90, 0xff5f6b63);
+        TRACK = StudioTheme.pick(this, 0xff242b27, 0xffdfe6e1);
+        DANGER = StudioTheme.pick(this, 0xffd06a5c, 0xffb8483a);
+        LOG = StudioTheme.pick(this, 0xff7f9187, 0xff6b7a71);
+    }
 
     /** Setup's steps, recognised by the lines setup.sh / RuntimeService / studioinstall.py print. */
     private static final String[][] STEPS = {
@@ -67,13 +81,13 @@ public class HomeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applyTheme();
         MobileOverlay.install();
         StudioAudio.install(this);   // installs set up before Studio had sound
         // A sign-in left over from a killed app process must not disable stray-window cleanup forever.
         //noinspection ResultOfMethodCallIgnored
         new File(XServerService.tmpDir(this), "studio-droid-signin").delete();
-        getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(BG);
+        StudioTheme.systemBars(this, BG);
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -143,7 +157,7 @@ public class HomeActivity extends Activity {
         detailsToggle.setPadding(0, dp(18), 0, dp(8));
         detailsToggle.setOnClickListener(v -> { showLog = !showLog; refresh(); });
         box.addView(detailsToggle);
-        log = text("", 11, 0xff7f9187, false);
+        log = text("", 11, LOG, false);
         log.setTypeface(Typeface.MONOSPACE);
         log.setTextIsSelectable(true);
         ScrollView logScroll = new ScrollView(this);
@@ -451,6 +465,10 @@ public class HomeActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (builtDark != StudioTheme.dark(this)) {
+            recreate();
+            return;
+        }
         handler.post(tick);
     }
 

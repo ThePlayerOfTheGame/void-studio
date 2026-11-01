@@ -58,9 +58,9 @@ class StudioMenus:
         self.loaded_pid = pid
         return True
 
-    def _ask(self, what):
+    def _ask(self, what, timeout=3):
         try:
-            with socket.create_connection(('127.0.0.1', PORT), timeout=3) as s:
+            with socket.create_connection(('127.0.0.1', PORT), timeout=timeout) as s:
                 s.sendall(what.encode() + b'\n')
                 data = b''
                 while True:
@@ -72,9 +72,10 @@ class StudioMenus:
         except (OSError, ValueError):
             return None
 
-    def ask(self, what):
-        """"read" -> {"menus": [...]}, "menubar" -> {"items": [...]}; None while Studio or the DLL is not up."""
-        answer = self._ask(what)
+    def ask(self, what, timeout=3):
+        """"read" -> {"menus": [...]}, "menubar" -> {"items": [...]}; None while Studio or the DLL is not up.
+        TIMEOUT: seconds for the answer (Studio's UI thread answers late during a play test on a slow phone)."""
+        answer = self._ask(what, timeout)
         if answer is None:
             try:
                 if not self._load():
@@ -82,11 +83,11 @@ class StudioMenus:
             except OSError:
                 return None
             time.sleep(0.3)
-            answer = self._ask(what)
+            answer = self._ask(what, timeout)
         return answer
 
-    def menus(self):
-        answer = self.ask('read')
+    def menus(self, timeout=3):
+        answer = self.ask('read', timeout)
         return answer.get('menus', []) if answer else []
 
     def menubar(self):
