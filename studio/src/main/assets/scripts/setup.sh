@@ -1,6 +1,7 @@
 # Void-Studio runtime setup, run inside the app's PRoot rootfs.
 #   setup.sh packages    (as PRoot's fake root) system libraries Wine needs, from the distro's mirrors
 #   setup.sh components  (as the app user) Soda Wine and DXVK, checksum-pinned, then the Wine prefix
+#   setup.sh audio       (as PRoot's fake root) PulseAudio, for installs set up before Studio had sound
 set -e
 . /opt/studio-droid/scripts/env.sh
 
@@ -15,6 +16,8 @@ SODA_AARCH64_SHA=c277585a98989ea05c8f76f0f6f907ee718c7f5a90e222f302eaff8aa5fe50c
 WEBVIEW2_VERSION=155.0.4283.62
 WEBVIEW2_URL=https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/232cf50b-3980-4531-afbb-779f446d7de1/Microsoft.WebView2.FixedVersionRuntime.$WEBVIEW2_VERSION.x64.cab
 WEBVIEW2_SHA=cf54aa717a0ebd05b40e87620724583cb6eb0a5b8b64764cc11e42822f68bf6c
+# Wine's sound goes to a PulseAudio server in the rootfs; the app plays its output (studio.sh audio).
+AUDIO="pulseaudio pulseaudio-utils"
 DXVK_URL=https://github.com/doitsujin/dxvk/releases/download/v2.3.1/dxvk-2.3.1.tar.gz
 DXVK_SHA=c51416d873ced17a6a52d1fb288f887148e9ab7841f25233b6aae24853956d2c
 
@@ -61,7 +64,7 @@ packages)
     say "updating the minimal Void runtime"
     xbps-install -Syu
     say "installing Void system libraries"
-    extra="python3 curl xz xdotool xwininfo xdpyinfo bsdtar ca-certificates dejavu-fonts-ttf"
+    extra="python3 curl xz xdotool xwininfo xdpyinfo bsdtar ca-certificates dejavu-fonts-ttf $AUDIO"
     if [ "$SD_ARCH" = x86_64 ]; then
         extra="$extra mesa-vulkan-lavapipe"
         printf 'repository=https://repo-default.voidlinux.org/current/multilib\n' > /etc/xbps.d/10-repository-multilib.conf
@@ -86,6 +89,11 @@ packages)
     # Links Studio opens (sign-in via browser) go to Android's browser through the app.
     install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open
     say "packages done"
+    ;;
+audio)
+    void_prepare
+    xbps-install -Sy $AUDIO
+    say "audio done"
     ;;
 components)
     mkdir -p /opt/downloads
@@ -183,7 +191,7 @@ PY
     say "components done"
     ;;
 *)
-    echo "usage: setup.sh packages|components" >&2
+    echo "usage: setup.sh packages|components|audio" >&2
     exit 2
     ;;
 esac

@@ -217,6 +217,7 @@ public class RuntimeService extends Service {
         super.onCreate();
         MobileOverlay.install();
         watchLinks();
+        StudioAudio.install(this);   // installs set up before Studio had sound
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Roblox Studio", NotificationManager.IMPORTANCE_LOW));
         startForeground(2, new Notification.Builder(this, CHANNEL)
@@ -413,6 +414,7 @@ public class RuntimeService extends Service {
             studio = (arg == null ? Runtime.script(this, false, "studio.sh", "run")
                     : Runtime.script(this, false, "studio.sh", "run", arg))
                     .redirectOutput(Runtime.logFile(this, "studio")).start();
+            StudioAudio.start(this);
         } catch (IOException e) {
             Log.e(TAG, "cannot start Studio", e);
         }

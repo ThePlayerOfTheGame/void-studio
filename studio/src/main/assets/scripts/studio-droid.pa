@@ -1,0 +1,5 @@
+# PulseAudio for Studio (studio.sh start_audio): Wine plays into the null sink "studio" and the app
+# records its monitor (studio.sh audio). Only clients in the rootfs reach the socket, so no auth.
+load-module module-null-sink sink_name=studio rate=48000 channels=2 sink_properties=device.description=Studio
+load-module module-native-protocol-unix socket=/tmp/pulse/native auth-anonymous=1
+set-default-sink studio

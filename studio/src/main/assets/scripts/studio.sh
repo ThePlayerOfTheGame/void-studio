@@ -1,6 +1,7 @@
 # Roblox Studio inside the app's PRoot rootfs.
 #   studio.sh install     download Roblox's official installer and run it (bring your own installer)
 #   studio.sh run [ARG]   start the newest installed Studio (optionally on a file or roblox-studio: link)
+#   studio.sh audio       Studio's sound as raw 48 kHz stereo s16le on stdout, which the app plays
 # Both keep running until every Wine process of the prefix has exited: PRoot ends the whole session
 # when this script ends, and the installer exits right after it has launched Studio.
 . /opt/studio-droid/scripts/env.sh
@@ -296,6 +297,20 @@ start_fill() {
     pgrep -f '[f]ill.py' >/dev/null || "${helper[@]}" -u /opt/studio-droid/scripts/fill.py $WINE >/tmp/studio-droid-fill.log 2>&1 &
 }
 
+# Studio's sound: a PulseAudio server with one null sink (its clock paces Wine's playback, so audio never
+# stalls when nothing reads it). The app records the sink's monitor (studio.sh audio) into Android's
+# AudioTrack. No shared memory: memfd/shm segments do not cross PRoot's process boundaries reliably.
+start_audio() {
+    command -v pulseaudio >/dev/null 2>&1 || return 0
+    pactl info >/dev/null 2>&1 && return 0
+    mkdir -p /tmp/pulse && chmod 700 /tmp/pulse
+    setsid pulseaudio -n -F /opt/studio-droid/scripts/studio-droid.pa --daemonize=no --exit-idle-time=-1 \
+        --use-pid-file=no --disable-shm=yes --system=no --high-priority=no --realtime=no \
+        >/tmp/studio-droid-pulse.log 2>&1 &
+    for _ in $(seq 1 50); do pactl info >/dev/null 2>&1 && return 0; sleep 0.1; done
+    say "PulseAudio did not start (see /tmp/studio-droid-pulse.log)"
+}
+
 # Studio doesn't add places it is handed on the command line to its own recent list (its registry
 # list stays empty on the phone), so the app keeps one per account: newest first, at most 40 experiences.
 remember_recent() {
@@ -382,6 +397,8 @@ run)
     mark "touch plugin"
     start_fill
     mark "fill watchers"
+    start_audio
+    mark "audio"
     [ -n "${TU_DEBUG_FILE:-}" ] && reset_tudebug
     say "starting $(basename "$dir")"
     touch /tmp/studio-droid-studio-start   # fill.py: Studio logs from before this are the previous session's
@@ -416,6 +433,12 @@ open)
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     cd "$dir" && $WINE RobloxStudioBeta.exe "$arg"
     exit 0
+    ;;
+audio)
+    command -v parec >/dev/null 2>&1 || exit 3
+    for _ in $(seq 1 100); do pactl info >/dev/null 2>&1 && break; sleep 0.2; done
+    # A short record latency keeps the sound close to the picture; the app drops what piles up.
+    exec parec --raw --format=s16le --rate=48000 --channels=2 --latency-msec=20 -d studio.monitor
     ;;
 close)
     # Close Studio like its close button (it asks about unsaved changes first). fill.py mirrors the

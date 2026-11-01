@@ -68,6 +68,7 @@ public class HomeActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         MobileOverlay.install();
+        StudioAudio.install(this);   // installs set up before Studio had sound
         // A sign-in left over from a killed app process must not disable stray-window cleanup forever.
         //noinspection ResultOfMethodCallIgnored
         new File(XServerService.tmpDir(this), "studio-droid-signin").delete();

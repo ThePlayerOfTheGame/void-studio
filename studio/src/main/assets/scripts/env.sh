@@ -4,6 +4,9 @@
 export HOME=/root USER=user LOGNAME=user LANG=C.UTF-8 TERM=xterm TMPDIR=/tmp
 export PATH=/opt/soda/bin:/usr/local/bin:/usr/bin
 export DISPLAY=:0
+# Wine (winepulse) and the app's audio reader use the PulseAudio server studio.sh starts (studio-droid.pa).
+export PULSE_SERVER=unix:/tmp/pulse/native PULSE_RUNTIME_PATH=/tmp/pulse
+export PULSE_CLIENTCONFIG=/opt/studio-droid/scripts/pulse-client.conf
 export WINEPREFIX=/root/prefix WINEARCH=win64 WINEDEBUG=${WINEDEBUG:--all}
 # No futex_waitv (fsync) or /dev/ntsync on phone kernels: Wine's server-side sync works everywhere.
 export WINEESYNC=0 WINEFSYNC=0 WINENTSYNC=0
