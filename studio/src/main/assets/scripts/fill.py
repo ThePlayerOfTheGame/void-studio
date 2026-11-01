@@ -31,6 +31,8 @@ MODE = '/tmp/studio-droid-mode'
 CLOSING = '/tmp/studio-droid-closing'  # studio.sh close: when Studio was last asked to close
 REQUEST = '/tmp/studio-droid-request'   # for the app: "places" (the touch layout asks for the place picker)
 COMMAND = '/tmp/studio-droid-command'    # native mobile chrome: play/pause/stop/client/server, plugin actions
+SCRIPT_DOC = '/tmp/studio-droid-script.json'        # the open script, from the touch plugin, for the app's editor
+SCRIPT_EDIT = '/tmp/studio-droid-script-edit.json'  # the app editor's latest edit, for the touch plugin
 LOGS = os.path.expanduser(os.environ.get('WINEPREFIX', '/root/prefix')) + '/drive_c/users/' + os.environ.get('USER', 'user') \
     + '/AppData/Local/Roblox/logs'
 CROP = '/tmp/studio-droid-crop'
@@ -630,6 +632,21 @@ class ModeHandler(BaseHTTPRequestHandler):
             with CAMERA_ZOOM_LOCK:
                 zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
             body = (cmd + '\nzoom %.9f\n' % zoom).encode()
+        elif self.path == '/scriptedit':
+            # The app editor's latest edit, once (long poll: answered when there is one, else after a second).
+            body = b''
+            end = time.monotonic() + 1.0
+            while True:
+                try:
+                    with open(SCRIPT_EDIT, 'rb') as f:
+                        body = f.read()
+                    os.remove(SCRIPT_EDIT)
+                    break
+                except OSError:
+                    pass
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.03)
         elif self.path == '/mode':
             body = (mode() + '\n').encode()
         elif self.path == '/settings/api':
@@ -670,6 +687,24 @@ class ModeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global CAMERA_ZOOM
+        if self.path == '/scriptdoc':
+            # The open script ({} when none) for the app's editor.
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 16 << 20:
+                    raise ValueError('invalid length')
+                body = self.rfile.read(length)
+                json.loads(body)
+                with open(SCRIPT_DOC + '.part', 'wb') as f:
+                    f.write(body)
+                os.replace(SCRIPT_DOC + '.part', SCRIPT_DOC)
+            except (OSError, ValueError):
+                self.send_error(400)
+                return
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path in ('/controls/layout', '/controls/input'):
             try:
                 length = int(self.headers.get('Content-Length', '0'))

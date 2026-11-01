@@ -993,6 +993,11 @@ final class MobileOverlay {
     }
 
     /** fill.py's report: "screen W H" (the X screen size it needs) and "crop X Y W H" or "crop off". */
+    /** The script editor switched between the app's and Studio's. */
+    static void refreshEditor(MainActivity activity) {
+        applyCrop(activity);
+    }
+
     private static void applyCrop(MainActivity activity) {
         if (!enabled)
             return;
@@ -1118,6 +1123,20 @@ final class MobileOverlay {
             // worse than showing the previous frame's crop until the new one arrives.
             crop = lastViewportCrop;
         view.setClearColor(0);
+        // The app's own script editor over Studio's (or a switch back to it over Studio's, when that is used).
+        boolean scriptShown = scriptOpen && dialogCrop == null && !playReady;
+        boolean nativeEditor = scriptShown && ScriptEditor.wanted(activity);
+        Rect scriptArea = null;
+        FrameLayout root = chromeRoot(activity);
+        if (scriptShown && root != null) {   // the picture's space, from the view's to the window frame's
+            int[] at = new int[2], rootAt = new int[2];
+            view.getLocationInWindow(at);
+            root.getLocationInWindow(rootAt);
+            scriptArea = new Rect(view.getAvailableRect());
+            scriptArea.offset(at[0] - rootAt[0], at[1] - rootAt[1]);
+        }
+        ScriptEditor.show(activity, root, nativeEditor ? scriptArea : null);
+        ScriptEditor.showSwitch(activity, root, !nativeEditor ? scriptArea : null);
         int[] editor = scriptOpen ? editorCrop : null;
         if (!scriptOpen && pluginPanel != null && pluginCrop != null && dialogCrop == null && !playReady) {
             // A plugin's panel, fitted whole (it floats at the space's proportions, so it fills it).

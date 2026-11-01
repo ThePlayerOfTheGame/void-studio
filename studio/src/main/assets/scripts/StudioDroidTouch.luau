@@ -3087,6 +3087,83 @@ elseif plugin then
 	end
 	on(StudioService:GetPropertyChangedSignal("ActiveScript"), reportScript)
 	if StudioService.ActiveScript then reportScript() end
+	-- The app's own script editor. The open script's text goes to the app (fill.py keeps it), and the app's
+	-- edits come back and go in through ScriptEditorService, the way Studio's collaborative editing takes
+	-- them: in Team Create each edit reaches the others at once, and theirs arrive here as document changes
+	-- and go on to the app. "ack" is the app's last edit taken, so the app knows which text an answer is from.
+	do
+		local SES = game:GetService("ScriptEditorService")
+		local Players = game:GetService("Players")
+		local http = game:GetService("HttpService")
+		local editing, rev, ack, queued = nil, 0, 0, false
+		local known = setmetatable({}, { __mode = "v" })   -- scripts by id: an edit can arrive after its script closed
+		local function push()
+			if queued then return end
+			queued = true
+			task.delay(0.1, function()
+				queued = false
+				local s = editing
+				local ok, source = pcall(function() return s and SES:GetEditorSource(s) end)
+				rev += 1
+				local body = "{}"
+				if s and ok and type(source) == "string" then
+					body = http:JSONEncode({ id = s:GetDebugId(), name = s.Name, path = s:GetFullName(),
+						class = s.ClassName, rev = rev, ack = ack, source = source, people = #Players:GetPlayers() })
+				end
+				pcall(function()
+					http:PostAsync("http://127.0.0.1:8791/scriptdoc", body, Enum.HttpContentType.ApplicationJson)
+				end)
+			end)
+		end
+		-- The app's change (base -> new, one replaced stretch) made to the script's current text: where the
+		-- stretch and the text around it still are, so a collaborator's edit elsewhere in the meantime stays.
+		local function merge(old, base, new)
+			if old == base then return new end
+			local nb, nn, p, s = #base, #new, 0, 0
+			while p < nb and p < nn and base:byte(p + 1) == new:byte(p + 1) do p += 1 end
+			while s < nb - p and s < nn - p and base:byte(nb - s) == new:byte(nn - s) do s += 1 end
+			local cut, put = base:sub(p + 1, nb - s), new:sub(p + 1, nn - s)
+			local before, after = base:sub(math.max(1, p - 39), p), base:sub(nb - s + 1, math.min(nb, nb - s + 40))
+			local at = string.find(old, before .. cut .. after, 1, true)
+			if not at then return nil end
+			at += #before
+			return old:sub(1, at - 1) .. put .. old:sub(at + #cut)
+		end
+		local function follow()
+			local s = StudioService.ActiveScript
+			editing = s and s:IsA("LuaSourceContainer") and s or nil
+			if editing then known[editing:GetDebugId()] = editing end
+			push()
+		end
+		on(StudioService:GetPropertyChangedSignal("ActiveScript"), follow)
+		on(SES.TextDocumentDidChange, function(doc)
+			local ok, s = pcall(function() return doc:GetScript() end)
+			if ok and s and s == editing then push() end
+		end)
+		follow()
+		task.spawn(function()
+			while alive do
+				-- Long poll: fill.py answers when the app has an edit, else after a second.
+				local ok, body = pcall(function() return http:GetAsync("http://127.0.0.1:8791/scriptedit", true) end)
+				if ok and body ~= "" then
+					local okj, e = pcall(function() return http:JSONDecode(body) end)
+					local s = okj and type(e) == "table" and known[e.id]
+					if s and s.Parent and type(e.base) == "string" and type(e.source) == "string" then
+						local done, problem = pcall(function()
+							SES:UpdateSourceAsync(s, function(old) return merge(old, e.base, e.source) or old end)
+						end)
+						if not done then warn("[StudioDroid] script edit failed: " .. tostring(problem)) end
+					end
+					if okj and type(e) == "table" then
+						ack = math.max(ack, tonumber(e.seq) or 0)
+						push()
+					end
+				elseif not ok then
+					task.wait(1)
+				end
+			end
+		end)
+	end
 	update()
 else
 	mount()
