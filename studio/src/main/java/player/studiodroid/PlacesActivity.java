@@ -57,7 +57,7 @@ public class PlacesActivity extends Activity {
     // Studio's start page (dark): page and side menu, cards, borders, the FILE bar.
     private static final int NAV = 0xff1f2024, PANEL = 0xff1f2024, RAISE = 0xff2b2d33, LINE = 0xff303136,
             TEXT = 0xffffffff, TEXT2 = 0xffd5d7dd, DIM = 0xffa2a4ab, ACCENT = 0xff335fff, WASH = 0xff3a3c44,
-            FILEBAR = 0xff353535, SELECTED = 0xff000000;
+            FILEBAR = 0xff353535;
 
     /** Prevent the Studio home-page watcher from putting a second picker above this one. */
     static volatile boolean active;
@@ -601,6 +601,10 @@ public class PlacesActivity extends Activity {
         else if (page.equals("files")) drawFiles(false);
         else if (page.equals("templates")) drawGrid(filtered(data.optJSONArray("templates")), true);
         else if (page.equals("others")) drawOthers();
+        else if (page.equals("recent")) {
+            JSONObject recent = section("recent");
+            drawGrid(filtered(recent == null ? null : recent.optJSONArray("items")), false);
+        }
         else if (page.startsWith("group:")) {
             JSONObject g = sections().optJSONObject(Integer.parseInt(page.substring(6)));
             drawGrid(filtered(g == null ? null : g.optJSONArray("items")), false);
@@ -613,21 +617,133 @@ public class PlacesActivity extends Activity {
     // ---------------------------------------------------------------- pages
 
     private void drawHome() {
+        boolean searching = search.getText().length() > 0;
+        if (!searching) {
+            // The start page's own header and quick-tour tile (Studio.StartPage.Plugin.HomePage.*).
+            JSONObject user = data.optJSONObject("user");
+            String name = user == null ? "" : user.optString("name");
+            TextView welcome = text(name.isEmpty() ? "Welcome!" : "Welcome, " + name, 26, TEXT, true);
+            welcome.setPadding(0, px(10), 0, px(4));
+            list.addView(welcome);
+            if (!getPreferences(MODE_PRIVATE).getBoolean("tourHidden", false)) list.addView(tourTile());
+        }
         JSONObject recent = section("recent");
         if (recent == null) recent = section("mine");
         List<JSONObject> experiences = filtered(recent == null ? null : recent.optJSONArray("items"));
         if (!experiences.isEmpty()) {
-            list.addView(heading("My Recent Experiences", null, () -> goTo("mine")));
+            list.addView(heading("My Recent Experiences", null, () -> goTo(section("recent") != null ? "recent" : "mine")));
             list.addView(cardRow(experiences, false));
         }
         List<JSONObject> templates = filtered(data.optJSONArray("templates"));
         if (!templates.isEmpty()) {
             list.addView(heading("Open a Template",
-                    "See what's possible on Roblox in popular genres with ready-made experiences, or start from scratch.",
+                    "See what's possible on Roblox in popular genres with our ready-made experiences, or start from scratch.",
                     () -> goTo("templates")));
             list.addView(cardRow(templates, true));
         }
         drawFiles(true);
+        if (!searching) {
+            list.addView(heading("Discover Studio",
+                    "Level up fast with our tutorials and resources, and learn the skills to bring your ideas to life.", null));
+            list.addView(discoverRow());
+        }
+    }
+
+    /** "Take a quick tour": the start page's tile over its carnival screenshot, with Start Learning and a close button. */
+    private View tourTile() {
+        FrameLayout tile = new FrameLayout(this);
+        tile.setBackground(round(RAISE, px(8), LINE));
+        tile.setClipToOutline(true);
+        ImageView picture = new ImageView(this);
+        picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        android.graphics.Bitmap shot = StudioLook.picture(this, "Tour3Screenshot", getResources().getDisplayMetrics().widthPixels);
+        if (shot != null) picture.setImageBitmap(shot);
+        tile.addView(picture, new FrameLayout.LayoutParams(-1, -1));
+        // The text sits on the picture's darker left side; a wash keeps it readable on a narrow phone.
+        View wash = new View(this);
+        wash.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[] {0xee1f2024, 0x991f2024, 0x001f2024}));
+        tile.addView(wash, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.setPadding(px(18), px(18), px(18), px(18));
+        words.addView(text("Take a quick tour", 21, TEXT, true));
+        TextView desc = body("Learn the basics of Studio by creating your first playable experience in this quick guided tour.", 13.5f, TEXT2);
+        desc.setPadding(0, px(6), 0, px(14));
+        words.addView(desc, new LinearLayout.LayoutParams(px(230), -2));
+        TextView start = text("Start Learning", 14, TEXT, false);
+        start.setGravity(Gravity.CENTER);
+        start.setPadding(px(14), px(9), px(14), px(9));
+        start.setBackground(round(ACCENT, px(6), 0));
+        start.setOnClickListener(v -> openUrl("https://create.roblox.com/docs/tutorials"));
+        words.addView(start, new LinearLayout.LayoutParams(-2, -2));
+        tile.addView(words, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
+        TextView close = text("✕", 14, TEXT, true);
+        close.setGravity(Gravity.CENTER);
+        close.setBackground(round(0x99000000, px(14), 0));
+        close.setContentDescription("Close");
+        close.setOnClickListener(v -> {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("tourHidden", true).apply();
+            draw();
+        });
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(px(28), px(28), Gravity.TOP | Gravity.END);
+        cp.setMargins(0, px(10), px(10), 0);
+        tile.addView(close, cp);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, px(210));
+        lp.setMargins(0, px(14), 0, px(4));
+        tile.setLayoutParams(lp);
+        return tile;
+    }
+
+    /** Discover Studio: the start page's resource tiles (its own pictures and words), opening Roblox's docs. */
+    private View discoverRow() {
+        String[][] tiles = {
+                {"StudioTour", "Take the Studio Tour", "Learn the basics of Studio by creating your first playable experience in this quick guided tour.", "https://create.roblox.com/docs/tutorials"},
+                {"Tutorials", "Tutorials", "Get to grips with the fundamentals of Studio and learn how to create complete experiences.", "https://create.roblox.com/docs/tutorials"},
+                {"Engine", "Engine Documentation", "Go deeper into Studio features with comprehensive guides, samples, and API reference.", "https://create.roblox.com/docs/reference/engine"},
+                {"Avatar", "Avatar Documentation", "Create clothing, accessories, bodies and heads, and discover how to use Roblox’s rich avatar features.", "https://create.roblox.com/docs/avatar"},
+                {"Datamodel", "Roblox Principles", "Discover the structure of Roblox experiences, and what happens when a user plays your creation.", "https://create.roblox.com/docs/projects/data-model"},
+                {"CreatorHub", "Creator Hub", "Promote and monitor your experiences, and connect with the Roblox creator community.", "https://create.roblox.com"},
+        };
+        android.widget.HorizontalScrollView h = new android.widget.HorizontalScrollView(this);
+        h.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        int width = px(200);
+        for (String[] t : tiles) {
+            LinearLayout c = new LinearLayout(this);
+            c.setOrientation(LinearLayout.VERTICAL);
+            c.setBackground(round(RAISE, px(8), 0));
+            c.setPadding(px(8), px(8), px(8), px(10));
+            c.setForeground(pressableForeground());
+            ImageView picture = new ImageView(this);
+            picture.setBackground(round(WASH, px(6), 0));
+            picture.setClipToOutline(true);
+            picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            android.graphics.Bitmap b = StudioLook.picture(this, t[0], width);
+            if (b != null) picture.setImageBitmap(b);
+            c.addView(picture, new LinearLayout.LayoutParams(-1, (width - px(16)) * 9 / 16));
+            TextView title = text(t[1], 13.5f, TEXT, true);
+            title.setPadding(0, px(8), 0, px(2));
+            c.addView(title);
+            TextView desc = body(t[2], 11.5f, DIM);
+            desc.setMaxLines(3);
+            desc.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            c.addView(desc);
+            c.setOnClickListener(v -> openUrl(t[3]));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(width, -1);
+            lp.rightMargin = px(10);
+            row.addView(c, lp);
+        }
+        h.addView(row);
+        return h;
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(this, "No browser to open " + url, Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void drawFiles(boolean onHome) {
@@ -680,7 +796,8 @@ public class PlacesActivity extends Activity {
 
     private String pageName(String p) {
         if (p.equals("home")) return "Home";
-        if (p.equals("mine")) return "My Experiences";
+        if (p.equals("recent")) return "Recents";
+        if (p.equals("mine")) return "Experiences";
         if (p.equals("others")) return "Other Creators";
         if (p.equals("files")) return "Local Files";
         if (p.equals("templates")) return "Templates";
@@ -704,23 +821,43 @@ public class PlacesActivity extends Activity {
 
     private void drawDrawer() {
         drawerItems.removeAllViews();
+        // The start page's side menu: the Roblox Studio lockup, New Experience, then its pages.
+        android.graphics.Bitmap lockup = StudioLook.picture(this, "RobloxStudioLockup@2x", 0);
+        if (lockup != null) {
+            ImageView logo = new ImageView(this);
+            logo.setImageBitmap(lockup);
+            logo.setAdjustViewBounds(true);
+            logo.setScaleType(ImageView.ScaleType.FIT_START);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, px(24));
+            lp.setMargins(px(10), px(6), 0, px(18));
+            drawerItems.addView(logo, lp);
+        }
         LinearLayout create = new LinearLayout(this);
         create.setGravity(Gravity.CENTER_VERTICAL);
         create.setPadding(px(8), px(8), px(8), px(8));
         create.setBackground(pressable());
-        TextView plus = text("+", 20, TEXT, true);
-        plus.setGravity(Gravity.CENTER);
-        plus.setBackground(round(ACCENT, px(4), 0));
-        create.addView(plus, new LinearLayout.LayoutParams(px(26), px(26)));
-        TextView label = text("New File", 15, TEXT, true);
-        label.setPadding(px(12), 0, 0, 0);
+        FrameLayout plus = new FrameLayout(this);
+        plus.setBackground(round(ACCENT, px(12), 0));
+        if (StudioLook.icon(this, "Standard/Plus") != null) {
+            ImageView p = iconView("Standard/Plus", 14, TEXT);
+            plus.addView(p, new FrameLayout.LayoutParams(px(14), px(14), Gravity.CENTER));
+        } else {
+            TextView p = text("+", 17, TEXT, true);
+            p.setGravity(Gravity.CENTER);
+            plus.addView(p, new FrameLayout.LayoutParams(-1, -1));
+        }
+        create.addView(plus, new LinearLayout.LayoutParams(px(24), px(24)));
+        TextView label = text("New Experience", 15, TEXT, true);
+        label.setPadding(px(14), 0, 0, 0);
         create.addView(label);
         create.setOnClickListener(v -> { showDrawer(false); createPlace(v); });
         drawerItems.addView(create);
         View gap = new View(this);
-        drawerItems.addView(gap, new LinearLayout.LayoutParams(1, px(14)));
-        drawerItems.addView(drawerItem("\u2302", "Home", "home"));
-        drawerItems.addView(drawerItem("\u25a6", "My Experiences", "mine"));
+        drawerItems.addView(gap, new LinearLayout.LayoutParams(1, px(10)));
+        if (section("recent") != null) drawerItems.addView(drawerItem("Medium/Recents|Large/RecentFilled", "\u25f7", "Recents", "recent"));
+        drawerItems.addView(drawerItem("Medium/Home|Large/HomeFilled", "\u2302", "Home", "home"));
+        drawerItems.addView(drawerItem("Medium/Experiences|Large/ExperienceFilled", "\u25a6", "Experiences", "mine"));
+        drawerItems.addView(drawerItem("Medium/Template|Large/TemplateFill", "\u25a4", "Templates", "templates"));
         JSONArray all = sections();
         boolean groups = false, others = false;
         for (int i = 0; all != null && i < all.length(); i++) {
@@ -731,15 +868,14 @@ public class PlacesActivity extends Activity {
                     drawerItems.addView(drawerHeading("Groups"));
                     groups = true;
                 }
-                drawerItems.addView(drawerItem("\u25c9", section.optString("title"), "group:" + i));
+                drawerItems.addView(drawerItem(null, "\u25c9", section.optString("title"), "group:" + i));
             } else if (kind.equals("creator")) {
                 others = true;
             }
         }
-        if (others) drawerItems.addView(drawerItem("\u263a", "Other Creators", "others"));
+        if (others) drawerItems.addView(drawerItem(null, "\u263a", "Other Creators", "others"));
         drawerItems.addView(drawerHeading("This phone"));
-        drawerItems.addView(drawerItem("\u2630", "Local Files", "files"));
-        drawerItems.addView(drawerItem("\u25a4", "Templates", "templates"));
+        drawerItems.addView(drawerItem(null, "\u2630", "Local Files", "files"));
     }
 
     private View drawerHeading(String title) {
@@ -748,16 +884,24 @@ public class PlacesActivity extends Activity {
         return t;
     }
 
-    private View drawerItem(String glyph, String title, String target) {
+    /** A side-menu page: Studio's own icon when it has one (else a glyph), and its name. */
+    private View drawerItem(String icon, String glyph, String title, String target) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(px(10), 0, px(10), 0);
         boolean on = target.equals(page);
-        row.setBackground(on ? round(SELECTED, px(6), 0) : pressable());
-        TextView icon = text(glyph, 17, on ? TEXT : TEXT2, false);
-        icon.setGravity(Gravity.CENTER);
-        row.addView(icon, new LinearLayout.LayoutParams(px(24), -1));
-        TextView label = text(title, 14.5f, on ? TEXT : TEXT2, on);
+        // The start page marks its current page with the filled icon and white text, no box.
+        row.setBackground(pressable());
+        if (icon != null && icon.contains("|")) icon = icon.split("\\|")[on ? 1 : 0];
+        if (icon != null && StudioLook.icon(this, icon) != null) {
+            ImageView image = iconView(icon, 22, on ? TEXT : TEXT2);
+            row.addView(image, new LinearLayout.LayoutParams(px(24), px(22)));
+        } else {
+            TextView g = text(glyph, 17, on ? TEXT : TEXT2, false);
+            g.setGravity(Gravity.CENTER);
+            row.addView(g, new LinearLayout.LayoutParams(px(24), -1));
+        }
+        TextView label = text(title, 15, on ? TEXT : TEXT2, true);
         label.setSingleLine(true);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         label.setPadding(px(12), 0, 0, 0);
@@ -778,18 +922,19 @@ public class PlacesActivity extends Activity {
         h.setPadding(0, px(18), 0, px(8));
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(text(title, 19, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        top.addView(text(title, 20, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
         if (seeAll != null) {
-            TextView all = text("See All", 13, TEXT, true);
+            // The start page's "See All" is plain text, not an outlined button.
+            TextView all = text("See All", 14, TEXT, false);
             all.setGravity(Gravity.CENTER);
-            all.setPadding(px(12), px(6), px(12), px(6));
-            all.setBackground(round(Color.TRANSPARENT, px(8), 0xff5c5e66));
+            all.setPadding(px(10), px(6), px(2), px(6));
+            all.setBackground(pressable());
             all.setOnClickListener(v -> seeAll.run());
             top.addView(all);
         }
         h.addView(top);
         if (note != null) {
-            TextView n = text(note, 13, DIM, false);
+            TextView n = body(note, 13.5f, TEXT2);
             n.setPadding(0, px(2), 0, 0);
             h.addView(n);
         }
@@ -834,15 +979,15 @@ public class PlacesActivity extends Activity {
     private View card(JSONObject item, boolean template, int width) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(round(RAISE, px(6), 0));
-        c.setPadding(px(6), px(6), px(6), px(8));
+        c.setBackground(round(RAISE, px(8), 0));
+        c.setPadding(px(8), px(8), px(8), px(10));
         c.setClickable(true);
         c.setForeground(pressableForeground());
         ImageView picture = new ImageView(this);
         picture.setBackground(round(0xff3a3c44, px(4), 0));
         picture.setClipToOutline(true);
         picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        int inner = width - px(12);
+        int inner = width - px(16);
         c.addView(picture, new LinearLayout.LayoutParams(inner, inner));
         String url = item.optString("thumbnail");
         if (url.isEmpty() || url.equals("null")) url = item.optString("icon");
@@ -850,11 +995,19 @@ public class PlacesActivity extends Activity {
         if (!template) {
             String privacy = item.optString("privacy");
             if (!privacy.isEmpty() && !privacy.equals("null")) {
-                TextView badge = text(privacy, 10.5f, TEXT, true);
-                badge.setBackground(round(0xff000000, px(4), 0));
-                badge.setPadding(px(6), px(1), px(6), px(2));
+                // PrivacyStatusBadge: a lock and the privacy, in a rounded chip.
+                LinearLayout badge = new LinearLayout(this);
+                badge.setGravity(Gravity.CENTER_VERTICAL);
+                badge.setBackground(round(0xff35373d, px(12), 0));
+                badge.setPadding(px(7), px(2), px(9), px(3));
+                if (StudioLook.icon(this, "Large/LockFilled") != null) {
+                    ImageView lock = iconView("Large/LockFilled", 11, TEXT2);
+                    ((LinearLayout.LayoutParams) lock.getLayoutParams()).rightMargin = px(4);
+                    badge.addView(lock);
+                }
+                badge.addView(text(privacy, 11, TEXT, false));
                 LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-2, -2);
-                bp.topMargin = px(8);
+                bp.topMargin = px(10);
                 c.addView(badge, bp);
             }
         }
@@ -864,20 +1017,30 @@ public class PlacesActivity extends Activity {
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         nameRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
         if (!template) {
-            TextView more = text("\u22ee", 17, TEXT2, true);
-            more.setGravity(Gravity.CENTER);
+            View more;
+            if (StudioLook.icon(this, "Large/Kebab") != null) {
+                ImageView kebab = iconView("Large/Kebab", 20, TEXT);
+                kebab.setPadding(px(2), px(2), px(2), px(2));
+                more = kebab;
+            } else {
+                TextView dots = text("\u22ee", 17, TEXT2, true);
+                dots.setGravity(Gravity.CENTER);
+                more = dots;
+            }
+            more.setBackground(pressable());
+            more.setContentDescription("More");
             more.setOnClickListener(v -> placesMenu(v, item));
-            nameRow.addView(more, new LinearLayout.LayoutParams(px(24), px(26)));
+            nameRow.addView(more, new LinearLayout.LayoutParams(px(26), px(26)));
         }
         LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(-1, -2);
         np.topMargin = px(template ? 10 : 4);
         c.addView(nameRow, np);
         if (!template) {
             String modified = modified(item.optString("updated"));
-            if (!modified.isEmpty()) c.addView(text("Modified " + modified, 11, DIM, false));
+            if (!modified.isEmpty()) c.addView(body("Modified " + modified, 11, DIM));
             String creator = item.optString("creator");
             if (!creator.isEmpty() && !creator.equals("null")) {
-                TextView by = text("@" + creator, 11, DIM, false);
+                TextView by = body(creator, 11, DIM);
                 by.setSingleLine(true);
                 by.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 c.addView(by);
@@ -1135,8 +1298,29 @@ public class PlacesActivity extends Activity {
         t.setText(s);
         t.setTextSize(size);
         t.setTextColor(color);
-        t.setTypeface(bold ? Typeface.create("sans-serif", Typeface.BOLD) : Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        // Studio's own Builder Sans (from the installed Studio), else the system font.
+        Typeface builder = StudioLook.font(this, bold ? "Bold" : "Medium");
+        t.setTypeface(builder != null ? builder
+                : bold ? Typeface.create("sans-serif", Typeface.BOLD) : Typeface.create("sans-serif-medium", Typeface.NORMAL));
         return t;
+    }
+
+    /** Builder Sans Regular for running text (descriptions), as the start page sets it. */
+    private TextView body(String s, float size, int color) {
+        TextView t = text(s, size, color, false);
+        Typeface regular = StudioLook.font(this, "Regular");
+        if (regular != null) t.setTypeface(regular);
+        return t;
+    }
+
+    private ImageView iconView(String name, int sizeDp, int tint) {
+        ImageView v = new ImageView(this);
+        android.graphics.Bitmap b = StudioLook.icon(this, name);
+        if (b != null) v.setImageBitmap(b);
+        if (tint != 0) v.setColorFilter(tint);
+        v.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        v.setLayoutParams(new LinearLayout.LayoutParams(px(sizeDp), px(sizeDp)));
+        return v;
     }
 
     private View line() {
