@@ -364,7 +364,8 @@ def clear_command():
 
 def plugin_command(cmd):
     """Commands the touch plugin handles (the rest are Studio-level, handled here)."""
-    return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject', 'closescript') \
+    return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject', 'closescript',
+                   'pluginui') \
         or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat '))
 
 

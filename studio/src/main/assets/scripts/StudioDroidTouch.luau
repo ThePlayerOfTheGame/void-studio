@@ -3012,6 +3012,12 @@ elseif plugin then
 						for _, doc in game:GetService("ScriptEditorService"):GetScriptDocuments() do
 							if not doc:IsCommandBar() then doc:CloseAsync() end
 						end
+					elseif cmd == "pluginui" then
+						-- The app switches to the whole Studio window for these (its mobile crop only shows
+						-- the 3D view); enable every docked panel so one the user asked for is not left hidden.
+						for _, g in game:GetService("PluginGuiService"):GetChildren() do
+							if g:IsA("DockWidgetPluginGui") then pcall(function() g.Enabled = true end) end
+						end
 					elseif cmd == "file" then
 						fileMenu.Visible = not fileMenu.Visible
 						colorMenu.Visible, insertMenu.Visible, modeMenu.Visible = false, false, false

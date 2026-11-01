@@ -1438,10 +1438,13 @@ final class MobileOverlay {
         PopupMenu menu = new PopupMenu(activity, anchor);
         menu.getMenu().add(0, 1, 0, "Places");
         menu.getMenu().add(0, 2, 1, "Desktop");
+        // The mobile crop is only the 3D view; docked plugin panels live beside it in Studio's window.
+        menu.getMenu().add(0, 3, 2, "Plugin UIs");
         menu.setOnMenuItemClickListener(item -> {
             if (item.getItemId() == 1) {
                 activity.startActivity(new Intent(activity, PlacesActivity.class));
             } else {
+                if (item.getItemId() == 3) sendCommand(activity, "pluginui");
                 enabled = false;
                 uiReady = false;
                 playReady = false;
