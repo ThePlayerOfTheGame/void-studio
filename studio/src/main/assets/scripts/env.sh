@@ -93,8 +93,8 @@ if [ "$SD_ENGINE" = fex ]; then
         cache=/root/.cache/studio-droid-hostfeatures
         if [ "$(head -1 "$cache" 2>/dev/null)" != "$key" ]; then
             mkdir -p /root/.cache
-            result=$(python3 /opt/studio-droid/scripts/cpufeatures.py 2>/dev/null)
-            if [ $? -eq 0 ] && [ -n "$result" ]; then
+            # Setup sources this script with set -e before Python is installed.
+            if result=$(python3 /opt/studio-droid/scripts/cpufeatures.py 2>/dev/null) && [ -n "$result" ]; then
                 printf '%s\n%s\n' "$key" "$result" > "$cache"
             else
                 # Never cache an empty/failed probe: retry on the next launch instead of
@@ -103,7 +103,7 @@ if [ "$SD_ENGINE" = fex ]; then
                 echo "[studio-droid] host feature probe returned '${result}'; FEX will use its defaults"
             fi
         fi
-        SD_FEX_HOSTFEATURES=$(sed -n 2p "$cache" 2>/dev/null)
+        SD_FEX_HOSTFEATURES=$(sed -n 2p "$cache" 2>/dev/null) || SD_FEX_HOSTFEATURES=
     fi
     if [ -n "$SD_FEX_HOSTFEATURES" ]; then
         export FEX_HOSTFEATURES="$SD_FEX_HOSTFEATURES"
