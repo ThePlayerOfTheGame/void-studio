@@ -39,7 +39,7 @@
         <activity
             android:name=".PlacesActivity"
             android:exported="false"
-            android:theme="@android:style/Theme.Material.NoActionBar" />
+            android:theme="@style/PlacesTheme" />
 
         <activity
             android:name=".FilePickerActivity"

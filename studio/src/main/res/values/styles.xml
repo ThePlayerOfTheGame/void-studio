@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The Places screen draws its own cover for the hand-off from the home screen
+         (HomeActivity.toPlaces). Android's starting window (the theme's grey with the app icon) used to
+         show for a few frames before it; without it the home screen stays until Places has drawn. -->
+    <style name="PlacesTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+</resources>

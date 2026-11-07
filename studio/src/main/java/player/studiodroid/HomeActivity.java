@@ -77,6 +77,9 @@ public class HomeActivity extends Activity {
     private TextView status, stepLine, percent, detail, log, detailsToggle;
     private View bar, barFill, logBox;
     private LinearLayout actions;
+    private LinearLayout box;
+    private ImageView mark;
+    private boolean leaving;   // the mark is on its way to the Places screen
     private float shownFraction = -1;
     private boolean showLog, openedForSignIn;
     private String lastActionsKey = "";
@@ -92,14 +95,14 @@ public class HomeActivity extends Activity {
         new File(XServerService.tmpDir(this), "studio-droid-signin").delete();
         StudioTheme.systemBars(this, BG);
 
-        LinearLayout box = new LinearLayout(this);
+        box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(24), dp(40), dp(24), dp(20));
 
         // Header: the mark itself, large and without the launcher icon's black disc, then the name.
         // The icon's vector draws the mark in the middle 40 of its 108 units, so the view is sized
         // up and pulled back by the empty margin to line the mark up with the text.
-        ImageView mark = new ImageView(this);
+        mark = new ImageView(this);
         mark.setImageResource(R.drawable.void_studio_foreground);
         // (The tilted square's corners reach out to about 29 units, so pull back 28 and let it draw
         // into the padding.)
@@ -291,8 +294,64 @@ public class HomeActivity extends Activity {
     }
 
     private void openDisplay() {
-        startActivity(new Intent(this, com.termux.x11.MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        startActivity(displayIntent());
+    }
+
+    private Intent displayIntent() {
+        return new Intent(this, com.termux.x11.MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    }
+
+    /** How much the mark grows on its way to the middle of the screen. */
+    static final float SPLASH_SCALE = 1.25f;
+
+    /**
+     * The hand-off to the Places screen: everything but the mark fades, the mark glides to the middle
+     * of the screen, and Places opens without a window animation behind a cover with the same mark in
+     * the same place (PlacesActivity.playSplash), which then fades into the list.
+     */
+    private void toPlaces(Intent places, Intent below) {
+        if (leaving)
+            return;
+        leaving = true;
+        View content = findViewById(android.R.id.content);
+        int[] at = new int[2];
+        content.getLocationOnScreen(at);
+        float cx = at[0] + content.getWidth() / 2f, cy = at[1] + content.getHeight() / 2f;
+        mark.getLocationOnScreen(at);
+        float mx = at[0] + mark.getWidth() / 2f, my = at[1] + mark.getHeight() / 2f;
+        for (int i = 0; i < box.getChildCount(); i++)
+            if (box.getChildAt(i) != mark)
+                box.getChildAt(i).animate().alpha(0).setDuration(130).start();
+        mark.animate().translationX(cx - mx).translationY(cy - my).scaleX(SPLASH_SCALE).scaleY(SPLASH_SCALE)
+                .setDuration(340).setInterpolator(new android.view.animation.DecelerateInterpolator(1.8f))
+                .withEndAction(() -> {
+                    places.putExtra(PlacesActivity.EXTRA_SPLASH_BG, BG)
+                            .putExtra(PlacesActivity.EXTRA_SPLASH_SIZE, Math.round(mark.getWidth() * SPLASH_SCALE));
+                    Bundle quiet = android.app.ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle();
+                    // Mobile mode puts Places above the display. Both go in one call: Android creates
+                    // only the top one now, so the display's grey never shows between the two screens
+                    // (started one after the other it did, for about 250 ms).
+                    if (below != null)
+                        startActivities(new Intent[] {below, places}, quiet);
+                    else
+                        startActivity(places, quiet);
+                }).start();
+    }
+
+    /** Back from Places: the screen as it was. */
+    private void resetSplash() {
+        leaving = false;
+        if (box == null)
+            return;
+        for (int i = 0; i < box.getChildCount(); i++)
+            box.getChildAt(i).animate().cancel();
+        for (int i = 0; i < box.getChildCount(); i++)
+            box.getChildAt(i).setAlpha(1);
+        mark.setTranslationX(0);
+        mark.setTranslationY(0);
+        mark.setScaleX(1);
+        mark.setScaleY(1);
     }
 
     private void openDesktop() {
@@ -301,7 +360,7 @@ public class HomeActivity extends Activity {
         // On a constrained phone Studio's own start page (WebView2) spends most of the headroom before
         // a place is even chosen. Use the app's picker and start Studio with the selected place.
         if (Runtime.lowMemoryDevice(this) && !RuntimeService.studioRunning()) {
-            startActivity(new Intent(this, PlacesActivity.class).putExtra(PlacesActivity.EXTRA_DESKTOP, true));
+            toPlaces(new Intent(this, PlacesActivity.class).putExtra(PlacesActivity.EXTRA_DESKTOP, true), null);
             return;
         }
         service(RuntimeService.ACTION_STUDIO);
@@ -317,8 +376,7 @@ public class HomeActivity extends Activity {
         // multi-process memory spike on constrained phones; the selected place starts directly.
         if (!Runtime.lowMemoryDevice(this) && !RuntimeService.studioRunning())
             startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_STUDIO));
-        openDisplay();
-        startActivity(new Intent(this, PlacesActivity.class));
+        toPlaces(new Intent(this, PlacesActivity.class), displayIntent());
     }
 
     private final Runnable tick = new Runnable() {
@@ -537,6 +595,7 @@ public class HomeActivity extends Activity {
             recreate();
             return;
         }
+        resetSplash();
         handler.post(tick);
     }
 

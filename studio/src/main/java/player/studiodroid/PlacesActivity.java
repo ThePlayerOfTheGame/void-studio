@@ -66,6 +66,8 @@ public class PlacesActivity extends Activity {
     static final String EXTRA_DESKTOP = "desktop";
     /** The touch layout's File > New ("new") or File > Recent ("recent"). */
     static final String EXTRA_START = "start";
+    /** From the home screen's hand-off (HomeActivity.toPlaces): its background and the mark's size. */
+    static final String EXTRA_SPLASH_BG = "splashBg", EXTRA_SPLASH_SIZE = "splashSize";
     private boolean desktop;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -215,6 +217,7 @@ public class PlacesActivity extends Activity {
         drawer.setVisibility(View.GONE);
         frame.addView(drawer, new FrameLayout.LayoutParams(px(272), -1, Gravity.START));
         setContentView(frame);
+        playSplash();
 
         state = text("Loading your places…", 15, DIM, true);
         state.setPadding(px(12), px(16), px(12), px(16));
@@ -851,6 +854,51 @@ public class PlacesActivity extends Activity {
             drawer.setTranslationX(-px(272));
             drawer.animate().translationX(0).setDuration(160).start();
         }
+    }
+
+    /**
+     * The second half of the home screen's hand-off: a cover in the home screen's colour with the mark
+     * where the home screen left it, which shrinks and fades into this screen once it has drawn.
+     */
+    private void playSplash() {
+        int size = getIntent().getIntExtra(EXTRA_SPLASH_SIZE, 0);
+        int bg = getIntent().getIntExtra(EXTRA_SPLASH_BG, PANEL);
+        getIntent().removeExtra(EXTRA_SPLASH_SIZE);   // not again after a rotation or theme change
+        if (size <= 0)
+            return;
+        FrameLayout cover = new FrameLayout(this);
+        cover.setBackgroundColor(bg);
+        cover.setClickable(true);   // nothing underneath is pressed by mistake while it fades
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.void_studio_foreground);
+        cover.addView(mark, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
+        frame.addView(cover, new FrameLayout.LayoutParams(-1, -1));
+        Window w = getWindow();
+        w.setStatusBarColor(bg);
+        w.setNavigationBarColor(bg);
+        // Start once this screen has drawn beneath the cover, so the reveal never shows a blank page.
+        cover.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                cover.getViewTreeObserver().removeOnPreDrawListener(this);
+                cover.postDelayed(() -> {
+                    mark.animate().scaleX(0.8f).scaleY(0.8f).alpha(0).setDuration(240)
+                            .setInterpolator(new android.view.animation.AccelerateInterpolator(1.4f)).start();
+                    android.animation.ValueAnimator bars = android.animation.ValueAnimator.ofObject(
+                            new android.animation.ArgbEvaluator(), bg, NAV);
+                    bars.setStartDelay(100);
+                    bars.setDuration(280);
+                    bars.addUpdateListener(a -> {
+                        w.setStatusBarColor((int) a.getAnimatedValue());
+                        w.setNavigationBarColor((int) a.getAnimatedValue());
+                    });
+                    bars.start();
+                    cover.animate().alpha(0).setStartDelay(100).setDuration(280)
+                            .withEndAction(() -> frame.removeView(cover)).start();
+                }, 80);
+                return true;
+            }
+        });
     }
 
     private void drawDrawer() {
