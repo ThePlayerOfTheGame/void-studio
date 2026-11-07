@@ -186,7 +186,19 @@ public class HomeActivity extends Activity {
         log = text("", 11, LOG, false);
         log.setTypeface(Typeface.MONOSPACE);
         log.setTextIsSelectable(true);
-        ScrollView logScroll = new ScrollView(this);
+        // The log scrolls inside the page, which scrolls too. On Android 11 (a Galaxy A20) the page took
+        // every drag, so the log never moved. While a finger is on the log and the log can scroll, keep
+        // the page from intercepting. This is done where the touch enters the box: the selectable text
+        // takes the touch itself, so an OnTouchListener on the box never saw it.
+        ScrollView logScroll = new ScrollView(this) {
+            @Override
+            public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+                int a = e.getActionMasked();
+                if (a == android.view.MotionEvent.ACTION_DOWN || a == android.view.MotionEvent.ACTION_MOVE)
+                    getParent().requestDisallowInterceptTouchEvent(canScrollVertically(1) || canScrollVertically(-1));
+                return super.dispatchTouchEvent(e);
+            }
+        };
         logScroll.setPadding(dp(12), dp(10), dp(12), dp(10));
         logScroll.setBackground(rounded(CARD, dp(14), CARD_EDGE));
         logScroll.addView(log);
@@ -430,9 +442,23 @@ public class HomeActivity extends Activity {
         detailsToggle.setText(showLog ? "Hide details" : "Show details");
         logBox.setVisibility(showLog ? View.VISIBLE : View.GONE);
         if (showLog)
-            log.setText(tail(Runtime.logFile(this, busy || !installed || failed ? "setup" : "studio"), 6000));
+            showLogText(tail(Runtime.logFile(this, busy || !installed || failed ? "setup" : "studio"), 6000));
         if (ready && installed && !busy)
             maybeAskBatteryOptimization();
+    }
+
+    /**
+     * Only when the log changed: replacing the text every second stopped flings and cleared any
+     * selection. New lines are followed only if the log was already scrolled to its end.
+     */
+    private void showLogText(String text) {
+        if (text.contentEquals(log.getText()))
+            return;
+        ScrollView scroll = (ScrollView) logBox;
+        boolean atEnd = !scroll.canScrollVertically(1);
+        log.setText(text);
+        if (atEnd)
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
     }
 
     /** Moves the bar's fill to FRACTION, animated. */
