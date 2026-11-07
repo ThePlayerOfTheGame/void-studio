@@ -38,20 +38,23 @@ public class HomeActivity extends Activity {
 
     // Void Linux's colours (from its logo) on its black, or on white in the light theme (StudioTheme).
     private static final int GREEN = 0xff478061;
-    private static int BG, CARD, CARD_EDGE, LIGHT, TEXT, DIM, TRACK, DANGER, LOG;
+    private static int BG, CARD, CARD_EDGE, LIGHT, TEXT, DIM, TRACK, DANGER, LOG, TONAL, DANGER_TONAL;
     private boolean builtDark;
 
     private void applyTheme() {
         builtDark = StudioTheme.dark(this);
-        BG = StudioTheme.pick(this, 0xff0d0e0f, 0xfff4f6f4);
-        CARD = StudioTheme.pick(this, 0xff16181a, 0xffffffff);
-        CARD_EDGE = StudioTheme.pick(this, 0xff23272a, 0xffdde3de);
+        // Surfaces carry a little of the green instead of neutral greys, so the screen reads as Void's.
+        BG = StudioTheme.pick(this, 0xff0b110e, 0xffedf2ee);
+        CARD = StudioTheme.pick(this, 0xff141c17, 0xffffffff);
+        CARD_EDGE = StudioTheme.pick(this, 0xff213028, 0xffd3ddd5);
         LIGHT = StudioTheme.pick(this, 0xffabc2ab, 0xff2f5c43);
-        TEXT = StudioTheme.pick(this, 0xffeef2ee, 0xff1b211d);
-        DIM = StudioTheme.pick(this, 0xff8d9a90, 0xff5f6b63);
-        TRACK = StudioTheme.pick(this, 0xff242b27, 0xffdfe6e1);
-        DANGER = StudioTheme.pick(this, 0xffd06a5c, 0xffb8483a);
+        TEXT = StudioTheme.pick(this, 0xffe8efe9, 0xff15201a);
+        DIM = StudioTheme.pick(this, 0xff879a8d, 0xff56675d);
+        TRACK = StudioTheme.pick(this, 0xff1d2a23, 0xffd3dfd6);
+        DANGER = StudioTheme.pick(this, 0xffd9786a, 0xffb0433a);
         LOG = StudioTheme.pick(this, 0xff7f9187, 0xff6b7a71);
+        TONAL = StudioTheme.pick(this, 0xff17271e, 0xffd9e7dc);          // secondary buttons
+        DANGER_TONAL = StudioTheme.pick(this, 0xff2a1a17, 0xfff6e1dd);
     }
 
     /** Setup's steps, recognised by the lines setup.sh / RuntimeService / studioinstall.py print. */
@@ -91,21 +94,29 @@ public class HomeActivity extends Activity {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(22), dp(36), dp(22), dp(24));
+        box.setPadding(dp(24), dp(40), dp(24), dp(20));
 
-        // Header: the icon, the name, what it is.
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(R.mipmap.void_studio);
-        header.addView(icon, new LinearLayout.LayoutParams(dp(64), dp(64)));
-        LinearLayout names = new LinearLayout(this);
-        names.setOrientation(LinearLayout.VERTICAL);
-        names.setPadding(dp(14), 0, 0, 0);
-        names.addView(text(getString(R.string.lorie_app_name), 28, TEXT, true));
-        names.addView(text("Roblox Studio on Void Linux", 14, DIM, false));
-        header.addView(names);
-        box.addView(header);
+        // Header: the mark itself, large and without the launcher icon's black disc, then the name.
+        // The icon's vector draws the mark in the middle 40 of its 108 units, so the view is sized
+        // up and pulled back by the empty margin to line the mark up with the text.
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.void_studio_foreground);
+        // (The tilted square's corners reach out to about 29 units, so pull back 28 and let it draw
+        // into the padding.)
+        int markView = dp(200), markInset = Math.round(markView * 28f / 108);
+        box.setClipToPadding(false);
+        box.setClipChildren(false);
+        LinearLayout.LayoutParams markLp = new LinearLayout.LayoutParams(markView, markView);
+        markLp.leftMargin = -markInset;
+        markLp.topMargin = -markInset;
+        markLp.bottomMargin = -markInset + dp(4);
+        box.addView(mark, markLp);
+        TextView name = text(getString(R.string.lorie_app_name), 38, TEXT, true);
+        name.setLetterSpacing(-0.02f);
+        box.addView(name);
+        TextView tagline = text("Roblox Studio on Void Linux", 16, DIM, false);
+        tagline.setPadding(0, dp(2), 0, 0);
+        box.addView(tagline);
 
         // 3 GB phones and smaller: a standing warning (see Runtime.unsupportedRam). Nothing is blocked.
         if (Runtime.unsupportedRam(this)) {
@@ -118,58 +129,58 @@ public class HomeActivity extends Activity {
             why.setPadding(0, dp(4), 0, 0);
             warn.addView(why);
             LinearLayout.LayoutParams warnLp = new LinearLayout.LayoutParams(-1, -2);
-            warnLp.topMargin = dp(20);
+            warnLp.topMargin = dp(24);
             box.addView(warn, warnLp);
         }
 
-        // Status card: what is happening, step N of M, a progress bar.
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(18), dp(18), dp(18));
-        card.setBackground(rounded(CARD, dp(20), CARD_EDGE));
-        status = text("", 20, TEXT, true);
-        card.addView(status);
-        stepLine = text("", 14, LIGHT, false);
+        // Status: what is happening and how far along, as plain text under the name (no box), with a
+        // slim bar while something is in progress.
+        LinearLayout statusBlock = new LinearLayout(this);
+        statusBlock.setOrientation(LinearLayout.VERTICAL);
+        status = text("", 22, TEXT, true);
+        statusBlock.addView(status);
+        stepLine = text("", 15, LIGHT, false);
         stepLine.setPadding(0, dp(4), 0, 0);
-        card.addView(stepLine);
+        stepLine.setLineSpacing(0, 1.15f);
+        statusBlock.addView(stepLine);
         LinearLayout barRow = new LinearLayout(this);
         barRow.setGravity(Gravity.CENTER_VERTICAL);
-        barRow.setPadding(0, dp(14), 0, 0);
+        barRow.setPadding(0, dp(16), 0, 0);
         FrameLayout track = new FrameLayout(this);
-        track.setBackground(rounded(TRACK, dp(5), 0));
+        track.setBackground(rounded(TRACK, dp(3), 0));
         barFill = new View(this);
-        GradientDrawable fill = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[] {GREEN, LIGHT});
-        fill.setCornerRadius(dp(5));
-        barFill.setBackground(fill);
+        barFill.setBackground(rounded(GREEN, dp(3), 0));
         track.addView(barFill, new FrameLayout.LayoutParams(0, -1));
-        barRow.addView(track, new LinearLayout.LayoutParams(0, dp(10), 1));
+        barRow.addView(track, new LinearLayout.LayoutParams(0, dp(6), 1));
         percent = text("", 14, TEXT, true);
         percent.setPadding(dp(12), 0, 0, 0);
-        percent.setMinWidth(dp(52));
+        percent.setMinWidth(dp(48));
         percent.setGravity(Gravity.END);
         barRow.addView(percent);
         bar = barRow;
-        card.addView(barRow);
+        statusBlock.addView(barRow);
         detail = text("", 12, DIM, false);
         detail.setTypeface(Typeface.MONOSPACE);
         detail.setSingleLine(true);
         detail.setEllipsize(TextUtils.TruncateAt.END);
-        detail.setPadding(0, dp(10), 0, 0);
-        card.addView(detail);
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(-1, -2);
-        cardLp.topMargin = dp(26);
-        box.addView(card, cardLp);
+        detail.setPadding(0, dp(8), 0, 0);
+        statusBlock.addView(detail);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(-1, -2);
+        statusLp.topMargin = dp(36);
+        box.addView(statusBlock, statusLp);
 
-        // The buttons for the current state.
+        // The buttons sit at the bottom, where a thumb reaches them; the space above them grows.
+        box.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
         actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, -2);
-        actionsLp.topMargin = dp(20);
+        actionsLp.topMargin = dp(28);
         box.addView(actions, actionsLp);
 
         // The raw log, folded away.
         detailsToggle = text("Show details", 14, DIM, false);
-        detailsToggle.setPadding(0, dp(18), 0, dp(8));
+        detailsToggle.setGravity(Gravity.CENTER);
+        detailsToggle.setPadding(0, dp(10), 0, dp(6));
         detailsToggle.setOnClickListener(v -> { showLog = !showLog; refresh(); });
         box.addView(detailsToggle);
         log = text("", 11, LOG, false);
@@ -185,7 +196,7 @@ public class HomeActivity extends Activity {
         ScrollView page = new ScrollView(this);
         page.setBackgroundColor(BG);
         page.setFillViewport(true);
-        page.addView(box);
+        page.addView(box, new FrameLayout.LayoutParams(-1, -1));
         setContentView(page);
 
         // Studio is a mouse program: a tap should click where the finger is (Termux:X11's default is
@@ -240,27 +251,23 @@ public class HomeActivity extends Activity {
         return d;
     }
 
-    /** kind: 0 primary (filled green), 1 secondary (outlined), 2 quiet (text), 3 danger (outlined red). */
+    /** kind: 0 primary (solid green), 1 secondary (tonal green), 2 quiet (text), 3 danger (tonal red). */
     private void action(String label, int kind, View.OnClickListener l) {
         TextView b = text(label, kind == 2 ? 15 : 17, kind == 0 ? Color.WHITE : kind == 3 ? DANGER : kind == 1 ? LIGHT : DIM, kind != 2);
         b.setGravity(Gravity.CENTER);
         b.setClickable(true);
         b.setFocusable(true);
         GradientDrawable shape = new GradientDrawable();
-        shape.setColor(kind == 0 ? GREEN : 0x00000000);
-        shape.setCornerRadius(dp(16));
-        int edge = kind == 1 ? LIGHT : kind == 3 ? DANGER : 0;
-        if (edge != 0)
-            shape.setStroke(dp(1.5f), edge);
+        shape.setColor(kind == 0 ? GREEN : kind == 1 ? TONAL : kind == 3 ? DANGER_TONAL : 0x00000000);
+        shape.setCornerRadius(dp(18));
         GradientDrawable mask = new GradientDrawable();
         mask.setColor(Color.WHITE);
-        mask.setCornerRadius(dp(16));
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40ffffff), shape, mask));
-        if (kind == 0)
-            b.setElevation(dp(3));
+        mask.setCornerRadius(dp(18));
+        int ripple = kind == 0 ? 0x40ffffff : (LIGHT & 0x00ffffff) | 0x30000000;
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple), shape, mask));
         b.setOnClickListener(l);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(kind == 2 ? 44 : 58));
-        lp.topMargin = actions.getChildCount() == 0 ? 0 : dp(10);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(kind == 0 ? 60 : kind == 2 ? 44 : 54));
+        lp.topMargin = actions.getChildCount() == 0 ? 0 : dp(kind == 2 ? 4 : 10);
         actions.addView(b, lp);
     }
 
@@ -367,7 +374,7 @@ public class HomeActivity extends Activity {
             int step = Math.max(0, (int) p[0]);
             String label = p[0] < 0 ? "Getting ready" : STEPS[step][1];
             status.setText(installing ? "Installing Roblox Studio" : "Setting up Void Linux");
-            stepLine.setText("Step " + (step + 1) + " of " + total + "  ·  " + label);
+            stepLine.setText(label + " (step " + (step + 1) + " of " + total + ")");
             fraction = Math.min(1f, (step + p[1]) / total);
             detail.setText(lastLine(installing ? studioLog : setupLog));
         } else if (failed) {
@@ -375,7 +382,7 @@ public class HomeActivity extends Activity {
             float[] p = progress(setupLog);
             int step = Math.max(0, (int) p[0]);
             stepLine.setText(network ? "Downloads so far are kept. Continue when you're back online."
-                    : "Stopped at step " + (step + 1) + " of " + total + "  ·  " + STEPS[step][1]);
+                    : "Stopped while " + Character.toLowerCase(STEPS[step][1].charAt(0)) + STEPS[step][1].substring(1) + " (step " + (step + 1) + " of " + total + ")");
             fraction = Math.min(1f, (step + p[1]) / total);
             detail.setText(failure.replace("setup failed: ", "").split("\n")[0]);
         } else {
