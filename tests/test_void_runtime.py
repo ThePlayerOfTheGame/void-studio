@@ -16,7 +16,7 @@ class VoidRuntimeTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        for directory in ('etc', 'opt/studio-droid/scripts', 'usr/local/bin', 'var/db/xbps/keys', 'mockbin'):
+        for directory in ('etc', 'opt/studio-droid/scripts', 'usr/local/bin', 'usr/share/man', 'var/db/xbps/keys', 'mockbin'):
             (root / directory).mkdir(parents=True, exist_ok=True)
         (root / 'etc/os-release').write_text(f'ID={distro}\n')
         (root / 'var/db/xbps/keys/trusted.plist').write_text('test key')
@@ -32,7 +32,8 @@ class VoidRuntimeTests(unittest.TestCase):
         source = (SCRIPTS / 'setup.sh').read_text()
         # Run the actual package orchestration against a temporary fake filesystem,
         # never the host's /etc, /usr or /opt. Only XBPS/network operations are mocked.
-        source = re.sub(r'(?<![A-Za-z0-9_/.])/(?:etc|opt|usr/local|var)/',
+        # (/usr/share too: setup clears docs and translations there, which must never reach the host's.)
+        source = re.sub(r'(?<![A-Za-z0-9_/.])/(?:etc|opt|usr/local|usr/share|var)/',
                         lambda match: str(root) + match.group(0), source)
         script = root / 'setup.sh'
         script.write_text(source)
