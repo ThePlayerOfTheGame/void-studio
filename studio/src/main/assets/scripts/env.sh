@@ -167,9 +167,11 @@ if [ -f /opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json ] && [ -e /dev
 else
     # No Adreno/kgsl (Mali, PowerVR, or an x86_64 device): Turnip cannot drive the GPU. Use Mesa's
     # software Vulkan, which setup installs for these devices, so DXVK can start at all.
-    for icd in /usr/share/vulkan/icd.d/lvp_icd.*.json; do
-        [ -f "$icd" ] && { export VK_ICD_FILENAMES="$icd"; break; }
-    done
+    # This architecture's manifest: x86_64 installs also carry lvp_icd.i686.json (multilib), and
+    # the glob's first match, the 32-bit one, left Studio without VK_KHR_surface (it crashed at start).
+    # Under box64 Wine still loads the native (aarch64) Vulkan stack, so SD_ARCH is right there too.
+    icd=/usr/share/vulkan/icd.d/lvp_icd.${SD_ARCH:-$(uname -m)}.json
+    [ -f "$icd" ] && export VK_ICD_FILENAMES="$icd"
 fi
 
 # The window helper (tools/studiowin). On ARM the ARM64 build runs natively in Soda's ARM64EC Wine

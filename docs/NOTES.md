@@ -47,6 +47,17 @@ code, 240 MB of PE sections Wine copies because they are not page-aligned in the
 own use that fills RAM and the 2 GB zram swap, and lmkd kills the whole app. 3 GB phones are not usable
 yet; 4 GB phones should get past this point.
 
+Emulator check (2026-11-07, x86_64, native Wine without a translator, lavapipe, signed in, a cloud
+place with a model pack): the Android 17 image refuses less than 4096 MB, so "3 GB" is 4 GB plus an
+unkillable adb-shell process holding 1 GiB of incompressible, constantly touched memory (2.9 GB of zram
+swap in both runs, the A20 has 2 GB).
+- 4 GB: place open in about 1 min; editing and Play work. Studio peaked at 2.1 GB (1.5 GB RAM +
+  0.65 GB swap); the tightest moment still had 0.7 GB RAM and 0.8 GB swap free.
+- "3 GB": place open after about 7 min of heavy swapping; editing and Play work. Studio peaked at
+  1.9 GB (0.8 GB RAM + 1.1 GB swap) with 0.27 GB RAM and 0.57 GB swap free at the tightest moment.
+So 4 GB is comfortable without a translator. 3 GB only survives with ~3 GB of swap and is very slow;
+on ARM, box64's extra ~1 GB (native heap + translated code) is what pushed the A20 over.
+
 The Void build never mixes packages with the former Arch root: an existing `rootfs/` is not reused
 or deleted. Its image marker is distro/version-specific, and setup uses XBPS with the image's
 trusted repository keys. The base ROOTFS does not include a kernel or booted init system;
