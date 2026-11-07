@@ -64,7 +64,7 @@ def say(message):
 
 
 def fetch(url, timeout=60):
-    request = urllib.request.Request(url, headers={'User-Agent': 'Void-Studio'})
+    request = urllib.request.Request(url, headers={'User-Agent': 'Void Studio'})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
 
@@ -105,7 +105,7 @@ def download(url, path, md5, attempts=3):
     for attempt in range(1, attempts + 1):
         try:
             digest = hashlib.md5()
-            request = urllib.request.Request(url, headers={'User-Agent': 'Void-Studio'})
+            request = urllib.request.Request(url, headers={'User-Agent': 'Void Studio'})
             with urllib.request.urlopen(request, timeout=60) as response, open(path, 'wb') as out:
                 while True:
                     chunk = response.read(1 << 20)

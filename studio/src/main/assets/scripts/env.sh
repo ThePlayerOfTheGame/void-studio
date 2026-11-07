@@ -1,4 +1,4 @@
-# Sourced inside the app's PRoot rootfs by every Void-Studio script.
+# Sourced inside the app's PRoot rootfs by every Void Studio script.
 # The app passes SD_ARCH (x86_64 or aarch64) and SD_ENGINE (native, box64 or fex).
 
 export HOME=/root USER=user LOGNAME=user LANG=C.UTF-8 TERM=xterm TMPDIR=/tmp

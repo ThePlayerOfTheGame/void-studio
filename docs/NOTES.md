@@ -1,4 +1,4 @@
-# Void-Studio — notes
+# Void Studio — notes
 
 Roblox Studio as an Android app: Soda Wine inside a PRoot Linux userland, drawn by an embedded
 Termux:X11 server, with two ways to use it — the full Studio window (desktop mode) and the

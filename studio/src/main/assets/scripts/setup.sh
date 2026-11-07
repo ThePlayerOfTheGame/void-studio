@@ -1,4 +1,4 @@
-# Void-Studio runtime setup, run inside the app's PRoot rootfs.
+# Void Studio runtime setup, run inside the app's PRoot rootfs.
 #   setup.sh packages    (as PRoot's fake root) system libraries Wine needs, from the distro's mirrors
 #   setup.sh components  (as the app user) Soda Wine and DXVK, checksum-pinned, then the Wine prefix
 #   setup.sh audio       (as PRoot's fake root) PulseAudio, for installs set up before Studio had sound

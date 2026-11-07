@@ -1,4 +1,4 @@
-# Building Void-Studio
+# Building Void Studio
 
 Needs the Android SDK on DEVDRIVE (`/mnt/storage/Android/Sdk`, NDK 29.0.14206865, CMake 4.1.2) and
 the signing key in `/mnt/storage/Android/keys/` (or `STUDIO_DROID_SIGNING=<properties file>`).

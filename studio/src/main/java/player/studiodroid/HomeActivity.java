@@ -198,7 +198,7 @@ public class HomeActivity extends Activity {
         maybeWarnUnsupportedRam();
     }
 
-    private static final String RAM_WARNING_TEXT = "This phone has %s GB of RAM. Void-Studio needs at least 4 GB: "
+    private static final String RAM_WARNING_TEXT = "This phone has %s GB of RAM. Void Studio needs at least 4 GB: "
             + "Roblox Studio may load very slowly or be closed by Android. You can still use it, "
             + "but problems on phones with 3 GB or less will not be fixed.";
 
@@ -470,7 +470,7 @@ public class HomeActivity extends Activity {
         prefs.edit().putBoolean("batteryPromptShown", true).apply();
         new AlertDialog.Builder(this)
                 .setTitle("Keep Studio running")
-                .setMessage("Android can stop Void-Studio while a place is loading. Allow it to run without battery restrictions?")
+                .setMessage("Android can stop Void Studio while a place is loading. Allow it to run without battery restrictions?")
                 .setPositiveButton("Allow", (dialog, which) -> requestBatteryExemption())
                 .setNegativeButton("Not now", null)
                 .show();

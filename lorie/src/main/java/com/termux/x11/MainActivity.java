@@ -90,7 +90,7 @@ import java.util.TreeSet;
 @SuppressWarnings({"deprecation", "unused"})
 public class MainActivity extends AppCompatActivity {
     /**
-     * Void-Studio: the host app can lay its own views over the display (its touch editor). Called
+     * Void Studio: the host app can lay its own views over the display (its touch editor). Called
      * with the activity and the root FrameLayout at the end of onCreate and on every new intent.
      */
     public static java.util.function.BiConsumer<MainActivity, FrameLayout> overlayHook;

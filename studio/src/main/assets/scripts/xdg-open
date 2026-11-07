@@ -1,5 +1,5 @@
 #!/bin/sh
-# Void-Studio's xdg-open: Wine's winebrowser calls this for web links (Studio's "Login via Browser").
+# Void Studio's xdg-open: Wine's winebrowser calls this for web links (Studio's "Login via Browser").
 # There is no Linux browser in the app; hand the link to Android, which the app watches for.
 case "$1" in
     http://*|https://*|roblox-studio:*|roblox-studio-auth:*) ;;

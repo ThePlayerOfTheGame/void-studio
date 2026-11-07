@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-Void-Studio Touch: a touch layout for Roblox Studio on a phone, drawn by Studio itself.
+Void Studio Touch: a touch layout for Roblox Studio on a phone, drawn by Studio itself.
 
 A user plugin (installed by the app into the prefix's Plugins folder) that lays a touch UI over Studio's
 3D view, made to look and work like WebStudio's phone layout: a dark top bar (place, play, undo, redo),
@@ -3016,7 +3016,7 @@ if plugin and PLAY_DM then
 		return "ok"
 	end
 elseif plugin then
-	local toolbar = plugin:CreateToolbar("Void-Studio")
+	local toolbar = plugin:CreateToolbar("Void Studio")
 	local toggle = toolbar:CreateButton("Touch UI", "Touch layout for phones (on by itself in the app's mobile mode)",
 		"rbxasset://studio_svg_textures/Shared/WidgetIcons/Dark/Standard/Explorer@2x.png")
 	toggle.ClickableWhenViewportHidden = true
