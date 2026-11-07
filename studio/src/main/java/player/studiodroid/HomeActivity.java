@@ -305,15 +305,22 @@ public class HomeActivity extends Activity {
     /** How much the mark grows on its way to the middle of the screen. */
     static final float SPLASH_SCALE = 1.25f;
 
-    /** How long the mark takes to bounce from its corner to the middle. */
-    static final long SPLASH_MS = 760;
+    /**
+     * The hand-off's timeline (ms): one quick hop from the corner to the middle, then a brace on landing
+     * (the mark shrinks back a little while it swivels forward); Places then punches through the ring
+     * (PlacesActivity.punch).
+     */
+    static final long SPLASH_HOP_MS = 380, SPLASH_BRACE_MS = 110, SPLASH_MS = SPLASH_HOP_MS + SPLASH_BRACE_MS;
+    /** The hop's height (in mark heights), its squash, the brace's shrink and the swivel (degrees). */
+    private static final float SPLASH_HOP = 0.6f, SPLASH_SQUASH = 0.28f, SPLASH_SHRINK = 0.16f;
+    static final float SPLASH_SWIVEL = 30f;
     private ValueAnimator glide;
 
     /**
-     * The hand-off to the Places screen: everything but the mark fades while the mark bounces to the
-     * middle of the screen (small, high and small hops with a squash at each landing), and Places
-     * opens without a window animation behind a cover with the same mark in the same place
-     * (PlacesActivity.playSplash), which zooms into it to reveal the list.
+     * The hand-off to the Places screen: everything but the mark fades while it hops to the middle of
+     * the screen and braces with a swivel. Places opens without a window animation behind a cover with
+     * the same mark in the same place (PlacesActivity.playSplash), and the mark punches through its ring
+     * with the list showing through the hole.
      */
     private void toPlaces(Intent places, Intent below) {
         if (leaving)
@@ -329,9 +336,9 @@ public class HomeActivity extends Activity {
             if (box.getChildAt(i) != mark)
                 box.getChildAt(i).animate().alpha(0).setDuration(130).start();
         float dx = cx - mx, dy = cy - my, hop = mark.getHeight();
-        // Places is started before the bounce ends, while the last small hop plays: building it holds
-        // the UI thread briefly, and its cover picks up the same bounce from the same moment
-        // (glidePose with SPLASH_T0), so the switch lands mid-motion instead of adding a pause after it.
+        // Places is started as the mark lands: building it holds the UI thread briefly, which then falls
+        // in the brace, and its cover carries on the same timeline from the same moment (splashPose with
+        // SPLASH_T0), so the switch happens mid-motion instead of adding a pause.
         long t0 = android.os.SystemClock.uptimeMillis();
         float scale = android.provider.Settings.Global.getFloat(getContentResolver(),
                 android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
@@ -354,61 +361,57 @@ public class HomeActivity extends Activity {
             else
                 startActivity(places, quiet);
         };
-        glide = ValueAnimator.ofFloat(0f, 1f);
+        glide = ValueAnimator.ofFloat(0f, SPLASH_MS);
         glide.setDuration(SPLASH_MS);
         glide.setInterpolator(new android.view.animation.LinearInterpolator());
         glide.addUpdateListener(an -> {
-            float t = (float) an.getAnimatedValue();
-            glidePose(mark, t, dx, dy, hop, 1f, 0f);
-            if (t >= SPLASH_LAUNCH_AT && leaving)
+            float ms = (float) an.getAnimatedValue();
+            splashPose(mark, ms, dx, dy, hop, 1f, 0f);
+            if (ms >= SPLASH_HOP_MS && leaving)
                 mark.post(launch);
         });
         glide.addListener(new android.animation.AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(android.animation.Animator a) {
                 if (leaving)
-                    launch.run();   // animations off: the update above may never have reached SPLASH_LAUNCH_AT
+                    launch.run();   // animations off: the update above may never have reached the landing
             }
         });
         glide.start();
     }
 
     /**
-     * Fraction of the bounce at which Places is started: just before the second landing (2/3), so the
-     * moment the UI thread spends creating Places falls on a squash, where the mark is still anyway.
+     * The mark's pose MS into the hand-off, shared by both screens so the switch can happen mid-motion.
+     * D (dx, dy) is the whole trip; OFFSET 0 moves from the start (home screen), -1 arrives at the
+     * view's own spot (the Places cover's mark, which sits in the middle). HOP is the mark's height.
+     * SIZE scales the result (the cover's mark is already drawn SPLASH_SCALE larger).
      */
-    private static final float SPLASH_LAUNCH_AT = 0.64f;
-    /** The Places cover starts its zoom here, not after the last, nearly motionless bit of the hop. */
-    static final float SPLASH_ZOOM_AT = 0.98f;
-
-    /** Heights of the hops on the way to the middle, as fractions of the mark's height: small, high, small. */
-    private static final float[] SPLASH_HOP_HEIGHTS = {0.32f, 0.85f, 0.26f};
-
-    /**
-     * The mark's pose T (0..1) along its bounce to the middle of the screen, shared by both screens so
-     * the hand-off can happen mid-motion. D (dx, dy) is the whole trip; OFFSET 0 moves from the start
-     * (home screen), -1 arrives at the view's own spot (the Places cover's mark, which sits in the
-     * middle). HOP is the mark's height. SIZE scales the result (the cover's mark is already drawn
-     * SPLASH_SCALE larger).
-     */
-    static void glidePose(View v, float t, float dx, float dy, float hop, float size, float offset) {
-        t = Math.max(0f, Math.min(1f, t));
+    static void splashPose(View v, float ms, float dx, float dy, float hop, float size, float offset) {
+        if (ms >= SPLASH_HOP_MS) {
+            // The brace: in the middle, shrinking back a little while it swivels forward.
+            float k = Math.min(1f, (ms - SPLASH_HOP_MS) / SPLASH_BRACE_MS);
+            k = 1 - (1 - k) * (1 - k);
+            float s = SPLASH_SCALE * (1 - SPLASH_SHRINK * k) * size;
+            v.setTranslationX(dx * (1 + offset));
+            v.setTranslationY(dy * (1 + offset));
+            v.setRotation(SPLASH_SWIVEL * k);
+            v.setScaleX(s);
+            v.setScaleY(s);
+            return;
+        }
+        float t = Math.max(0f, ms / SPLASH_HOP_MS);
         float travel = 1 - (float) Math.pow(1 - t, 1.5);       // along the path, slowing a little at the end
-        int n = SPLASH_HOP_HEIGHTS.length;
-        int i = Math.min(n - 1, (int) (t * n));
-        float u = t * n - i;                                     // 0..1 through this hop
-        float h = SPLASH_HOP_HEIGHTS[i];
-        float air = (float) Math.sin(Math.PI * u);
-        // Squash at take-off and landing, harder after the high hop; stretch a little in the air.
-        float landing = u < 0.5f ? (i == 0 ? 0.5f : SPLASH_HOP_HEIGHTS[i - 1]) : h;
-        float contact = Math.max(0f, 1f - air * 6f) * Math.min(1f, landing * 1.6f);
+        float air = (float) Math.sin(Math.PI * t);
+        // Squash at take-off and landing, stretch a little in the air.
+        float contact = Math.max(0f, 1f - air * 6f);
         float grow = (1 + (SPLASH_SCALE - 1) * travel) * size;
+        float stretch = SPLASH_SQUASH / 0.18f;
         v.setTranslationX(dx * (travel + offset));
-        v.setTranslationY(dy * (travel + offset) - hop * h * air);
-        // Leans forward rising, back falling, upright on the ground.
-        v.setRotation(14f * h * (float) Math.sin(2 * Math.PI * u));
-        v.setScaleX(grow * (1 + 0.18f * contact - 0.05f * air * h));
-        v.setScaleY(grow * (1 - 0.18f * contact + 0.08f * air * h));
+        v.setTranslationY(dy * (travel + offset) - hop * SPLASH_HOP * air);
+        // Leans forward rising, back falling.
+        v.setRotation(14f * SPLASH_HOP * (float) Math.sin(2 * Math.PI * t));
+        v.setScaleX(grow * (1 + SPLASH_SQUASH * contact - 0.05f * stretch * air * SPLASH_HOP));
+        v.setScaleY(grow * (1 - SPLASH_SQUASH * contact + 0.08f * stretch * air * SPLASH_HOP));
     }
 
     /** Back from Places: the screen as it was. */
