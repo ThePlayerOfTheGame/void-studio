@@ -1,4 +1,6 @@
-package player.studiodroid;
+package player.studiodroid.overlay;
+
+import player.studiodroid.runtime.Runtime;
 
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -19,8 +21,8 @@ import java.io.File;
  * background fade, in game units. The editor's camera stick is drawn this way; in Play the game draws its
  * own. Touches pass through.
  */
-final class TouchVisuals extends View {
-    interface Mapper { float[] toView(float x, float y); }
+public final class TouchVisuals extends View {
+    public interface Mapper { float[] toView(float x, float y); }
 
     private final StudioControls controls;
     private final Mapper mapper;
@@ -83,7 +85,7 @@ final class TouchVisuals extends View {
     private float fadeHalf, fadeBalance, frameTransparency = 1;
     private boolean fadedLandscape, fadedPortrait;
 
-    TouchVisuals(Context ctx, StudioControls controls, Mapper mapper) {
+    public TouchVisuals(Context ctx, StudioControls controls, Mapper mapper) {
         super(ctx);
         this.controls = controls;
         this.mapper = mapper;

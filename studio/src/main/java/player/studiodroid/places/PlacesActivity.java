@@ -1,4 +1,14 @@
-package player.studiodroid;
+package player.studiodroid.places;
+
+import player.studiodroid.R;
+import player.studiodroid.home.HomeActivity;
+import player.studiodroid.home.LogoHandoff;
+import player.studiodroid.overlay.MobileOverlay;
+import player.studiodroid.runtime.Runtime;
+import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.settings.StudioSettingsActivity;
+import player.studiodroid.ui.StudioLook;
+import player.studiodroid.ui.StudioTheme;
 
 import android.app.Activity;
 import android.content.Intent;
@@ -60,15 +70,13 @@ public class PlacesActivity extends Activity {
     private boolean builtDark;
 
     /** Prevent the Studio home-page watcher from putting a second picker above this one. */
-    static volatile boolean active;
+    public static volatile boolean active;
 
     /** Open the selected place in desktop mode instead of the touch layout. */
-    static final String EXTRA_DESKTOP = "desktop";
+    public static final String EXTRA_DESKTOP = "desktop";
     /** The touch layout's File > New ("new") or File > Recent ("recent"). */
-    static final String EXTRA_START = "start";
+    public static final String EXTRA_START = "start";
     /** From the home screen's hand-off (HomeActivity.toPlaces): its background and the mark's size. */
-    static final String EXTRA_SPLASH_BG = "splashBg", EXTRA_SPLASH_SIZE = "splashSize",
-            EXTRA_SPLASH_T0 = "splashT0", EXTRA_SPLASH_MS = "splashMs", EXTRA_SPLASH_PATH = "splashPath";
     private boolean desktop;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -218,7 +226,7 @@ public class PlacesActivity extends Activity {
         drawer.setVisibility(View.GONE);
         frame.addView(drawer, new FrameLayout.LayoutParams(px(272), -1, Gravity.START));
         setContentView(frame);
-        playSplash();
+        LogoHandoff.arrive(this, frame, PANEL, NAV);
 
         state = text("Loading your places…", 15, DIM, true);
         state.setPadding(px(12), px(16), px(12), px(16));
@@ -855,114 +863,6 @@ public class PlacesActivity extends Activity {
             drawer.setTranslationX(-px(272));
             drawer.animate().translationX(0).setDuration(160).start();
         }
-    }
-
-    /**
-     * The second half of the home screen's hand-off: a cover in the home screen's colour with the mark
-     * where the home screen left it. It finishes the same timeline (the hop's end, the brace and
-     * swivel; HomeActivity.splashPose), then punches through the ring with this screen showing
-     * through the ring's hole as it grows (punch).
-     */
-    private void playSplash() {
-        int size = getIntent().getIntExtra(EXTRA_SPLASH_SIZE, 0);
-        int bg = getIntent().getIntExtra(EXTRA_SPLASH_BG, PANEL);
-        getIntent().removeExtra(EXTRA_SPLASH_SIZE);   // not again after a rotation or theme change
-        if (size <= 0)
-            return;
-        float[] hole = {0};   // the ring's hole in the cover, in px from its centre (0: no hole yet)
-        android.graphics.Path holePath = new android.graphics.Path();
-        FrameLayout cover = new FrameLayout(this) {
-            @Override
-            protected void dispatchDraw(android.graphics.Canvas c) {
-                if (hole[0] > 0) {
-                    c.save();
-                    holePath.rewind();
-                    holePath.addCircle(getWidth() / 2f, getHeight() / 2f, hole[0], android.graphics.Path.Direction.CW);
-                    c.clipOutPath(holePath);
-                    c.drawColor(bg);
-                    c.restore();
-                } else {
-                    c.drawColor(bg);
-                }
-                super.dispatchDraw(c);
-            }
-        };
-        cover.setClickable(true);   // nothing underneath is pressed by mistake while it plays
-        ImageView mark = new ImageView(this);
-        mark.setImageResource(R.drawable.void_studio_foreground);
-        cover.addView(mark, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
-        frame.addView(cover, new FrameLayout.LayoutParams(-1, -1));
-        Window w = getWindow();
-        w.setStatusBarColor(bg);
-        w.setNavigationBarColor(bg);
-        // The home screen started this screen as its mark landed: carry on with the same timeline from
-        // the same moment, then punch. Arriving after the brace ended, punch straight away.
-        float[] path = getIntent().getFloatArrayExtra(EXTRA_SPLASH_PATH);
-        long ms = getIntent().getLongExtra(EXTRA_SPLASH_MS, 0);
-        float inv = 1f / HomeActivity.SPLASH_SCALE;
-        float at = ms <= 0 || path == null ? HomeActivity.SPLASH_MS
-                : Math.min(1f, (android.os.SystemClock.uptimeMillis() - getIntent().getLongExtra(EXTRA_SPLASH_T0, 0)) / (float) ms)
-                * HomeActivity.SPLASH_MS;
-        // The brace always plays in full here: creating this screen takes about as long as the brace
-        // (it starts as the mark lands), so joining at the exact moment made the swivel jump instead
-        // of turning. The landing holds for that moment instead, like a hard landing.
-        if (path == null)
-            path = new float[] {0, 0, 0};
-        else
-            at = Math.min(at, HomeActivity.SPLASH_HOP_MS);
-        float[] p = path;
-        HomeActivity.splashPose(mark, at, p[0], p[1], p[2], inv, -1f);
-        android.animation.ValueAnimator rest = android.animation.ValueAnimator.ofFloat(at, HomeActivity.SPLASH_MS);
-        rest.setDuration(Math.max(1, Math.round(HomeActivity.SPLASH_MS - at)));
-        rest.setInterpolator(new android.view.animation.LinearInterpolator());
-        rest.addUpdateListener(a -> HomeActivity.splashPose(mark, (float) a.getAnimatedValue(), p[0], p[1], p[2], inv, -1f));
-        rest.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(android.animation.Animator a) {
-                punch(cover, mark, hole, w, bg);
-            }
-        });
-        rest.start();
-    }
-
-    /** The punch through the ring (ms), and the ring's hole as a fraction of the mark's drawing. */
-    private static final long PUNCH_MS = 280;
-    private static final float RING_HOLE = 9.6f / 108f;
-
-    /**
-     * The end of the hand-off: the mark punches through its ring (growing past the screen, eased in
-     * hard) while it turns back upright from its swivel (eased out, so it starts at once). This screen
-     * shows through the ring's hole, which grows with it, and the bar colours follow. With Android's
-     * animations off it takes no time.
-     */
-    private void punch(FrameLayout cover, ImageView mark, float[] hole, Window w, int bg) {
-        float from = mark.getScaleX(), turn = mark.getRotation(), size = mark.getWidth();
-        android.animation.ArgbEvaluator argb = new android.animation.ArgbEvaluator();
-        android.animation.ValueAnimator go = android.animation.ValueAnimator.ofFloat(0f, 1f);
-        go.setDuration(PUNCH_MS);
-        go.setInterpolator(new android.view.animation.LinearInterpolator());
-        go.addUpdateListener(a -> {
-            float q = (float) a.getAnimatedValue();
-            float scale = from + (14f - from) * (float) Math.pow(q, 2.8);
-            float upright = Math.min(1f, q / 0.8f);
-            mark.setScaleX(scale);
-            mark.setScaleY(scale);
-            mark.setRotation(turn * (float) Math.pow(1 - upright, 1.6));
-            mark.setAlpha(1 - Math.max(0f, Math.min(1f, (q - 0.55f) / 0.4f)));
-            hole[0] = RING_HOLE * size * scale * 1.7f;
-            cover.invalidate();
-            int bar = (int) argb.evaluate(q, bg, NAV);
-            w.setStatusBarColor(bar);
-            w.setNavigationBarColor(bar);
-        });
-        go.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(android.animation.Animator a) {
-                frame.removeView(cover);
-                StudioTheme.systemBars(PlacesActivity.this, NAV);
-            }
-        });
-        go.start();
     }
 
     private void drawDrawer() {

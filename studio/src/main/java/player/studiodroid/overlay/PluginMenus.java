@@ -1,4 +1,6 @@
-package player.studiodroid;
+package player.studiodroid.overlay;
+
+import player.studiodroid.runtime.XServerService;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -46,7 +48,7 @@ import java.util.concurrent.Executors;
  * Studio drew each one); Studio's menu stays behind the app, and a tap here is a click on the item Studio drew,
  * so Studio (and the plugin waiting on ShowAsync) sees its own menu being used.
  */
-final class PluginMenus {
+public final class PluginMenus {
     private static final String TAG = "studio-droid-menus";
     private static final int PORT = 8793;
     /** Classic dark or light (MobileOverlay.applyTheme sets them before the bars are built). */
@@ -86,7 +88,7 @@ final class PluginMenus {
 
     // ---- the DLL -------------------------------------------------------------------------------------
 
-    static JSONObject ask(String what) {
+    public static JSONObject ask(String what) {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", PORT), 500);
             s.setSoTimeout(3000);

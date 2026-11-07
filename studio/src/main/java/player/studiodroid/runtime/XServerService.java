@@ -1,4 +1,7 @@
-package player.studiodroid;
+package player.studiodroid.runtime;
+
+import player.studiodroid.BuildConfig;
+import player.studiodroid.R;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -28,7 +31,7 @@ public class XServerService extends Service {
     private Process server;
 
     /** Directory used as the server's TMPDIR: the socket is $TMPDIR/.X11-unix/X0. */
-    static File tmpDir(android.content.Context ctx) {
+    public static File tmpDir(android.content.Context ctx) {
         File dir = new File(ctx.getFilesDir(), "tmp");
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();

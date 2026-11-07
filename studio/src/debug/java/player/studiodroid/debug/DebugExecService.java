@@ -1,4 +1,4 @@
-package player.studiodroid;
+package player.studiodroid.debug;
 
 import android.app.Service;
 import android.content.Intent;

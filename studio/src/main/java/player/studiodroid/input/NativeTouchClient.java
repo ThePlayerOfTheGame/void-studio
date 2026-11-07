@@ -1,4 +1,4 @@
-package player.studiodroid;
+package player.studiodroid.input;
 
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 
 /** Private loopback transport to our Studio DLL. Never performs network I/O on the UI thread. */
-final class NativeTouchClient {
+public final class NativeTouchClient {
     static final int PORT = 8792, MAGIC = 0x31544453, PACKET_SIZE = 280;
     private final int port;
     private static final int MAX_QUEUE = 64;

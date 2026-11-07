@@ -1,4 +1,4 @@
-package player.studiodroid;
+package player.studiodroid.runtime;
 
 import android.content.Context;
 import android.media.AudioAttributes;
@@ -15,7 +15,7 @@ import java.io.InputStream;
  * the sink's monitor as raw 48 kHz stereo s16le (studio.sh audio) and plays it through an AudioTrack for as
  * long as Studio runs.
  */
-final class StudioAudio {
+public final class StudioAudio {
     private static final String TAG = "StudioDroid";
     private static final int RATE = 48000, FRAME = 4;
     /** More queued than this (the reader fell behind the sink's clock) is dropped to keep up with the picture. */
@@ -40,7 +40,7 @@ final class StudioAudio {
     }
 
     /** Installs added PulseAudio after setup ran without it (older installs). */
-    static synchronized void install(Context ctx) {
+    public static synchronized void install(Context ctx) {
         Context app = ctx.getApplicationContext();
         File root = Runtime.rootfs(app);
         if (!new File(root, "opt/studio-droid/.ready").exists() || new File(root, "usr/bin/pacat").exists()

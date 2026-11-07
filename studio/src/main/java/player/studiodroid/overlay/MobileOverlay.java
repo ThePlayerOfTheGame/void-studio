@@ -1,4 +1,15 @@
-package player.studiodroid;
+package player.studiodroid.overlay;
+
+import player.studiodroid.R;
+import player.studiodroid.home.HomeActivity;
+import player.studiodroid.input.StudioInput;
+import player.studiodroid.places.FilePickerActivity;
+import player.studiodroid.places.PlacesActivity;
+import player.studiodroid.runtime.Runtime;
+import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.runtime.XServerService;
+import player.studiodroid.settings.ExperienceSettingsActivity;
+import player.studiodroid.ui.StudioTheme;
 
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
@@ -61,14 +72,14 @@ import java.util.concurrent.Executors;
  * page (fill.py reports "page home" with the crop) and opens when the touch layout's place name is
  * tapped (fill.py writes "places" to /tmp/studio-droid-request).
  */
-final class MobileOverlay {
+public final class MobileOverlay {
     private static final String TAG = "StudioDroid";
     private static final String PILL = "studiodroid-pill";
     private static final String CROP = "studio-droid-crop", REQUEST = "studio-droid-request", COVER = "studiodroid-cover",
             COVER_STATUS = "studiodroid-cover-status", SIGNIN = "studio-droid-signin";
 
     /** The place being opened, for the cover ("Opening MIC [DEV]…"). */
-    static volatile String opening;
+    public static volatile String opening;
     private static long openingSince;
     /** The place being opened (last seen), whether Studio has left the previous place for it (its start page
      * or the touch layout going away), and since when its view has been ready (it settles before the cover
@@ -79,12 +90,12 @@ final class MobileOverlay {
     private static long openingReadySince;
     private static final long OPENING_SETTLE = 2500;
     /** Studio is on its start page (no place open): nothing to go back to from the place picker. */
-    static volatile boolean atHome;
+    public static volatile boolean atHome;
     private static final long OPENING_TIMEOUT = 360_000;   // a big cloud place takes minutes on a phone
     private static long homeSince;
 
     /** Mobile mode (only Studio's 3D view, with the touch layout) instead of the whole Studio window. */
-    static volatile boolean enabled;
+    public static volatile boolean enabled;
 
     /** Showing Studio's own sign-in page until the account is authenticated. */
     static volatile boolean signingIn;
@@ -106,7 +117,7 @@ final class MobileOverlay {
     private static boolean signInByLog;
 
     /** The touch plugin has reported its layout on screen (fill.py's "ui 1"). */
-    static volatile boolean uiReady;
+    public static volatile boolean uiReady;
     /** The play client reported that the game and local character are loaded. */
     static volatile boolean playReady;
     private static boolean playStarting;
@@ -115,16 +126,16 @@ final class MobileOverlay {
     private static long layoutSettlingUntil;
 
     /** A new place must not reuse the previous place's crop/readiness. */
-    static void beginPlace() {
+    public static void beginPlace() {
         lastViewportCrop = null;
         layoutSettlingUntil = 0;
         uiReady = playReady = playStarting = false;
     }
 
     /** The place's icon and creator, for the loading cover's art (from the place picker). */
-    static volatile String openingIcon, openingCreator;
+    public static volatile String openingIcon, openingCreator;
     /** The place's name for the top bar; it stays after the place has opened. */
-    static volatile String placeName;
+    public static volatile String placeName;
 
     /** The native top bar (play controls, Client/Server) and bottom bar (the four transform tools). */
     private static final int TOP_DP = 52, TOOLS_DP = 56, TABS_DP = 56;
@@ -192,7 +203,7 @@ final class MobileOverlay {
      * look stuck. Each call extends the timeout; {@link #awakeDone()} releases it as soon as the 3D
      * view is up. The time limit means a lock is never held indefinitely if that moment never comes.
      */
-    static void keepAwake(Context ctx, long millis) {
+    public static void keepAwake(Context ctx, long millis) {
         if (loading == null) {
             android.os.PowerManager pm = (android.os.PowerManager)
                     ctx.getApplicationContext().getSystemService(Context.POWER_SERVICE);
@@ -236,7 +247,7 @@ final class MobileOverlay {
         studioWatch = null;
     }
 
-    static void install() {
+    public static void install() {
         MainActivity.cameraPinchMode = () -> enabled && !signingIn && !playReady && !playStarting
                 && uiReady && "view".equals(chromeTab) && chromeTool == null;
         MainActivity.cameraZoomHook = MobileOverlay::sendCameraZoom;
@@ -876,7 +887,7 @@ final class MobileOverlay {
     }
 
     /** Show Studio's own sign-in page (QR/code) in the mobile display, then return to the picker. */
-    static void beginSignIn(Context ctx) {
+    public static void beginSignIn(Context ctx) {
         enterSignIn(ctx);
         // Start Studio in mobile mode before it launches, so its heavy plugin profile is applied too.
         android.graphics.Point size = Runtime.realSize(ctx);
@@ -961,7 +972,7 @@ final class MobileOverlay {
         }, "sign-in check").start();
     }
 
-    static boolean credentialsPresent(Context ctx) {
+    public static boolean credentialsPresent(Context ctx) {
         try {
             File reg = new File(Runtime.rootfs(ctx), "root/prefix/user.reg");
             String text = new String(Files.readAllBytes(reg.toPath()));
@@ -1024,7 +1035,7 @@ final class MobileOverlay {
     }
 
     /** Desktop mode chosen before the display exists (the place picker starts Studio directly). */
-    static void useDesktopMode(Context ctx) {
+    public static void useDesktopMode(Context ctx) {
         enabled = false;
         uiReady = false;
         playReady = false;
@@ -1391,7 +1402,7 @@ final class MobileOverlay {
     }
 
     /** A command for the touch plugin or for fill.py (play/pause, stop, Client/Server), read from the tmp folder. */
-    static void sendCommand(Context activity, String command) {
+    public static void sendCommand(Context activity, String command) {
         try {
             File tmp = XServerService.tmpDir(activity);
             File part = new File(tmp, COMMAND_FILE + ".part");

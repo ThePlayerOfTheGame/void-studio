@@ -1,4 +1,6 @@
-package player.studiodroid;
+package player.studiodroid.overlay;
+
+import player.studiodroid.runtime.XServerService;
 
 import android.content.Context;
 import android.graphics.Canvas;
@@ -46,7 +48,7 @@ import java.util.regex.Pattern;
  * ("seq"); the plugin's answers say which it has taken ("ack"), and text from before the latest edit was taken
  * is not shown (it would undo what was just typed).
  */
-final class ScriptEditor {
+public final class ScriptEditor {
     private static final String DOC = "studio-droid-script.json", EDIT = "studio-droid-script-edit.json";
     /** Studio's script editor colours, dark or light (applyTheme, from MobileOverlay's). */
     private static int C_BG = 0xff1e1e1e, C_BAR = 0xff2b2b2b, C_TEXT = 0xffd4d4d4, C_DIM = 0xff858585,

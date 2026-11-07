@@ -1,4 +1,7 @@
-package player.studiodroid;
+package player.studiodroid.overlay;
+
+import player.studiodroid.BuildConfig;
+import player.studiodroid.runtime.XServerService;
 
 import android.content.Context;
 import android.graphics.Canvas;
@@ -25,7 +28,7 @@ import com.termux.x11.input.InputStub;
  * at the same point of Studio's page (Sign in, Create one, Terms...).
  * Everything shown is still Studio's page: the QR code refreshes and the code is the real one.
  */
-final class SignInLayer extends View {
+public final class SignInLayer extends View {
     /** The page's card colour (Studio's sign-in card), used around the columns so they read as one page. */
     static final int CARD = 0x121215;
     /** The X screen while signing in: landscape, so the card is laid out as Studio designs it. */

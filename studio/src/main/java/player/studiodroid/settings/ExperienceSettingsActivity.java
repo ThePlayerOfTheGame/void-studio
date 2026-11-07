@@ -1,4 +1,10 @@
-package player.studiodroid;
+package player.studiodroid.settings;
+
+import player.studiodroid.R;
+import player.studiodroid.places.PlacesActivity;
+import player.studiodroid.runtime.Runtime;
+import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.ui.StudioTheme;
 
 import android.app.Activity;
 import android.graphics.Color;
@@ -44,9 +50,9 @@ import java.util.concurrent.Executors;
  */
 public class ExperienceSettingsActivity extends Activity {
     private static final String TAG = "StudioDroid";
-    static final String EXTRA_UNIVERSE = "universe";
+    public static final String EXTRA_UNIVERSE = "universe";
     /** The tab to open on: basic, audience, avatar or places. */
-    static final String EXTRA_TAB = "tab";
+    public static final String EXTRA_TAB = "tab";
 
     // Studio's dark colours (as PlacesActivity).
     /** Studio's Start page colours, dark or light (StudioTheme; set in onCreate). */

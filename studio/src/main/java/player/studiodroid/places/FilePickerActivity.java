@@ -1,4 +1,9 @@
-package player.studiodroid;
+package player.studiodroid.places;
+
+import player.studiodroid.overlay.MobileOverlay;
+import player.studiodroid.runtime.Runtime;
+import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.runtime.XServerService;
 
 import android.app.Activity;
 import android.content.Intent;
@@ -20,8 +25,8 @@ import java.util.Locale;
  * (EXTRA_FILE: File > Export as .obj / glTF, Download a Copy) where the user picks.
  */
 public class FilePickerActivity extends Activity {
-    static final String EXTRA_ACTION = "action";
-    static final String EXTRA_FILE = "file";
+    public static final String EXTRA_ACTION = "action";
+    public static final String EXTRA_FILE = "file";
     private static final int PICK = 42, SAVE = 43;
     private static final String TAG = "StudioDroid";
 

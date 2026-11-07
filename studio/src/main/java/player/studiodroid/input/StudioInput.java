@@ -1,4 +1,8 @@
-package player.studiodroid;
+package player.studiodroid.input;
+
+import player.studiodroid.overlay.MobileOverlay;
+import player.studiodroid.overlay.PluginMenus;
+import player.studiodroid.overlay.TouchVisuals;
 
 import android.graphics.Rect;
 import android.graphics.RectF;
@@ -24,7 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** Routes the existing controls without adding any views. Adapted from WebStudio's input channels. */
-final class StudioInput implements MainActivity.TouchControlsHook, StudioControls.Sink {
+public final class StudioInput implements MainActivity.TouchControlsHook, StudioControls.Sink {
     private final StudioControls controls = new StudioControls(this);
     private final NativeTouchClient nativeTouch = new NativeTouchClient();
     private static final int PLAY_NONE = 0, PLAY_NATIVE = 1, PLAY_LEGACY = 2;
@@ -101,9 +105,9 @@ final class StudioInput implements MainActivity.TouchControlsHook, StudioControl
     /** A script is open in Studio's editor (on screen instead of the 3D view): touches edit text. */
     private boolean script;
     /** A tap in the script editor brings up the keyboard; a plugin panel asks for it only for its text fields. */
-    boolean keyboardOnTap = true;
+    public boolean keyboardOnTap = true;
 
-    void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
+    public void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
                    boolean tool, boolean panelTab, boolean scriptOpen) {
         if (script != scriptOpen) { script = scriptOpen; scriptGesture = NONE; }
         owner = new WeakReference<>(activity);

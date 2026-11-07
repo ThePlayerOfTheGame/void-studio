@@ -4,7 +4,7 @@
         <!-- Debug builds only: run a script from the app's files in the app's own process
              domain (run-as uses a different SELinux domain, so it cannot stand in for the app). -->
         <service
-            android:name=".DebugExecService"
+            android:name=".debug.DebugExecService"
             android:exported="true" />
     </application>
 </manifest>

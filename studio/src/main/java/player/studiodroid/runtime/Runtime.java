@@ -1,4 +1,4 @@
-package player.studiodroid;
+package player.studiodroid.runtime;
 
 import android.content.Context;
 import android.app.ActivityManager;
@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 
 /** Where the Linux runtime lives inside the app, and how commands are started in it through PRoot. */
-final class Runtime {
+public final class Runtime {
     // Note: java.lang.Runtime is shadowed in this package; use its full name if ever needed.
     private Runtime() {}
 
@@ -63,7 +63,7 @@ final class Runtime {
     }
 
     /** Avoid starting an empty, WebView2-backed Studio while a constrained phone shows Places. */
-    static boolean lowMemoryDevice(Context ctx) {
+    public static boolean lowMemoryDevice(Context ctx) {
         ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
         ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
         if (am != null)
@@ -91,7 +91,7 @@ final class Runtime {
      * a place. Android reports 4 GB phones as about 3.5-3.8 GB and 3 GB phones as 2.7-2.9 GB, so the
      * line sits between them. The app still runs; it only warns.
      */
-    static boolean unsupportedRam(Context ctx) {
+    public static boolean unsupportedRam(Context ctx) {
         ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
         ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
         if (am != null)
@@ -100,7 +100,7 @@ final class Runtime {
     }
 
     /** The phone's RAM as Android reports it, in GB with one decimal ("2.7"). */
-    static String totalRamGb(Context ctx) {
+    public static String totalRamGb(Context ctx) {
         ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
         ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
         if (am != null)
@@ -109,7 +109,7 @@ final class Runtime {
     }
 
     /** Internal X11 size for mobile mode; the renderer scales this back to the phone's full view. */
-    static int mobilePixels(Context ctx, int pixels) {
+    public static int mobilePixels(Context ctx, int pixels) {
         return lowMemoryDevice(ctx) ? Math.max(1, Math.round(pixels * 0.60f)) : pixels;
     }
 
@@ -153,7 +153,7 @@ final class Runtime {
      * windows by the ratio between the display's DPI and Windows' DPI when they differ.
      */
     /** The display's full size in pixels (system bars included). */
-    static android.graphics.Point realSize(Context ctx) {
+    public static android.graphics.Point realSize(Context ctx) {
         android.graphics.Point p = new android.graphics.Point();
         ((android.view.WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealSize(p);
         return p;
@@ -167,12 +167,12 @@ final class Runtime {
         return lowMemoryDevice(ctx) ? Math.max(96, Math.round(dpi * 0.60f / 24) * 24) : dpi;
     }
 
-    static File rootfs(Context ctx) {
+    public static File rootfs(Context ctx) {
         // Never unpack Void over an existing Arch runtime or an interrupted Arch download.
         return new File(ctx.getFilesDir(), "rootfs-void");
     }
 
-    static File logFile(Context ctx, String name) {
+    public static File logFile(Context ctx, String name) {
         File dir = new File(ctx.getFilesDir(), "logs");
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
@@ -183,7 +183,7 @@ final class Runtime {
      * A process running `bash /opt/studio-droid/scripts/SCRIPT ARGS...` inside the rootfs.
      * fakeRoot makes PRoot report uid 0 (XBPS needs it); everything else runs as the app's user.
      */
-    static ProcessBuilder script(Context ctx, boolean fakeRoot, String script, String... args) {
+    public static ProcessBuilder script(Context ctx, boolean fakeRoot, String script, String... args) {
         String lib = bin(ctx).getAbsolutePath();
         File tmp = XServerService.tmpDir(ctx);
         List<String> cmd = new ArrayList<>(Arrays.asList(lib + "/libproot.so", "--kill-on-exit"));

@@ -19,7 +19,7 @@
 
         <!-- The launcher entry is ours: setup, then Studio in desktop or mobile mode. -->
         <activity
-            android:name=".HomeActivity"
+            android:name=".home.HomeActivity"
             android:exported="true"
             android:theme="@android:style/Theme.Material.NoActionBar">
             <intent-filter>
@@ -37,32 +37,32 @@
 
         <!-- Mobile mode's place picker (instead of Studio's start page). -->
         <activity
-            android:name=".PlacesActivity"
+            android:name=".places.PlacesActivity"
             android:exported="false"
             android:theme="@style/PlacesTheme" />
 
         <activity
-            android:name=".FilePickerActivity"
+            android:name=".places.FilePickerActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- File > Experience Settings / Avatar Settings / Manage Audience in mobile mode. -->
         <activity
-            android:name=".ExperienceSettingsActivity"
+            android:name=".settings.ExperienceSettingsActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- File > Studio Settings on the places screen: GlobalSettings_*.xml, edited natively. -->
         <activity
-            android:name=".StudioSettingsActivity"
+            android:name=".settings.StudioSettingsActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- Roblox's own links: after a browser sign-in the site opens roblox-studio-auth:. -->
         <activity
-            android:name=".LinkActivity"
+            android:name=".runtime.LinkActivity"
             android:exported="true"
             android:theme="@android:style/Theme.NoDisplay">
             <intent-filter>
@@ -76,10 +76,10 @@
 
 
         <service
-            android:name=".XServerService"
+            android:name=".runtime.XServerService"
             android:exported="false" />
         <service
-            android:name=".RuntimeService"
+            android:name=".runtime.RuntimeService"
             android:exported="false" />
     </application>
 </manifest>

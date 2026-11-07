@@ -1,4 +1,4 @@
-package player.studiodroid;
+package player.studiodroid.runtime;
 
 import android.app.Activity;
 import android.content.Intent;

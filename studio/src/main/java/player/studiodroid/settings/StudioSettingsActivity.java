@@ -1,4 +1,11 @@
-package player.studiodroid;
+package player.studiodroid.settings;
+
+import player.studiodroid.R;
+import player.studiodroid.overlay.MobileOverlay;
+import player.studiodroid.places.PlacesActivity;
+import player.studiodroid.runtime.Runtime;
+import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.ui.StudioTheme;
 
 import android.app.Activity;
 import android.content.Intent;

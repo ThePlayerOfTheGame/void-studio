@@ -1,4 +1,7 @@
-package player.studiodroid;
+package player.studiodroid.ui;
+
+import player.studiodroid.overlay.TouchVisuals;
+import player.studiodroid.runtime.Runtime;
 
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -14,7 +17,7 @@ import java.util.Map;
  * (StudioContent/textures/StartPage: the quick-tour banner, the Discover Studio tiles, the logo lockup).
  * Anything missing (no Studio yet, a newer build that moved a file) is null and the caller keeps its own.
  */
-final class StudioLook {
+public final class StudioLook {
     private static File version;
     private static final Map<String, Typeface> fonts = new HashMap<>();
     private static final Map<String, Bitmap> images = new HashMap<>();
@@ -33,7 +36,7 @@ final class StudioLook {
     }
 
     /** Builder Sans: "Regular", "Medium", "Bold" or "ExtraBold". */
-    static synchronized Typeface font(Context ctx, String weight) {
+    public static synchronized Typeface font(Context ctx, String weight) {
         if (fonts.containsKey(weight)) return fonts.get(weight);
         Typeface t = null;
         File v = version(ctx);
@@ -50,7 +53,7 @@ final class StudioLook {
     }
 
     /** A Start page icon in the app's theme (StudioTheme), e.g. "Medium/Home", at the density closest to the screen's. */
-    static Bitmap icon(Context ctx, String name) {
+    public static Bitmap icon(Context ctx, String name) {
         float density = ctx.getResources().getDisplayMetrics().density;
         String suffix = density >= 2.5f ? "@3x" : density >= 1.5f ? "@2x" : "";
         String dir = "content/studio_svg_textures/Lua/StartPage/" + (StudioTheme.dark(ctx) ? "Dark/" : "Light/");
@@ -59,7 +62,7 @@ final class StudioLook {
     }
 
     /** A Start page picture (StudioContent/textures/StartPage/NAME.png), scaled down to maxWidth. */
-    static Bitmap picture(Context ctx, String name, int maxWidth) {
+    public static Bitmap picture(Context ctx, String name, int maxWidth) {
         return image(ctx, "StudioContent/textures/StartPage/" + name + ".png", maxWidth);
     }
 

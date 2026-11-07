@@ -1,4 +1,4 @@
-package player.studiodroid;
+package player.studiodroid.runtime;
 
 import android.system.ErrnoException;
 import android.system.Os;
@@ -19,7 +19,7 @@ import java.util.List;
  * its own contents being written), hard links become copies (apps may not call link()), and
  * device nodes and FIFOs are skipped. Understands ustar, GNU long names and pax path headers.
  */
-final class TarExtractor {
+public final class TarExtractor {
     interface Progress {
         void entry(String name);
     }

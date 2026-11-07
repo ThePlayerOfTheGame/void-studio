@@ -1,4 +1,8 @@
-package player.studiodroid;
+package player.studiodroid.runtime;
+
+import player.studiodroid.BuildConfig;
+import player.studiodroid.R;
+import player.studiodroid.overlay.MobileOverlay;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -30,14 +34,14 @@ import java.util.zip.GZIPInputStream;
  * touch editor. Progress goes to files/logs/*.log, which the home screen shows.
  */
 public class RuntimeService extends Service {
-    static final String ACTION_SETUP = "setup";        // runtime + Studio install
-    static final String ACTION_SETUP_RUNTIME = "setup_runtime"; // runtime only; no Studio installer
-    static final String ACTION_STUDIO = "studio";      // start Studio (if not running)
+    public static final String ACTION_SETUP = "setup";        // runtime + Studio install
+    public static final String ACTION_SETUP_RUNTIME = "setup_runtime"; // runtime only; no Studio installer
+    public static final String ACTION_STUDIO = "studio";      // start Studio (if not running)
     static final String ACTION_WEBSTUDIO = "webstudio"; // start the touch editor server
     static final String ACTION_LINK = "link";            // pass a roblox-studio(-auth): link to Studio
-    static final String ACTION_OPEN = "open";            // open a place (link or file) from the place picker
-    static final String ACTION_CLOSE = "close";          // close the current Studio session
-    static final String ACTION_CLOSE_PLACE = "close_place"; // ask Studio to close; never force unsaved work
+    public static final String ACTION_OPEN = "open";            // open a place (link or file) from the place picker
+    public static final String ACTION_CLOSE = "close";          // close the current Studio session
+    public static final String ACTION_CLOSE_PLACE = "close_place"; // ask Studio to close; never force unsaved work
     private static final String TAG = "StudioDroid";
     private static final String CHANNEL = "runtime";
 
@@ -53,19 +57,19 @@ public class RuntimeService extends Service {
     /** Prevent the background warm launch from winning a service queue race with a place request. */
     private static volatile boolean placeOpenPending;
 
-    static synchronized boolean busy() {
+    public static synchronized boolean busy() {
         return setupThread != null && setupThread.isAlive();
     }
 
-    static synchronized boolean studioRunning() {
+    public static synchronized boolean studioRunning() {
         return studio != null && studio.isAlive();
     }
 
-    static synchronized boolean placePending() {
+    public static synchronized boolean placePending() {
         return placeOpenPending;
     }
 
-    static boolean ready(Context ctx) {
+    public static boolean ready(Context ctx) {
         File root = Runtime.rootfs(ctx);
         File ready = new File(root, "opt/studio-droid/.ready");
         File engine = new File(root, "opt/studio-droid/.engine");
@@ -329,7 +333,7 @@ public class RuntimeService extends Service {
         }
     }
 
-    static boolean studioInstalled(File root) {
+    public static boolean studioInstalled(File root) {
         File users = new File(root, "root/prefix/drive_c/users");
         File[] versions = new File(users, "user/AppData/Local/Roblox/Versions").listFiles();
         if (versions != null)
@@ -355,7 +359,7 @@ public class RuntimeService extends Service {
     }
 
     /** Scripts and the touch editor ship inside the APK; refresh them in the rootfs on every start. */
-    static synchronized void installAssets(Context ctx, File root) throws IOException {
+    public static synchronized void installAssets(Context ctx, File root) throws IOException {
         File scripts = new File(root, "opt/studio-droid/scripts");
         //noinspection ResultOfMethodCallIgnored
         scripts.mkdirs();
