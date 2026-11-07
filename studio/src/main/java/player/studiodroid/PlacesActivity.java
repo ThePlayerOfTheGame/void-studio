@@ -67,7 +67,8 @@ public class PlacesActivity extends Activity {
     /** The touch layout's File > New ("new") or File > Recent ("recent"). */
     static final String EXTRA_START = "start";
     /** From the home screen's hand-off (HomeActivity.toPlaces): its background and the mark's size. */
-    static final String EXTRA_SPLASH_BG = "splashBg", EXTRA_SPLASH_SIZE = "splashSize";
+    static final String EXTRA_SPLASH_BG = "splashBg", EXTRA_SPLASH_SIZE = "splashSize",
+            EXTRA_SPLASH_T0 = "splashT0", EXTRA_SPLASH_MS = "splashMs", EXTRA_SPLASH_PATH = "splashPath";
     private boolean desktop;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -876,68 +877,74 @@ public class PlacesActivity extends Activity {
         Window w = getWindow();
         w.setStatusBarColor(bg);
         w.setNavigationBarColor(bg);
-        // Start once this screen has drawn beneath the cover, so the reveal never shows a blank page.
-        cover.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
-            @Override
-            public boolean onPreDraw() {
-                cover.getViewTreeObserver().removeOnPreDrawListener(this);
-                cover.postDelayed(() -> bounceAndZoom(cover, mark, w, bg), 60);
-                return true;
+        // The home screen started this screen during its mark's last hop: carry on with the same bounce
+        // from the same moment, then zoom. Arriving after the bounce ended, zoom straight away.
+        float[] path = getIntent().getFloatArrayExtra(EXTRA_SPLASH_PATH);
+        long ms = getIntent().getLongExtra(EXTRA_SPLASH_MS, 0);
+        float done = ms <= 0 || path == null ? 1f
+                : Math.min(1f, (android.os.SystemClock.uptimeMillis() - getIntent().getLongExtra(EXTRA_SPLASH_T0, 0)) / (float) ms);
+        if (done >= HomeActivity.SPLASH_ZOOM_AT) {
+            cover.post(() -> zoomIn(cover, mark, w, bg));
+            return;
+        }
+        float inv = 1f / HomeActivity.SPLASH_SCALE;
+        HomeActivity.glidePose(mark, done, path[0], path[1], path[2], inv, -1f);
+        android.animation.ValueAnimator rest = android.animation.ValueAnimator.ofFloat(done, 1f);
+        rest.setDuration(Math.max(1, Math.round(HomeActivity.SPLASH_MS * (1 - done))));
+        rest.setInterpolator(new android.view.animation.LinearInterpolator());
+        boolean[] zoomed = {false};
+        Runnable zoom = () -> {
+            if (zoomed[0])
+                return;
+            zoomed[0] = true;
+            zoomIn(cover, mark, w, bg);   // from the pose it is in: the zoom animates from current values
+        };
+        rest.addUpdateListener(a -> {
+            float t = (float) a.getAnimatedValue();
+            if (zoomed[0])
+                return;
+            HomeActivity.glidePose(mark, t, path[0], path[1], path[2], inv, -1f);
+            if (t >= HomeActivity.SPLASH_ZOOM_AT) {
+                a.cancel();
+                zoom.run();
             }
         });
+        rest.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator a) {
+                zoom.run();
+            }
+        });
+        rest.start();
     }
 
     /**
-     * The logo's entrance into this screen: two squash-and-stretch hops with a little spin, a settle,
-     * then a zoom into its ring that grows past the screen while the cover fades to reveal the list.
-     * With animations turned off in Android's settings every step takes no time and the list shows.
+     * The end of the hand-off (the home screen did the bounces on the way): the mark zooms into its
+     * ring, growing past the screen and turning a little, while the cover and the bar colours fade to
+     * this screen. With Android's animations off it takes no time.
      */
-    private void bounceAndZoom(FrameLayout cover, ImageView mark, Window w, int bg) {
-        float size = mark.getWidth();
-        // Squash and stretch happen at the mark's feet: the lowest corner of the tilted square is
-        // about 79 of the drawing's 108 units down.
-        mark.setPivotX(size / 2f);
-        mark.setPivotY(size * 79f / 108f);
-        float hop = size * 0.42f;
-        android.animation.AnimatorSet bounce = new android.animation.AnimatorSet();
-        bounce.playSequentially(
-                pose(mark, 90, new android.view.animation.DecelerateInterpolator(), 0, 0, 1.14f, 0.86f),          // crouch
-                pose(mark, 230, new android.view.animation.DecelerateInterpolator(1.6f), -hop, 14, 0.9f, 1.12f),   // up
-                pose(mark, 190, new android.view.animation.AccelerateInterpolator(1.6f), 0, 20, 1f, 1f),           // down
-                pose(mark, 70, new android.view.animation.DecelerateInterpolator(), 0, 20, 1.18f, 0.82f),          // land
-                pose(mark, 170, new android.view.animation.DecelerateInterpolator(1.6f), -hop * 0.45f, 6, 0.95f, 1.06f),
-                pose(mark, 150, new android.view.animation.AccelerateInterpolator(1.6f), 0, 0, 1f, 1f),
-                pose(mark, 60, new android.view.animation.DecelerateInterpolator(), 0, 0, 1.08f, 0.92f),
-                pose(mark, 220, new android.view.animation.OvershootInterpolator(3f), 0, 0, 1f, 1f));            // settle
-        bounce.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(android.animation.Animator a) {
-                // Into the ring at the mark's centre: it grows past the screen while the cover fades.
-                mark.setPivotY(size / 2f);
-                android.animation.Animator zoom = pose(mark, 460, new android.view.animation.AccelerateInterpolator(2.2f),
-                        0, -25, 14f, 14f);
-                android.animation.ObjectAnimator fade = android.animation.ObjectAnimator.ofFloat(mark, View.ALPHA, 0f);
-                fade.setStartDelay(260);
-                fade.setDuration(200);
-                zoom.start();
-                fade.start();
-                cover.animate().alpha(0).setStartDelay(220).setDuration(260)
-                        .withEndAction(() -> frame.removeView(cover)).start();
-                android.animation.ValueAnimator bars = android.animation.ValueAnimator.ofObject(
-                        new android.animation.ArgbEvaluator(), bg, NAV);
-                bars.setStartDelay(220);
-                bars.setDuration(260);
-                bars.addUpdateListener(v -> {
-                    w.setStatusBarColor((int) v.getAnimatedValue());
-                    w.setNavigationBarColor((int) v.getAnimatedValue());
-                });
-                bars.start();
-            }
+    private void zoomIn(FrameLayout cover, ImageView mark, Window w, int bg) {
+        android.animation.Animator zoom = pose(mark, 420, new android.view.animation.AccelerateInterpolator(2.2f),
+                0, -25, 14f, 14f);
+        android.animation.ObjectAnimator fade = android.animation.ObjectAnimator.ofFloat(mark, View.ALPHA, 0f);
+        fade.setStartDelay(230);
+        fade.setDuration(190);
+        zoom.start();
+        fade.start();
+        cover.animate().alpha(0).setStartDelay(190).setDuration(250)
+                .withEndAction(() -> frame.removeView(cover)).start();
+        android.animation.ValueAnimator bars = android.animation.ValueAnimator.ofObject(
+                new android.animation.ArgbEvaluator(), bg, NAV);
+        bars.setStartDelay(190);
+        bars.setDuration(250);
+        bars.addUpdateListener(v -> {
+            w.setStatusBarColor((int) v.getAnimatedValue());
+            w.setNavigationBarColor((int) v.getAnimatedValue());
         });
-        bounce.start();
+        bars.start();
     }
 
-    /** One step of the bounce: the mark moves to this height, turn and squash over MS. */
+    /** The mark moves to this height, turn and squash over MS. */
     private static android.animation.Animator pose(View v, long ms, android.animation.TimeInterpolator ease,
                                                    float y, float turn, float sx, float sy) {
         android.animation.ObjectAnimator a = android.animation.ObjectAnimator.ofPropertyValuesHolder(v,

@@ -305,10 +305,16 @@ public class HomeActivity extends Activity {
     /** How much the mark grows on its way to the middle of the screen. */
     static final float SPLASH_SCALE = 1.25f;
 
+    /** How long the mark takes to bounce from its corner to the middle, and how many hops. */
+    static final long SPLASH_MS = 620;
+    private static final int SPLASH_HOPS = 3;
+    private ValueAnimator glide;
+
     /**
-     * The hand-off to the Places screen: everything but the mark fades, the mark glides to the middle
-     * of the screen, and Places opens without a window animation behind a cover with the same mark in
-     * the same place (PlacesActivity.playSplash), which then fades into the list.
+     * The hand-off to the Places screen: everything but the mark fades while the mark bounces to the
+     * middle of the screen (hops that get smaller, a squash at each landing, one full turn), and Places
+     * opens without a window animation behind a cover with the same mark in the same place
+     * (PlacesActivity.playSplash), which zooms into it to reveal the list.
      */
     private void toPlaces(Intent places, Intent below) {
         if (leaving)
@@ -323,25 +329,84 @@ public class HomeActivity extends Activity {
         for (int i = 0; i < box.getChildCount(); i++)
             if (box.getChildAt(i) != mark)
                 box.getChildAt(i).animate().alpha(0).setDuration(130).start();
-        mark.animate().translationX(cx - mx).translationY(cy - my).scaleX(SPLASH_SCALE).scaleY(SPLASH_SCALE)
-                .setDuration(340).setInterpolator(new android.view.animation.DecelerateInterpolator(1.8f))
-                .withEndAction(() -> {
-                    places.putExtra(PlacesActivity.EXTRA_SPLASH_BG, BG)
-                            .putExtra(PlacesActivity.EXTRA_SPLASH_SIZE, Math.round(mark.getWidth() * SPLASH_SCALE));
-                    Bundle quiet = android.app.ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle();
-                    // Mobile mode puts Places above the display. Both go in one call: Android creates
-                    // only the top one now, so the display's grey never shows between the two screens
-                    // (started one after the other it did, for about 250 ms).
-                    if (below != null)
-                        startActivities(new Intent[] {below, places}, quiet);
-                    else
-                        startActivity(places, quiet);
-                }).start();
+        float dx = cx - mx, dy = cy - my, hop = mark.getHeight() * 0.32f;
+        // Places is started before the bounce ends, while the last small hop plays: building it holds
+        // the UI thread briefly, and its cover picks up the same bounce from the same moment
+        // (glidePose with SPLASH_T0), so the switch lands mid-motion instead of adding a pause after it.
+        long t0 = android.os.SystemClock.uptimeMillis();
+        float scale = android.provider.Settings.Global.getFloat(getContentResolver(),
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
+        places.putExtra(PlacesActivity.EXTRA_SPLASH_BG, BG)
+                .putExtra(PlacesActivity.EXTRA_SPLASH_SIZE, Math.round(mark.getWidth() * SPLASH_SCALE))
+                .putExtra(PlacesActivity.EXTRA_SPLASH_T0, t0)
+                .putExtra(PlacesActivity.EXTRA_SPLASH_MS, Math.round(SPLASH_MS * scale))
+                .putExtra(PlacesActivity.EXTRA_SPLASH_PATH, new float[] {dx, dy, hop});
+        boolean[] launched = {false};
+        Runnable launch = () -> {
+            if (launched[0])
+                return;
+            launched[0] = true;
+            Bundle quiet = android.app.ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle();
+            // Mobile mode puts Places above the display. Both go in one call: Android creates only the
+            // top one now, so the display's grey never shows between the two screens (started one after
+            // the other it did, for about 250 ms).
+            if (below != null)
+                startActivities(new Intent[] {below, places}, quiet);
+            else
+                startActivity(places, quiet);
+        };
+        glide = ValueAnimator.ofFloat(0f, 1f);
+        glide.setDuration(SPLASH_MS);
+        glide.setInterpolator(new android.view.animation.LinearInterpolator());
+        glide.addUpdateListener(an -> {
+            float t = (float) an.getAnimatedValue();
+            glidePose(mark, t, dx, dy, hop, 1f, 0f);
+            if (t >= SPLASH_LAUNCH_AT && leaving)
+                mark.post(launch);
+        });
+        glide.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator a) {
+                if (leaving)
+                    launch.run();   // animations off: the update above may never have reached SPLASH_LAUNCH_AT
+            }
+        });
+        glide.start();
+    }
+
+    /**
+     * Fraction of the bounce at which Places is started: just before the second landing (2/3), so the
+     * moment the UI thread spends creating Places falls on a squash, where the mark is still anyway.
+     */
+    private static final float SPLASH_LAUNCH_AT = 0.64f;
+    /** The Places cover starts its zoom here, not after the last, nearly motionless bit of the hop. */
+    static final float SPLASH_ZOOM_AT = 0.9f;
+
+    /**
+     * The mark's pose T (0..1) along its bounce to the middle of the screen, shared by both screens so
+     * the hand-off can happen mid-motion. D (dx, dy) is the whole trip; OFFSET 0 moves from the start
+     * (home screen), -1 arrives at the view's own spot (the Places cover's mark, which sits in the
+     * middle). SIZE scales the result (the cover's mark is already drawn SPLASH_SCALE larger).
+     */
+    static void glidePose(View v, float t, float dx, float dy, float hop, float size, float offset) {
+        float travel = 1 - (1 - t) * (1 - t);                  // along the path, slowing at the end
+        float arc = Math.abs((float) Math.sin(Math.PI * SPLASH_HOPS * t));
+        float decay = (1 - t) * (1 - t * 0.35f);               // each hop lower than the last
+        // Near each landing (arc close to 0) it squashes; in the air it stretches a little.
+        float contact = Math.max(0f, 1f - arc * 5f) * (1 - t);
+        float grow = (1 + (SPLASH_SCALE - 1) * travel) * size;
+        v.setTranslationX(dx * (travel + offset));
+        v.setTranslationY(dy * (travel + offset) - hop * arc * decay);
+        v.setRotation(t >= 1 ? 0 : 360f * travel);
+        v.setScaleX(grow * (1 + 0.16f * contact - 0.04f * arc * decay));
+        v.setScaleY(grow * (1 - 0.16f * contact + 0.06f * arc * decay));
     }
 
     /** Back from Places: the screen as it was. */
     private void resetSplash() {
         leaving = false;
+        if (glide != null)
+            glide.cancel();
         if (box == null)
             return;
         for (int i = 0; i < box.getChildCount(); i++)
@@ -352,6 +417,7 @@ public class HomeActivity extends Activity {
         mark.setTranslationY(0);
         mark.setScaleX(1);
         mark.setScaleY(1);
+        mark.setRotation(0);
     }
 
     private void openDesktop() {
