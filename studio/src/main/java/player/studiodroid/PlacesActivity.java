@@ -881,24 +881,73 @@ public class PlacesActivity extends Activity {
             @Override
             public boolean onPreDraw() {
                 cover.getViewTreeObserver().removeOnPreDrawListener(this);
-                cover.postDelayed(() -> {
-                    mark.animate().scaleX(0.8f).scaleY(0.8f).alpha(0).setDuration(240)
-                            .setInterpolator(new android.view.animation.AccelerateInterpolator(1.4f)).start();
-                    android.animation.ValueAnimator bars = android.animation.ValueAnimator.ofObject(
-                            new android.animation.ArgbEvaluator(), bg, NAV);
-                    bars.setStartDelay(100);
-                    bars.setDuration(280);
-                    bars.addUpdateListener(a -> {
-                        w.setStatusBarColor((int) a.getAnimatedValue());
-                        w.setNavigationBarColor((int) a.getAnimatedValue());
-                    });
-                    bars.start();
-                    cover.animate().alpha(0).setStartDelay(100).setDuration(280)
-                            .withEndAction(() -> frame.removeView(cover)).start();
-                }, 80);
+                cover.postDelayed(() -> bounceAndZoom(cover, mark, w, bg), 60);
                 return true;
             }
         });
+    }
+
+    /**
+     * The logo's entrance into this screen: two squash-and-stretch hops with a little spin, a settle,
+     * then a zoom into its ring that grows past the screen while the cover fades to reveal the list.
+     * With animations turned off in Android's settings every step takes no time and the list shows.
+     */
+    private void bounceAndZoom(FrameLayout cover, ImageView mark, Window w, int bg) {
+        float size = mark.getWidth();
+        // Squash and stretch happen at the mark's feet: the lowest corner of the tilted square is
+        // about 79 of the drawing's 108 units down.
+        mark.setPivotX(size / 2f);
+        mark.setPivotY(size * 79f / 108f);
+        float hop = size * 0.42f;
+        android.animation.AnimatorSet bounce = new android.animation.AnimatorSet();
+        bounce.playSequentially(
+                pose(mark, 90, new android.view.animation.DecelerateInterpolator(), 0, 0, 1.14f, 0.86f),          // crouch
+                pose(mark, 230, new android.view.animation.DecelerateInterpolator(1.6f), -hop, 14, 0.9f, 1.12f),   // up
+                pose(mark, 190, new android.view.animation.AccelerateInterpolator(1.6f), 0, 20, 1f, 1f),           // down
+                pose(mark, 70, new android.view.animation.DecelerateInterpolator(), 0, 20, 1.18f, 0.82f),          // land
+                pose(mark, 170, new android.view.animation.DecelerateInterpolator(1.6f), -hop * 0.45f, 6, 0.95f, 1.06f),
+                pose(mark, 150, new android.view.animation.AccelerateInterpolator(1.6f), 0, 0, 1f, 1f),
+                pose(mark, 60, new android.view.animation.DecelerateInterpolator(), 0, 0, 1.08f, 0.92f),
+                pose(mark, 220, new android.view.animation.OvershootInterpolator(3f), 0, 0, 1f, 1f));            // settle
+        bounce.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator a) {
+                // Into the ring at the mark's centre: it grows past the screen while the cover fades.
+                mark.setPivotY(size / 2f);
+                android.animation.Animator zoom = pose(mark, 460, new android.view.animation.AccelerateInterpolator(2.2f),
+                        0, -25, 14f, 14f);
+                android.animation.ObjectAnimator fade = android.animation.ObjectAnimator.ofFloat(mark, View.ALPHA, 0f);
+                fade.setStartDelay(260);
+                fade.setDuration(200);
+                zoom.start();
+                fade.start();
+                cover.animate().alpha(0).setStartDelay(220).setDuration(260)
+                        .withEndAction(() -> frame.removeView(cover)).start();
+                android.animation.ValueAnimator bars = android.animation.ValueAnimator.ofObject(
+                        new android.animation.ArgbEvaluator(), bg, NAV);
+                bars.setStartDelay(220);
+                bars.setDuration(260);
+                bars.addUpdateListener(v -> {
+                    w.setStatusBarColor((int) v.getAnimatedValue());
+                    w.setNavigationBarColor((int) v.getAnimatedValue());
+                });
+                bars.start();
+            }
+        });
+        bounce.start();
+    }
+
+    /** One step of the bounce: the mark moves to this height, turn and squash over MS. */
+    private static android.animation.Animator pose(View v, long ms, android.animation.TimeInterpolator ease,
+                                                   float y, float turn, float sx, float sy) {
+        android.animation.ObjectAnimator a = android.animation.ObjectAnimator.ofPropertyValuesHolder(v,
+                android.animation.PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, y),
+                android.animation.PropertyValuesHolder.ofFloat(View.ROTATION, turn),
+                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, sx),
+                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, sy));
+        a.setDuration(ms);
+        a.setInterpolator(ease);
+        return a;
     }
 
     private void drawDrawer() {
