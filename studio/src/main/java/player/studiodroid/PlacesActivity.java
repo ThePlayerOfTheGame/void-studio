@@ -919,23 +919,39 @@ public class PlacesActivity extends Activity {
     }
 
     /**
-     * The end of the hand-off (the home screen did the bounces on the way): the mark zooms into its
-     * ring, growing past the screen and turning a little, while the cover and the bar colours fade to
-     * this screen. With Android's animations off it takes no time.
+     * The end of the hand-off (the home screen did the bounces on the way): the mark swivels forward,
+     * then turns back upright while it zooms into its ring, growing past the screen, as the cover and
+     * the bar colours fade to this screen. With Android's animations off it takes no time.
      */
     private void zoomIn(FrameLayout cover, ImageView mark, Window w, int bg) {
-        android.animation.Animator zoom = pose(mark, 420, new android.view.animation.AccelerateInterpolator(2.2f),
-                0, -25, 14f, 14f);
+        mark.setPivotX(mark.getWidth() / 2f);
+        mark.setPivotY(mark.getHeight() / 2f);
+        // Swivel forward, then turn back upright (eased out, so it starts at once) while the zoom
+        // into the ring speeds up.
+        android.animation.Animator swivel = pose(mark, 140, new android.view.animation.DecelerateInterpolator(1.6f),
+                0, 28, 1.05f, 0.96f);
+        android.animation.ObjectAnimator back = android.animation.ObjectAnimator.ofFloat(mark, View.ROTATION, 0f);
+        back.setDuration(340);
+        back.setInterpolator(new android.view.animation.DecelerateInterpolator(1.4f));
+        android.animation.ObjectAnimator grow = android.animation.ObjectAnimator.ofPropertyValuesHolder(mark,
+                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, 14f),
+                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, 14f));
+        grow.setDuration(420);
+        grow.setInterpolator(new android.view.animation.AccelerateInterpolator(1.5f));
+        android.animation.AnimatorSet zoomBack = new android.animation.AnimatorSet();
+        zoomBack.playTogether(back, grow);
+        android.animation.AnimatorSet zoom = new android.animation.AnimatorSet();
+        zoom.playSequentially(swivel, zoomBack);
         android.animation.ObjectAnimator fade = android.animation.ObjectAnimator.ofFloat(mark, View.ALPHA, 0f);
-        fade.setStartDelay(230);
+        fade.setStartDelay(140 + 220);
         fade.setDuration(190);
         zoom.start();
         fade.start();
-        cover.animate().alpha(0).setStartDelay(190).setDuration(250)
+        cover.animate().alpha(0).setStartDelay(140 + 170).setDuration(250)
                 .withEndAction(() -> frame.removeView(cover)).start();
         android.animation.ValueAnimator bars = android.animation.ValueAnimator.ofObject(
                 new android.animation.ArgbEvaluator(), bg, NAV);
-        bars.setStartDelay(190);
+        bars.setStartDelay(140 + 170);
         bars.setDuration(250);
         bars.addUpdateListener(v -> {
             w.setStatusBarColor((int) v.getAnimatedValue());
