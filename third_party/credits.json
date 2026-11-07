@@ -1,0 +1,358 @@
+{
+  "_comment": "The single list of everything Void Studio is built from or works with. tools/credits.py turns it into CREDITS.md; the app's Credits screen reads it from its assets (third_party/). 'licenses' are files in third_party/licenses/. 'how' is one of: compiled, bundled, device (downloaded or installed on the phone by setup, never shipped by us), tooling.",
+  "groups": [
+    {
+      "title": "Built into the app",
+      "items": [
+        {
+          "name": "Termux:X11",
+          "url": "https://github.com/termux/termux-x11",
+          "use": "The X server and display Void Studio is built on: the lorie module (native X server and renderer), lorie-app and shell-loader. Void Studio is a fork of it.",
+          "license": "GPL-3.0",
+          "how": "compiled",
+          "licenses": [
+            "gpl-3.0.txt"
+          ],
+          "requires": "Anything distributed that contains it is licensed under the GPL-3.0 as a whole, with its complete source code available to everyone who gets the app, its notices kept, and changes marked.",
+          "complies": "Void Studio is GPL-3.0 (LICENSE). This repository is the complete source; the git history shows every change made to Termux:X11's code."
+        },
+        {
+          "name": "X.Org Server and X11 libraries",
+          "url": "https://gitlab.freedesktop.org/xorg",
+          "use": "xserver, libX11, libXau, libXdmcp, libXfont, libfontenc, libxkbfile, libxshmfence, xtrans, libxcvt, xkbcomp and xorgproto, compiled into Termux:X11's native library.",
+          "license": "MIT / X11 and similar permissive licenses",
+          "how": "compiled",
+          "licenses": [
+            "xorg.txt"
+          ],
+          "requires": "Keep their copyright and permission notices with every copy.",
+          "complies": "Collected from the submodules by tools/collect-notices.sh and shipped inside the app (Credits screen)."
+        },
+        {
+          "name": "pixman",
+          "url": "https://gitlab.freedesktop.org/pixman/pixman",
+          "use": "Pixel compositing in the X server.",
+          "license": "MIT",
+          "how": "compiled",
+          "licenses": [
+            "pixman.txt"
+          ],
+          "requires": "Keep the copyright and permission notice.",
+          "complies": "Shipped inside the app."
+        },
+        {
+          "name": "libepoxy",
+          "url": "https://github.com/anholt/libepoxy",
+          "use": "OpenGL function loading for the display renderer.",
+          "license": "MIT",
+          "how": "compiled",
+          "licenses": [
+            "libepoxy.txt"
+          ],
+          "requires": "Keep the copyright and permission notice.",
+          "complies": "Shipped inside the app."
+        },
+        {
+          "name": "libtirpc",
+          "url": "https://git.linux-nfs.org/?p=steved/libtirpc.git",
+          "use": "RPC support the X server is built with.",
+          "license": "BSD-3-Clause",
+          "how": "compiled",
+          "licenses": [
+            "libtirpc.txt"
+          ],
+          "requires": "Reproduce the copyright notice, conditions and disclaimer with binaries; do not use the authors' names to promote the app.",
+          "complies": "Shipped inside the app."
+        },
+        {
+          "name": "bzip2",
+          "url": "https://gitlab.com/bzip2/bzip2",
+          "use": "Compressed font support in the X server.",
+          "license": "bzip2-1.0.6 (BSD-style)",
+          "how": "compiled",
+          "licenses": [
+            "bzip2.txt"
+          ],
+          "requires": "Reproduce the copyright notice, conditions and disclaimer with binaries.",
+          "complies": "Shipped inside the app."
+        },
+        {
+          "name": "xkeyboard-config",
+          "url": "https://gitlab.freedesktop.org/xkeyboard-config/xkeyboard-config",
+          "use": "Keyboard layout data for the X server (assets/xkb.zip).",
+          "license": "MIT / X11 style",
+          "how": "bundled",
+          "licenses": [
+            "xkeyboard-config.txt"
+          ],
+          "requires": "Keep the copyright and permission notices.",
+          "complies": "Shipped inside the app."
+        },
+        {
+          "name": "XZ for Java 1.10",
+          "url": "https://tukaani.org/xz/java.html",
+          "use": "Unpacks the Void Linux image during setup.",
+          "license": "0BSD",
+          "how": "compiled",
+          "licenses": [
+            "xz-java.txt"
+          ],
+          "requires": "Nothing.",
+          "complies": "Credited here anyway."
+        },
+        {
+          "name": "AndroidX (AppCompat, Preference, Lifecycle) and the Kotlin standard library",
+          "url": "https://developer.android.com/jetpack/androidx",
+          "use": "Android support libraries used by Termux:X11 and the app.",
+          "license": "Apache-2.0",
+          "how": "compiled",
+          "licenses": [
+            "apache-2.0.txt"
+          ],
+          "requires": "Include the Apache License and any NOTICE text with copies; state changes made to their files (none are made).",
+          "complies": "The Apache License ships inside the app."
+        }
+      ]
+    },
+    {
+      "title": "Shipped with the app (prebuilt binaries)",
+      "items": [
+        {
+          "name": "PRoot (Termux's fork) 5.1.107.98",
+          "url": "https://github.com/termux/proot",
+          "use": "Runs the Void Linux userland without root (assets/bin, as libproot.so and its loaders).",
+          "license": "GPL-2.0-or-later",
+          "how": "bundled",
+          "licenses": [
+            "gpl-2.0.txt"
+          ],
+          "requires": "Pass on the GPL-2.0 text and make the exact source of the shipped binaries available to everyone who gets them.",
+          "complies": "The binaries are Termux's own packages, fetched with checksums by tools/fetch-proot.sh. Their source: https://github.com/termux/proot (build recipe: https://github.com/termux/termux-packages/tree/master/packages/proot). The only change is the library name it loads (libtalloc.so.2 -> libtalloc.so), made by that script."
+        },
+        {
+          "name": "talloc 2.5.0",
+          "url": "https://talloc.samba.org",
+          "use": "Memory allocator PRoot needs (libtalloc.so).",
+          "license": "LGPL-3.0-or-later",
+          "how": "bundled",
+          "licenses": [
+            "lgpl-3.0.txt",
+            "gpl-3.0.txt"
+          ],
+          "requires": "Pass on the LGPL-3.0 and GPL-3.0 texts, make its source available, and let users replace the library (it is a separate shared library).",
+          "complies": "Termux's package, fetched by tools/fetch-proot.sh. Source: https://www.samba.org/ftp/talloc/talloc-2.5.0.tar.gz (recipe: https://github.com/termux/termux-packages/tree/master/packages/libtalloc). Shipped as its own .so; renamed, not modified."
+        },
+        {
+          "name": "libandroid-shmem 0.7",
+          "url": "https://github.com/termux/libandroid-shmem",
+          "use": "System V shared memory for PRoot on Android.",
+          "license": "BSD-3-Clause",
+          "how": "bundled",
+          "licenses": [
+            "libandroid-shmem.txt"
+          ],
+          "requires": "Reproduce the copyright notice, conditions and disclaimer with binaries.",
+          "complies": "Shipped inside the app."
+        },
+        {
+          "name": "box64 0.4.4",
+          "url": "https://github.com/ptitSeb/box64",
+          "use": "Runs x86_64 Wine on ARM phones without ARMv8.1 atomics (assets/rootfs-extra-void-aarch64.tgz).",
+          "license": "MIT",
+          "how": "bundled",
+          "licenses": [
+            "box64.txt"
+          ],
+          "requires": "Keep the copyright and permission notice.",
+          "complies": "Built unmodified from the v0.4.4 tag (docs/BUILDING.md, tools/build-void-extras.sh); notice shipped inside the app."
+        },
+        {
+          "name": "FEX (FEX-2610)",
+          "url": "https://github.com/FEX-Emu/FEX",
+          "use": "ARM64EC and WOW64 x86 translation for Wine on ARMv8.1+ phones (libarm64ecfex, libwow64fex).",
+          "license": "MIT, with bundled BSD/MIT/Boost/public-domain libraries",
+          "how": "bundled",
+          "licenses": [
+            "fex.txt"
+          ],
+          "requires": "Keep FEX's notice and those of the libraries built into it (vixl, SoftFloat, xxHash, Zydis, fmt, range-v3, cephes, tiny-json, unordered_dense, rpmalloc).",
+          "complies": "Built with FEX's own Wine recipe (docs/BUILDING.md); all of those notices are in one file shipped inside the app."
+        },
+        {
+          "name": "Mesa 26.2.5 (Turnip Vulkan driver)",
+          "url": "https://mesa3d.org",
+          "use": "Vulkan on Adreno GPUs through kgsl (opt/turnip in the extras archive).",
+          "license": "MIT",
+          "how": "bundled",
+          "licenses": [
+            "mesa.txt"
+          ],
+          "requires": "Keep the copyright and permission notice.",
+          "complies": "Built from the 26.2.5 release with one patch, tools/turnip/cached-export.patch (in this repository); notice shipped inside the app."
+        },
+        {
+          "name": "mingw-w64 and LLVM/GCC runtimes",
+          "url": "https://www.mingw-w64.org",
+          "use": "Compilers for Void Studio's small Windows helpers (studiomenu.dll, studiomultitouch.dll, studiowin.exe, ...); parts of their runtimes are linked into them.",
+          "license": "mingw-w64 runtime license (public domain / ZPL / BSD-style); GCC runtime exception; Apache-2.0 WITH LLVM-exception",
+          "how": "bundled",
+          "licenses": [
+            "mingw-w64-runtime.txt"
+          ],
+          "requires": "Keep the mingw-w64 runtime's notices. The GCC and LLVM runtime exceptions put no conditions on compiled programs.",
+          "complies": "The helpers' source is in tools/; the runtime notice ships inside the app."
+        },
+        {
+          "name": "WebStudio",
+          "url": "",
+          "use": "The browser-based touch editor bundled as assets/webstudio.tgz, by the author of Void Studio (built from its android branch by tools/pack-webstudio.sh). It vendors CodeMirror 5 and two typefaces, credited below.",
+          "license": "GPL-3.0 (as part of Void Studio)",
+          "how": "bundled",
+          "licenses": [],
+          "requires": "The same as Void Studio.",
+          "complies": "Its source is in the archive itself."
+        },
+        {
+          "name": "CodeMirror 5",
+          "url": "https://codemirror.net/5/",
+          "use": "The script editor in the bundled WebStudio.",
+          "license": "MIT",
+          "how": "bundled",
+          "licenses": [
+            "codemirror.txt"
+          ],
+          "requires": "Keep the copyright and permission notice.",
+          "complies": "Shipped inside the app."
+        },
+        {
+          "name": "Bricolage Grotesque",
+          "url": "https://github.com/ateliertriay/bricolage",
+          "use": "A typeface in the bundled WebStudio.",
+          "license": "OFL-1.1",
+          "how": "bundled",
+          "licenses": [
+            "bricolage-grotesque.txt"
+          ],
+          "requires": "Ship the font with its copyright notice and the OFL text; do not sell the font by itself.",
+          "complies": "Shipped inside the app."
+        },
+        {
+          "name": "Commit Mono",
+          "url": "https://github.com/eigilnikolajsen/commit-mono",
+          "use": "The code typeface in the bundled WebStudio.",
+          "license": "MIT",
+          "how": "bundled",
+          "licenses": [
+            "commit-mono.txt"
+          ],
+          "requires": "Keep the copyright and permission notice.",
+          "complies": "Shipped inside the app."
+        }
+      ]
+    },
+    {
+      "title": "Downloaded or installed on the phone by setup",
+      "items": [
+        {
+          "name": "Void Linux and XBPS",
+          "url": "https://voidlinux.org",
+          "use": "The Linux userland Wine runs in (glibc ROOTFS 20250202 and packages from Void's mirrors, including Python, PulseAudio and Mesa's lavapipe).",
+          "license": "Various open-source licenses (XBPS and void-packages: BSD-2-Clause)",
+          "how": "device",
+          "licenses": [],
+          "requires": "Nothing of Void Studio: Void's servers distribute it, with its licenses inside the image (/usr/share/licenses).",
+          "complies": "Downloaded from Void's own servers with pinned checksums."
+        },
+        {
+          "name": "Soda (Bottles' Wine build) 11.0-10",
+          "url": "https://github.com/bottlesdevs/wine",
+          "use": "Wine, which runs Roblox Studio.",
+          "license": "LGPL-2.1-or-later (Wine), plus its bundled components' licenses",
+          "how": "device",
+          "licenses": [],
+          "requires": "Nothing of Void Studio: Bottles distributes it with its source.",
+          "complies": "Downloaded from Bottles' GitHub releases with a pinned checksum. The Wine project: https://www.winehq.org"
+        },
+        {
+          "name": "DXVK 2.3.1",
+          "url": "https://github.com/doitsujin/dxvk",
+          "use": "Direct3D on Vulkan for Roblox Studio.",
+          "license": "Zlib",
+          "how": "device",
+          "licenses": [
+            "dxvk.txt"
+          ],
+          "requires": "Nothing of Void Studio (downloaded from DXVK's releases).",
+          "complies": "Downloaded with a pinned checksum; credited here."
+        },
+        {
+          "name": "Microsoft Edge WebView2 Runtime (Fixed Version)",
+          "url": "https://developer.microsoft.com/microsoft-edge/webview2/",
+          "use": "Roblox Studio's embedded browser.",
+          "license": "Microsoft Software License Terms",
+          "how": "device",
+          "licenses": [],
+          "requires": "Its terms are Microsoft's; Void Studio does not redistribute it.",
+          "complies": "Downloaded from Microsoft on the phone, with a pinned checksum."
+        },
+        {
+          "name": "Roblox Studio",
+          "url": "https://create.roblox.com",
+          "use": "The editor Void Studio runs. Studio's own icons and colours shown by the app are read from the installed copy on the phone.",
+          "license": "Proprietary, (c) Roblox Corporation; Roblox Terms of Use",
+          "how": "device",
+          "licenses": [],
+          "requires": "Use is governed by Roblox's Terms of Use; it may not be redistributed.",
+          "complies": "Never bundled: Studio is downloaded from Roblox's servers on each phone (bring your own install), and the user signs in with their own account."
+        }
+      ]
+    },
+    {
+      "title": "Ideas and tools",
+      "items": [
+        {
+          "name": "Termux and termux-packages",
+          "url": "https://termux.dev",
+          "use": "The Android builds of PRoot, talloc and libandroid-shmem, and much of the know-how about running Linux userlands on Android.",
+          "license": "Various (packages under their own licenses)",
+          "how": "tooling",
+          "licenses": [],
+          "requires": "-",
+          "complies": "-"
+        },
+        {
+          "name": "Bottles",
+          "url": "https://usebottles.com",
+          "use": "Soda, and the desktop setup Void Studio's Wine configuration started from.",
+          "license": "GPL-3.0",
+          "how": "tooling",
+          "licenses": [],
+          "requires": "-",
+          "complies": "-"
+        },
+        {
+          "name": "Vinegar",
+          "url": "https://github.com/vinegarhq/vinegar",
+          "use": "The approach of installing Studio's packages directly from Roblox's package manifest (studioinstall.py is an independent implementation).",
+          "license": "GPL-3.0",
+          "how": "tooling",
+          "licenses": [],
+          "requires": "-",
+          "complies": "-"
+        },
+        {
+          "name": "Gradle wrapper",
+          "url": "https://gradle.org",
+          "use": "Builds the app.",
+          "license": "Apache-2.0",
+          "how": "tooling",
+          "licenses": [
+            "apache-2.0.txt"
+          ],
+          "requires": "-",
+          "complies": "-"
+        }
+      ]
+    }
+  ]
+}
