@@ -85,6 +85,29 @@ final class Runtime {
         return info.totalMem > 0 && info.totalMem < 5L * 1024L * 1024L * 1024L;
     }
 
+    /**
+     * 3 GB phones and smaller: unsupported. Studio peaks at about 2 GB (more under box64); a 2.7 GB
+     * Galaxy A20 was killed at the sign-in page, and a simulated 3 GB emulator took 7 minutes to open
+     * a place. Android reports 4 GB phones as about 3.5-3.8 GB and 3 GB phones as 2.7-2.9 GB, so the
+     * line sits between them. The app still runs; it only warns.
+     */
+    static boolean unsupportedRam(Context ctx) {
+        ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        if (am != null)
+            am.getMemoryInfo(info);
+        return info.totalMem > 0 && info.totalMem < 3300L * 1024L * 1024L;
+    }
+
+    /** The phone's RAM as Android reports it, in GB with one decimal ("2.7"). */
+    static String totalRamGb(Context ctx) {
+        ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        if (am != null)
+            am.getMemoryInfo(info);
+        return String.format(java.util.Locale.US, "%.1f", info.totalMem / (1024.0 * 1024.0 * 1024.0));
+    }
+
     /** Internal X11 size for mobile mode; the renderer scales this back to the phone's full view. */
     static int mobilePixels(Context ctx, int pixels) {
         return lowMemoryDevice(ctx) ? Math.max(1, Math.round(pixels * 0.60f)) : pixels;
