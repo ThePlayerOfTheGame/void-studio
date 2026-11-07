@@ -41,6 +41,14 @@ fetch() {  # fetch URL SHA256 FILE
     mv "$3.part" "$3"
 }
 
+need_space() {  # need_space MB WHAT: stop with a clear message instead of failing halfway through unpacking
+    local free
+    free=$(df -Pm /root 2>/dev/null | awk 'NR == 2 { print $4 }')
+    [ -z "$free" ] || [ "$free" -ge "$1" ] && return 0
+    say "not enough storage for $2: it needs about $1 MB and the phone has $free MB free. Free up space, then run setup again"
+    exit 1
+}
+
 void_prepare() {
     . /etc/os-release
     [ "$ID" = void ] || { say "refusing to install Void packages into a different distribution"; exit 1; }
@@ -51,7 +59,10 @@ void_prepare() {
     repo=https://repo-default.voidlinux.org/current
     [ "$SD_ARCH" = aarch64 ] && repo="$repo/aarch64"
     printf 'repository=%s\n' "$repo" > /etc/xbps.d/00-repository-main.conf
-    printf 'syslog=false\n' > /etc/xbps.d/90-studio-droid.conf
+    # Nobody reads man pages or program translations in here, and phone storage is short (a 32 GB
+    # phone had 1.4 GB left): don't unpack them (about 120 MB).
+    printf 'syslog=false\nnoextract=/usr/share/man/*\nnoextract=/usr/share/doc/*\nnoextract=/usr/share/info/*\nnoextract=/usr/share/locale/*\n' \
+        > /etc/xbps.d/90-studio-droid.conf
     rm -f /etc/resolv.conf
     printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf
 }
@@ -75,6 +86,9 @@ packages)
         # The bundled Turnip links these X/DRM/SPIR-V libraries. A minimal rootfs lacks them, the
         # Vulkan loader then silently ignores the ICD, and DXVK starts without VK_KHR_surface.
         extra="$extra libdrm libxshmfence xcb-util-keysyms libdisplay-info eudev-libudev libelf SPIRV-Tools"
+        # Turnip only drives Adreno through kgsl. Phones with Mali or PowerVR have no Vulkan ICD
+        # in the rootfs, so DXVK cannot start at all. Mesa's software Vulkan is slow but works.
+        [ -e /dev/kgsl-3d0 ] || extra="$extra mesa-vulkan-lavapipe"
     fi
     xbps-install -Sy $LIBS $extra
     if [ "$SD_ENGINE" = box64 ]; then
@@ -86,6 +100,10 @@ packages)
         printf 'repository=https://repo-default.voidlinux.org/current\n' > /opt/x86_64/etc/xbps.d/00-repository-main.conf
         XBPS_ARCH=x86_64 XBPS_TARGET_ARCH=x86_64 xbps-install -r /opt/x86_64 -Syu glibc $LIBS
     fi
+    # Downloaded packages stay in XBPS's cache (170 MB) and docs unpacked before noextract existed
+    # stay on disk; neither is needed once installed.
+    rm -f /var/cache/xbps/*.xbps /var/cache/xbps/*.sig* /opt/x86_64/var/cache/xbps/*.xbps /opt/x86_64/var/cache/xbps/*.sig*
+    rm -rf /usr/share/man/* /usr/share/doc/* /usr/share/info/* /usr/share/locale/*
     # Links Studio opens (sign-in via browser) go to Android's browser through the app.
     install -m 755 /opt/studio-droid/scripts/xdg-open /usr/local/bin/xdg-open
     say "packages done"
@@ -98,16 +116,18 @@ audio)
 components)
     mkdir -p /opt/downloads
     cd /opt/downloads
-    # The Wine build is tied to the translator selected by the app. A previous installation may
-    # have used box64; replace it before installing the ARM64EC/FEX build so the two runtimes are
-    # never mixed.
+    # The two Soda artifacts have different trees: ARM64EC/FEX ships aarch64-unix, x86_64 (box64
+    # or native) ships x86_64-unix. Test the tree rather than the .engine marker, which older
+    # installs lack, so an existing Wine is kept instead of being downloaded again.
+    if [ "$SD_ENGINE" = fex ]; then soda_unix=aarch64-unix; else soda_unix=x86_64-unix; fi
     engine_changed=0
-    if [ -x /opt/soda/bin/wine ] && [ "$(cat /opt/studio-droid/.engine 2>/dev/null || true)" != "$SD_ENGINE" ]; then
+    if [ -x /opt/soda/bin/wine ] && [ ! -d "/opt/soda/lib/wine/$soda_unix" ]; then
         say "switching Wine engine to $SD_ENGINE"
         rm -rf /opt/soda
         engine_changed=1
     fi
     if [ ! -x /opt/soda/bin/wine ]; then
+        need_space 1000 "Wine"   # the archive plus its unpacked tree
         case "$SD_ENGINE" in
             fex) fetch "$SODA_AARCH64_URL" "$SODA_AARCH64_SHA" soda.tar.xz ;;
             *)   fetch "$SODA_X86_64_URL" "$SODA_X86_64_SHA" soda.tar.xz ;;
@@ -116,11 +136,25 @@ components)
         rm -rf /opt/soda /opt/$SODA_VERSION-*
         tar xJf soda.tar.xz -C /opt && mv /opt/$SODA_VERSION-* /opt/soda && rm soda.tar.xz
     fi
+    # Record the engine now, before the prefix work below: a failure there used to leave the
+    # marker missing, so the next attempt deleted this Wine and downloaded it all over again.
+    printf '%s\n' "$SD_ENGINE" > /opt/studio-droid/.engine
     if [ "$SD_ENGINE" = box64 ] && [ -d /opt/soda/lib/wine/i386-unix ]; then
         # This box64 has no 32-bit x86 support (box32): Wine would try to start its 32-bit side
         # and box64 crashes on the failed exec. Without i386-unix Wine runs 64-bit only.
         mv /opt/soda/lib/wine/i386-unix /opt/soda/lib/wine/i386-unix.off
     fi
+    if [ "$SD_ENGINE" = box64 ]; then
+        # ...and its 32-bit Windows files are then never loaded (270 MB). A box64 install only ever
+        # switches to FEX, which downloads the other Soda build anyway.
+        rm -rf /opt/soda/lib/wine/i386-unix.off /opt/soda/lib/wine/i386-windows
+    fi
+    # wine-mono is turned off (env.sh) and Studio has no .NET code: drop Soda's copy and the one
+    # earlier setups installed into the prefix (C:\windows\mono and its cached .msi).
+    rm -rf /opt/soda/share/wine/mono "$WINEPREFIX/drive_c/windows/mono"
+    for msi in "$WINEPREFIX"/drive_c/windows/Installer/*.msi; do
+        [ -f "$msi" ] && grep -aqi "wine mono" "$msi" && rm -f "$msi"
+    done
     if [ "$SD_ENGINE" = fex ] && [ -d /opt/studio-droid/fex ]; then
         # FEX built from a newer release than the one bundled with Soda (see the app's notes).
         cp /opt/studio-droid/fex/*.dll /opt/soda/lib/wine/aarch64-windows/
@@ -132,6 +166,7 @@ components)
     $WINE --version
     python3 - "$SD_ARCH" "$SD_ENGINE" <<'PY'
 import ctypes
+import os
 import sys
 
 libraries = ["libX11.so.6", "libvulkan.so.1", "libgnutls.so.30"]
@@ -139,6 +174,8 @@ if sys.argv[1] == "aarch64":
     libraries.append("/opt/turnip/lib/libvulkan_freedreno.so")
     if sys.argv[2] == "fex":
         libraries.append("/opt/studio-droid/fex/libarm64ecfex.so")
+    elif not os.path.exists("/dev/kgsl-3d0"):
+        libraries.append("/usr/lib/libvulkan_lvp.so")
 for library in libraries:
     ctypes.CDLL(library)
 print("[studio-droid] native runtime libraries loaded successfully", flush=True)
@@ -177,10 +214,15 @@ PY
     } > /tmp/studio-droid.reg
     $WINE regedit /S /tmp/studio-droid.reg
     if [ "$SD_ENGINE" != native ] && [ ! -f "$WINEPREFIX/drive_c/webview2/$WEBVIEW2_VERSION/msedgewebview2.exe" ]; then
+        need_space 850 "WebView2"   # 300 MB archive, 520 MB unpacked
         fetch "$WEBVIEW2_URL" "$WEBVIEW2_SHA" webview2.cab
         say "unpacking WebView2 $WEBVIEW2_VERSION"
         rm -rf "$WEBVIEW2_VERSION.tmp" && mkdir "$WEBVIEW2_VERSION.tmp"
-        bsdtar -xf webview2.cab -C "$WEBVIEW2_VERSION.tmp" && rm webview2.cab
+        # 674 MB unpacked; 150 MB of it are the 100-odd UI translations (Wine's locale is en-US, the
+        # fallback Chromium always keeps) and the DRM module. Leave those out.
+        bsdtar -xf webview2.cab -C "$WEBVIEW2_VERSION.tmp" --exclude '*/Locales/*' --exclude '*/WidevineCdm/*'
+        bsdtar -xf webview2.cab -C "$WEBVIEW2_VERSION.tmp" '*/Locales/en-US.pak'
+        rm webview2.cab
         mkdir -p "$WINEPREFIX/drive_c/webview2"
         rm -rf "$WINEPREFIX/drive_c/webview2/$WEBVIEW2_VERSION"
         mv "$WEBVIEW2_VERSION.tmp"/Microsoft.WebView2.FixedVersionRuntime.* "$WINEPREFIX/drive_c/webview2/$WEBVIEW2_VERSION"

@@ -590,7 +590,7 @@ class MobileFit:
         # Estimate desktop chrome from the current layout. Shrink the requested viewport until the
         # entire X screen fits the pixel budget, including the panels outside the visible crop.
         chrome_w, chrome_h = max(0, sw - vw), max(0, sh - vh)
-        budget = 2_000_000 if os.environ.get('SD_LOW_MEMORY') == '1' else 6_000_000
+        budget = 2_000_000 if os.environ.get('SD_LOW_MEMORY', '0') != '0' else 6_000_000
         # A play-test client or a stale surface can be larger than the current X screen. Grow the
         # screen to contain it instead of giving up with the loading cover over a hidden Studio.
         mx, my, mw, mh = main.geometry()

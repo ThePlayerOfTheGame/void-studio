@@ -40,7 +40,7 @@ cmake -S "$BOX64_SOURCE" -B "$work/box64" -G Ninja \
     -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
     -DCMAKE_C_COMPILER="${CROSS_COMPILE}gcc" -DCMAKE_SYSROOT="$sysroot" \
     -DCMAKE_C_FLAGS="-isystem $sysroot/usr/include" \
-    -DCMAKE_BUILD_TYPE=Release -DSD845=1
+    -DCMAKE_BUILD_TYPE=Release -DARM64=1
 cmake --build "$work/box64" --parallel "${BUILD_JOBS:-4}"
 
 # pkg-config must never pick up the build host's X11/DRM/SPIR-V libraries.

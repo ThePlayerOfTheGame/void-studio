@@ -19,15 +19,47 @@ final class Runtime {
         return Build.SUPPORTED_ABIS[0].startsWith("arm64") ? "aarch64" : "x86_64";
     }
 
-    /** How x86 Windows code runs: natively on x86_64, translated by box64 (or FEX) on ARM. */
+    private static Boolean lseAtomics;
+
+    /**
+     * ARMv8.1 LSE atomics (HWCAP_ATOMICS). Wine's ARM64 build uses them unconditionally (its
+     * ntdll contains `casal`), so it dies with SIGILL on ARMv8.0 CPUs such as the Cortex-A53 in a
+     * Galaxy A20. HWCAP is the only reliable test: /proc/cpuinfo omits "lse" even on newer cores.
+     */
+    static synchronized boolean lseAtomics() {
+        if (lseAtomics != null)
+            return lseAtomics;
+        boolean supported = false;
+        try {
+            byte[] auxv = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("/proc/self/auxv"));
+            java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(auxv).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            while (b.remaining() >= 16) {
+                long type = b.getLong(), value = b.getLong();
+                if (type == 0) break;   // AT_NULL
+                if (type == 16) {       // AT_HWCAP
+                    supported = (value & (1L << 8)) != 0;
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+            // Unreadable auxv: box64 is the safe choice, it runs on every ARMv8 phone.
+        }
+        return lseAtomics = supported;
+    }
+
+    /** How x86 Windows code runs: natively on x86_64, translated by box64 or FEX on ARM. */
     static String engine(Context ctx) {
         String chosen = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getString("engine", null);
-        if (chosen != null)
+        boolean arm = arch().equals("aarch64");
+        // "native" only exists for x86_64; ignore a preference left over from another install.
+        if (arm && "native".equals(chosen))
+            chosen = null;
+        // FEX runs Soda's ARM64EC Wine, but that build requires ARMv8.1 LSE atomics. On older
+        // CPUs (A53/A57/A72/A73) use box64 with the x86_64 build instead of crashing in wineboot.
+        if (chosen != null && !(arm && chosen.equals("fex") && !lseAtomics()))
             return chosen;
-        // FEX runs the ARM64EC Wine build directly on ARM and avoids box64's large x86_64
-        // address space and translation cache. Keep the preference override for devices where
-        // a particular Studio build still needs box64.
-        return arch().equals("x86_64") ? "native" : "fex";
+        // Keep the preference override for devices where a particular Studio build needs box64.
+        return !arm ? "native" : lseAtomics() ? "fex" : "box64";
     }
 
     /** Avoid starting an empty, WebView2-backed Studio while a constrained phone shows Places. */
@@ -38,6 +70,19 @@ final class Runtime {
             am.getMemoryInfo(info);
         return (am != null && am.isLowRamDevice())
                 || (info.totalMem > 0 && info.totalMem <= 8L * 1024L * 1024L * 1024L);
+    }
+
+    /**
+     * Phones with less RAM than a 6 GB POCO F1, the smallest phone Studio was tuned on (Android
+     * reports a 6 GB phone as about 5.5 GB). On a 3 GB Galaxy A20 Studio filled RAM and 2 GB of
+     * swap at the sign-in screen, so these get the strictest trims (SD_LOW_MEMORY=2).
+     */
+    static boolean veryLowMemoryDevice(Context ctx) {
+        ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        if (am != null)
+            am.getMemoryInfo(info);
+        return info.totalMem > 0 && info.totalMem < 5L * 1024L * 1024L * 1024L;
     }
 
     /** Internal X11 size for mobile mode; the renderer scales this back to the phone's full view. */
@@ -132,7 +177,7 @@ final class Runtime {
             cmd.addAll(Arrays.asList("-b", "/apex"));
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
-                "SD_LOW_MEMORY=" + (lowMemoryDevice(ctx) ? "1" : "0"),
+                "SD_LOW_MEMORY=" + (veryLowMemoryDevice(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
                 "SD_DISPLAY_W=" + realSize(ctx).x, "SD_DISPLAY_H=" + realSize(ctx).y,

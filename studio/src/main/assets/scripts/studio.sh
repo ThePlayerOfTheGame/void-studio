@@ -98,6 +98,17 @@ for pattern in ('*/InstalledPlugins', 'Versions/*/InstalledPlugins', 'Versions/*
             continue
         deny.update(e for e in entries if e.startswith('cloud_') and e[6:].isdigit())
 flags['FStringExternalUserPluginLoadDenyList'] = ','.join(sorted(deny))
+# Phones under 6 GB: Studio refuses to start below MininumRequiredMemoryInMB (Roblox's spelling;
+# 2560 MB in 0.745/0.746), showing "This system does not meet the minimum requirements" behind the
+# app's loading cover. Studio compares its own reading of total RAM with the flag, and on a 2.7 GB
+# Galaxy A20 that came out below 2560. The check is the flag alone (RobloxStudioBeta.exe 0.746,
+# 0x143b6d24e), so 0 lets these phones start. Both prefixes: the binary doesn't say which one it is.
+if os.environ.get('SD_LOW_MEMORY') == '2':
+    flags['FIntMininumRequiredMemoryInMB'] = 0
+    flags['DFIntMininumRequiredMemoryInMB'] = 0
+else:
+    flags.pop('FIntMininumRequiredMemoryInMB', None)
+    flags.pop('DFIntMininumRequiredMemoryInMB', None)
 # Background work that costs CPU/RAM but does not help this phone's editing session.
 flags['DFFlagDebugEnableRemoteProfiling2'] = False
 flags['FIntOpenTelemetrySampleRateHundredthPercent'] = 0
@@ -208,6 +219,54 @@ trim_mobile_plugins() {
         done
     done
     printf '%s' "$profile" > "$marker"
+}
+
+# Desktop mode on phones under 6 GB (SD_LOW_MEMORY=2): only the built-in plugins the desktop needs
+# (mobile mode trims further, see above). Every built-in plugin carries its own copy of Roblox's React
+# and UI packages; with all ~110 loaded, Studio ran a 6 GB phone out of memory (native-edit branch,
+# 2026-11-01). The rest wait in their own stash in the version folder and come back on other phones.
+LEAN_KEEP='Ribbon StartPage ExplorerPlugin PropertiesPlugin Footer SystemMenu LoginPage Dialog
+CancellableDialog ModerationDialog Notifications ConnectionIndicator DeviceSimulatorToolbar
+HotModuleReplacement TransformDragger SelectDragger MoveDragger ScaleDragger RotateDragger
+StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant'
+lean_plugins() {
+    local dir="$1" stash="$1/.studio-droid-lean-plugins"
+    local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"
+    if [ "${SD_LOW_MEMORY:-0}" != 2 ]; then
+        [ -d "$stash" ] || return 0
+        find "$stash" -type f -name '*.rbxm' | while read -r f; do
+            local rel="${f#"$stash"/}" dest
+            case "$rel" in OTA/*) dest="$ota/${rel#OTA/}" ;; *) dest="$dir/$rel" ;; esac
+            mkdir -p "$(dirname "$dest")"
+            mv "$f" "$dest" 2>/dev/null || true
+        done
+        find "$stash" -depth -type d -empty -delete 2>/dev/null || true
+        return 0
+    fi
+    # No done-marker: a mobile -> desktop switch restores what mobile mode set aside, and those must
+    # be set aside again. With nothing left to move this is only two directory listings.
+    local moved=0 root f name
+    for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
+        for f in "$dir/$root"/*.rbxm; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f" .rbxm)
+            case " $(echo $LEAN_KEEP) " in *" $name "*) continue ;; esac
+            mkdir -p "$stash/$root"
+            mv "$f" "$stash/$root/" 2>/dev/null && moved=$((moved + 1))
+        done
+    done
+    # Studio also installs over-the-air updates of built-in plugins (AssetManager_24921.rbxm ...)
+    # under Roblox/OTAPlugins/Deployed and loads them from there.
+    for root in BuiltInPlugins BuiltInStandalonePlugins; do
+        for f in "$ota/$root"/*.rbxm; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f" .rbxm); name=${name%_*}
+            case " $(echo $LEAN_KEEP) " in *" $name "*) continue ;; esac
+            mkdir -p "$stash/OTA/$root"
+            mv "$f" "$stash/OTA/$root/" 2>/dev/null && moved=$((moved + 1))
+        done
+    done
+    [ "$moved" = 0 ] || say "low memory: $moved built-in plugins set aside"
 }
 
 # The touch layout plugin (scripts/StudioDroidTouch.luau): written into the prefix's Plugins folder on
@@ -371,6 +430,7 @@ run)
         mobile\ *) trim_mobile_plugins "$dir" ;;
         *) restore_mobile_plugins "$dir" ;;
     esac
+    lean_plugins "$dir"
     mark "plugins"
     remember_recent "$2"
     arg=$2

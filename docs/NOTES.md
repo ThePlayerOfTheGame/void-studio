@@ -12,14 +12,40 @@ WebStudio touch editor (mobile mode).
 | Linux userland | Void Linux glibc aarch64 / x86_64 ROOTFS 20250202, run through PRoot (no root) | downloaded on first run, SHA-256 pinned |
 | Wine | Soda 11.0-10 (Bottles' Proton-based Wine, same as the desktop bottle) | Bottles' GitHub release, SHA-256 pinned |
 | Direct3D | DXVK 2.3.1 (the version the desktop bottle settled on) | DXVK's GitHub release, SHA-256 pinned |
-| x86 on ARM | FEX-2610 ARM64EC (default), Box64 0.4.4 fallback | Void-compatible builds in `rootfs-extra-void-aarch64.tgz` |
+| x86 on ARM | FEX-2610 ARM64EC on ARMv8.1+ CPUs, Box64 0.4.4 on older CPUs | Void-compatible builds in `rootfs-extra-void-aarch64.tgz` |
 | GPU on Adreno | Mesa 26.2.5 Turnip with the kgsl backend | built for the app |
+| GPU elsewhere | Mesa lavapipe (software Vulkan) | Void's `mesa-vulkan-lavapipe` package |
 | Roblox Studio | Roblox's own `RobloxStudioInstaller.exe` | downloaded from `setup.rbxcdn.com` on the device |
 | Touch editor | WebStudio, `android` branch (`WEBSTUDIO_PLATFORM=android`), 127.0.0.1 only | bundled `webstudio.tgz` |
 
 Everything lives in the app's private directory (`/data/data/player.studiodroid/files`):
 `rootfs-void/` (Linux, Wine, the Wine prefix with Studio in `rootfs-void/root/prefix`), `bin/` (PRoot),
 `tmp/` (X socket), `logs/`, `downloads/`.
+
+Phones are detected, not assumed. FEX needs ARMv8.1 LSE atomics (Wine's ARM64 `ntdll` contains
+`casal`), so ARMv8.0 chips (Cortex-A53/A57/A72/A73) use box64 and Soda's x86_64 build. Turnip only
+drives Adreno through kgsl, so Mali and PowerVR phones use Mesa's software Vulkan. Both fallbacks
+are for compatibility, not speed: box64 translates every x86 instruction and lavapipe renders on
+the CPU.
+
+Storage is the other limit on cheap phones (a 32 GB Galaxy A20 had 1.4 GB free). Setup leaves out
+what Studio never uses: wine-mono (Studio imports no `mscoree`; `WINEDLLOVERRIDES=mscoree=` also
+stops wineboot from installing it, 330 MB), XBPS's package cache and man/doc/locale files (about
+300 MB), Soda's 32-bit Windows files under box64 (270 MB; this box64 has no 32-bit support), and
+WebView2's non-English UI translations and DRM module (150 MB). Before Wine, WebView2 and Studio
+are downloaded, setup checks the free space and says how much is needed instead of failing halfway
+through unpacking.
+
+Phones under 6 GB (less than the POCO F1) run with `SD_LOW_MEMORY=2`: no `tabtip.exe`, single-process
+WebView2, a 256 MB DXVK memory budget, 4 lavapipe threads, edit quality 3, a lean built-in plugin set
+in desktop mode, and `MininumRequiredMemoryInMB=0`. Studio refuses to start when its reading of total
+RAM is below that flag (2560 MB in 0.745/0.746, check at 0x143b6d24e in 0.746) and shows "This system
+does not meet the minimum requirements" behind the loading cover. With the flag at 0 a 2.7 GB Galaxy
+A20 (Exynos 7904, box64 + lavapipe) reaches Studio's sign-in page in about 70 s, but Studio then
+holds about 2.1 GB (≈900 MB native heap under box64, ≈600 MB Studio's own heap, ≈320 MB translated
+code, 240 MB of PE sections Wine copies because they are not page-aligned in the file). With Android's
+own use that fills RAM and the 2 GB zram swap, and lmkd kills the whole app. 3 GB phones are not usable
+yet; 4 GB phones should get past this point.
 
 The Void build never mixes packages with the former Arch root: an existing `rootfs/` is not reused
 or deleted. Its image marker is distro/version-specific, and setup uses XBPS with the image's

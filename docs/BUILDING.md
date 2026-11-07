@@ -35,8 +35,9 @@ any older `files/rootfs` is left untouched.
 
 `studio/src/main/assets/rootfs-extra-void-aarch64.tgz` (ARM only, not in git) holds, under `usr/` and `opt/`:
 
-- `usr/bin/box64` — box64 v0.4.4 (`git checkout v0.4.4`), built against a Void glibc sysroot:
-  `cmake .. -DSD845=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo && make`, then `llvm-strip --strip-unneeded`.
+- `usr/bin/box64` — box64 v0.4.4 (`git checkout v0.4.4`), generic ARMv8-A build (not `-DSD845`,
+  which enables ARMv8.1 atomics), built against a Void glibc sysroot:
+  `cmake .. -DARM64=1 -DCMAKE_BUILD_TYPE=Release && make`, then `llvm-strip --strip-unneeded`.
 - `opt/turnip/` — Mesa 26.2.5 (sha256 794b3d17…), built against Void's X11/DRM/SPIR-V libraries, Vulkan only:
   `meson setup b --prefix=/opt/turnip --libdir=lib -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl,msm
   -Dgallium-drivers= -Dplatforms=x11 -Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled

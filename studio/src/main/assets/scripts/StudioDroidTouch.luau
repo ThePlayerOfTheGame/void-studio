@@ -889,6 +889,7 @@ local fileMenu = make("ScrollingFrame", { Name = "FileMenu", Visible = false, Ac
 	{ corner(10), padding(8, 8, 8, 8), column(3) })
 bg(fileMenu, "bg2")
 stroke("stroke").Parent = fileMenu
+scrollers[fileMenu] = true   -- it outgrew its height: the Theme row and Studio's own items
 on(fileMenu:GetPropertyChangedSignal("Visible"), function() if relayout then relayout() end end)
 function fileAction(action, message)
 	fileMenu.Visible = false
@@ -960,21 +961,22 @@ function fileMenuItems()
 	-- Local files have PlaceId 0 too; they must be closable with Studio's save prompt.
 	fileItem("Close Place", "closeplace")
 	fileSeparator()
+	-- Importing and exporting work on local files too, not only on places saved to Roblox.
+	fileItem("Import", "import")
+	fileItem("Import Roblox Model", "importmodel")
+	-- Studio's own commands through its menu (fill.py STUDIO_EXPORTS / STUDIO_MENU): an export is written
+	-- to the runtime's /tmp and then saved where the user picks on the phone.
+	for _, item in { "Export as .obj", "Export as glTF" } do
+		fileItem(item, function()   -- Studio exports the selection
+			if #Selection:Get() == 0 then say("Select what to export first", "info")
+			else
+				if allowPluginWidgets then allowPluginWidgets() end
+				print("[StudioDroid] export " .. item)
+			end
+		end)
+	end
+	fileSeparator()
 	if game.PlaceId ~= 0 then
-		fileItem("Import", "import")
-		fileItem("Import Roblox Model", "importmodel")
-		-- Studio's own commands through its menu (fill.py STUDIO_EXPORTS / STUDIO_MENU): an export is written
-		-- to the runtime's /tmp and then saved where the user picks on the phone.
-		for _, item in { "Export as .obj", "Export as glTF" } do
-			fileItem(item, function()   -- Studio exports the selection
-				if #Selection:Get() == 0 then say("Select what to export first", "info")
-				else
-					if allowPluginWidgets then allowPluginWidgets() end
-					print("[StudioDroid] export " .. item)
-				end
-			end)
-		end
-		fileSeparator()
 		-- Studio's own shortcuts, pressed on the X display by the helper (fill.py STUDIO_KEYS):
 		-- Ctrl+S, Ctrl+Shift+S, Alt+P and Alt+Shift+P. The dialogs they open are mirrored natively.
 		fileItem("Save to Roblox", "save")
@@ -2764,6 +2766,8 @@ function relayout()
 	-- Top left, not over the thumbstick: the selection's name and its Duplicate/Delete actions.
 	-- Mobile mode: flush under the app's own bar (y = 0), like a ribbon dropdown, not floating below it.
 	local fileTop = appMobile and top or top + 16
+	-- No taller than the room under it (landscape), so its last rows can be scrolled to.
+	fileMenu.Size = UDim2.fromOffset(248, math.clamp(bottom - fileTop - 8, 120, 420))
 	local selectionTop = fileMenu.Visible and fileTop + fileMenu.Size.Y.Offset + 8 or top + 24
 	-- Classic: the Snap to Grid strip flush under the bar, the selection strip flush under that, both
 	-- the view's full width (the File menu drops over them).

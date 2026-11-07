@@ -152,6 +152,13 @@ def install(roblox, version, installer):
     os.makedirs(work)
     os.makedirs(downloads, exist_ok=True)
     total = sum(p['zip_size'] for p in packages)
+    # Unpacked Studio (about 1.1 GB) plus the four archives being downloaded at once. A full phone
+    # gets told so before the download instead of failing in the middle of an unpack.
+    need = sum(p['size'] for p in packages) + 4 * max((p['zip_size'] for p in packages), default=0)
+    free = shutil.disk_usage(work).free
+    if free < need:
+        raise RuntimeError('not enough storage for Roblox Studio: it needs about %d MB and the phone '
+                           'has %d MB free. Free up space, then run setup again' % (need >> 20, free >> 20))
     done = [0]
 
     def one(package):

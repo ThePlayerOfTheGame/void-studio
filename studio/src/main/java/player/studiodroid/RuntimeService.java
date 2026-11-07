@@ -255,6 +255,11 @@ public class RuntimeService extends Service {
             return;
         setupThread = new Thread(() -> {
             File log = Runtime.logFile(this, "setup");
+            // Keep the failed run: tapping Continue used to erase the only record of why it failed.
+            File previous = Runtime.logFile(this, "setup.prev");
+            if (log.exists() && (previous.delete() || !previous.exists()))
+                //noinspection ResultOfMethodCallIgnored
+                log.renameTo(previous);
             try (PrintStream out = new PrintStream(new FileOutputStream(log, false), true)) {
                 try {
                     setup(out, installStudio);

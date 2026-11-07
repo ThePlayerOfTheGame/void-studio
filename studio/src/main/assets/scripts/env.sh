@@ -8,6 +8,9 @@ export DISPLAY=:0
 export PULSE_SERVER=unix:/tmp/pulse/native PULSE_RUNTIME_PATH=/tmp/pulse
 export PULSE_CLIENTCONFIG=/opt/studio-droid/scripts/pulse-client.conf
 export WINEPREFIX=/root/prefix WINEARCH=win64 WINEDEBUG=${WINEDEBUG:--all}
+# No .NET: Studio imports no mscoree, and wine-mono cost 330 MB of the prefix (plus a slow install
+# in wineboot) on every phone. Disabling mscoree is also what stops wineboot from installing it.
+export WINEDLLOVERRIDES="mscoree="
 # No futex_waitv (fsync) or /dev/ntsync on phone kernels: Wine's server-side sync works everywhere.
 export WINEESYNC=0 WINEFSYNC=0 WINENTSYNC=0
 # (Soda 11, like Proton 10 and later, has no esync any more: only fsync and ntsync, which need
@@ -37,6 +40,25 @@ DXVK_CONFIG="dxvk.tearFree=True;dxgi.syncInterval=0;dxgi.maxFrameLatency=1"
 if [ "${SD_LOW_MEMORY:-0}" = 1 ]; then
     export MALLOC_ARENA_MAX=2
     DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=1024;dxgi.maxSharedMemory=512"
+elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
+    # Under 6 GB (less than the POCO F1). A 3 GB Galaxy A20 filled its RAM and all 2 GB of swap at
+    # the sign-in screen and Android killed Studio, so everything that can give memory back does:
+    # - Studio sizes its textures to the video memory it is told about. With lavapipe (no usable
+    #   GPU driver) "video memory" is the phone's RAM, so report little of it.
+    # - Fewer software-rendering threads, each with its own tile buffers.
+    # - A plainer edit view (studiosettings.py; 10 elsewhere).
+    # - Wine's touch-keyboard helper tabtip.exe held 85-140 MB for nothing: the phone's own
+    #   keyboard is used.
+    # - WebView2 (Studio's embedded browser) runs its GPU, network and storage work inside the
+    #   browser process instead of one translated process each, with one renderer.
+    export MALLOC_ARENA_MAX=1 LP_NUM_THREADS=${LP_NUM_THREADS:-4} SD_EDIT_QUALITY=${SD_EDIT_QUALITY:-3}
+    # (Tried on the A20 and dropped, no measurable saving at the sign-in page: 4 CPUs through
+    # WINE_CPU_TOPOLOGY + BOX64_MAXCPU, BOX64_DYNAREC_PURGE, dxvk.maxChunkSize=16. Studio still
+    # reached 2.1 GB: ~900 MB native heap under box64, ~600 MB Studio's own heap, ~320 MB
+    # translated code, 240 MB copies of its unaligned PE sections.)
+    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=256;dxgi.maxSharedMemory=256"
+    WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d"
+    export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
 fi
 # Benchmark hooks, all opt-in files so the shipped defaults stay conservative.
 [ -f /root/.studio-droid-frame-cap ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxFrameRate=$(cat /root/.studio-droid-frame-cap)"
@@ -142,6 +164,12 @@ if [ -f /opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json ] && [ -e /dev
     unset TU_DEBUG
     export TU_DEBUG_FILE=/tmp/studio-droid-tudebug
     [ -f "$TU_DEBUG_FILE" ] || reset_tudebug
+else
+    # No Adreno/kgsl (Mali, PowerVR, or an x86_64 device): Turnip cannot drive the GPU. Use Mesa's
+    # software Vulkan, which setup installs for these devices, so DXVK can start at all.
+    for icd in /usr/share/vulkan/icd.d/lvp_icd.*.json; do
+        [ -f "$icd" ] && { export VK_ICD_FILENAMES="$icd"; break; }
+    done
 fi
 
 # The window helper (tools/studiowin). On ARM the ARM64 build runs natively in Soda's ARM64EC Wine
