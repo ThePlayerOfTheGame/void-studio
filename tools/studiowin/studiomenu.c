@@ -21,6 +21,15 @@
  *   float W H TITLE        floats the panel (dragged off by its title bar) and sizes it W x H at the screen's top
  *                          right; answers as find
  *   dock TITLE             docks a floating panel back at the right of the viewport; answers as find
+ *   docpanels              Studio's document panels (the place and the open scripts):
+ *                          {"panels":[{"caption":..,"active":b,"focus":b,"rect":[x,y,w,h]}]}
+ *   floatscript X Y W H    the script editor's document panel in a window of its own at that screen rectangle,
+ *                          made Studio's script dock group (scripts opened later join it as tabs): {"ok":b}
+ *   dockscript             the floated script back among the documents of the main window: {"ok":b}
+ *   placescript X Y W H | hidescript | showscript    the script window moved, hidden or shown: {"ok":b}
+ *   scriptwindow           the script window: {"rect":[x,y,w,h],"visible":b} or {"rect":null}
+ *   scripteditor           the script shown in it, the area the app shows: {"rect":[x,y,w,h],"caption":..}
+ *   showplace CAPTION      the script window hidden and the place's document (that caption) made active
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
  * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true][,"icon":KEY]} or
@@ -78,6 +87,56 @@ static PixmapSaveFn qt_pixmap_save;
 static FromUtf8Fn qt_from_utf8;
 static DtorFn qt_icon_dtor, qt_pixmap_dtor;
 #define ICON_DIR "Z:\\tmp\\studio-droid-icons"
+
+/*
+ * Document panels (QtitanDocking.dll, which Studio imports: its exports were read with REA). A script open in
+ * Studio is a DockDocumentPanel in the main window's document area; DockPanelManager::addDockWindow puts a
+ * panel in a floating window of its own at a given rectangle, what dragging the tab out of the strip does.
+ * Studio's own "script dock group" (setScriptDockGroupFromPanel) is where it opens later scripts.
+ */
+typedef void *(*PanelWidgetFn)(const void *);                 /* DockWidgetPanel::widget() const */
+typedef const void *(*PanelCaptionFn)(const void *);          /* DockWidgetPanel::caption() const (QString &) */
+typedef char (*PanelActiveFn)(const void *);                  /* DockWidgetPanel::isActive() const */
+typedef void *(*PanelManagerFn)(const void *);                /* DockPanelBase::dockManager() const */
+typedef void *(*AddDockWindowFn)(void *, void *, const int *); /* DockPanelManager::addDockWindow(panel, QRect &) */
+typedef void (*ScriptGroupFn)(void *, void *, char);          /* DockPanelManager::setScriptDockGroupFromPanel */
+typedef void (*InsertDocumentFn)(void *, void *);             /* DockPanelManager::insertDocumentPanel(panel) */
+typedef void (*FindChildrenFn)(const void *, const void *, const void *, void *, int); /* qt_qFindChildren_helper */
+static PanelWidgetFn qtn_widget;
+static PanelCaptionFn qtn_caption;
+static PanelActiveFn qtn_active;
+static PanelManagerFn qtn_manager;
+static AddDockWindowFn qtn_add_window;
+static ScriptGroupFn qtn_script_group;
+static InsertDocumentFn qtn_insert_document;
+static FindChildrenFn qt_find_children;
+typedef void *(*PanelListFn)(const void *, void *);           /* DockPanelManager::documentPanelList() const */
+static PanelListFn qtn_panel_list;
+typedef void *(*TopWindowFn)(const void *);                   /* DockPanelBase::topDockWindow() const */
+typedef void (*SetGeometryFn)(void *, const int *);           /* QWidget::setGeometry(const QRect &) */
+typedef void (*WidgetVoidFn)(void *);                         /* QWidget::show() / hide() / raise() */
+static TopWindowFn qtn_top_window;
+static SetGeometryFn qt_set_geometry;
+static WidgetVoidFn qt_show, qt_hide, qt_raise;
+typedef void (*PanelVoidFn)(void *);                          /* DockWidgetPanel::activate() */
+typedef uintptr_t (*WinIdFn)(const void *);                   /* QWidget::winId() const */
+static PanelVoidFn qtn_activate;
+static WinIdFn qt_win_id;
+typedef void *(*WindowOfFn)(const void *);                    /* QWidget::window() const */
+static WindowOfFn qt_window_of;
+/* Experiments (qd OP NAME ...): the docking calls Studio's exports offer, one panel by caption. */
+typedef void (*SetFloatFn)(void *, char);                     /* DockWidgetPanel::setFloat(bool) */
+typedef void (*ManagerVoidFn)(void *);                        /* DockPanelManager::reacquireScriptDockGroup() */
+typedef char (*ManagerPanelBoolFn)(void *, void *);           /* insertScriptDocumentIntoDockGroup(panel) */
+typedef char (*InsertCentralFn)(void *, void *, int);         /* insertDocumentPanelIntoCentralPanel(panel, int) */
+static SetFloatFn qtn_set_float;
+static ManagerVoidFn qtn_reacquire;
+static ManagerPanelBoolFn qtn_insert_group;
+static InsertCentralFn qtn_insert_central;
+static const void *qtn_manager_meta;
+static const void *qtn_document_meta, *qt_list_null, *qt_object_meta;
+typedef const char *(*ClassNameFn)(const void *);             /* QMetaObject::className() const */
+static ClassNameFn qt_class_name;
 
 /* QAccessibleInterface's virtual functions (Qt 5.15, MSVC x64: the destructor is slot 0). Members that
  * return a class return it through a hidden pointer passed after this. */
@@ -262,6 +321,101 @@ static BOOL CALLBACK collect(HWND hwnd, LPARAM unused)
     if (area > main_area) { main_area = area; main_window = hwnd; }
     if (nwindows < 64) windows[nwindows++] = hwnd;
     return TRUE;
+}
+
+typedef struct { int ref, alloc, begin, end; void *array[1]; } ListData;   /* QListData::Data (Qt 5) */
+
+/* The main window's DockPanelManager: a QObject child of it (Qt's findChildren). */
+static void *panel_manager(void)
+{
+    void *root = main_window ? qt_find((uintptr_t)main_window) : NULL;
+    if (!root || !qtn_manager_meta || !qt_find_children || !qt_list_null || !qt_from_utf8) return NULL;
+    void *name = NULL;
+    qt_from_utf8(&name, "", 0);
+    ListData *list = (ListData *)qt_list_null;
+    qt_find_children(root, &name, qtn_manager_meta, &list, 1 /* Qt::FindChildrenRecursively */);
+    qt_string_dtor(&name);
+    /* The list's storage is left to Qt's allocator (a pointer per request). */
+    return list->end > list->begin ? list->array[list->begin] : NULL;
+}
+
+/* Studio's document panels (the place and each open script), from the manager. The panels are not QObject
+ * children of any window, so findChildren from the windows found none. */
+static int document_panels(void **found, int max)
+{
+    void *manager = panel_manager();
+    if (!manager || !qtn_panel_list || !qtn_widget) return 0;
+    ListData *list = (ListData *)qt_list_null;
+    qtn_panel_list(manager, &list);   /* returned by value: through a hidden pointer after this */
+    int n = 0;
+    for (int k = list->begin; k < list->end && n < max; k++) found[n++] = list->array[k];
+    return n;
+}
+
+/* The panel floatscript put in a window of its own (its window holds the scripts opened since), while it is
+ * still one of Studio's document panels. */
+static void *floated_panel;
+
+static int panel_rect(void *panel, int r[4]);
+
+static void *script_window_panel(void)
+{
+    void *panels[64];
+    int n = document_panels(panels, 64);
+    for (int i = 0; i < n; i++)
+        if (panels[i] == floated_panel) return floated_panel;
+    /* Lost track of it (Studio reshuffles documents when one closes): any shown panel in a window of its own. */
+    void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
+    for (int i = 0; i < n && main_widget && qt_window_of; i++) {
+        void *w = qtn_widget(panels[i]);
+        void *top = w ? qt_window_of(w) : NULL;
+        int r[4];
+        if (top && top != main_widget && panel_rect(panels[i], r)) return floated_panel = panels[i];
+    }
+    return floated_panel = NULL;
+}
+
+static int same_text(const unsigned short *a, const char *b);
+
+/* The caption of PANEL, compared with UTF-8 NAME. */
+static int panel_named(void *panel, const char *name)
+{
+    const void *caption = qtn_caption ? qtn_caption(panel) : NULL;
+    return caption && same_text(qt_utf16(caption), name);
+}
+
+/* A panel's widget rectangle on screen (Qt's accessibility), and whether it is shown at all. */
+static int panel_rect(void *panel, int r[4])
+{
+    void *w = qtn_widget ? qtn_widget(panel) : NULL;
+    void *wi = w ? qt_query(w) : NULL;
+    r[0] = r[1] = r[2] = r[3] = 0;
+    if (!wi) return 0;
+    VCALL(wi, V_RECT, RectFn)(wi, r);
+    r[2] = r[2] - r[0] + 1;
+    r[3] = r[3] - r[1] + 1;
+    return r[2] > 100 && r[3] > 100;
+}
+
+/* Whether WIDGET is ANCESTOR or inside it. */
+static int inside(void *widget, void *ancestor)
+{
+    for (int k = 0; widget && k < 64; widget = qt_parent(widget), k++)
+        if (widget == ancestor) return 1;
+    return 0;
+}
+
+/* The panel of the script on screen: the one holding the keyboard focus, else the active one. */
+static void *script_panel(void)
+{
+    void *panels[64];
+    int n = document_panels(panels, 64);
+    void *focus = qt_focus ? qt_focus() : NULL;
+    for (int i = 0; i < n; i++)
+        if (focus && inside(focus, qtn_widget(panels[i]))) return panels[i];
+    for (int i = 0; i < n; i++)
+        if (qtn_active && qtn_active(panels[i])) return panels[i];
+    return NULL;
 }
 
 static void *iface_of(HWND hwnd)
@@ -567,6 +721,189 @@ static void run(const char *cmd)
                  floated ? "true" : "false");
         else
             emit("{\"rect\":null}");
+    } else if (!strcmp(cmd, "classes")) {
+        /* Debugging: the class of every object under each window (QObject::metaObject is virtual slot 0). */
+        emit("{\"windows\":[");
+        for (int i = 0; i < nwindows; i++) {
+            void *root = qt_find((uintptr_t)windows[i]);
+            emit("%s{\"main\":%s,\"objects\":[", i ? "," : "", windows[i] == main_window ? "true" : "false");
+            if (root && qt_find_children && qt_object_meta && qt_class_name) {
+                void *name = NULL;
+                qt_from_utf8(&name, "", 0);
+                struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
+                qt_find_children(root, &name, qt_object_meta, &list, 1);
+                qt_string_dtor(&name);
+                int shown = 0;
+                for (int k = list->begin; k < list->end && shown < 2000; k++) {
+                    void *o = list->array[k];
+                    const void *meta = ((const void *(*)(const void *))((*(void ***)o)[0]))(o);
+                    const char *cls = meta ? qt_class_name(meta) : "?";
+                    if (strncmp(cls, "Qtitan", 6) && !strstr(cls, "Dock") && !strstr(cls, "Script")) continue;
+                    emit("%s\"%s\"", shown++ ? "," : "", cls);
+                }
+            }
+            emit("]}");
+        }
+        emit("]}\n");
+    } else if (!strcmp(cmd, "docpanels")) {
+        void *panels[64];
+        int n = document_panels(panels, 64);
+        void *focus = qt_focus ? qt_focus() : NULL;
+        emit("{\"panels\":[");
+        for (int i = 0; i < n; i++) {
+            void *w = qtn_widget(panels[i]);
+            void *wi = w ? qt_query(w) : NULL;
+            int r[4] = {0};
+            if (wi) VCALL(wi, V_RECT, RectFn)(wi, r);
+            emit("%s{\"caption\":", i ? "," : "");
+            const void *caption = qtn_caption ? qtn_caption(panels[i]) : NULL;
+            const unsigned short *text = caption ? qt_utf16(caption) : NULL;
+            if (text) emit_utf16(text); else emit("\"\"");
+            emit(",\"active\":%s,\"focus\":%s,\"rect\":[%d,%d,%d,%d]}",
+                 qtn_active && qtn_active(panels[i]) ? "true" : "false",
+                 focus && w && inside(focus, w) ? "true" : "false", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1);
+        }
+        emit("]}\n");
+    } else if (!strncmp(cmd, "floatscript ", 12)) {
+        /* floatscript X Y W H [CAPTION]: the script by name when given. Studio's active script is not always
+           Qtitan's: one left behind by a closed floating window stays hidden (0x0) while the place keeps focus. */
+        int x = 0, y = 0, w = 0, h = 0, used = 0;
+        char name[256] = {0};
+        void *panel = NULL;
+        if (sscanf(cmd + 12, "%d %d %d %d%n", &x, &y, &w, &h, &used) == 4 && w > 100 && h > 100) {
+            sscanf(cmd + 12 + used, " %255[^\n]", name);
+            if (name[0]) {
+                void *panels[64];
+                int n = document_panels(panels, 64);
+                for (int i = 0; i < n && !panel; i++)
+                    if (panel_named(panels[i], name)) panel = panels[i];
+            } else {
+                panel = script_panel();
+            }
+        }
+        void *manager = panel && qtn_manager ? qtn_manager(panel) : NULL;
+        if (!manager || !qtn_add_window) {
+            emit("{\"ok\":false}\n");
+            return;
+        }
+        int rect[4] = {x, y, x + w - 1, y + h - 1};   /* QRect keeps its corners */
+        void *window = qtn_add_window(manager, panel, rect);
+        if (window) floated_panel = panel;
+        /* With no window manager Wine put the new window somewhere else, leaving Qtitan's resize frame
+           (4 px strips) at the rectangle: give the window itself the rectangle. */
+        void *top = qtn_top_window ? qtn_top_window(panel) : NULL;
+        if (top && qt_set_geometry) qt_set_geometry(top, rect);
+        /* Out of the main window, Studio took its current document (the place) for the active one: the script
+           is made active again. (Not Studio's script dock group: a script docked back with insertDocumentPanel
+           went straight back into that window, and moving the open scripts into it made a second window.) */
+        if (window && qtn_activate) qtn_activate(panel);
+        emit("{\"ok\":%s}\n", window ? "true" : "false");
+    } else if (!strncmp(cmd, "placescript ", 12) || !strcmp(cmd, "hidescript") || !strcmp(cmd, "showscript")) {
+        /* The script window: moved and sized (placescript X Y W H), hidden for the 3D view, shown again. */
+        void *panel = script_window_panel();
+        void *top = panel && qtn_top_window ? qtn_top_window(panel) : NULL;
+        int x = 0, y = 0, w = 0, h = 0, ok = top != NULL;
+        if (ok && cmd[0] == 'p' && sscanf(cmd + 12, "%d %d %d %d", &x, &y, &w, &h) == 4 && w > 100 && h > 100
+                && qt_set_geometry) {
+            int rect[4] = {x, y, x + w - 1, y + h - 1};
+            qt_set_geometry(top, rect);
+        } else if (ok && cmd[0] == 'h' && qt_hide) {
+            qt_hide(top);
+        } else if (ok && cmd[0] == 's' && qt_show) {
+            qt_show(top);
+            if (qt_raise) qt_raise(top);
+        } else {
+            ok = 0;
+        }
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
+    } else if (!strcmp(cmd, "dockscript")) {
+        /* The floated script(s) back among the main window's documents: DockWidgetPanel::setFloat(false) on each
+           panel in its window (the window closes with the last one). */
+        /* Every document panel whose window is not the main window: what is floating does not depend on
+           remembering what was floated (closing it made Studio float and reshuffle documents). */
+        void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
+        void *panels[64];
+        int n = main_widget && qtn_set_float && qt_window_of ? document_panels(panels, 64) : 0, docked = 0;
+        void *shown = NULL;   /* the main window's document on screen (the place): on top again after docking */
+        for (int i = 0; i < n && !shown; i++) {
+            void *w = qtn_widget(panels[i]);
+            int r[4];
+            if (w && qt_window_of(w) == main_widget && panel_rect(panels[i], r)) shown = panels[i];
+        }
+        for (int i = 0; i < n; i++) {
+            void *w = qtn_widget(panels[i]);
+            void *top = w ? qt_window_of(w) : NULL;
+            int r[4];
+            if (top && top != main_widget && panel_rect(panels[i], r)) { qtn_set_float(panels[i], 0); docked++; }
+        }
+        if (docked && shown && qtn_activate) qtn_activate(shown);
+        floated_panel = NULL;
+        emit("{\"ok\":%s}\n", docked ? "true" : "false");
+    } else if (!strncmp(cmd, "qd ", 3)) {
+        /* qd OP CAPTION [ARGS]: OP setfloat N | groupfrom N | insertgroup | insertdoc | insertcentral N |
+           activate | floatnamed X Y W H | reacquire (no caption) | track (floated_panel = it) */
+        char op[32] = {0}, name[256] = {0};
+        int a = 0, b = 0, c = 0, d = 0, n = sscanf(cmd + 3, "%31s %255[^|]|%d %d %d %d", op, name, &a, &b, &c, &d);
+        void *panels[64], *panel = NULL, *manager = panel_manager();
+        int count = document_panels(panels, 64), result = -1;
+        for (int i = 0; i < count && n >= 2 && !panel; i++)
+            if (panel_named(panels[i], name)) panel = panels[i];
+        if (!strcmp(op, "reacquire") && manager && qtn_reacquire) { qtn_reacquire(manager); result = 1; }
+        else if (!panel || !manager) result = -2;
+        else if (!strcmp(op, "setfloat") && qtn_set_float) { qtn_set_float(panel, (char)a); result = 1; }
+        else if (!strcmp(op, "groupfrom") && qtn_script_group) { qtn_script_group(manager, panel, (char)a); result = 1; }
+        else if (!strcmp(op, "insertgroup") && qtn_insert_group) result = qtn_insert_group(manager, panel);
+        else if (!strcmp(op, "insertdoc") && qtn_insert_document) { qtn_insert_document(manager, panel); result = 1; }
+        else if (!strcmp(op, "insertcentral") && qtn_insert_central) result = qtn_insert_central(manager, panel, a);
+        else if (!strcmp(op, "activate") && qtn_activate) { qtn_activate(panel); result = 1; }
+        else if (!strcmp(op, "track")) { floated_panel = panel; result = 1; }
+        else if (!strcmp(op, "floatnamed") && qtn_add_window && n >= 6) {
+            int rect[4] = {a, b, a + c - 1, b + d - 1};
+            void *window = qtn_add_window(manager, panel, rect);
+            void *top = qtn_top_window ? qtn_top_window(panel) : NULL;
+            if (top && qt_set_geometry) qt_set_geometry(top, rect);
+            result = window != NULL;
+        }
+        emit("{\"result\":%d}\n", result);
+    } else if (!strcmp(cmd, "scriptwindow")) {
+        void *panel = script_window_panel();
+        void *top = panel && qtn_top_window ? qtn_top_window(panel) : NULL;
+        HWND hwnd = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
+        RECT r;
+        if (hwnd && GetWindowRect(hwnd, &r))
+            emit("{\"rect\":[%ld,%ld,%ld,%ld],\"visible\":%s}\n", r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 IsWindowVisible(hwnd) ? "true" : "false");
+        else
+            emit("{\"rect\":null}\n");
+    } else if (!strcmp(cmd, "scripteditor")) {
+        /* The shown script of the script window: the panel there with a real rectangle, the focused one first. */
+        void *floated = script_window_panel();
+        void *top = floated && qtn_top_window ? qtn_top_window(floated) : NULL;
+        void *panels[64], *best = NULL, *focus = qt_focus ? qt_focus() : NULL;
+        int n = document_panels(panels, 64), r[4], best_rect[4] = {0};
+        for (int i = 0; i < n && top; i++) {
+            void *w = qtn_widget(panels[i]);
+            if (!w || !inside(w, top) || !panel_rect(panels[i], r)) continue;
+            if (!best || (focus && inside(focus, w))) { best = panels[i]; memcpy(best_rect, r, sizeof r); }
+        }
+        if (!best) {
+            emit("{\"rect\":null}\n");
+            return;
+        }
+        emit("{\"rect\":[%d,%d,%d,%d],\"caption\":", best_rect[0], best_rect[1], best_rect[2], best_rect[3]);
+        const void *caption = qtn_caption ? qtn_caption(best) : NULL;
+        if (caption) emit_utf16(qt_utf16(caption)); else emit("\"\"");
+        emit("}\n");
+    } else if (!strncmp(cmd, "showplace ", 10)) {
+        void *floated = script_window_panel();
+        void *top = floated && qtn_top_window ? qtn_top_window(floated) : NULL;
+        void *panels[64], *place = NULL;
+        int n = document_panels(panels, 64);
+        for (int i = 0; i < n && !place; i++)
+            if (panel_named(panels[i], cmd + 10)) place = panels[i];
+        if (top && qt_hide) qt_hide(top);
+        if (place && qtn_activate) qtn_activate(place);
+        emit("{\"ok\":%s}\n", place && qtn_activate ? "true" : "false");
     } else if (!strcmp(cmd, "focus")) {
         void *w = qt_focus();
         void *iface = w ? qt_query(w) : NULL;
@@ -696,6 +1033,42 @@ static int resolve(void)
     qt_from_utf8 = (FromUtf8Fn)(void *)GetProcAddress(core, "?fromUtf8@QString@@SA?AV1@PEBDH@Z");
     qt_icon_dtor = (DtorFn)(void *)GetProcAddress(gui, "??1QIcon@@QEAA@XZ");
     qt_pixmap_dtor = (DtorFn)(void *)GetProcAddress(gui, "??1QPixmap@@UEAA@XZ");
+    HMODULE docking = GetModuleHandleW(L"QtitanDocking.dll");
+    if (docking) {
+        qtn_widget = (PanelWidgetFn)(void *)GetProcAddress(docking, "?widget@DockWidgetPanel@Qtitan@@QEBAPEAVQWidget@@XZ");
+        qtn_caption = (PanelCaptionFn)(void *)GetProcAddress(docking, "?caption@DockWidgetPanel@Qtitan@@QEBAAEBVQString@@XZ");
+        qtn_active = (PanelActiveFn)(void *)GetProcAddress(docking, "?isActive@DockWidgetPanel@Qtitan@@QEBA_NXZ");
+        qtn_manager = (PanelManagerFn)(void *)GetProcAddress(docking, "?dockManager@DockPanelBase@Qtitan@@QEBAPEAVDockPanelManager@2@XZ");
+        qtn_add_window = (AddDockWindowFn)(void *)GetProcAddress(docking,
+            "?addDockWindow@DockPanelManager@Qtitan@@QEAAPEAVDockWindow@2@PEAVDockPanelBase@2@AEBVQRect@@@Z");
+        qtn_script_group = (ScriptGroupFn)(void *)GetProcAddress(docking,
+            "?setScriptDockGroupFromPanel@DockPanelManager@Qtitan@@QEAAXPEAVDockDocumentPanel@2@_N@Z");
+        qtn_insert_document = (InsertDocumentFn)(void *)GetProcAddress(docking,
+            "?insertDocumentPanel@DockPanelManager@Qtitan@@QEAAXPEAVDockDocumentPanel@2@@Z");
+        qtn_document_meta = (const void *)GetProcAddress(docking, "?staticMetaObject@DockDocumentPanel@Qtitan@@2UQMetaObject@@B");
+        qtn_manager_meta = (const void *)GetProcAddress(docking, "?staticMetaObject@DockPanelManager@Qtitan@@2UQMetaObject@@B");
+        qtn_top_window = (TopWindowFn)(void *)GetProcAddress(docking, "?topDockWindow@DockPanelBase@Qtitan@@QEBAPEAVDockWindowBase@2@XZ");
+        qtn_activate = (PanelVoidFn)(void *)GetProcAddress(docking, "?activate@DockWidgetPanel@Qtitan@@QEAAXXZ");
+        qtn_set_float = (SetFloatFn)(void *)GetProcAddress(docking, "?setFloat@DockWidgetPanel@Qtitan@@QEAAX_N@Z");
+        qtn_reacquire = (ManagerVoidFn)(void *)GetProcAddress(docking, "?reacquireScriptDockGroup@DockPanelManager@Qtitan@@QEAAXXZ");
+        qtn_insert_group = (ManagerPanelBoolFn)(void *)GetProcAddress(docking,
+            "?insertScriptDocumentIntoDockGroup@DockPanelManager@Qtitan@@QEAA_NPEAVDockDocumentPanel@2@@Z");
+        qtn_insert_central = (InsertCentralFn)(void *)GetProcAddress(docking,
+            "?insertDocumentPanelIntoCentralPanel@DockPanelManager@Qtitan@@QEAA_NPEAVDockDocumentPanel@2@H@Z");
+        qtn_panel_list = (PanelListFn)(void *)GetProcAddress(docking,
+            "?documentPanelList@DockPanelManager@Qtitan@@QEBA?AV?$QList@PEAVDockDocumentPanel@Qtitan@@@@XZ");
+    }
+    qt_set_geometry = (SetGeometryFn)(void *)GetProcAddress(widgets, "?setGeometry@QWidget@@QEAAXAEBVQRect@@@Z");
+    qt_show = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?show@QWidget@@QEAAXXZ");
+    qt_hide = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?hide@QWidget@@QEAAXXZ");
+    qt_raise = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?raise@QWidget@@QEAAXXZ");
+    qt_win_id = (WinIdFn)(void *)GetProcAddress(widgets, "?winId@QWidget@@QEBA_KXZ");
+    qt_window_of = (WindowOfFn)(void *)GetProcAddress(widgets, "?window@QWidget@@QEBAPEAV1@XZ");
+    qt_find_children = (FindChildrenFn)(void *)GetProcAddress(core,
+        "?qt_qFindChildren_helper@@YAXPEBVQObject@@AEBVQString@@AEBUQMetaObject@@PEAV?$QList@PEAX@@V?$QFlags@W4FindChildOption@Qt@@@@@Z");
+    qt_list_null = (const void *)GetProcAddress(core, "?shared_null@QListData@@2UData@1@B");
+    qt_object_meta = (const void *)GetProcAddress(core, "?staticMetaObject@QObject@@2UQMetaObject@@B");
+    qt_class_name = (ClassNameFn)(void *)GetProcAddress(core, "?className@QMetaObject@@QEBAPEBDXZ");
     return qt_find && qt_query && qt_utf16 && qt_string_dtor && qt_focus && qt_parent;
 }
 

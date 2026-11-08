@@ -190,7 +190,8 @@ def is_dialog(w, main):
     the app shows itself and studiomenu.dll keeps off screen; the script editor's autocomplete, shown where it
     is; tooltips)."""
     return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
-            and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000 and not floating_panel(w, main))
+            and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000 and not floating_panel(w, main)
+            and not script_window(w))
 
 
 def floating_panel(w, main):
@@ -461,6 +462,16 @@ def read_command():
         return ''
 
 
+def write_command(cmd):
+    """A command as the app writes them, for the touch plugin to take (fill.py's own fallbacks)."""
+    try:
+        with open(COMMAND + '.part', 'w') as f:
+            f.write(cmd)
+        os.replace(COMMAND + '.part', COMMAND)
+    except OSError:
+        pass
+
+
 def clear_command():
     try:
         os.remove(COMMAND)
@@ -472,7 +483,7 @@ def plugin_command(cmd):
     """Commands the touch plugin handles (the rest are Studio-level, handled here)."""
     return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject', 'closescript',
                    'pluginui', 'pluginpress', 'closepluginui') \
-        or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat ', 'scripttab ', 'closetab '))
+        or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat ', 'scripttab ', 'openscript ', 'closetab '))
 
 
 def studio_log(path):
@@ -734,7 +745,8 @@ class ModeHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/plugincmd':
             cmd = read_command()
-            if cmd and plugin_command(cmd):
+            # (A script tab is fill.py's own: handle_command, show_script.)
+            if cmd and plugin_command(cmd) and not cmd.startswith('scripttab '):
                 clear_command()
             else:
                 cmd = ''
@@ -1080,6 +1092,138 @@ def start_menu_job(*args, **kwargs):
     FILE_JOB[0].start()
 
 
+SCRIPT_WINDOW = {'rect': None, 'want': False, 'busy': False, 'place_at': 0.0, 'dock': False}   # the floating script window (studiomenu.dll)
+SCRIPT_CHROME = [4, 42]   # its title and tab bars around the editor (Studio 0.7xx on a POCO F1), measured again
+
+
+def script_area(target, phone_w):
+    """The editor's size in X pixels: the app's area for the picture less its tab strip (34 dp)."""
+    W, H = target
+    try:
+        density = float(os.environ.get('SD_DENSITY') or 440)
+    except ValueError:
+        density = 440.0
+    strip = round(34 * density / 160 * W / max(1, phone_w))
+    return W, H - strip
+
+
+def arrange_script_window(target, phone_w, screen, active):
+    """A script in front: in a window of its own (Studio's script dock group, which scripts Studio opens later
+    join as tabs), its editor exactly the app's area under the tab strip, so it fills the phone instead of
+    keeping the 3D view's shape. Only the script on screen floats: another one shown from the main window
+    takes its place (moving the open scripts into the group made a second window over the 3D view)."""
+    try:
+        info = MENUS.ask('scriptwindow', timeout=6) or {}
+        if 'rect' not in info:
+            return   # an older studiomenu.dll: scripts stay in the main window
+        W, H = script_area(target, phone_w)
+        W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
+        if info.get('rect') is not None and active:
+            shown = (MENUS.ask('scripteditor', timeout=6) or {}).get('caption')
+            if shown is not None and shown != active:
+                MENUS.ask('dockscript', timeout=6)
+                time.sleep(0.8)
+                info = {'rect': None}
+        if info.get('rect') is None:
+            # The window gets its final size as it is made: Qtitan's resize frame (4 px strips around it) stays
+            # where the window was first put, so a window resized afterwards had a black strip across the
+            # editor. Its title and tab bars come on top of the editor (SCRIPT_CHROME); measured, and the
+            # window made again if they differ.
+            for attempt in range(2):
+                cw, ch = SCRIPT_CHROME
+                ww, wh = min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
+                # (6, 4): Wine does not follow a move of a window without a frame to negative coordinates.
+                # By name: Qtitan's focus can still be the place's while Studio already shows the script.
+                if not (MENUS.ask(('floatscript 6 4 %d %d %s' % (ww, wh, active or '')).strip(), timeout=6)
+                        or {}).get('ok'):
+                    return
+                time.sleep(0.8)
+                editor = (MENUS.ask('scripteditor', timeout=6) or {}).get('rect')
+                if not editor or (abs(editor[2] - (ww - cw)) <= 3 and abs(editor[3] - (wh - ch)) <= 3) or attempt:
+                    break
+                SCRIPT_CHROME[:] = [max(0, ww - editor[2]), max(0, wh - editor[3])]
+                MENUS.ask('dockscript', timeout=6)
+                time.sleep(0.8)
+            info = MENUS.ask('scriptwindow', timeout=6) or {}
+        elif not info.get('visible'):
+            MENUS.ask('showscript', timeout=6)
+        SCRIPT_WINDOW['rect'] = info.get('rect')
+    finally:
+        SCRIPT_WINDOW['busy'] = False
+
+
+def dock_script_window():
+    try:
+        MENUS.ask('dockscript', timeout=6)
+        SCRIPT_WINDOW['rect'] = None
+    finally:
+        SCRIPT_WINDOW['busy'] = False
+
+
+def script_window_step(m, size):
+    if time.monotonic() - SCRIPT_WINDOW['place_at'] < 3:
+        return
+    if SCRIPT_WINDOW['dock'] and not SCRIPT and not SCRIPT_WINDOW['busy']:
+        # No script in front (the place's tab, or the shown script closed and Studio went back to the place):
+        # nothing may float over the 3D view. Closing the floated script made Studio show another one for a
+        # moment, which floated, then the place, which it covered.
+        SCRIPT_WINDOW['dock'], SCRIPT_WINDOW['busy'] = False, True
+        threading.Thread(target=dock_script_window, name='script window', daemon=True).start()
+        return
+    if not (SCRIPT_WINDOW['want'] and not SCRIPT_WINDOW['busy'] and SCRIPT and not PLAY and not TESTING
+            and m and m[0] == 'mobile' and len(m) >= 5):
+        return
+    try:
+        target, phone_w = (int(m[1]), int(m[2])), int(m[3])
+    except ValueError:
+        return
+    try:
+        active = next((t.get('name') for t in json.loads(TABS or '[]') if isinstance(t, dict) and t.get('active')), None)
+    except ValueError:
+        active = None
+    SCRIPT_WINDOW['want'], SCRIPT_WINDOW['busy'] = False, True
+    threading.Thread(target=arrange_script_window, args=(target, phone_w, size, active),
+                     name='script window', daemon=True).start()
+
+
+def script_window(w):
+    """The floating script window (not a dialog): Studio names it RobloxStudio."""
+    r = SCRIPT_WINDOW['rect']
+    return bool(r) and w.name == 'RobloxStudio' and abs(w.x - r[0]) <= 16 and abs(w.y - r[1]) <= 16 \
+        and abs(w.w - r[2]) <= 16 and abs(w.h - r[3]) <= 16
+
+
+def show_place(caption, x, y):
+    """The app's place tab: the floated script back in the main window and the place's document made active
+    (studiomenu.dll), so nothing floats over the 3D view; else a click on Studio's own place tab above the
+    editor of the main window."""
+    if SCRIPT_WINDOW['rect'] and caption:
+        SCRIPT_WINDOW['place_at'] = time.monotonic()   # docking it back shows the script for a moment
+        MENUS.ask('dockscript', timeout=6)
+        SCRIPT_WINDOW['rect'] = None
+        if (MENUS.ask('showplace ' + caption, timeout=6) or {}).get('ok'):
+            return
+    if x >= 0 and y >= 20:
+        click_place_tab(x, y)
+
+
+def show_script(name, tab_id=None):
+    """A script tab: the floating script back in the main window and the chosen one's document activated
+    (studiomenu.dll; the "script" that follows floats it). Studio's OpenScript, from the touch plugin, left a
+    script docked in the main window behind the floating one, and did not always bring it forward at all."""
+    SCRIPT_WINDOW['place_at'] = time.monotonic()
+    MENUS.ask('dockscript', timeout=6)
+    SCRIPT_WINDOW['rect'] = None
+    MENUS.ask('showplace ' + name, timeout=6)
+    SCRIPT_WINDOW['place_at'] = 0.0
+    SCRIPT_WINDOW['want'] = True
+    # A script whose floating window had closed (another script was closed from it) stayed out of sight for
+    # Qtitan's activate; Studio's own OpenScript (the touch plugin) finds it.
+    time.sleep(2.0)
+    if tab_id and not SCRIPT:
+        write_command('openscript ' + tab_id)
+
+
 def click_place_tab(x, y):
     xd = xlib.Display()
     try:
@@ -1100,6 +1244,16 @@ def handle_command(tree):
             pass
         clear_command()
         return
+    if cmd and cmd.startswith('scripttab '):
+        try:
+            name = next((t.get('name') for t in json.loads(TABS or '[]')
+                         if isinstance(t, dict) and t.get('id') == cmd[10:].strip()), None)
+        except ValueError:
+            name = None
+        if name:
+            clear_command()
+            threading.Thread(target=show_script, args=(name, cmd[10:].strip()), name='script tab', daemon=True).start()
+            return
     if not cmd or plugin_command(cmd):
         return   # the touch plugin takes its own commands (it reads them over HTTP)
     if cmd.startswith('dialog '):
@@ -1122,14 +1276,15 @@ def handle_command(tree):
     elif cmd in STUDIO_KEYS:
         studio_key(cmd)
     elif cmd.startswith('viewtab '):
-        # The app's place tab: Studio's own, the first tab of the strip right above the script editor
-        # (X, Y: the editor's top left), so Studio shows the 3D view and keeps the scripts open.
+        # The app's place tab: the script window hidden and the place's document active, so Studio shows
+        # the 3D view and keeps the scripts open (show_place; X, Y: the editor's top left, for the fallback).
         try:
             x, y = (int(v) for v in cmd.split()[1:3])
         except ValueError:
             x = y = -1
-        if x >= 0 and y >= 20:
-            threading.Thread(target=click_place_tab, args=(x, y), name='place tab', daemon=True).start()
+        main = main_window(tree)
+        caption = re.split(r'[\\/]', (main.name if main and main.name else '').split(' - ')[0])[-1].strip()
+        threading.Thread(target=show_place, args=(caption, x, y), name='place tab', daemon=True).start()
     elif cmd in ('client', 'server'):
         CONTROLS.set_view(cmd)
         # Studio's own switch, Test > Toggle Client View (the ribbon's "Current: Client/Server"); the app's
@@ -1175,8 +1330,10 @@ def main():
                 request(what.decode())
             elif what in (b'script', b'noscript'):
                 SCRIPT = what == b'script'
+                SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = SCRIPT, not SCRIPT
             elif what.startswith(b'tabs '):
                 TABS = what[5:].decode(errors='replace').strip()
+                SCRIPT_WINDOW['want'] = SCRIPT_WINDOW['want'] or SCRIPT
             elif what == b'pluginui0' or what.startswith(b'pluginui '):
                 PLUGIN_UI = what[9:].decode(errors='replace').strip()
             elif what == b'signedin':
@@ -1219,6 +1376,7 @@ def main():
             MENUS_CHECK[1].start()
         CONTROLS.mode_changed(TESTING or PLAY)
         reap_webview()
+        script_window_step(m, size)
         handle_command(tree)
         try:
             target = tuple(map(int, m[1:3]))

@@ -3209,10 +3209,10 @@ elseif plugin then
 					elseif cmd:sub(1, 6) == "tapat " then
 						local x, y = cmd:match("^tapat ([%d%.]+) ([%d%.]+)$")
 						if x then task.spawn(tapAt, tonumber(x), tonumber(y)) end
-					elseif cmd:sub(1, 10) == "scripttab " or cmd:sub(1, 9) == "closetab " then
+					elseif cmd:sub(1, 10) == "scripttab " or cmd:sub(1, 11) == "openscript " or cmd:sub(1, 9) == "closetab " then
 						-- The app's tab strip: show (Studio's own OpenScript) or close one script tab.
 						local close = cmd:sub(1, 9) == "closetab "
-						local id = close and cmd:sub(10) or cmd:sub(11)
+						local id = close and cmd:sub(10) or cmd:match("^%a+ (.+)$")
 						for _, doc in game:GetService("ScriptEditorService"):GetScriptDocuments() do
 							local okScript, s = pcall(function() return doc:GetScript() end)
 							if not doc:IsCommandBar() and okScript and s and s:GetDebugId() == id then

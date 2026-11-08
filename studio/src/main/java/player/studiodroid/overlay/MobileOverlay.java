@@ -792,8 +792,14 @@ public final class MobileOverlay {
             @Override public void run() {
                 if (!scriptOpen || activity.isFinishing()) return;
                 new Thread(() -> {
-                    org.json.JSONObject f = PluginMenus.ask("focus");
-                    org.json.JSONArray r = f != null && f.optInt("role") == 42 ? f.optJSONArray("rect") : null;
+                    // The script window's editor (fill.py floats scripts into a window of the app's shape),
+                    // else the editor in Studio's main window, where the keyboard focus is.
+                    org.json.JSONObject e = PluginMenus.ask("scripteditor");
+                    org.json.JSONArray r = e != null ? e.optJSONArray("rect") : null;
+                    if (r == null) {
+                        org.json.JSONObject f = PluginMenus.ask("focus");
+                        r = f != null && f.optInt("role") == 42 ? f.optJSONArray("rect") : null;
+                    }
                     int[] next = r != null && r.length() == 4 && r.optInt(2) > 100 && r.optInt(3) > 100
                             ? new int[] {r.optInt(0), r.optInt(1), r.optInt(2), r.optInt(3)} : null;
                     handler.post(() -> {

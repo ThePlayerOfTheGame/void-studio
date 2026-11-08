@@ -298,6 +298,22 @@ class RecoveryPromptTests(unittest.TestCase):
             self.assertIsNone(fill.recovery_prompt(self.dlg, 'C:/Places/Boneheads1.rbxl - Roblox Studio'))
 
 
+class ScriptWindowTests(unittest.TestCase):
+    def test_editor_is_the_area_under_the_tab_strip(self):
+        # POCO F1: 440 dpi, the app's area 1080 px wide shown as 648 X pixels; the strip is 34 dp.
+        with patch.dict(os.environ, SD_DENSITY='440'):
+            self.assertEqual(fill.script_area((648, 946), 1080), (648, 890))
+
+    def test_script_window_is_not_a_dialog(self):
+        main = window(984, 1176, name='Place - Roblox Studio', depth=1, id=1)
+        floating = window(650, 970, x=5, y=11, name='RobloxStudio', depth=1, id=5)
+        floating.cls = 'steam_proton'
+        with patch.dict(fill.SCRIPT_WINDOW, rect=[6, 4, 650, 970]):
+            self.assertFalse(fill.is_dialog(floating, main))
+        with patch.dict(fill.SCRIPT_WINDOW, rect=None):
+            self.assertTrue(fill.is_dialog(floating, main))
+
+
 class OrphanWebViewTests(unittest.TestCase):
     GPU = (5, r'C:\webview2\155\msedgewebview2.exe --type=gpu-process')
     BROWSER = (4, r'C:\webview2\155\msedgewebview2.exe --embedded-browser-webview=1')
