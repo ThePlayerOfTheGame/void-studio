@@ -23,8 +23,7 @@ HOW = {
 HEADER = """# Credits
 
 Void Studio exists because of the projects below. This file is generated from
-[`third_party/credits.json`](third_party/credits.json) by `tools/credits.py`; the app shows the same
-list, with every license text, under **Credits & licenses** on its home screen.
+[`third_party/credits.json`](third_party/credits.json) by `tools/credits.py`.
 
 For each project: what Void Studio uses it for, how it reaches users, its license, what that license
 asks of anyone distributing it, and how this project does that. Full license texts are in

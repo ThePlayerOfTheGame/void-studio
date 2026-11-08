@@ -65,7 +65,7 @@ For runtime validation without launching Roblox's installer, the private runtime
 starts Roblox's installer. The home screen now separates **Set up Void Linux runtime** from
 **Install Roblox Studio**, so preparing Void does not automatically restart the Studio installation.
 Debug builds can invoke runtime-only setup from `DebugExecService`'s app-UID shell
-using `am start-foreground-service --user 0 -n player.studiodroid/.RuntimeService -a setup_runtime`.
+using `am start-foreground-service --user 0 -n player.studiodroid/.runtime.RuntimeService -a setup_runtime`.
 
 Debugging on a device: debug builds include `DebugExecService`, which runs `files/NAME` with
 `/system/bin/sh` in the app's own SELinux domain (run-as uses `runas_app`, where Wine cannot map
@@ -73,6 +73,6 @@ PE images executable):
 
 ```sh
 adb shell run-as player.studiodroid cp /data/local/tmp/NAME files/NAME
-adb shell am startservice -n player.studiodroid/.DebugExecService --es script NAME
+adb shell am startservice -n player.studiodroid/.debug.DebugExecService --es script NAME
 adb shell run-as player.studiodroid cat files/NAME.log
 ```
