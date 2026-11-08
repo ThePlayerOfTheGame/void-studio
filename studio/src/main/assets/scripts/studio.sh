@@ -192,7 +192,7 @@ installed_plugin_dirs() {
 
 trim_mobile_plugins() {
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile=4
+        marker="$1/.studio-droid-mobile-profile" profile=5
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -214,7 +214,7 @@ trim_mobile_plugins() {
             case "$base" in
                 LoginPage.rbxm|SystemMenu.rbxm|Dialog.rbxm|CancellableDialog.rbxm|\
                 SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
-                StudioCameraUI.rbxm|Assistant.rbxm|ExplorerPlugin.rbxm) continue ;;   # Explorer: the EXPLORER tab
+                StudioCameraUI.rbxm|Assistant.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm) continue ;;   # Explorer: the EXPLORER tab; PluginManagement: Plugins > Manage Plugins
             esac
             local rel="${f#"$dir"/}"
             local dest="$stash/$rel"
@@ -246,7 +246,7 @@ trim_mobile_plugins() {
 LEAN_KEEP='Ribbon StartPage ExplorerPlugin PropertiesPlugin Footer SystemMenu LoginPage Dialog
 CancellableDialog ModerationDialog Notifications ConnectionIndicator DeviceSimulatorToolbar
 HotModuleReplacement TransformDragger SelectDragger MoveDragger ScaleDragger RotateDragger
-StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant'
+StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant PluginManagement'
 lean_plugins() {
     local dir="$1" stash="$1/.studio-droid-lean-plugins"
     local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"
@@ -265,6 +265,12 @@ lean_plugins() {
     # be set aside again. With nothing left to move this is only two directory listings.
     local moved=0 root f name
     for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
+        # Set aside before it joined the kept ones (PluginManagement, for Plugins > Manage Plugins): back.
+        for f in "$stash/$root"/*.rbxm; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f" .rbxm)
+            case " $(echo $LEAN_KEEP) " in *" $name "*) mv "$f" "$dir/$root/" 2>/dev/null || true ;; esac
+        done
         for f in "$dir/$root"/*.rbxm; do
             [ -e "$f" ] || continue
             name=$(basename "$f" .rbxm)

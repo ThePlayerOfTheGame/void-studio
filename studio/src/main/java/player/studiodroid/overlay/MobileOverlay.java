@@ -175,6 +175,7 @@ public final class MobileOverlay {
     private static final String[] TAB_GLYPHS = {"\u25c8", "\u2261", "\u24d8", "\u25a4"};
     private static final String[] TAB_LABELS = {"View", "Explorer", "Properties", "Output"};
     private static String chromeTab = "view";
+    private static int lastToolsInset = -1;
     /** Explorer, Properties and Output as tabs of the top strip, in the order opened: their buttons open one (and
      * select it), and close it again when it is the one shown; so do the tabs' close buttons. */
     private static final java.util.LinkedHashSet<String> openPanels = new java.util.LinkedHashSet<>();
@@ -1651,7 +1652,15 @@ public final class MobileOverlay {
         // Properties or a script, that picture is drawn over the room (toolsBand), the area stays the same.
         int bottom = !bars ? 0 : dp(activity, TABS_DP);
         setLorieMargins(activity, dp(activity, TOP_DP), bottom);
-        activity.getLorieView().setExtraBottomInset(bars && (edit ? toolsShown : playBarsShown) ? dp(activity, TOOLS_DP) : 0);
+        int toolsInset = bars && (edit ? toolsShown : playBarsShown) ? dp(activity, TOOLS_DP) : 0;
+        if (toolsInset != lastToolsInset) {
+            // An inset is no layout change: nothing else re-fits the picture (or tells fill.py the new area)
+            // when the tools are toggled, which left the picture where it was and a black bar in their place.
+            lastToolsInset = toolsInset;
+            activity.getLorieView().setExtraBottomInset(toolsInset);
+            applyMode(activity);
+            applyCrop(activity);
+        }
     }
 
     /**
@@ -1971,6 +1980,9 @@ public final class MobileOverlay {
             if (pluginWatch != null) handler.removeCallbacks(pluginWatch);   // or it floats it again
             floatedPlugin = null;
             new Thread(() -> {
+                // Closed as its window's own close button does (a built-in plugin's panel, Manage Plugins, is not
+                // the touch plugin's to close), then out of sight.
+                PluginMenus.ask("tool close " + panel);
                 PluginMenus.ask("tool hide " + panel);
                 sendCommand(activity, "closepluginui");
             }, "plugin panel close").start();

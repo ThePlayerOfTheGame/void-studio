@@ -229,18 +229,18 @@ public final class PluginMenus {
             JSONObject all = ask("pluginsmenu");
             JSONArray read = all != null ? all.optJSONArray("items") : null;
             if (read != null) {
-                synchronized (toolbarItems) {
-                    for (int i = 0; i < read.length(); i++) {
-                        JSONObject item = read.optJSONObject(i);
-                        if (item != null && item.optBoolean("submenu"))
-                            toolbarItems.put(clean(item.optString("name")), item.optJSONArray("items"));
-                    }
-                }
+                takePluginsMenu(activity, read);
                 busy = false;
-                ui.post(() -> {
-                    pluginItems = read;
-                    if (barShown) fillChips(activity, read);
-                });
+                // Read again a little later: Studio sets a plugin button's icon once it has loaded it, which
+                // the menus filled just now may not have yet (opened, they had the time).
+                String first = read.toString();
+                for (long wait : new long[] {1500, 3000}) {
+                    sleep(wait);
+                    if (!barShown) return;
+                    JSONObject again = ask("pluginsmenu");
+                    JSONArray later = again != null ? again.optJSONArray("items") : null;
+                    if (later != null && !later.toString().equals(first)) takePluginsMenu(activity, later);
+                }
                 return;
             }
             JSONArray open = openPluginsMenu(activity);
@@ -270,6 +270,20 @@ public final class PluginMenus {
             }
             busy = false;
             ui.post(() -> { if (barShown) fillChips(activity, pluginItems); });
+        });
+    }
+
+    private static void takePluginsMenu(MainActivity activity, JSONArray read) {
+        synchronized (toolbarItems) {
+            for (int i = 0; i < read.length(); i++) {
+                JSONObject item = read.optJSONObject(i);
+                if (item != null && item.optBoolean("submenu"))
+                    toolbarItems.put(clean(item.optString("name")), item.optJSONArray("items"));
+            }
+        }
+        ui.post(() -> {
+            pluginItems = read;
+            if (barShown) fillChips(activity, read);
         });
     }
 
@@ -350,22 +364,10 @@ public final class PluginMenus {
         });
     }
 
+    /** The plugins' buttons in the bar itself, over the app's top bar (as a ribbon under it they covered the top
+     * of the picture, where plugins' own buttons are). */
     private static void showRibbon(MainActivity activity, View bar) {
-        if (ribbon != null && ribbon.isShowing()) return;
-        HorizontalScrollView scroll = new HorizontalScrollView(activity);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setBackgroundColor(C_BAR);
-        ribbonGroups = new LinearLayout(activity);
-        ribbonGroups.setOrientation(LinearLayout.HORIZONTAL);
-        ribbonGroups.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), 0);
-        scroll.addView(ribbonGroups, new FrameLayout.LayoutParams(-2, -1));
-        ribbon = new PopupWindow(scroll, ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 92), false);
-        ribbon.setOutsideTouchable(false);
-        ribbon.setClippingEnabled(false);
-        bar.post(() -> {
-            if (barShown && ribbon != null && !activity.isFinishing() && bar.getWindowToken() != null)
-                ribbon.showAsDropDown(bar, 0, 0);
-        });
+        ribbonGroups = chips;
         fillChips(activity, pluginItems);
     }
 
@@ -391,16 +393,15 @@ public final class PluginMenus {
             row.addView(ribbonButton(activity, toolbar, item));
         }
         if (row.getChildCount() == 0) return;
-        group.addView(row, new LinearLayout.LayoutParams(-2, 0, 1));
-        TextView label = text(activity, title, 10, C_DIM);
-        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        label.setMaxWidth(Math.max(dp(activity, 64), row.getChildCount() * dp(activity, 64)));
-        group.addView(label, new LinearLayout.LayoutParams(-2, dp(activity, 16)));
+        // (No group names: the bar is the top bar's height. A rule between the plugins' groups.)
+        group.addView(row, new LinearLayout.LayoutParams(-2, -1));
+        group.setContentDescription(title);
         ribbonGroups.addView(group, new LinearLayout.LayoutParams(-2, -1));
         View rule = new View(activity);
         rule.setBackgroundColor(C_LINE);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(activity, 1), -1);
-        lp.setMargins(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(activity, 1), dp(activity, 28));
+        lp.gravity = Gravity.CENTER_VERTICAL;
+        lp.setMargins(dp(activity, 3), 0, dp(activity, 3), 0);
         ribbonGroups.addView(rule, lp);
     }
 
@@ -410,8 +411,9 @@ public final class PluginMenus {
         LinearLayout b = new LinearLayout(activity);
         b.setOrientation(LinearLayout.VERTICAL);
         b.setGravity(Gravity.CENTER_HORIZONTAL);
-        b.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 64), -1));
-        b.setPadding(dp(activity, 3), dp(activity, 4), dp(activity, 3), 0);
+        b.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 54), -1));
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(activity, 2), dp(activity, 3), dp(activity, 2), dp(activity, 2));
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
         b.setEnabled(enabled);
         b.setAlpha(enabled ? 1f : 0.45f);
@@ -420,20 +422,18 @@ public final class PluginMenus {
             ImageView image = new ImageView(activity);
             image.setImageBitmap(bitmap);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            b.addView(image, new LinearLayout.LayoutParams(dp(activity, 32), dp(activity, 32)));
+            b.addView(image, new LinearLayout.LayoutParams(dp(activity, 22), dp(activity, 22)));
         } else {   // no icon: the name's first letter, as a tile
-            TextView tile = text(activity, name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(), 15, C_TEXT);
+            TextView tile = text(activity, name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(), 12, C_TEXT);
             GradientDrawable shape = new GradientDrawable();
             shape.setColor(C_CHIP);
             shape.setCornerRadius(dp(activity, 6));
             tile.setBackground(shape);
-            b.addView(tile, new LinearLayout.LayoutParams(dp(activity, 32), dp(activity, 32)));
+            b.addView(tile, new LinearLayout.LayoutParams(dp(activity, 22), dp(activity, 22)));
         }
-        // Two lines at most, as Studio wraps "Manage / Plugins".
-        TextView label = text(activity, name, 10, C_TEXT);
-        label.setSingleLine(false);
-        label.setMaxLines(2);
-        label.setLineSpacing(0, 0.9f);
+        TextView label = text(activity, name, 9, C_TEXT);   // one line: the bar is the top bar's height
+        label.setSingleLine(true);
+        label.setGravity(Gravity.CENTER_HORIZONTAL);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.addView(label, new LinearLayout.LayoutParams(-1, -2));
         if (enabled) b.setOnClickListener(v -> press(activity, toolbar, name));
@@ -462,10 +462,10 @@ public final class PluginMenus {
     }
 
     private static void fillChips(MainActivity activity, JSONArray items) {
-        fillRibbon(activity, items);
         if (chips == null) return;
         chips.removeAllViews();
-        if (ribbonGroups != null) {   // the buttons are in the ribbon; the bar only says what is happening
+        fillRibbon(activity, items);
+        if (ribbonGroups != null) {   // the buttons are in the bar; while reading, it says so after them
             if (items.length() == 0 || busy) {
                 TextView wait = text(activity, "Reading plugins…", 12, C_DIM);
                 wait.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);

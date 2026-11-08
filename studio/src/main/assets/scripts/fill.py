@@ -221,7 +221,7 @@ def strip_window(w, main):
 def floating_panel(w, main):
     """The plugin panel the app shows, floated over the 3D view (studiomenu.dll "tool show"): its own window, but
     not a dialog. Any of Studio's windows of that name while one is up."""
-    return bool(PLUGIN_UI) and w.name in ('RobloxStudio', PLUGIN_UI)
+    return bool(PLUGIN_UI or FLOATER[0]) and w.name in ('RobloxStudio', PLUGIN_UI, FLOATER[0])
 
 
 def dialog_open(tree, main):
@@ -637,7 +637,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
            + SIGNIN_CARD
            + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
            + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
-           + ('pluginui %s\n' % PLUGIN_UI if PLUGIN_UI and not PLAY and not TESTING else '')
+           + ('pluginui %s\n' % (PLUGIN_UI or FLOATER[0]) if (PLUGIN_UI or FLOATER[0]) and not PLAY and not TESTING else '')
            + ('toolsize %d %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'], TOOL_WINDOW['slot']))
               if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
@@ -1304,6 +1304,21 @@ def park_tool_windows(x, slot, size):
         TOOL_WINDOW['busy'] = False
 
 
+FLOATER = ['', 0.0, False]   # a panel a built-in plugin floated (Manage Plugins), its check's time, one running
+
+
+def check_floaters():
+    """A panel shown in a window of its own that no plugin reported (Plugins > Manage Plugins opens one from a
+    built-in plugin, which the touch plugin does not see): the app shows it as it shows a plugin's panel, over
+    the 3D view. Left alone it was taken for an empty dialog."""
+    try:
+        found = (MENUS.ask('floaters', timeout=6) or {}).get('panels')
+        if found is not None:
+            FLOATER[0] = found[0] if found and not PLUGIN_UI else ''
+    finally:
+        FLOATER[2] = False
+
+
 def tool_window_step(m, size):
     """The panel strip (SIDE), the tool windows' size and place there ("toolsize", for the app) and, every 10 s,
     both parked. The strip is a part of the X screen of its own, right of Studio's window: a panel shown there
@@ -1330,6 +1345,9 @@ def tool_window_step(m, size):
     if want != TOOL_WINDOW['size']:
         TOOL_WINDOW['park_at'] = 0.0   # (the phone turned): made again at once
     TOOL_WINDOW['size'] = want
+    if not FLOATER[2] and not PLAY and not TESTING and time.monotonic() - FLOATER[1] > 1.5:
+        FLOATER[1], FLOATER[2] = time.monotonic(), True
+        threading.Thread(target=check_floaters, name='floaters', daemon=True).start()
     # Not before the screen has grown by the strip: placed over Studio's window instead, the panels left a stray
     # window that was taken for a dialog, and with a dialog up the screen never grew.
     room = size[0] - SIDE >= 480

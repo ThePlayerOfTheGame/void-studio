@@ -96,6 +96,10 @@ static ActionTriggerFn qt_action_trigger;
    opens. Emitted here, the menu is filled without being shown. */
 typedef void (*MenuSignalFn)(void *);
 static MenuSignalFn qt_menu_about_to_show;
+/* QMenu::popup(const QPoint &, QAction *): a toolbar's menu shown for a moment right of any X screen, where nothing
+   is drawn: Studio gives the plugins' buttons their icons only in a menu that is shown. */
+typedef void (*MenuPopupFn)(void *, const int *, void *);
+static MenuPopupFn qt_menu_popup;
 static IconNullFn qt_icon_null;
 static IconKeyFn qt_icon_key;
 static IconPixmapFn qt_icon_pixmap;
@@ -282,10 +286,13 @@ static void emit_actions(const void *menu, int parent)
         emit_action_icon(a);
         void *sub = qt_action_menu(a);
         if (sub && parent < 0) {
-            if (qt_menu_about_to_show) qt_menu_about_to_show(sub);
+            int away[2] = {5000, 0};   /* QPoint */
+            if (qt_menu_popup && qt_hide) qt_menu_popup(sub, away, NULL);
+            else if (qt_menu_about_to_show) qt_menu_about_to_show(sub);
             emit(",\"submenu\":true,\"items\":[");
             emit_actions(sub, i);
             emit("]");
+            if (qt_menu_popup && qt_hide) qt_hide(sub);
         }
         emit("}");
     }
@@ -434,7 +441,9 @@ static void *panel_manager(void)
 
 /* Studio's document panels (the place and each open script), from the manager. The panels are not QObject
  * children of any window, so findChildren from the windows found none. */
-static PanelListFn qtn_widget_list;   /* DockPanelManager::widgetPanelList() const: the tool panels */
+static PanelListFn qtn_widget_list;
+typedef void (*ClosePanelFn)(void *, void *);   /* DockPanelManager::closeDockPanel(DockWidgetPanel *) */
+static ClosePanelFn qtn_close_panel;   /* DockPanelManager::widgetPanelList() const: the tool panels */
 
 static int panel_list(PanelListFn fn, void **found, int max)
 {
@@ -1019,7 +1028,10 @@ static void run(const char *cmd)
            moment, narrowing the 3D view). */
         void *own = !docked ? qtn_top_window(panel) : NULL;
         HWND hwnd = own && qt_win_id ? (HWND)qt_win_id(own) : NULL;
-        if (!strcmp(op, "dock")) {
+        if (!strcmp(op, "close")) {   /* tool close NAME: closed, as its window's close button does */
+            if (qtn_close_panel) qtn_close_panel(manager, panel);
+            ok = qtn_close_panel != NULL;
+        } else if (!strcmp(op, "dock")) {
             if (!docked && qtn_set_float) qtn_set_float(panel, 0);
         } else if (!strcmp(op, "show") && w > 100 && h > 100) {
             int rect[4] = {x, y, x + w - 1, y + h - 1};
@@ -1163,6 +1175,24 @@ static void run(const char *cmd)
         }
         emit("{\"items\":[");
         emit_actions(plugins, -1);
+        emit("]}\n");
+    } else if (!strcmp(cmd, "floaters")) {
+        /* Panels shown in windows of their own other than the app's (Explorer, Properties, Output: "tool"): what
+           a built-in plugin opened (Plugins > Manage Plugins), which the touch plugin does not report. */
+        void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
+        void *panels[64];
+        int n = panel_list(qtn_widget_list, panels, 64), shown = 0, r[4];
+        emit("{\"panels\":[");
+        for (int i = 0; i < n && main_widget && qt_window_of; i++) {
+            void *w = qtn_widget(panels[i]);
+            if (!w || qt_window_of(w) == main_widget || !panel_rect(panels[i], r)) continue;
+            if (caption_starts(panels[i], "Explorer") || caption_starts(panels[i], "Properties")
+                    || caption_starts(panels[i], "Output")) continue;
+            const void *caption = qtn_caption ? qtn_caption(panels[i]) : NULL;
+            if (!caption) continue;
+            emit(shown++ ? "," : "");
+            emit_utf16(qt_utf16(caption));
+        }
         emit("]}\n");
     } else if (!strncmp(cmd, "qd ", 3)) {
         /* qd OP CAPTION [ARGS]: OP setfloat N | groupfrom N | insertgroup | insertdoc | insertcentral N |
@@ -1403,6 +1433,7 @@ static int resolve(void)
     qt_action_menu = (ActionMenuFn)(void *)GetProcAddress(widgets, "?menu@QAction@@QEBAPEAVQMenu@@XZ");
     qt_action_trigger = (ActionTriggerFn)(void *)GetProcAddress(widgets, "?trigger@QAction@@QEAAXXZ");
     qt_menu_about_to_show = (MenuSignalFn)(void *)GetProcAddress(widgets, "?aboutToShow@QMenu@@QEAAXXZ");
+    qt_menu_popup = (MenuPopupFn)(void *)GetProcAddress(widgets, "?popup@QMenu@@QEAAXAEBVQPoint@@PEAVQAction@@@Z");
     qt_icon_null = (IconNullFn)(void *)GetProcAddress(gui, "?isNull@QIcon@@QEBA_NXZ");
     qt_icon_key = (IconKeyFn)(void *)GetProcAddress(gui, "?cacheKey@QIcon@@QEBA_JXZ");
     qt_icon_pixmap = (IconPixmapFn)(void *)GetProcAddress(gui, "?pixmap@QIcon@@QEBA?AVQPixmap@@HHW4Mode@1@W4State@1@@Z");
@@ -1434,6 +1465,8 @@ static int resolve(void)
             "?insertDocumentPanelIntoCentralPanel@DockPanelManager@Qtitan@@QEAA_NPEAVDockDocumentPanel@2@H@Z");
         qtn_panel_list = (PanelListFn)(void *)GetProcAddress(docking,
             "?documentPanelList@DockPanelManager@Qtitan@@QEBA?AV?$QList@PEAVDockDocumentPanel@Qtitan@@@@XZ");
+        qtn_close_panel = (ClosePanelFn)(void *)GetProcAddress(docking,
+            "?closeDockPanel@DockPanelManager@Qtitan@@QEAAXPEAVDockWidgetPanel@2@@Z");
         qtn_widget_list = (PanelListFn)(void *)GetProcAddress(docking,
             "?widgetPanelList@DockPanelManager@Qtitan@@QEBA?AV?$QList@PEAVDockWidgetPanel@Qtitan@@@@XZ");
     }
