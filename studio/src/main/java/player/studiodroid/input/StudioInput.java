@@ -130,11 +130,14 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 cancel(); nativeTouch.configure(false, ""); nativeToken = "";
                 enabled = false; showVisuals(activity, false); emulatePointer(activity, true); return;
             }
-            if (!profile.equals(text) || client != this.client) {
+            // The game's controls are only for the Client view. The Server view is Studio's editor camera
+            // (no character, Studio's tools work): it takes touches exactly as editing does.
+            boolean game = play && client;
+            if (!profile.equals(text) || client != this.client || game != this.play) {
                 JSONArray screen = data.getJSONArray("screen");
                 // A layout refresh may move an animated control without changing the input space.
                 // Do not release real held fingers merely because that metadata changed.
-                if (!play || play != this.play || client != this.client
+                if (!game || game != this.play || client != this.client
                         || !session.equals(data.getString("session"))
                         || width != (float) screen.getDouble(0) || height != (float) screen.getDouble(1))
                     cancel();
@@ -147,7 +150,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 if (panels) blocks = new StudioControls.Rect[] {new StudioControls.Rect(0, 0, width, height)};
                 StudioControls.Rect stick = rect(data.getJSONArray("stick"));
                 stickRect = stick;
-                if (!play && !panels && stick.w > 0 && stick.h > 0) {
+                if (!game && !panels && stick.w > 0 && stick.h > 0) {
                     // The Luau pad is only the small resting icon, not the dynamic stick's touch region.
                     // Accept a comfortable lower-left area while keeping the ring and sensitivity unchanged.
                     float top = Math.min(stick.y, height * 0.65f);
@@ -155,7 +158,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 }
                 jumpRect = data.has("jump") ? rect(data.getJSONArray("jump")) : null;
                 // The editor's camera stick behaves like Play's dynamic stick, only the camera moves.
-                boolean dynamic = !play || stick.w > width * 0.4f;
+                boolean dynamic = !game || stick.w > width * 0.4f;
                 dynamicStick = dynamic;
                 unit = Math.min(width, height) > 500 ? 2 : 1;
                 // WebStudio's method: the stick and jump become keys and the camera its own channel,
@@ -164,7 +167,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 // Server view: the stick flies the camera and there is nothing to jump.
                 controls.layout(stick, client || !play ? rect(data.getJSONArray("jump")) : null, blocks,
                         (float) data.optDouble("scale", 1), dynamic);
-                controls.protectStickBlocks(!play);
+                controls.protectStickBlocks(!game);
                 controls.screen(width, height);
                 JSONArray rest = data.optJSONArray("rest");
                 controls.rest(rest != null && rest.length() == 4 ? new float[] {(float) rest.getDouble(0),
@@ -174,7 +177,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             }
             if (crop != null && !java.util.Arrays.equals(crop, nextCrop)) cancel();
             crop = nextCrop.clone();
-            this.play = play;
+            this.play = game;
             // A transform tool on: one finger is the tool's, two fingers turn and zoom the camera.
             controls.toolMode(tool && !panels);
             enabled = true;
@@ -188,10 +191,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             // The game's own PlayerModule draws its thumbstick/jump button; firing its InputActions
             // keeps those textures and animations, so the app adds no second control layer. The editor's
             // stick has no game behind it, so the app draws it.
-            showVisuals(activity, !play && !panels);
+            showVisuals(activity, !game && !panels);
             // A game must receive exactly one stream per finger. Pointer emulation adds a second,
             // mouse-derived contact for the same touch, which Studio never releases.
-            emulatePointer(activity, !play);
+            emulatePointer(activity, !game);
         } catch (JSONException | IllegalArgumentException error) {
             cancel(); enabled = false; showVisuals(activity, false);
             nativeTouch.configure(false, ""); nativeToken = "";

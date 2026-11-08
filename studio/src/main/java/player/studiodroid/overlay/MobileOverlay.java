@@ -1290,9 +1290,9 @@ public final class MobileOverlay {
         }
         try {
             String input = new String(Files.readAllBytes(new File(XServerService.tmpDir(activity), INPUT_FILE).toPath()));
-            // Also with a tool on (two fingers move the camera then); only the View tab, not a panel.
-            boolean camera = "view".equals(chromeTab)
-                    && (!playReady || (chromeClient || !playBarsShown));
+            // Also with a tool on (two fingers move the camera then); only the View tab, not a panel. The Server
+            // view of a play test is Studio's editor camera, with or without the tool bar.
+            boolean camera = "view".equals(chromeTab);
             boolean base = enabled && !signingIn && !dialog && !stopped && !home
                     && (playReady || (!playStarting && uiReady));
             // An editor panel tab (Explorer, Properties, Output) is all plugin UI: the app still takes the
