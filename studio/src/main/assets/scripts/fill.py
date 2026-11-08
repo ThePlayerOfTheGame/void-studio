@@ -1211,10 +1211,11 @@ def tool_area(target, phone_w):
 
 
 def tool_window(w):
-    """Explorer's or Properties' own window (not a dialog): at (6, 4) and the size the app asks for."""
+    """Explorer's or Properties' own window (not a dialog): at (6, 4) and the size the app asks for, or moved off
+    the screen's right edge for another tab (studiomenu.dll AWAY_X)."""
     size = TOOL_WINDOW['size']
-    return bool(size) and w.name == 'RobloxStudio' and abs(w.x - 6) <= 16 and abs(w.y - 4) <= 16 \
-        and abs(w.w - size[0]) <= 16 and abs(w.h - size[1]) <= 16
+    return bool(size) and w.name == 'RobloxStudio' and (abs(w.x - 6) <= 16 or w.x >= 6000 - 16) \
+        and abs(w.y - 4) <= 16 and abs(w.w - size[0]) <= 16 and abs(w.h - size[1]) <= 16
 
 
 def park_tool_windows(size):

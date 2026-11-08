@@ -319,6 +319,10 @@ class ScriptWindowTests(unittest.TestCase):
         floating.cls = 'steam_proton'
         with patch.dict(fill.SCRIPT_WINDOW, rect=None), patch.dict(fill.TOOL_WINDOW, size=(652, 932)):
             self.assertFalse(fill.is_dialog(floating, main))
+        away = window(652, 932, x=6000, y=4, name='RobloxStudio', depth=1, id=7)
+        away.cls = 'steam_proton'
+        with patch.dict(fill.SCRIPT_WINDOW, rect=None), patch.dict(fill.TOOL_WINDOW, size=(652, 932)):
+            self.assertFalse(fill.is_dialog(away, main))
         with patch.dict(fill.SCRIPT_WINDOW, rect=None), patch.dict(fill.TOOL_WINDOW, size=None):
             self.assertTrue(fill.is_dialog(floating, main))
 

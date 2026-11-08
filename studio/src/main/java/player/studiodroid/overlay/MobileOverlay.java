@@ -836,10 +836,11 @@ public final class MobileOverlay {
         // the shown one painted (switched at once, the old panel or a blank window showed for a moment).
         TOOL_WINDOWS.execute(() -> {
             String shown = toolShown;
-            if (shown != null && !shown.equals(want))
+            boolean hideFirst = shown != null && want == null;
+            if (hideFirst)   // back to the 3D view: shown once the window is gone and Studio's window redrawn
                 PluginMenus.ask("tool hide " + shown);
             int[] next = null;
-            if (want != null) {
+            if (want != null) {   // raised over the other one, which hides after the switch
                 org.json.JSONObject r = PluginMenus.ask("tool show 6 4 " + size[0] + " " + size[1] + " " + want);
                 org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
                 if (rect != null && rect.length() == 4 && rect.optInt(2) > 100 && rect.optInt(3) > 100)
@@ -852,6 +853,8 @@ public final class MobileOverlay {
                 toolCrop = crop;
                 applyCrop(activity);
             });
+            if (!hideFirst && shown != null && !shown.equals(want))
+                PluginMenus.ask("tool hide " + shown);
         });
     }
 
