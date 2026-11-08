@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xlib  # noqa: E402
 from controlbridge import Controls  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
+import pluginicons  # noqa: E402
 
 MODE = '/tmp/studio-droid-mode'
 THEME = '/tmp/studio-droid-theme'
@@ -1508,6 +1509,9 @@ def main():
     fit = MobileFit()
     threading.Thread(target=tab_commands, name='tab commands', daemon=True).start()
     start_mode_server()
+    # The Plugins bar's icons, from the plugins' own files (Studio's menu has none for them).
+    threading.Thread(target=pluginicons.watch, args=(os.path.dirname(LOGS),), name='plugin icons',
+                     daemon=True).start()
     while True:
         time.sleep(1)
         if studio_running():

@@ -231,6 +231,7 @@ public final class PluginMenus {
             if (read != null) {
                 takePluginsMenu(activity, read);
                 busy = false;
+                writeMenu(activity, read);
                 // Read again a little later: Studio sets a plugin button's icon once it has loaded it, which
                 // the menus filled just now may not have yet (opened, they had the time).
                 String first = read.toString();
@@ -239,7 +240,20 @@ public final class PluginMenus {
                     if (!barShown) return;
                     JSONObject again = ask("pluginsmenu");
                     JSONArray later = again != null ? again.optJSONArray("items") : null;
-                    if (later != null && !later.toString().equals(first)) takePluginsMenu(activity, later);
+                    if (later != null && !later.toString().equals(first)) {
+                        takePluginsMenu(activity, later);
+                        writeMenu(activity, later);
+                    }
+                }
+                // The plugins' own icons (pluginicons.py matches them to this menu, downloading the new ones).
+                long seen = pluginIconsAt(activity);
+                for (int s = 0; s < 40 && barShown; s++) {
+                    sleep(1000);
+                    long at = pluginIconsAt(activity);
+                    if (at != seen) {
+                        seen = at;
+                        ui.post(() -> { if (barShown) fillChips(activity, pluginItems); });
+                    }
                 }
                 return;
             }
@@ -399,7 +413,7 @@ public final class PluginMenus {
         ribbonGroups.addView(group, new LinearLayout.LayoutParams(-2, -1));
         View rule = new View(activity);
         rule.setBackgroundColor(C_LINE);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(activity, 1), dp(activity, 28));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(activity, 1), dp(activity, 50));
         lp.gravity = Gravity.CENTER_VERTICAL;
         lp.setMargins(dp(activity, 3), 0, dp(activity, 3), 0);
         ribbonGroups.addView(rule, lp);
@@ -411,28 +425,34 @@ public final class PluginMenus {
         LinearLayout b = new LinearLayout(activity);
         b.setOrientation(LinearLayout.VERTICAL);
         b.setGravity(Gravity.CENTER_HORIZONTAL);
-        b.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 54), -1));
+        b.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 70), -1));
         b.setGravity(Gravity.CENTER);
         b.setPadding(dp(activity, 2), dp(activity, 3), dp(activity, 2), dp(activity, 2));
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
         b.setEnabled(enabled);
         b.setAlpha(enabled ? 1f : 0.45f);
         Bitmap bitmap = icon(activity, item.optString("icon", null));
+        if (bitmap == null && toolbar != null) {   // a plugin's: Studio's menu has no icon for it
+            JSONObject icons = pluginIcons(activity).optJSONObject(toolbar);
+            if (icons != null) bitmap = icon(activity, icons.optString(name, null));
+        }
         if (bitmap != null) {
             ImageView image = new ImageView(activity);
             image.setImageBitmap(bitmap);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            b.addView(image, new LinearLayout.LayoutParams(dp(activity, 22), dp(activity, 22)));
+            b.addView(image, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
         } else {   // no icon: the name's first letter, as a tile
-            TextView tile = text(activity, name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(), 12, C_TEXT);
+            TextView tile = text(activity, name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(), 16, C_TEXT);
             GradientDrawable shape = new GradientDrawable();
             shape.setColor(C_CHIP);
             shape.setCornerRadius(dp(activity, 6));
             tile.setBackground(shape);
-            b.addView(tile, new LinearLayout.LayoutParams(dp(activity, 22), dp(activity, 22)));
+            b.addView(tile, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
         }
-        TextView label = text(activity, name, 9, C_TEXT);   // one line: the bar is the top bar's height
-        label.setSingleLine(true);
+        TextView label = text(activity, name, 10.5f, C_TEXT);   // two lines, as Studio wraps "Manage / Plugins"
+        label.setSingleLine(false);
+        label.setMaxLines(2);
+        label.setLineSpacing(0, 0.88f);
         label.setGravity(Gravity.CENTER_HORIZONTAL);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.addView(label, new LinearLayout.LayoutParams(-1, -2));
@@ -440,10 +460,48 @@ public final class PluginMenus {
         return b;
     }
 
-    /** A button's icon, as studiomenu.dll saved it (tmp/studio-droid-icons/KEY.png). */
+    /** The Plugins menu as read, for pluginicons.py (tmp/studio-droid-pluginsmenu.json). */
+    private static void writeMenu(Context ctx, JSONArray items) {
+        File dir = XServerService.tmpDir(ctx), part = new File(dir, "studio-droid-pluginsmenu.json.part");
+        try (OutputStream out = new java.io.FileOutputStream(part)) {
+            out.write(new JSONObject().put("items", items).toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return;
+        }
+        part.renameTo(new File(dir, "studio-droid-pluginsmenu.json"));
+    }
+
+    /** The plugins' buttons' icons, {toolbar: {button: KEY}}, as pluginicons.py found them in the plugins'
+     *  files (tmp/studio-droid-icons/plugins.json); read again when it changes. */
+    private static JSONObject pluginIcons = new JSONObject();
+    private static long pluginIconsRead;
+    private static File pluginIconsFile(Context ctx) {
+        return new File(new File(XServerService.tmpDir(ctx), "studio-droid-icons"), "plugins.json");
+    }
+    private static long pluginIconsAt(Context ctx) {
+        return pluginIconsFile(ctx).lastModified();
+    }
+    private static synchronized JSONObject pluginIcons(Context ctx) {
+        File f = pluginIconsFile(ctx);
+        long at = f.lastModified();
+        if (at != pluginIconsRead) {
+            pluginIconsRead = at;
+            try {
+                JSONObject all = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+                JSONObject toolbars = all.optJSONObject("toolbars");
+                pluginIcons = toolbars != null ? toolbars : new JSONObject();
+            } catch (Exception e) {
+                pluginIcons = new JSONObject();
+            }
+        }
+        return pluginIcons;
+    }
+
+    /** A button's icon, as studiomenu.dll (KEY: Qt's cache key) or pluginicons.py (a + asset id, or f + a
+     *  content path) saved it: tmp/studio-droid-icons/KEY.png. */
     private static final Map<String, Bitmap> icons = new HashMap<>();
     private static Bitmap icon(Context ctx, String key) {
-        if (key == null || !key.matches("[0-9a-f]{16}")) return null;
+        if (key == null || !key.matches("[0-9A-Za-z_]{1,64}")) return null;
         Bitmap b = icons.get(key);
         if (b == null) {
             File f = new File(new File(XServerService.tmpDir(ctx), "studio-droid-icons"), key + ".png");

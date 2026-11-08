@@ -176,6 +176,7 @@ public final class MobileOverlay {
     private static final String[] TAB_LABELS = {"View", "Explorer", "Properties", "Output"};
     private static String chromeTab = "view";
     private static int lastToolsInset = -1;
+    private static View chromePluginsBar;
     /** Explorer, Properties and Output as tabs of the top strip, in the order opened: their buttons open one (and
      * select it), and close it again when it is the one shown; so do the tabs' close buttons. */
     private static final java.util.LinkedHashSet<String> openPanels = new java.util.LinkedHashSet<>();
@@ -897,6 +898,25 @@ public final class MobileOverlay {
      * it was taken for a dialog). */
     private static String floatedPlugin;
 
+    /** Where some plugins' panels go instead of the default (most of the view's width, near its bottom): small
+     * tool panels in the bottom right corner, leaving the view to work in. By the panel's title. */
+    private static final java.util.Map<String, String> PLUGIN_PLACES = java.util.Map.of(
+            "Tool Grip Editor", "corner");
+
+    /** The panel's rectangle (X, Y, W, H, X screen pixels) over the 3D view's crop V. */
+    private static int[] pluginPlace(String title, int[] v) {
+        String place = PLUGIN_PLACES.getOrDefault(title, "bottom");
+        int w, h;
+        if ("corner".equals(place)) {
+            w = v[2] * 58 / 100;
+            h = v[3] * 40 / 100;
+            return new int[] {v[0] + v[2] - w - v[2] / 40, v[1] + v[3] - h - v[3] / 40, w, h};
+        }
+        w = v[2] * 8 / 10;
+        h = v[3] * 55 / 100;
+        return new int[] {v[0] + (v[2] - w) / 2, v[1] + v[3] - h - v[3] / 20, w, h};
+    }
+
     private static void watchPluginPanel(MainActivity activity) {
         if (pluginWatch != null) handler.removeCallbacks(pluginWatch);
         pluginWatch = null;
@@ -916,8 +936,8 @@ public final class MobileOverlay {
                 if (!title.equals(pluginPanel) || activity.isFinishing()) return;
                 int[] v = lastViewportCrop;
                 if (v == null) { handler.postDelayed(this, 500); return; }
-                int w = v[2] * 8 / 10, h = v[3] * 55 / 100;
-                int x = v[0] + (v[2] - w) / 2, y = v[1] + v[3] - h - v[3] / 20;
+                int[] at = pluginPlace(title, v);
+                int x = at[0], y = at[1], w = at[2], h = at[3];
                 new Thread(() -> {
                     org.json.JSONObject f = PluginMenus.ask("tool float " + x + " " + y + " " + w + " " + h + " " + title);
                     org.json.JSONArray r = f != null && f.optBoolean("ok") ? f.optJSONArray("rect") : null;
@@ -1640,6 +1660,12 @@ public final class MobileOverlay {
             chromeTop = buildTop(activity);
             chromeBottom = buildBottom(activity);
             frame.addView(chromeTop, new FrameLayout.LayoutParams(-1, dp(activity, TOP_DP), Gravity.TOP));
+            // The Plugins bar: the top bar's place and the tab strip's under it, so its buttons can be a usable size
+            // (shown, it takes their place; neither is needed while picking a plugin).
+            if (chromePluginsBar != null) {
+                frame.addView(chromePluginsBar, new FrameLayout.LayoutParams(-1, dp(activity, TOP_DP + STRIP_DP), Gravity.TOP));
+                chromePluginsBar.setElevation(dp(activity, 6));
+            }
             frame.addView(chromeBottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         }
         refreshChrome(activity);
@@ -1887,11 +1913,12 @@ public final class MobileOverlay {
     }
 
     private static void removeChrome() {
-        for (View v : new View[] {chromeTop, chromeBottom}) {
+        for (View v : new View[] {chromeTop, chromeBottom, chromePluginsBar}) {
             if (v != null && v.getParent() instanceof ViewGroup)
                 ((ViewGroup) v.getParent()).removeView(v);
         }
         chromeTop = chromeBottom = null;
+        chromePluginsBar = null;
     }
 
     /** The picture starts below the top bar and ends above the bottom stack: its frame's padding. */
@@ -2032,7 +2059,7 @@ public final class MobileOverlay {
         bar.addView(more);
         FrameLayout frame = new FrameLayout(activity);
         frame.addView(bar, new FrameLayout.LayoutParams(-1, -1));
-        frame.addView(pluginsBar, new FrameLayout.LayoutParams(-1, -1));
+        chromePluginsBar = pluginsBar;   // over the top bar and the tab strip under it (updateChrome)
         if (PluginMenus.barShown) PluginMenus.showBar(activity, pluginsBar);
         return frame;
     }

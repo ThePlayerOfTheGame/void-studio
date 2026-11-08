@@ -3057,7 +3057,9 @@ elseif plugin then
 		end)
 		hideWidget(g)
 	end
-	allowPluginWidgets = function() allowWidgetsUntil = os.clock() + 8 end
+	-- (30 s: a big plugin, Moon Animator, builds its window for longer than that under FEX on a phone; with 8 its
+	-- window was hidden the moment it came.)
+	allowPluginWidgets = function() allowWidgetsUntil = os.clock() + 30 end
 	local function syncWidgets()
 		local ok, guis = pcall(function() return game:GetService("PluginGuiService"):GetChildren() end)
 		if not ok then return end
