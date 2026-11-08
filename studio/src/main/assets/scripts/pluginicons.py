@@ -332,33 +332,54 @@ def asset_id(icon):
 
 
 def fetch(ids):
-    """Downloads the thumbnails of IDS into CACHE; returns the ones Roblox has not rendered yet."""
-    pending = []
+    """Downloads the thumbnails of IDS into CACHE, several at once; returns the ones Roblox has not rendered
+    yet (it renders one on the first request) or that could not be had now."""
+    from concurrent.futures import ThreadPoolExecutor
     os.makedirs(CACHE, exist_ok=True)
-    ids = list(ids)
+    ids, urls, pending = list(ids), {}, []
     for at in range(0, len(ids), 50):
         batch = ids[at:at + 50]
         try:
             with urllib.request.urlopen(THUMBS.format(','.join(batch)), timeout=15) as r:
                 data = json.load(r).get('data', [])
         except (OSError, ValueError):
-            return ids[at:]
+            return pending + ids[at:]
         for item in data:
             target = str(item.get('targetId'))
-            if item.get('state') != 'Completed' or not item.get('imageUrl'):
-                if item.get('state') == 'Pending':
-                    pending.append(target)
-                continue
-            try:
-                with urllib.request.urlopen(item['imageUrl'], timeout=15) as r:
-                    png = r.read()
-            except OSError:
+            if item.get('state') == 'Completed' and item.get('imageUrl'):
+                urls[target] = item['imageUrl']
+            elif item.get('state') == 'Pending':
                 pending.append(target)
-                continue
-            with open(os.path.join(CACHE, 'a%s.png.part' % target), 'wb') as f:
-                f.write(png)
-            os.replace(os.path.join(CACHE, 'a%s.png.part' % target), os.path.join(CACHE, 'a%s.png' % target))
+
+    def get(target):
+        try:
+            with urllib.request.urlopen(urls[target], timeout=15) as r:
+                png = r.read()
+        except OSError:
+            return target
+        part = os.path.join(CACHE, 'a%s.png.part' % target)
+        with open(part, 'wb') as f:
+            f.write(png)
+        os.replace(part, os.path.join(CACHE, 'a%s.png' % target))
+        return None
+
+    with ThreadPoolExecutor(8) as pool:
+        pending += [t for t in pool.map(get, list(urls)) if t]
     return pending
+
+
+def all_icons(plugins):
+    """Every asset any plugin's buttons may use (each choice too): fetched at start, before the app asks."""
+    icons = set()
+    for entries in plugins:
+        for e in entries:
+            icons.update([e['icon']] if 'icon' in e else [c['icon'] for c in e['choices']])
+    return sorted({asset_id(i) for i in icons} - {None, '0'})
+
+
+def prefetch(plugins):
+    missing = [i for i in all_icons(plugins) if not os.path.isfile(os.path.join(CACHE, 'a%s.png' % i))]
+    return fetch(missing) if missing else []
 
 
 def clean(name):
@@ -469,45 +490,50 @@ MENU = '/tmp/studio-droid-pluginsmenu.json'
 
 
 def watch(roblox):
-    """Keeps plugins.json current for the app: whenever it has read the Plugins menu (it writes MENU), when
-    the plugins change, and a few times more while thumbnails are pending."""
-    read, last, retries, next_retry, checked = {}, None, 0, 0, 0
+    """Keeps plugins.json current for the app. Every plugin's icons are fetched at start and when the plugins
+    change, so they are here before the Plugins bar opens; the icons are matched to the menu whenever the app
+    has read it (it writes MENU). Thumbnails Roblox was still rendering are asked for again a few times."""
+    read, files, menu_seen, checked, retries, next_retry = {}, None, None, 0, 0, 0
     while True:
-        try:
-            menu_at = os.path.getmtime(MENU)
-        except OSError:
-            menu_at = None
         now = time.monotonic()
-        if menu_at and (now - checked > 20 or menu_at != (last or (None,))[0]):
+        changed = False
+        if now - checked > 20 or files is None:
             checked = now
-            files = {}
+            found = {}
             for f in plugin_files(roblox):
                 try:
-                    files[f] = os.path.getmtime(f)
+                    found[f] = os.path.getmtime(f)
                 except OSError:
                     pass
-            state = (menu_at, tuple(sorted(files.items())))
-            if state != last or (retries and now >= next_retry):
-                retries = 0 if state != last else retries
-                last = state
+            if found != files:
+                files, changed = found, True
                 for f, at in files.items():
                     if read.get(f, (None,))[0] != at:
                         try:
                             read[f] = (at, plugin_buttons(f))
                         except (OSError, ValueError, IndexError, struct.error, ImportError):
                             read[f] = (at, [])
-                try:
-                    with open(MENU) as f:
-                        menu = json.load(f).get('items', [])
-                    pending = write(menu, [read[f][1] for f in files if read.get(f, (0, []))[1]],
-                                    content_dir(roblox))
-                except (OSError, ValueError):
-                    pending = [1]
-                if pending and retries < 6:
-                    retries += 1
-                    next_retry = now + 15
-                else:
-                    retries = 0
+        plugins = [read[f][1] for f in files if read.get(f, (0, []))[1]]
+        if changed or (retries and now >= next_retry):
+            try:
+                pending = prefetch(plugins)
+            except OSError:
+                pending = [1]
+            retries = retries + 1 if pending and retries < 6 else 0
+            next_retry = now + 15
+            changed = True
+        try:
+            menu_at = os.path.getmtime(MENU)
+        except OSError:
+            menu_at = None
+        if menu_at and (changed or menu_at != menu_seen):
+            menu_seen = menu_at
+            try:
+                with open(MENU) as f:
+                    menu = json.load(f).get('items', [])
+                write(menu, plugins, content_dir(roblox))
+            except (OSError, ValueError):
+                pass
         time.sleep(1)
 
 

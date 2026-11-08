@@ -232,29 +232,24 @@ public final class PluginMenus {
                 takePluginsMenu(activity, read);
                 busy = false;
                 writeMenu(activity, read);
-                // Read again a little later: Studio sets a plugin button's icon once it has loaded it, which
-                // the menus filled just now may not have yet (opened, they had the time).
+                watchPluginIcons(activity);
+                // Read again a little later, for plugins still loading (their toolbars come late). On a thread
+                // of its own: on {@code io} it held back buttons pressed meanwhile.
                 String first = read.toString();
-                for (long wait : new long[] {1500, 3000}) {
-                    sleep(wait);
-                    if (!barShown) return;
-                    JSONObject again = ask("pluginsmenu");
-                    JSONArray later = again != null ? again.optJSONArray("items") : null;
-                    if (later != null && !later.toString().equals(first)) {
-                        takePluginsMenu(activity, later);
-                        writeMenu(activity, later);
+                new Thread(() -> {
+                    for (long wait : new long[] {1500, 3000}) {
+                        sleep(wait);
+                        if (!barShown) return;
+                        JSONObject again = ask("pluginsmenu");
+                        JSONArray later = again != null ? again.optJSONArray("items") : null;
+                        if (later != null && !later.toString().equals(first)) {
+                            takePluginsMenu(activity, later);
+                            writeMenu(activity, later);
+                            watchPluginIcons(activity);
+                            return;
+                        }
                     }
-                }
-                // The plugins' own icons (pluginicons.py matches them to this menu, downloading the new ones).
-                long seen = pluginIconsAt(activity);
-                for (int s = 0; s < 40 && barShown; s++) {
-                    sleep(1000);
-                    long at = pluginIconsAt(activity);
-                    if (at != seen) {
-                        seen = at;
-                        ui.post(() -> { if (barShown) fillChips(activity, pluginItems); });
-                    }
-                }
+                }, "plugins menu again").start();
                 return;
             }
             JSONArray open = openPluginsMenu(activity);
@@ -458,6 +453,31 @@ public final class PluginMenus {
         b.addView(label, new LinearLayout.LayoutParams(-1, -2));
         if (enabled) b.setOnClickListener(v -> press(activity, toolbar, name));
         return b;
+    }
+
+    /** The bar redrawn when pluginicons.py has matched the plugins' own icons to the menu just read (it has most
+     *  of them already: it fetches every plugin's at Studio's start). Checked on the UI thread, not on {@code io}:
+     *  waiting there held back the buttons pressed meanwhile (their panels came after the touch plugin's window
+     *  for them had closed, and were hidden). */
+    private static Runnable iconWatch;
+    private static void watchPluginIcons(MainActivity activity) {
+        ui.post(() -> {
+            if (iconWatch != null) ui.removeCallbacks(iconWatch);
+            final long[] seen = {pluginIconsAt(activity)};
+            final int[] left = {30};
+            iconWatch = new Runnable() {
+                @Override public void run() {
+                    if (!barShown || --left[0] < 0) { iconWatch = null; return; }
+                    long at = pluginIconsAt(activity);
+                    if (at != seen[0]) {
+                        seen[0] = at;
+                        fillChips(activity, pluginItems);
+                    }
+                    ui.postDelayed(this, 500);
+                }
+            };
+            ui.postDelayed(iconWatch, 300);
+        });
     }
 
     /** The Plugins menu as read, for pluginicons.py (tmp/studio-droid-pluginsmenu.json). */

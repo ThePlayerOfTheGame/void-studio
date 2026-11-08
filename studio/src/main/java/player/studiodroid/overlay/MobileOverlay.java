@@ -903,10 +903,22 @@ public final class MobileOverlay {
     private static final java.util.Map<String, String> PLUGIN_PLACES = java.util.Map.of(
             "Tool Grip Editor", "corner");
 
-    /** The panel's rectangle (X, Y, W, H, X screen pixels) over the 3D view's crop V. */
-    private static int[] pluginPlace(String title, int[] v) {
+    /** A floating panel's own size, as Studio first floated it (the plugin's DockWidgetPluginGuiInfo: 280 x 174
+     *  for 32 Colors), by title: floated again at that size, not stretched over the view. */
+    private static final java.util.Map<String, int[]> pluginSizes = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** The panel's rectangle (X, Y, W, H, X screen pixels) over the 3D view's crop V; its own size SIZE (W, H)
+     *  when known, kept within the view. */
+    private static int[] pluginPlace(String title, int[] v, int[] size) {
         String place = PLUGIN_PLACES.getOrDefault(title, "bottom");
         int w, h;
+        if (size != null) {
+            w = Math.min(size[0], v[2] * 94 / 100);
+            h = Math.min(size[1], v[3] * 80 / 100);
+            if ("corner".equals(place))
+                return new int[] {v[0] + v[2] - w - v[2] / 40, v[1] + v[3] - h - v[3] / 40, w, h};
+            return new int[] {v[0] + (v[2] - w) / 2, v[1] + v[3] - h - v[3] / 20, w, h};
+        }
         if ("corner".equals(place)) {
             w = v[2] * 58 / 100;
             h = v[3] * 40 / 100;
@@ -936,9 +948,21 @@ public final class MobileOverlay {
                 if (!title.equals(pluginPanel) || activity.isFinishing()) return;
                 int[] v = lastViewportCrop;
                 if (v == null) { handler.postDelayed(this, 500); return; }
-                int[] at = pluginPlace(title, v);
-                int x = at[0], y = at[1], w = at[2], h = at[3];
                 new Thread(() -> {
+                    int[] size = pluginSizes.get(title);
+                    if (size == null) {
+                        // Floated by Studio (InitialDockState.Float): the size the plugin asked for. (Most of the
+                        // view's size only for a panel Studio docked: it asked for a dock's share, not a size.)
+                        org.json.JSONObject now = PluginMenus.ask("find " + title);
+                        org.json.JSONArray r = now != null && now.optBoolean("floating") ? now.optJSONArray("rect") : null;
+                        if (r != null && r.length() == 4 && r.optInt(2) > 40 && r.optInt(3) > 40
+                                && (r.optInt(2) < v[2] * 9 / 10 || r.optInt(3) < v[3] * 9 / 10)) {
+                            size = new int[] {r.optInt(2), r.optInt(3)};
+                            pluginSizes.put(title, size);
+                        }
+                    }
+                    int[] at = pluginPlace(title, v, size);
+                    int x = at[0], y = at[1], w = at[2], h = at[3];
                     org.json.JSONObject f = PluginMenus.ask("tool float " + x + " " + y + " " + w + " " + h + " " + title);
                     org.json.JSONArray r = f != null && f.optBoolean("ok") ? f.optJSONArray("rect") : null;
                     int[] next = r != null && r.length() == 4 && r.optInt(2) > 40 && r.optInt(3) > 40
