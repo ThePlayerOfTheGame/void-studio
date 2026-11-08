@@ -2103,9 +2103,14 @@ public final class MobileOverlay {
         tabs.setBackgroundColor(C_TABBAR);
         for (int i = 0; i < TABS.length; i++) {
             final String tab = TABS[i];
+            if ("view".equals(tab)) continue;   // no VIEW button: the place's tab of the top strip is the 3D view
             View cell = barCell(activity, tab, TAB_LABELS[i], true, v -> {
                 if (openPanels.contains(tab) && tab.equals(chromeTab)) {   // toggled off
                     closePanelTab(activity, tab);
+                    return;
+                }
+                if (!isPanelTab(tab) && tab.equals(chromeTab)) {   // OUTPUT again: back to the 3D view
+                    selectTab(activity, "view");
                     return;
                 }
                 if (isPanelTab(tab)) openPanels.add(tab);
@@ -2313,7 +2318,8 @@ public final class MobileOverlay {
             cellStyle((LinearLayout) chromeTools[i], view && TOOLS[i].equals(chromeTool), activity);
         for (int i = 0; i < TABS.length; i++)
             // (An open panel's button stays lit: it is a toggle.)
-            cellStyle((LinearLayout) chromeTabCells[i], bars && (TABS[i].equals(chromeTab) || openPanels.contains(TABS[i])), activity);
+            if (chromeTabCells[i] != null)
+                cellStyle((LinearLayout) chromeTabCells[i], bars && (TABS[i].equals(chromeTab) || openPanels.contains(TABS[i])), activity);
     }
 
     /** A selected ribbon tab: its own background with the blue line along the top. */
