@@ -657,6 +657,16 @@ class MobileFit:
         # blank view each time the tools were toggled).
         self.fitted = False
         self.quick = False
+        # The 3D view's rectangle when the last size was asked for: a quick refit measures again only once Studio has
+        # laid its view out for the new size (measured before, the old view asked for the same change twice).
+        self.view_asked = None
+        self.view_seen = (None, 0)
+        self.size_asked = None
+
+    def busy(self):
+        """A refit is under way: the main loop looks more often (the new screen size and Studio's new layout are
+        noticed in a tenth of a second, not up to a second later each)."""
+        return self.pending is not None or time.monotonic() - self.changed < 6
 
     def reset(self):
         self.key = None
@@ -719,7 +729,20 @@ class MobileFit:
         if self.pending:
             if size != self.pending and now - self.changed < 8:
                 return
-            if now - self.changed < (0.5 if self.quick and size == self.pending else 3):
+            if self.quick and size == self.pending:
+                # Until Studio's view has its new size and keeps it for a quarter second (2.5 s at most): its window
+                # follows the screen a moment later, and on the way the view measures as something else (nearly
+                # the whole window, 958 x 1886), which taken for its size asked for one more resize, then another.
+                # Its new size is known: the screen grew or shrank by so much, and Studio's chrome around the view
+                # stays the same.
+                rect = picture_rect(view, main)
+                if rect != self.view_seen[0]:
+                    self.view_seen = (rect, now)
+                expected = self.view_asked[3] + self.pending[1] - self.size_asked[1]
+                laid_out = abs(rect[2] - self.view_asked[2]) <= 24 and abs(rect[3] - expected) <= 24
+                if not (laid_out and now - self.view_seen[1] >= 0.15) and now - self.changed < 2.5:
+                    return
+            elif now - self.changed < 3:
                 return
             self.pending = None
         if now - self.changed < 2:
@@ -749,7 +772,7 @@ class MobileFit:
             gw = (max(sw, far_w + 12) + 7) // 8 * 8 + SIDE
             gh = max(sh, far_h + 12)
             if gw <= 4096 and gh <= 4096 and (gw - SIDE) * gh <= budget and (gw, gh) != size:
-                self.pending, self.changed = (gw, gh), now
+                self.pending, self.changed, self.view_asked, self.size_asked = (gw, gh), now, (vx, vy, vw, vh), size
                 print('mobile grow %s -> %s' % (size, (gw, gh)), flush=True)
                 report_page((gw, gh), 'crop off', page, ui)
                 return
@@ -775,7 +798,7 @@ class MobileFit:
             fits = True
         if not fits and want and want != size and self.attempts < 3:
             self.attempts += 1
-            self.pending, self.changed = want, now
+            self.pending, self.changed, self.view_asked, self.size_asked = want, now, (vx, vy, vw, vh), size
             print('mobile resize %s -> %s (%d/3)' % (size, want, self.attempts), flush=True)
             report_page(want, 'crop off', page, ui)
             return
@@ -1356,6 +1379,12 @@ def tool_window_step(m, size):
     SIDE = (len(TOOL_PANELS) + 1) * slot   # each panel, then the scripts: a tab moves nothing (moved in: black)
     TOOL_WINDOW['x'], TOOL_WINDOW['slot'] = max(6, size[0] - SIDE + 4), slot
     want = (W + TOOL_CHROME[0], min(size[1] - 16, H + TOOL_CHROME[1]))
+    old = TOOL_WINDOW['size']
+    if old and abs(want[0] - old[0]) <= 4 and abs(want[1] - old[1]) <= 4:
+        # The same area to a pixel or two (the tools' band rounds differently shown and hidden): made again for
+        # that, each panel's window was remade on every tools toggle, and a window it left for a moment was taken
+        # for a dialog that held the refit up for seconds.
+        want = old
     if want != TOOL_WINDOW['size']:
         TOOL_WINDOW['park_at'] = 0.0   # (the phone turned): made again at once
     TOOL_WINDOW['size'] = want
@@ -1529,7 +1558,7 @@ def main():
     while True:
         # A second between looks, cut short when the app writes a new mode (the tools row toggled: the screen
         # is refitted now, not up to a second later).
-        for _ in range(20):
+        for _ in range(2 if fit.busy() else 20):
             time.sleep(0.05)
             try:
                 at = os.stat(MODE).st_mtime_ns
