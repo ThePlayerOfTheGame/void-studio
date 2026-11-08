@@ -1214,8 +1214,11 @@ def tool_window(w):
     """Explorer's or Properties' own window (not a dialog): at (6, 4) and the size the app asks for, or moved off
     the screen's right edge for another tab (studiomenu.dll AWAY_X)."""
     size = TOOL_WINDOW['size']
-    return bool(size) and w.name == 'RobloxStudio' and (abs(w.x - 6) <= 16 or w.x >= 6000 - 16) \
-        and abs(w.y - 4) <= 16 and abs(w.w - size[0]) <= 16 and abs(w.h - size[1]) <= 16
+    if not size or w.name != 'RobloxStudio':
+        return False
+    if w.x >= 4100:   # off the screen (studiomenu.dll AWAY_X): never something to answer
+        return True
+    return abs(w.x - 6) <= 16 and abs(w.y - 4) <= 16 and abs(w.w - size[0]) <= 16 and abs(w.h - size[1]) <= 16
 
 
 def park_tool_windows(size):
@@ -1238,7 +1241,12 @@ def tool_window_step(m, size):
     except ValueError:
         return
     W, H = tool_area(target, phone_w)
-    TOOL_WINDOW['size'] = (min(size[0] - 16, W + TOOL_CHROME[0]), min(size[1] - 16, H + TOOL_CHROME[1]))
+    want = (min(size[0] - 16, W + TOOL_CHROME[0]), min(size[1] - 16, H + TOOL_CHROME[1]))
+    if want != TOOL_WINDOW['size']:
+        # A new size (the script tab strip came or went, the phone turned): the hidden one is made again at
+        # it now, out of sight, so showing it never has to.
+        TOOL_WINDOW['park_at'] = 0.0
+    TOOL_WINDOW['size'] = want
     if not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
         TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + 10, True
         threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['size'],), name='tool windows',
