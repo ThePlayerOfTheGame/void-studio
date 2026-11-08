@@ -1171,8 +1171,11 @@ public final class MobileOverlay {
             return;
         // Low-memory phones use a smaller internal X11 framebuffer and the renderer stretches it to
         // the same full-size Android view. Touch coordinates still use the destination rectangle.
+        // (Last: the tools' row's height while it is reserved: hidden over Explorer, Properties and a script,
+        // which fill.py makes that much taller so they fill its room.)
         String mode = enabled ? "mobile " + Runtime.mobilePixels(activity, area.width()) + " "
-                + Runtime.mobilePixels(activity, area.height()) + " " + area.width() + " " + area.height() : "desktop";
+                + Runtime.mobilePixels(activity, area.height()) + " " + area.width() + " " + area.height()
+                + " " + (toolsShown ? dp(activity, TOOLS_DP) : 0) : "desktop";
         recordMode(activity, mode);
     }
 
@@ -1357,7 +1360,8 @@ public final class MobileOverlay {
         if (panelWindow != null && dialogCrop == null && !playReady) {
             // Studio's Explorer or Properties, made the shape of the whole space: as wide as it, below the script
             // tab strip when there is one (which takes the panel's bottom edge, not a smaller panel with bars).
-            Rect area = view.getAvailableRect();
+            Rect area = new Rect(view.getAvailableRect());
+            area.bottom += toolsBand(activity);
             int strip = tabStrip != null ? dp(activity, STRIP_DP) : 0;
             float k = area.width() / (float) panelWindow[2];
             int h = Math.min(area.height() - strip, Math.round(panelWindow[3] * k));
@@ -1374,7 +1378,8 @@ public final class MobileOverlay {
             // The script editor, whole and as wide as the screen (text is never trimmed off the sides like the
             // 3D view's edges); what is left below it stays empty.
             // Below the tab strip, which lies over the top of the picture.
-            Rect area = view.getAvailableRect();
+            Rect area = new Rect(view.getAvailableRect());
+            area.bottom += toolsBand(activity);
             int strip = tabStrip != null ? dp(activity, STRIP_DP) : 0;
             float k = area.width() / (float) editor[2];
             int h = Math.min(area.height() - strip, Math.round(editor[3] * k));
@@ -1633,9 +1638,11 @@ public final class MobileOverlay {
         boolean edit = !playReady && !playStarting;
         boolean bars = edit || (playReady && playBarsShown);
         chromeBottom.setVisibility(bars ? View.VISIBLE : View.GONE);
-        int bottom = !bars ? 0 : dp(activity, TABS_DP)
-                + ((edit ? toolsShown : playBarsShown) ? dp(activity, TOOLS_DP) : 0);
+        // The tools' room is reserved inside the picture's view (an inset), not below it: hidden over Explorer,
+        // Properties or a script, that picture is drawn over the room (toolsBand), the area stays the same.
+        int bottom = !bars ? 0 : dp(activity, TABS_DP);
         setLorieMargins(activity, dp(activity, TOP_DP), bottom);
+        activity.getLorieView().setExtraBottomInset(bars && (edit ? toolsShown : playBarsShown) ? dp(activity, TOOLS_DP) : 0);
     }
 
     /**
@@ -1722,6 +1729,20 @@ public final class MobileOverlay {
         }
         if (created)
             refreshChrome(activity);   // the top bar's close-script button gives way to the tabs
+    }
+
+    /** Explorer, Properties or a script is on screen instead of the 3D view. */
+    private static boolean contentNotView() {
+        return isPanelTab(chromeTab) ? toolCrop != null : scriptOpen && editorCrop != null;
+    }
+
+    private static boolean edit() {
+        return !chromeTesting && !playReady;
+    }
+
+    /** The tools' row's height while it is hidden for a panel or script (that much more of it is shown). */
+    private static int toolsBand(MainActivity activity) {
+        return toolsShown && edit() && contentNotView() ? dp(activity, TOOLS_DP) : 0;
     }
 
     private static boolean isPanelTab(String tab) {
@@ -2312,8 +2333,10 @@ public final class MobileOverlay {
         chromeToggle.setBackground(shown ? tabMarker(C_TAB_SELECTED, activity) : null);
         boolean bars = !test || playBarsShown;
         boolean view = bars && "view".equals(chromeTab);
-        // On every tab, as Studio's ribbon stays put: hiding it on the panels changed the picture's size.
-        chromeToolsRow.setVisibility(bars && shown ? View.VISIBLE : View.GONE);
+        // Not over Explorer, Properties or a script: the tools are for the 3D view. Their room stays reserved
+        // (the area fill.py fits Studio to does not change, which re-fitted the view and remade the panels):
+        // the panel or script is drawn down over it instead (toolsBand).
+        chromeToolsRow.setVisibility(bars && shown && !(edit() && contentNotView()) ? View.VISIBLE : View.GONE);
         for (int i = 0; i < TOOLS.length; i++)
             cellStyle((LinearLayout) chromeTools[i], view && TOOLS[i].equals(chromeTool), activity);
         for (int i = 0; i < TABS.length; i++)

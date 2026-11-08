@@ -20,9 +20,12 @@ set_dpi() {
     # then a double-click message, which Roblox's input never reports as a press (only its release), so a
     # second tap within half a second was lost. The touch plugin detects its own double taps.
     local dblclick=500
-    case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in mobile\ *) dblclick=1 ;; esac
+    # Mobile mode: one line per wheel notch (Windows' default is 3). A finger dragging sends a notch per line
+    # of travel, so scripts, Explorer and Properties follow the finger line by line instead of jumping.
+    local wheel=3
+    case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in mobile\ *) dblclick=1 wheel=1 ;; esac
     local stamp="$WINEPREFIX/.studio-droid-dpi"
-    local stamp_value="$dpi-perf1-dbl$dblclick"   # bump to re-apply the Wine performance keys once
+    local stamp_value="$dpi-perf1-dbl$dblclick-wheel$wheel"   # bump to re-apply the Wine performance keys once
     # The registry write is a full Wine process. Keep it only for a new DPI or a new prefix.
     if [ "${1:-}" != force ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$stamp_value" ] \
             && [ -f /tmp/studio-droid-dpi.reg ]; then
@@ -52,6 +55,7 @@ set_dpi() {
 "Start"=dword:00000004
 REG
     printf '\n[HKEY_CURRENT_USER\\Control Panel\\Mouse]\n"DoubleClickSpeed"="%s"\n' "$dblclick" >> /tmp/studio-droid-dpi.reg
+    printf '\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n"WheelScrollLines"="%s"\n' "$wheel" >> /tmp/studio-droid-dpi.reg
     $WINE regedit /S /tmp/studio-droid-dpi.reg
     printf '%s' "$stamp_value" > "$stamp"
     say "UI scale: $dpi DPI"

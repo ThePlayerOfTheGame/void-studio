@@ -295,6 +295,38 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private int scriptGesture = NONE;
     private float scriptDownX, scriptDownY, scriptLastY, scriptSpan;
     /**
+     * Scrolling follows the finger a line at a time: a wheel notch (one line: studio.sh sets Windows' lines per
+     * notch to 1 in mobile mode) per LINE_X of Studio's pixels of travel, whatever the zoom; a fling keeps going
+     * and slows down. (Wine passes the wheel on only in whole notches.)
+     */
+    private static final float LINE_X = 18f;
+    private android.view.VelocityTracker scrollVelocity;
+    private float scrollAcc, flingVelocity, flingX, flingY;
+    private long flingLast;
+    private final Runnable fling = new Runnable() {
+        @Override public void run() {
+            MainActivity activity = owner.get();
+            if (activity == null || Math.abs(flingVelocity) < 40 * activity.getResources().getDisplayMetrics().density) return;
+            long now = android.os.SystemClock.uptimeMillis();
+            float dt = Math.min(50, now - flingLast) / 1000f;
+            flingLast = now;
+            scrollBy(activity, activity.getLorieView(), flingX, flingY, flingVelocity * dt);
+            flingVelocity *= (float) Math.pow(0.05, dt);   // about 95% of the speed gone each second
+            handler.postDelayed(this, 16);
+        }
+    };
+
+    /** DY phone pixels of finger travel (down: content down) as wheel notches, with the pointer at X, Y. */
+    private void scrollBy(MainActivity activity, LorieView view, float x, float y, float dy) {
+        float[] a = toX(x, y), b = toX(x, y + 100);
+        float xPerPx = Math.abs(b[1] - a[1]) / 100f;
+        float step = xPerPx > 0 ? LINE_X / xPerPx : 40 * activity.getResources().getDisplayMetrics().density;
+        view.sendMouseEvent(a[0], a[1], InputStub.BUTTON_UNDEFINED, false, false);
+        scrollAcc += dy;
+        while (scrollAcc > step) { view.sendMouseWheelEvent(0, -120); scrollAcc -= step; }
+        while (scrollAcc < -step) { view.sendMouseWheelEvent(0, 120); scrollAcc += step; }
+    }
+    /**
      * Studio rebuilds its script editor's text for every zoom step, about a second each under FEX on a POCO
      * F1, so a pinch sent live (a step per 6% of spread, back and forth) kept Studio busy for many seconds.
      * The pinch only counts steps (shown in a label); the net change goes to Studio when the fingers lift.
@@ -327,9 +359,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         float slop = 10 * activity.getResources().getDisplayMetrics().density;
         switch (action) {
             case MotionEvent.ACTION_DOWN:
+                handler.removeCallbacks(fling);   // a finger down stops a fling
+                flingVelocity = 0;
                 scriptGesture = TAP;
                 scriptDownX = event.getX();
                 scriptDownY = scriptLastY = event.getY();
+                scrollAcc = 0;
+                if (scrollVelocity == null) scrollVelocity = android.view.VelocityTracker.obtain();
+                scrollVelocity.clear();
+                scrollVelocity.addMovement(event);
                 handler.postDelayed(scriptHold, 450);
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
@@ -343,6 +381,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 }
                 break;
             case MotionEvent.ACTION_MOVE:
+                if (scrollVelocity != null) scrollVelocity.addMovement(event);
                 if (scriptGesture == PINCH && event.getPointerCount() >= 2) {
                     int steps = Math.round((float) (Math.log(span(event) / Math.max(1f, scriptSpan)) / Math.log(ZOOM_STEP)));
                     steps = Math.max(-ZOOM_MAX, Math.min(ZOOM_MAX, steps));
@@ -358,12 +397,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                 }
                 if (scriptGesture == SCROLL) {
-                    float[] at = toX(event.getX(), event.getY());
-                    view.sendMouseEvent(at[0], at[1], InputStub.BUTTON_UNDEFINED, false, false);
-                    // A wheel notch per ~40 dp of finger travel; the text follows the finger.
-                    float step = 40 * activity.getResources().getDisplayMetrics().density;
-                    while (event.getY() - scriptLastY > step) { view.sendMouseWheelEvent(0, -120); scriptLastY += step; }
-                    while (scriptLastY - event.getY() > step) { view.sendMouseWheelEvent(0, 120); scriptLastY -= step; }
+                    scrollBy(activity, view, event.getX(), event.getY(), event.getY() - scriptLastY);
+                    scriptLastY = event.getY();
                 }
                 break;
             case MotionEvent.ACTION_UP:
@@ -388,6 +423,17 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     releaseSelect(view, event.getX(), event.getY());
                 } else if (scriptGesture == PINCH) {
                     commitZoom(activity, view);
+                } else if (scriptGesture == SCROLL && scrollVelocity != null) {
+                    scrollVelocity.addMovement(event);
+                    scrollVelocity.computeCurrentVelocity(1000);
+                    float v = scrollVelocity.getYVelocity();
+                    if (Math.abs(v) > 300 * activity.getResources().getDisplayMetrics().density) {
+                        flingVelocity = v;
+                        flingX = event.getX();
+                        flingY = event.getY();
+                        flingLast = android.os.SystemClock.uptimeMillis();
+                        handler.postDelayed(fling, 16);
+                    }
                 }
                 scriptGesture = NONE;
                 break;

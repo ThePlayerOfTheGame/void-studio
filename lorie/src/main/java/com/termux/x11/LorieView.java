@@ -483,6 +483,17 @@ public class LorieView extends SurfaceView implements InputStub {
         return new Rect(availableRect);
     }
 
+    /** More room reserved at the bottom (over the surface, not below it): Void Studio's tools row, which is hidden
+     * over some pictures that then use its room. Added to the content insets' bottom. */
+    private int extraBottomInset;
+
+    public void setExtraBottomInset(int bottom) {
+        if (extraBottomInset == bottom)
+            return;
+        extraBottomInset = bottom;
+        updateViewport();
+    }
+
     public void setContentInsets(int left, int top, int right, int bottom) {
         if (contentInsets.left == left && contentInsets.top == top && contentInsets.right == right && contentInsets.bottom == bottom)
             return;
@@ -499,7 +510,8 @@ public class LorieView extends SurfaceView implements InputStub {
         Rect insets = dimensionsFrozen ? NO_INSETS : contentInsets;
         int availableLeft = insets.left, availableTop = insets.top;
         int availableW = Math.max(0, surfaceW - insets.left - insets.right);
-        int availableH = Math.max(0, surfaceH - insets.top - insets.bottom);
+        int extra = dimensionsFrozen ? 0 : extraBottomInset;
+        int availableH = Math.max(0, surfaceH - insets.top - insets.bottom - extra);
 
         availableRect.set(availableLeft, availableTop, availableLeft + availableW, availableTop + availableH);
 

@@ -203,7 +203,19 @@ def is_dialog(w, main):
     is; tooltips)."""
     return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
             and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000 and not floating_panel(w, main)
-            and not script_window(w))
+            and not script_window(w) and not strip_window(w, main))
+
+
+def strip_window(w, main):
+    """Explorer's, Properties' or the script's window (not a dialog): any of Studio's beside its main window (the
+    panel strip, or off the screen), or one of their size anywhere: Qtitan shows a new one somewhere else for a
+    moment before it is moved into the strip, and that was taken for a dialog (an empty one)."""
+    if w.name != 'RobloxStudio' or not SIDE:
+        return False
+    if w.x >= main.x + main.w - 8:
+        return True
+    sizes = [s for s in (TOOL_WINDOW['size'], SCRIPT_WINDOW.get('size')) if s]
+    return any(abs(w.w - s[0]) <= 16 and abs(w.h - s[1]) <= 64 for s in sizes)
 
 
 def floating_panel(w, main):
@@ -1157,6 +1169,7 @@ def arrange_script_window(target, phone_w, screen, active):
                 ww, wh = min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
                 # (y 4: Wine does not follow a move of a window without a frame to negative coordinates.)
                 # By name: Qtitan's focus can still be the place's while Studio already shows the script.
+                SCRIPT_WINDOW['size'] = (ww, wh)
                 if not (MENUS.ask(('floatscript %d 4 %d %d %s' % (sx, ww, wh, active or '')).strip(), timeout=6)
                         or {}).get('ok'):
                     return
@@ -1198,7 +1211,7 @@ def script_window_step(m, size):
             and m and m[0] == 'mobile' and len(m) >= 5):
         return
     try:
-        target, phone_w = (int(m[1]), int(m[2])), int(m[3])
+        target, phone_w = content_target(m), int(m[3])
     except ValueError:
         return
     try:
@@ -1223,6 +1236,17 @@ TOOL_PANELS = ('Explorer', 'Properties')   # the app's EXPLORER and PROPERTIES t
 TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'busy': False, 'park_at': 0.0,
                'native': os.environ.get('SD_NATIVE_PANELS', '1') != '0'}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
+
+
+def content_target(m):
+    """The area Explorer, Properties and the script window fill, in X pixels: the 3D view's (mode W H) and the
+    tools' row under it (the mode's last field, in phone pixels), which the app hides over them."""
+    W, H = int(m[1]), int(m[2])
+    try:
+        band = int(m[5]) * W / max(1, int(m[3])) if len(m) >= 6 else 0
+    except ValueError:
+        band = 0
+    return W, H + round(band)
 
 
 def panel_scale():
@@ -1264,7 +1288,7 @@ def tool_window_step(m, size):
         SIDE = 0
         return
     try:
-        target, phone_w = (int(m[1]), int(m[2])), int(m[3])
+        target, phone_w = content_target(m), int(m[3])
     except ValueError:
         return
     # The app's whole area (with script tabs open their strip covers the panel's bottom edge): a size that never
