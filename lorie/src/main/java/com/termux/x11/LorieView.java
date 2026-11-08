@@ -494,6 +494,17 @@ public class LorieView extends SurfaceView implements InputStub {
         updateViewport();
     }
 
+    /** More room reserved at the top (over the surface): Void Studio's document tabs, under its top bar, so the
+     * picture starts below them instead of under them. Added to the content insets' top. */
+    private int extraTopInset;
+
+    public void setExtraTopInset(int top) {
+        if (extraTopInset == top)
+            return;
+        extraTopInset = top;
+        updateViewport();
+    }
+
     public void setContentInsets(int left, int top, int right, int bottom) {
         if (contentInsets.left == left && contentInsets.top == top && contentInsets.right == right && contentInsets.bottom == bottom)
             return;
@@ -508,10 +519,11 @@ public class LorieView extends SurfaceView implements InputStub {
         int surfaceW = getMeasuredWidth(), surfaceH = getMeasuredHeight();
         // Views the insets reserve room for are hidden while the dimensions are frozen.
         Rect insets = dimensionsFrozen ? NO_INSETS : contentInsets;
-        int availableLeft = insets.left, availableTop = insets.top;
+        int extraTop = dimensionsFrozen ? 0 : extraTopInset;
+        int availableLeft = insets.left, availableTop = insets.top + extraTop;
         int availableW = Math.max(0, surfaceW - insets.left - insets.right);
         int extra = dimensionsFrozen ? 0 : extraBottomInset;
-        int availableH = Math.max(0, surfaceH - insets.top - insets.bottom - extra);
+        int availableH = Math.max(0, surfaceH - insets.top - extraTop - insets.bottom - extra);
 
         availableRect.set(availableLeft, availableTop, availableLeft + availableW, availableTop + availableH);
 
