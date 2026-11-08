@@ -1,5 +1,8 @@
-# These are supported funding model platforms
+# The "Sponsor" button on the repository page.
+#
+# Placeholder: GitHub shows the button once at least one line below is filled in. After GitHub
+# approves your Sponsors profile, uncomment the first line and put your GitHub username in it.
 
-github: twaik # Replace with up to 4 GitHub Sponsors-enabled usernames e.g., [user1, user2]
-open_collective: termux # Replace with a single Open Collective username
-custom: https://termux.dev/donate
+# github: [YOUR_GITHUB_USERNAME]
+# ko_fi: YOUR_KOFI_NAME
+# custom: ["https://example.com/donate"]
