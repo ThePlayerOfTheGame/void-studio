@@ -470,6 +470,7 @@ end
 local appMobile = false
 local current -- name of the open panel (nil = View)
 local appArea = nil    -- the game area the app reports, in pixels ("mobile W H")
+local appTopCover = 0  -- dp of the 3D view's top under the app's document tabs (the mode line's last field)
 local displayArea = nil -- actual phone pixels, before the reduced rendering resolution
 local alive = true
 -- Studio reports the low-memory phone's full Android density to the plugin. Keep the mobile chrome
@@ -1404,8 +1405,9 @@ function showMenu(menu)
 		local size = root.AbsoluteSize / math.max(scaler.Scale, 0.01)
 		local w = math.min(menu.Size.X.Offset, size.X - 24)
 		menu.Size = UDim2.new(0, w, menu.Size.Y.Scale, menu.Size.Y.Offset)
-		-- Drops flush from the top bar like a ribbon dropdown (the app's own bar sits above y = 0).
-		menu.Position = UDim2.fromOffset(math.max(12, (size.X - w) / 2), appMobile and 0 or TOP)
+		-- Drops flush from the top bar like a ribbon dropdown (the app's own bar sits above y = 0), below the app's
+		-- document tabs when they lie over the view.
+		menu.Position = UDim2.fromOffset(math.max(12, (size.X - w) / 2), appMobile and appTopCover or TOP)
 		if menu == objectMenu then
 			objectMenu.Size = UDim2.fromOffset(w, math.min(420, size.Y - 48))
 			objectFilter.Text = ""
@@ -3294,6 +3296,7 @@ elseif plugin then
 				local w, h = string.match(result, "^mobile (%d+) (%d+)")
 				local dw, dh = string.match(result, "^mobile %d+ %d+ (%d+) (%d+)")
 				local display = dw and Vector2.new(tonumber(dw), tonumber(dh)) or nil
+				appTopCover = tonumber(string.match(result, "^mobile %d+ %d+ %d+ %d+ %d+ (%d+)")) or 0
 				local themeName, themeChoice = string.match(result, "\ntheme (%a+) (%a+)")
 				-- A choice made on the places screen; just after a tap here the app may not have stored it yet.
 				if themeChoice and themeChoice ~= THEME_CHOICE and os.clock() - THEME_TAPPED > 3 then

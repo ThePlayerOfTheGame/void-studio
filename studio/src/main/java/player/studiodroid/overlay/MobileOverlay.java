@@ -1306,11 +1306,13 @@ public final class MobileOverlay {
             return;
         // Low-memory phones use a smaller internal X11 framebuffer and the renderer stretches it to
         // the same full-size Android view. Touch coordinates still use the destination rectangle.
-        // (Last: the tools' row's height while it is reserved: hidden over Explorer, Properties and a script,
-        // which fill.py makes that much taller so they fill its room.)
+        // (Then the tools' row's height while it is reserved: hidden over Explorer, Properties and a script,
+        // which fill.py makes that much taller so they fill its room. Last, the dp of the 3D view's top the
+        // document tabs lie over: the touch plugin opens its menus below them. Not the picture's room: making
+        // room refitted Studio's screen when the first tab opened and the last closed, seconds of black.)
         String mode = enabled ? "mobile " + Runtime.mobilePixels(activity, area.width()) + " "
                 + Runtime.mobilePixels(activity, area.height()) + " " + area.width() + " " + area.height()
-                + " " + (toolsShown ? dp(activity, TOOLS_DP) : 0) : "desktop";
+                + " " + (toolsShown ? dp(activity, TOOLS_DP) : 0) + " " + (tabStrip != null ? STRIP_DP : 0) : "desktop";
         recordMode(activity, mode);
     }
 
@@ -1824,6 +1826,7 @@ public final class MobileOverlay {
                 tabStrip = null;
                 tabStripKey = null;
                 refreshChrome(activity);
+                applyMode(activity);   // the touch plugin's menus back at the top
             }
             return;
         }
@@ -1894,8 +1897,10 @@ public final class MobileOverlay {
                     },
                     v -> sendCommand(activity, "closetab " + id)));
         }
-        if (created)
+        if (created) {
             refreshChrome(activity);   // the top bar's close-script button gives way to the tabs
+            applyMode(activity);       // the touch plugin's menus below the tabs
+        }
     }
 
     /** Explorer, Properties or a script is on screen instead of the 3D view. */

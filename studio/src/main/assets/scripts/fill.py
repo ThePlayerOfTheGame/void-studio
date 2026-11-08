@@ -1280,7 +1280,7 @@ TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
 
 def content_target(m):
     """The area Explorer, Properties and the script window fill, in X pixels: the 3D view's (mode W H) and the
-    tools' row under it (the mode's last field, in phone pixels), which the app hides over them."""
+    tools' row under it (the mode's sixth field, in phone pixels), which the app hides over them."""
     W, H = int(m[1]), int(m[2])
     try:
         band = int(m[5]) * W / max(1, int(m[3])) if len(m) >= 6 else 0
