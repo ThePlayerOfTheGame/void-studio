@@ -87,8 +87,8 @@ class VoidRuntimeTests(unittest.TestCase):
         self.assertEqual(len(commands), 1)
 
     def test_images_are_pinned_glibc_and_do_not_share_arch_state(self):
-        service = (JAVA / 'RuntimeService.java').read_text()
-        runtime = (JAVA / 'Runtime.java').read_text()
+        service = (JAVA / 'runtime/RuntimeService.java').read_text()
+        runtime = (JAVA / 'runtime/Runtime.java').read_text()
         self.assertIn('rootfs-void', runtime)
         self.assertIn('https://repo-default.voidlinux.org/live/20250202/', service)
         self.assertIn('new XZInputStream(raw, 128 * 1024)', service)
@@ -99,16 +99,16 @@ class VoidRuntimeTests(unittest.TestCase):
         self.assertNotIn('MD5', service)
 
     def test_runtime_only_setup_cannot_start_the_studio_installer(self):
-        service = (JAVA / 'RuntimeService.java').read_text()
+        service = (JAVA / 'runtime/RuntimeService.java').read_text()
         self.assertRegex(service, r'ACTION_SETUP_RUNTIME\.equals\(action\)\)\s+startSetup\(false\)')
         self.assertIn('if (installStudio && (!studioInstalled(root)', service)
-        home = (JAVA / 'HomeActivity.java').read_text()
+        home = (JAVA / 'home/HomeActivity.java').read_text()
         self.assertIn('action("Set up Void Linux runtime", 0, v -> service(RuntimeService.ACTION_SETUP_RUNTIME))', home)
         self.assertIn('action("Install Roblox Studio", 0, v -> service(RuntimeService.ACTION_SETUP))', home)
 
     def test_void_build_does_not_ship_legacy_native_extras_or_host_bytecode(self):
         gradle = (ROOT / 'studio/build.gradle').read_text()
-        service = (JAVA / 'RuntimeService.java').read_text()
+        service = (JAVA / 'runtime/RuntimeService.java').read_text()
         self.assertIn("androidResources.ignoreAssetsPatterns.addAll(['rootfs-extra-aarch64.tgz'", gradle)
         self.assertIn("'__pycache__'", gradle)
         self.assertIn('rootfs-extra-void-aarch64.tgz', service)

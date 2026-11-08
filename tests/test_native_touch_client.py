@@ -7,9 +7,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'studio/src/main/java/player/studiodroid/NativeTouchClient.java'
+SOURCE = ROOT / 'studio/src/main/java/player/studiodroid/input/NativeTouchClient.java'
 HARNESS = r'''
-package player.studiodroid;
+package player.studiodroid.input;
 import java.net.*;
 import java.io.*;
 import java.nio.*;
@@ -135,7 +135,7 @@ class NativeTouchClientTests(unittest.TestCase):
                        check=True, capture_output=True, timeout=30)
 
     def run_case(self, case):
-        result = subprocess.run([self.java, '-cp', self.directory.name, 'player.studiodroid.NativeTouchTest', case],
+        result = subprocess.run([self.java, '-cp', self.directory.name, 'player.studiodroid.input.NativeTouchTest', case],
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
