@@ -108,6 +108,7 @@ public class PlacesActivity extends Activity {
 
     private void applyTheme() {
         builtDark = StudioTheme.dark(this);
+        StudioTheme.record(this);   // the theme Studio starts in (studio.sh): the phone's mode, for "automatic"
         NAV = StudioTheme.pick(this, 0xff1f2024, 0xfff2f2f4);
         PANEL = StudioTheme.pick(this, 0xff1f2024, 0xffffffff);
         RAISE = StudioTheme.pick(this, 0xff2b2d33, 0xffeeeff1);

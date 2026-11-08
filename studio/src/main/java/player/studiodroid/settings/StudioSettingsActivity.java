@@ -446,7 +446,12 @@ public class StudioSettingsActivity extends Activity {
                     if (RuntimeService.studioRunning()) throw new IOException("Studio didn't close");
                 }
                 String theme = changes.remove("Studio\nTheme");
-                if (theme != null) setTheme(theme);
+                if (theme != null) {
+                    setTheme(theme);
+                    // The app's theme with it (Places > Theme sets Studio's when it starts: both stay the same).
+                    player.studiodroid.ui.StudioTheme.choose(this, "Light".equals(theme) ? player.studiodroid.ui.StudioTheme.LIGHT
+                            : "Dark".equals(theme) ? player.studiodroid.ui.StudioTheme.DARK : player.studiodroid.ui.StudioTheme.AUTO);
+                }
                 String saver = changes.remove("Studio\n" + MEMORY_SAVER);
                 if (saver != null) Runtime.setMemorySaver(this, Boolean.parseBoolean(saver));
                 String xml = new String(Files.readAllBytes(target.toPath()), StandardCharsets.UTF_8);

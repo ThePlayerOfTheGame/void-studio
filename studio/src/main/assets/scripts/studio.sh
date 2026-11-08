@@ -25,7 +25,11 @@ set_dpi() {
     local wheel=3
     case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in mobile\ *) dblclick=1 wheel=1 ;; esac
     local stamp="$WINEPREFIX/.studio-droid-dpi"
-    local stamp_value="$dpi-perf1-dbl$dblclick-wheel$wheel"   # bump to re-apply the Wine performance keys once
+    # Studio's own theme follows the app's (Places > Theme; "auto": the phone's dark mode as recorded last). Studio
+    # reads it when it starts (a plugin can't change it: the setting is read-only to plugins).
+    local studio_theme=Dark
+    [ "$(cut -d' ' -f1 /tmp/studio-droid-theme 2>/dev/null || true)" = light ] && studio_theme=Light
+    local stamp_value="$dpi-perf1-dbl$dblclick-wheel$wheel-$studio_theme"   # bump to re-apply the Wine performance keys once
     # The registry write is a full Wine process. Keep it only for a new DPI or a new prefix.
     if [ "${1:-}" != force ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$stamp_value" ] \
             && [ -f /tmp/studio-droid-dpi.reg ]; then
@@ -56,6 +60,7 @@ set_dpi() {
 REG
     printf '\n[HKEY_CURRENT_USER\\Control Panel\\Mouse]\n"DoubleClickSpeed"="%s"\n' "$dblclick" >> /tmp/studio-droid-dpi.reg
     printf '\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n"WheelScrollLines"="%s"\n' "$wheel" >> /tmp/studio-droid-dpi.reg
+    printf '\n[HKEY_CURRENT_USER\\Software\\Roblox\\RobloxStudio\\Themes]\n"CurrentTheme"="%s"\n' "$studio_theme" >> /tmp/studio-droid-dpi.reg
     $WINE regedit /S /tmp/studio-droid-dpi.reg
     printf '%s' "$stamp_value" > "$stamp"
     say "UI scale: $dpi DPI"
