@@ -886,16 +886,23 @@ public final class MobileOverlay {
     }
 
     /** Follows where Studio drew the open plugin panel (it can move as Studio lays out its docks). */
-    /** The panel the app floated (it is docked back when it closes). */
-    private static String floatedPanel;
+    /**
+     * A plugin's panel (64 Colors and the like): floated over the 3D view as a window of its own (studiomenu.dll
+     * "tool show"), most of the view's width, near its bottom, with the view still shown around it. Fitted to the
+     * whole screen it hid the view, and floated at the screen's top right then docked back when it closed, it
+     * landed in the panel strip and changed Studio's layout under Explorer and Properties.
+     */
+    /** The plugin panel last floated: its window moved off the screen when it closes (left where it was, empty,
+     * it was taken for a dialog). */
+    private static String floatedPlugin;
 
     private static void watchPluginPanel(MainActivity activity) {
         if (pluginWatch != null) handler.removeCallbacks(pluginWatch);
         pluginWatch = null;
-        String floated = floatedPanel;
-        if (floated != null && !floated.equals(pluginPanel)) {
-            floatedPanel = null;
-            new Thread(() -> PluginMenus.ask("dock " + floated), "plugin panel dock").start();
+        String gone = floatedPlugin;
+        if (gone != null && !gone.equals(pluginPanel)) {
+            floatedPlugin = null;
+            new Thread(() -> PluginMenus.ask("tool hide " + gone), "plugin panel gone").start();
         }
         if (pluginPanel == null) {
             pluginCrop = null;
@@ -903,31 +910,26 @@ public final class MobileOverlay {
             return;
         }
         final String title = pluginPanel;
-        // Docked, a panel is a strip beside the viewport (unreadable fitted to the phone): it floats at the
-        // proportions of the space it is shown in, as tall as Studio's screen allows.
-        Rect area = activity.getLorieView().getAvailableRect();
-        int floatH = 1000, floatW = area.height() > 0 ? Math.min(1800, floatH * area.width() / area.height()) : 600;
-        final long since = android.os.SystemClock.uptimeMillis();
         pluginWatch = new Runnable() {
             @Override public void run() {
                 if (!title.equals(pluginPanel) || activity.isFinishing()) return;
+                int[] v = lastViewportCrop;
+                if (v == null) { handler.postDelayed(this, 500); return; }
+                int w = v[2] * 8 / 10, h = v[3] * 55 / 100;
+                int x = v[0] + (v[2] - w) / 2, y = v[1] + v[3] - h - v[3] / 20;
                 new Thread(() -> {
-                    org.json.JSONObject f = PluginMenus.ask("float " + floatW + " " + floatH + " " + title);
-                    boolean floating = f != null && f.optBoolean("floating");
-                    if (floating) floatedPanel = title;
-                    org.json.JSONArray r = f != null ? f.optJSONArray("rect") : null;
-                    // Shown once it floats (the docked strip only flashes by), or docked if it won't float.
-                    boolean show = floating || android.os.SystemClock.uptimeMillis() - since > 3000;
-                    int[] next = show && r != null && r.length() == 4 && r.optInt(2) > 40 && r.optInt(3) > 40
+                    org.json.JSONObject f = PluginMenus.ask("tool float " + x + " " + y + " " + w + " " + h + " " + title);
+                    org.json.JSONArray r = f != null && f.optBoolean("ok") ? f.optJSONArray("rect") : null;
+                    int[] next = r != null && r.length() == 4 && r.optInt(2) > 40 && r.optInt(3) > 40
                             ? new int[] {r.optInt(0), r.optInt(1), r.optInt(2), r.optInt(3)} : null;
                     handler.post(() -> {
-                        if (next != null && !java.util.Arrays.equals(next, pluginCrop) && title.equals(pluginPanel)) {
-                            pluginCrop = next;
-                            applyCrop(activity);
-                        }
+                        if (!title.equals(pluginPanel)) return;
+                        if (next == null) { handler.postDelayed(pluginWatch, 500); return; }   // not made yet
+                        pluginCrop = next;   // (where it is: touches over the view are plain taps while it is up)
+                        floatedPlugin = title;
+                        applyCrop(activity);
                     });
-                }, "plugin panel rect").start();
-                handler.postDelayed(this, pluginCrop == null ? 500 : 2000);
+                }, "plugin panel").start();
             }
         };
         handler.post(pluginWatch);
@@ -1371,13 +1373,6 @@ public final class MobileOverlay {
             int h = Math.min(area.height() - strip, Math.round(panelWindow[3] * k));
             view.setCrop(panelWindow[0], panelWindow[1], panelWindow[2], Math.round(h / k),
                     new Rect(area.left, area.top + strip, area.right, area.top + strip + h));
-        } else if (!scriptOpen && pluginPanel != null && pluginCrop != null && dialogCrop == null && !playReady) {
-            // A plugin's panel, fitted whole (it floats at the space's proportions, so it fills it).
-            Rect area = view.getAvailableRect();
-            float k = Math.min(area.width() / (float) pluginCrop[2], area.height() / (float) pluginCrop[3]);
-            int w = Math.round(pluginCrop[2] * k), h = Math.round(pluginCrop[3] * k);
-            int left = area.left + (area.width() - w) / 2;
-            view.setCrop(pluginCrop[0], pluginCrop[1], pluginCrop[2], pluginCrop[3], new Rect(left, area.top, left + w, area.top + h));
         } else if (editor != null && dialogCrop == null && !playReady) {
             // The script editor, whole and as wide as the screen (text is never trimmed off the sides like the
             // 3D view's edges); what is left below it stays empty.
@@ -1558,6 +1553,16 @@ public final class MobileOverlay {
     }
 
     /** A command for the touch plugin or for fill.py (play/pause, stop, Client/Server), read from the tmp folder. */
+    /** Whether COMMAND is still waiting in the command file (not taken yet by the touch plugin or fill.py). */
+    static boolean commandWaiting(Context activity, String command) {
+        try {
+            File f = new File(XServerService.tmpDir(activity), COMMAND_FILE);
+            return f.exists() && new String(Files.readAllBytes(f.toPath())).trim().equals(command);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     public static void sendCommand(Context activity, String command) {
         try {
             File tmp = XServerService.tmpDir(activity);
@@ -1962,14 +1967,11 @@ public final class MobileOverlay {
                 sendCommand(activity, "closescript");
                 return;
             }
-            // Docked back while it is still shown (a closed panel's window can't be dragged), then closed.
+            // Closed where it floats (docked back first, it changed Studio's layout); its window out of sight first.
             if (pluginWatch != null) handler.removeCallbacks(pluginWatch);   // or it floats it again
+            floatedPlugin = null;
             new Thread(() -> {
-                if (panel.equals(floatedPanel)) {
-                    floatedPanel = null;
-                    PluginMenus.ask("dock " + panel);
-                    try { Thread.sleep(1600); } catch (InterruptedException ignored) { }
-                }
+                PluginMenus.ask("tool hide " + panel);
                 sendCommand(activity, "closepluginui");
             }, "plugin panel close").start();
         });

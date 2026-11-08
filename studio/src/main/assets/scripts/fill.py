@@ -219,10 +219,9 @@ def strip_window(w, main):
 
 
 def floating_panel(w, main):
-    """The plugin panel the app shows, which studiomenu.dll floats at the screen's top right (8 px in, 28 down):
-    its own window, but not a dialog. The main window's frame overhangs the screen by 4 px."""
-    return bool(PLUGIN_UI) and w.name == 'RobloxStudio' and w.y == 28 \
-        and abs(w.x + w.w - (main.x + main.w - 4 - 8)) <= 4
+    """The plugin panel the app shows, floated over the 3D view (studiomenu.dll "tool show"): its own window, but
+    not a dialog. Any of Studio's windows of that name while one is up."""
+    return bool(PLUGIN_UI) and w.name in ('RobloxStudio', PLUGIN_UI)
 
 
 def dialog_open(tree, main):

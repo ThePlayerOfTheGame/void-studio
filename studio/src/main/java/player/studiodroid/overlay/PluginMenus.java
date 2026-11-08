@@ -224,6 +224,25 @@ public final class PluginMenus {
         showRibbon(activity, bar);
         busy = true;
         io.execute(() -> {
+            // Studio's menus read through their actions (studiomenu.dll pluginsmenu), nothing opened: opened one by
+            // one, each toolbar's menu showed for a moment.
+            JSONObject all = ask("pluginsmenu");
+            JSONArray read = all != null ? all.optJSONArray("items") : null;
+            if (read != null) {
+                synchronized (toolbarItems) {
+                    for (int i = 0; i < read.length(); i++) {
+                        JSONObject item = read.optJSONObject(i);
+                        if (item != null && item.optBoolean("submenu"))
+                            toolbarItems.put(clean(item.optString("name")), item.optJSONArray("items"));
+                    }
+                }
+                busy = false;
+                ui.post(() -> {
+                    pluginItems = read;
+                    if (barShown) fillChips(activity, read);
+                });
+                return;
+            }
             JSONArray open = openPluginsMenu(activity);
             JSONArray items = open != null && open.length() > 0 ? open.optJSONObject(open.length() - 1).optJSONArray("items") : null;
             closeAndWait(activity, open != null ? open.length() : 0);
@@ -284,6 +303,22 @@ public final class PluginMenus {
     private static void press(MainActivity activity, String toolbar, String button) {
         // A panel the button opens stays open (the touch plugin hides other plugins' panels in mobile mode).
         MobileOverlay.sendCommand(activity, "pluginpress");
+        // The button's action triggered (studiomenu.dll pluginpress), no menu opened, when the DLL read it.
+        JSONArray from;
+        synchronized (toolbarItems) {
+            from = toolbar == null ? pluginItems : toolbarItems.get(toolbar);
+        }
+        JSONObject known = find(from, button);
+        String path = known != null ? known.optString("path", "") : "";
+        if (!path.isEmpty()) {
+            io.execute(() -> {
+                // Pressed once the touch plugin has "pluginpress" (it polls four times a second): pressed
+                // before, the plugin's panel opened while the plugin still hid other plugins' panels.
+                for (int i = 0; i < 30 && MobileOverlay.commandWaiting(activity, "pluginpress"); i++) sleep(50);
+                ask("pluginpress " + path);
+            });
+            return;
+        }
         busy = true;
         io.execute(() -> {
             try {

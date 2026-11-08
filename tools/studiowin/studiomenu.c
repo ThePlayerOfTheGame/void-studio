@@ -80,6 +80,22 @@ typedef char (*PixmapSaveFn)(const void *, const void *, const char *, int); /* 
 typedef void *(*FromUtf8Fn)(void *, const char *, int);       /* QString::fromUtf8(const char *, int) */
 typedef void (*DtorFn)(void *);
 static ActionIconFn qt_action_icon;
+/* A menu's actions read without opening it (the Plugins bar): QWidget::actions(), QAction's text, state, submenu,
+   and QAction::trigger() to press one. Opened, each of Studio's menus showed for a moment (one per plugin). */
+typedef void *(*ActionsFn)(const void *, void *);        /* QWidget::actions() const -> QList<QAction *> */
+typedef void *(*ActionTextFn)(const void *, void *);     /* QAction::text() const -> QString */
+typedef char (*ActionBoolFn)(const void *);              /* QAction::isSeparator/isEnabled/isCheckable/isChecked */
+typedef void *(*ActionMenuFn)(const void *);             /* QAction::menu() const */
+typedef void (*ActionTriggerFn)(void *);                 /* QAction::trigger() */
+static ActionsFn qt_widget_actions;
+static ActionTextFn qt_action_text;
+static ActionBoolFn qt_action_separator, qt_action_enabled, qt_action_checkable, qt_action_checked, qt_action_visible;
+static ActionMenuFn qt_action_menu;
+static ActionTriggerFn qt_action_trigger;
+/* QMenu::aboutToShow(), the signal: Studio fills its Plugins menu (and each toolbar's) only from it, when the menu
+   opens. Emitted here, the menu is filled without being shown. */
+typedef void (*MenuSignalFn)(void *);
+static MenuSignalFn qt_menu_about_to_show;
 static IconNullFn qt_icon_null;
 static IconKeyFn qt_icon_key;
 static IconPixmapFn qt_icon_pixmap;
@@ -186,13 +202,19 @@ static void emit_utf16(const unsigned short *s)
     emit("\"");
 }
 
+static void emit_action_icon(void *action);
+
 /* A menu item's icon (its QAction's), saved as a PNG the first time it is seen. */
 static void emit_icon(void *item)
+{
+    emit_action_icon(VCALL(item, V_OBJECT, ObjectFn)(item));   /* a menu item's object is its QAction */
+}
+
+static void emit_action_icon(void *action)
 {
     if (!qt_action_icon || !qt_icon_null || !qt_icon_key || !qt_icon_pixmap || !qt_pixmap_save || !qt_from_utf8
             || !qt_icon_dtor || !qt_pixmap_dtor)
         return;
-    void *action = VCALL(item, V_OBJECT, ObjectFn)(item);   /* a menu item's object is its QAction */
     if (!action) return;
     void *icon[2] = {0};   /* QIcon: one pointer */
     qt_action_icon(action, icon);
@@ -216,6 +238,79 @@ static void emit_icon(void *item)
         emit(",\"icon\":\"%016llx\"", key);
     }
     qt_icon_dtor(icon);
+}
+
+typedef struct { int ref, alloc, begin, end; void *array[1]; } ListData;   /* QListData::Data (Qt 5) */
+static void *iface_of(HWND hwnd);
+static void *find_menubar(void *root);
+static HWND main_window;
+
+static int list_actions(const void *widget, void **out, int max)
+{
+    ListData *list = (ListData *)qt_list_null;
+    qt_widget_actions(widget, &list);   /* returned by value: through a hidden pointer after this */
+    int n = 0;
+    for (int k = list->begin; k < list->end && n < max; k++) out[n++] = list->array[k];
+    return n;
+}
+
+static void *action_at(const void *menu, int index)
+{
+    void *actions[256];
+    int n = list_actions(menu, actions, 256);
+    return index >= 0 && index < n ? actions[index] : NULL;
+}
+
+/* MENU's actions as JSON items; PARENT the index of MENU's own action in the Plugins menu (-1: it is that). */
+static void emit_actions(const void *menu, int parent)
+{
+    void *actions[256];
+    int n = list_actions(menu, actions, 256), shown = 0;
+    for (int i = 0; i < n; i++) {
+        void *a = actions[i];
+        if (qt_action_separator && qt_action_separator(a)) continue;
+        if (qt_action_visible && !qt_action_visible(a)) continue;   /* (Save as Local Plugin... out of a place) */
+        void *text = NULL;
+        qt_action_text(a, &text);
+        emit("%s{\"name\":", shown++ ? "," : "");
+        emit_utf16(qt_utf16(&text));
+        qt_string_dtor(&text);
+        if (parent < 0) emit(",\"path\":\"%d\"", i); else emit(",\"path\":\"%d/%d\"", parent, i);
+        emit(",\"enabled\":%s", qt_action_enabled && !qt_action_enabled(a) ? "false" : "true");
+        if (qt_action_checkable && qt_action_checkable(a))
+            emit(",\"checked\":%s", qt_action_checked && qt_action_checked(a) ? "true" : "false");
+        emit_action_icon(a);
+        void *sub = qt_action_menu(a);
+        if (sub && parent < 0) {
+            if (qt_menu_about_to_show) qt_menu_about_to_show(sub);
+            emit(",\"submenu\":true,\"items\":[");
+            emit_actions(sub, i);
+            emit("]");
+        }
+        emit("}");
+    }
+}
+
+/* Studio's Plugins menu (QMenu), through the menu bar's "Plugins" item. */
+static void *plugins_menu(void)
+{
+    void *root = main_window ? iface_of(main_window) : NULL, *bar = root ? find_menubar(root) : NULL;
+    int n = bar ? VCALL(bar, V_CHILDCOUNT, CountFn)(bar) : 0;
+    for (int i = 0; i < n; i++) {
+        void *item = VCALL(bar, V_CHILD, ChildFn)(bar, i);
+        if (!item) continue;
+        void *name = NULL;
+        VCALL(item, V_TEXT, TextFn)(item, &name, 0);
+        char utf8[64] = {0};
+        int k = 0;
+        for (const unsigned short *c = qt_utf16(&name); c && *c && k < 60; c++)
+            if (*c != '&' && *c < 0x80) utf8[k++] = (char)*c;
+        qt_string_dtor(&name);
+        if (strcmp(utf8, "Plugins")) continue;
+        void *action = VCALL(item, V_OBJECT, ObjectFn)(item);
+        return action && qt_action_menu ? qt_action_menu(action) : NULL;
+    }
+    return NULL;
 }
 
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
@@ -308,7 +403,6 @@ static int dialog_items(void *iface, int want, int depth)
 
 static HWND windows[64];
 static int nwindows;
-static HWND main_window;
 static long main_area;
 
 static BOOL CALLBACK collect(HWND hwnd, LPARAM unused)
@@ -323,7 +417,6 @@ static BOOL CALLBACK collect(HWND hwnd, LPARAM unused)
     return TRUE;
 }
 
-typedef struct { int ref, alloc, begin, end; void *array[1]; } ListData;   /* QListData::Data (Qt 5) */
 
 /* The main window's DockPanelManager: a QObject child of it (Qt's findChildren). */
 static void *panel_manager(void)
@@ -888,6 +981,8 @@ static void run(const char *cmd)
         /* Studio's own tool panels (Explorer, Properties) as the app's EXPLORER and PROPERTIES tabs, each in a
            window of its own the app's shape, like the script window (floatscript):
              tool show X Y W H NAME  floated at the rectangle (raised, when it is already up)
+             tool float X Y W H NAME the same for a plugin's panel: made again unless it is up (a plugin
+                                     closes its panel, and its window moved back showed only Qtitan's frame)
              tool hide NAME          its window out of sight (Win32 only: still open and floating for Qt)
              tool park W H NAME      the same, floated first at (6, 4) W x H if it is docked in the main window
                                      (Studio docks Explorer beside the 3D view when it starts)
@@ -895,8 +990,9 @@ static void run(const char *cmd)
            NAME is the caption's start: Properties is "Properties - Part "Baseplate"" with a selection. */
         char op[8] = {0}, name[128] = {0};
         int x = 0, y = 0, w = 0, h = 0, n = 0;
-        if (!strncmp(cmd + 5, "show ", 5)) {
-            n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
+        int fresh = !strncmp(cmd + 5, "float ", 6);   /* a plugin's panel: Studio closes it with the plugin */
+        if (!strncmp(cmd + 5, "show ", 5) || fresh) {
+            n = sscanf(cmd + (fresh ? 11 : 10), "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "show");
         } else if (!strncmp(cmd + 5, "park ", 5)) {
             n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
@@ -935,7 +1031,7 @@ static void run(const char *cmd)
                never was, and shown again at the Win32 level it was only Qtitan's frame: made again the first time. */
             int painted = 0, slot = -1;
             for (int i = 0; i < 8; i++)
-                if (painted_panels[i] == panel) painted = 1, slot = i;
+                if (painted_panels[i] == panel) painted = !fresh, slot = i;
             if (!painted)
                 for (int i = 0; i < 8 && slot < 0; i++)
                     if (!painted_panels[i]) painted_panels[slot = i] = panel;
@@ -1043,6 +1139,31 @@ static void run(const char *cmd)
              created ? "true" : "false", hwnd && IsWindowVisible(hwnd) ? "true" : "false",
              wnd.left, wnd.top, wnd.right - wnd.left, wnd.bottom - wnd.top);
         if (shown) emit("[%d,%d,%d,%d]}\n", r[0], r[1], r[2], r[3]); else emit("null}\n");
+    } else if (!strcmp(cmd, "pluginsmenu") || !strncmp(cmd, "pluginpress ", 12)) {
+        /* pluginsmenu: Studio's Plugins menu and each toolbar's buttons, from the menus' actions (never opened):
+           {"items":[{name, enabled, checked?, icon?, path, submenu?, items?}]}, path "I" or "I/J".
+           pluginpress PATH: that action triggered, as a click on it would. */
+        void *plugins = plugins_menu();
+        if (plugins && qt_menu_about_to_show) qt_menu_about_to_show(plugins);
+        if (!plugins || !qt_widget_actions || !qt_action_text || !qt_action_menu) {
+            emit("{\"items\":null}\n");
+            return;
+        }
+        if (cmd[6] == 'p') {
+            int a = -1, b = -1, n = sscanf(cmd + 12, "%d/%d", &a, &b);
+            void *action = n >= 1 ? action_at(plugins, a) : NULL;
+            if (action && n == 2) {
+                void *sub = qt_action_menu(action);
+                if (sub && qt_menu_about_to_show) qt_menu_about_to_show(sub);
+                action = sub ? action_at(sub, b) : NULL;
+            }
+            if (action && qt_action_trigger) qt_action_trigger(action);
+            emit("{\"ok\":%s}\n", action && qt_action_trigger ? "true" : "false");
+            return;
+        }
+        emit("{\"items\":[");
+        emit_actions(plugins, -1);
+        emit("]}\n");
     } else if (!strncmp(cmd, "qd ", 3)) {
         /* qd OP CAPTION [ARGS]: OP setfloat N | groupfrom N | insertgroup | insertdoc | insertcentral N |
            activate | floatnamed X Y W H | reacquire (no caption) | track (floated_panel = it) */
@@ -1272,6 +1393,16 @@ static int resolve(void)
     qt_focus = (FocusFn)(void *)GetProcAddress(widgets, "?focusWidget@QApplication@@SAPEAVQWidget@@XZ");
     qt_parent = (ParentFn)(void *)GetProcAddress(widgets, "?parentWidget@QWidget@@QEBAPEAV1@XZ");
     qt_action_icon = (ActionIconFn)(void *)GetProcAddress(widgets, "?icon@QAction@@QEBA?AVQIcon@@XZ");
+    qt_widget_actions = (ActionsFn)(void *)GetProcAddress(widgets, "?actions@QWidget@@QEBA?AV?$QList@PEAVQAction@@@@XZ");
+    qt_action_text = (ActionTextFn)(void *)GetProcAddress(widgets, "?text@QAction@@QEBA?AVQString@@XZ");
+    qt_action_separator = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isSeparator@QAction@@QEBA_NXZ");
+    qt_action_enabled = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isEnabled@QAction@@QEBA_NXZ");
+    qt_action_checkable = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isCheckable@QAction@@QEBA_NXZ");
+    qt_action_checked = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isChecked@QAction@@QEBA_NXZ");
+    qt_action_visible = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isVisible@QAction@@QEBA_NXZ");
+    qt_action_menu = (ActionMenuFn)(void *)GetProcAddress(widgets, "?menu@QAction@@QEBAPEAVQMenu@@XZ");
+    qt_action_trigger = (ActionTriggerFn)(void *)GetProcAddress(widgets, "?trigger@QAction@@QEAAXXZ");
+    qt_menu_about_to_show = (MenuSignalFn)(void *)GetProcAddress(widgets, "?aboutToShow@QMenu@@QEAAXXZ");
     qt_icon_null = (IconNullFn)(void *)GetProcAddress(gui, "?isNull@QIcon@@QEBA_NXZ");
     qt_icon_key = (IconKeyFn)(void *)GetProcAddress(gui, "?cacheKey@QIcon@@QEBA_JXZ");
     qt_icon_pixmap = (IconPixmapFn)(void *)GetProcAddress(gui, "?pixmap@QIcon@@QEBA?AVQPixmap@@HHW4Mode@1@W4State@1@@Z");
