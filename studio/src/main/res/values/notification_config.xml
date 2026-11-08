@@ -1,0 +1,3 @@
+<resources>
+    <bool name="lorie_show_controls_notification">false</bool>
+</resources>

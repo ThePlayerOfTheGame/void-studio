@@ -1,12 +1,8 @@
 package player.studiodroid.runtime;
 
 import player.studiodroid.BuildConfig;
-import player.studiodroid.R;
 import player.studiodroid.overlay.MobileOverlay;
 
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -43,7 +39,6 @@ public class RuntimeService extends Service {
     public static final String ACTION_CLOSE = "close";          // close the current Studio session
     public static final String ACTION_CLOSE_PLACE = "close_place"; // ask Studio to close; never force unsaved work
     private static final String TAG = "StudioDroid";
-    private static final String CHANNEL = "runtime";
 
     // Void's dated, glibc ROOTFS images (not musl or full live/PLATFORMFS images).
     // Digests are pinned from the release's sha256sum.txt, not downloaded with each image.
@@ -222,14 +217,7 @@ public class RuntimeService extends Service {
         MobileOverlay.install();
         watchLinks();
         StudioAudio.install(this);   // installs set up before Studio had sound
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Roblox Studio", NotificationManager.IMPORTANCE_LOW));
-        startForeground(2, new Notification.Builder(this, CHANNEL)
-                .setContentTitle(getString(R.string.lorie_app_name))
-                .setContentText("Running Roblox Studio tools")
-                .setSmallIcon(android.R.drawable.ic_menu_manage)
-                .setOngoing(true)
-                .build());
+        startForeground(RunningNotification.ID, RunningNotification.create(this));
     }
 
     @Override

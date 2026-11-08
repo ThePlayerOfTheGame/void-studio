@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tighter canvas than the adaptive launcher icon, for the small status-bar slot. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="64" android:viewportHeight="64">
+    <group android:translateX="-22" android:translateY="-22">
+        <group android:rotation="15" android:pivotX="54" android:pivotY="54">
+            <path android:fillColor="#FFFFFFFF" android:pathData="M36.828,34 L74,34 L74,71.172 L62.053,59.225 A9.6,9.6 0 0,0 48.775,45.947 Z"/>
+            <path android:fillColor="#FFFFFFFF" android:pathData="M71.172,74 L34,74 L34,36.828 L45.947,48.775 A9.6,9.6 0 0,0 59.225,62.053 Z"/>
+            <path android:fillColor="#FFFFFFFF" android:pathData="M48.4,54 a5.6,5.6 0 1,0 11.2,0 a5.6,5.6 0 1,0 -11.2,0 Z"/>
+        </group>
+    </group>
+</vector>

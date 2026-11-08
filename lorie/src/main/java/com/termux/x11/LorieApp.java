@@ -70,6 +70,8 @@ public class LorieApp extends Application {
         builtInPrefs.get().registerOnSharedPreferenceChangeListener(preferencesChangedListener);
         secondaryPrefs.get().registerOnSharedPreferenceChangeListener(preferencesChangedListener);
 
+        if (!getResources().getBoolean(R.bool.lorie_show_controls_notification))
+            return;
         String channelId = getResources().getString(R.string.lorie_app_name);
         if (SDK_INT >= VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(channelId, channelId, NotificationManager.IMPORTANCE_HIGH);
@@ -102,7 +104,8 @@ public class LorieApp extends Application {
     }
 
     public void onActivityResumed(MainActivity activity) {
-        notificationManager.notify(NOTIFICATION_ID, buildNotification(activity));
+        if (getResources().getBoolean(R.bool.lorie_show_controls_notification))
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(activity));
     }
 
     public void onActivityPaused() {
@@ -110,6 +113,8 @@ public class LorieApp extends Application {
     }
 
     void refreshNotificationIfShown() {
+        if (!getResources().getBoolean(R.bool.lorie_show_controls_notification))
+            return;
         MainActivity activity = MainActivity.getFocusedOrAnyInstance();
         if (activity == null)
             return;

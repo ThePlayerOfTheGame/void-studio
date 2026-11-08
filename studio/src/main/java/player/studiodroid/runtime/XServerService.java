@@ -1,14 +1,8 @@
 package player.studiodroid.runtime;
 
 import player.studiodroid.BuildConfig;
-import player.studiodroid.R;
-
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
-import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 
@@ -25,7 +19,6 @@ import java.util.Map;
  */
 public class XServerService extends Service {
     private static final String TAG = "StudioDroid";
-    private static final String CHANNEL = "xserver";
     static final String DISPLAY = ":0";
 
     private Process server;
@@ -41,16 +34,7 @@ public class XServerService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Display server", NotificationManager.IMPORTANCE_LOW));
-        Notification n = new Notification.Builder(this, CHANNEL)
-                .setContentTitle(getString(R.string.lorie_app_name))
-                .setContentText("Display server running")
-                .setSmallIcon(android.R.drawable.ic_menu_view)
-                .setOngoing(true)
-                .build();
-        startForeground(1, n);
+        startForeground(RunningNotification.ID, RunningNotification.create(this));
     }
 
     @Override
