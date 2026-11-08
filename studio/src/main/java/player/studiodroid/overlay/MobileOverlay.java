@@ -121,6 +121,10 @@ public final class MobileOverlay {
      * Studio caught up (or 3 s). The script window lives in the panel strip, so neither has to wait for Studio. */
     private static Boolean scriptShownNow;
     private static long scriptShownUntil;
+    /** A document tab just tapped (a script's id, or "" for the place): raised at once, before Studio reports it
+     * (through its log and fill.py), until it does or 3 s pass. */
+    private static String tabTapped;
+    private static long tabTappedUntil;
     /** The script the script window last showed (the active tab then): tapping its tab again shows it at once. */
     private static String lastScriptTab;
     private static String toolWanted, toolShown;
@@ -1671,7 +1675,15 @@ public final class MobileOverlay {
             }
             return;
         }
-        String key = scriptTabsText + "|" + placeName + "|" + themeDark + "|" + openPanels + "|" + chromeTab;
+        if (tabTapped != null && android.os.SystemClock.uptimeMillis() > tabTappedUntil) tabTapped = null;
+        if (tabTapped != null) {   // Studio caught up: its own report from now on
+            String reported = "";
+            for (int i = 0; i < tabs.length(); i++)
+                if (tabs.optJSONObject(i) != null && tabs.optJSONObject(i).optBoolean("active"))
+                    reported = tabs.optJSONObject(i).optString("id");
+            if (reported.equals(tabTapped)) tabTapped = null;
+        }
+        String key = scriptTabsText + "|" + placeName + "|" + themeDark + "|" + openPanels + "|" + chromeTab + "|" + tabTapped;
         if (tabStrip != null && tabStrip.getParent() == frame && key.equals(tabStripKey))
             return;
         boolean created = tabStrip == null;
@@ -1696,6 +1708,7 @@ public final class MobileOverlay {
         boolean scriptShown = false;
         for (int i = 0; i < tabs.length(); i++)
             scriptShown |= tabs.optJSONObject(i) != null && tabs.optJSONObject(i).optBoolean("active");
+        if (tabTapped != null) scriptShown = !tabTapped.isEmpty();
         final boolean fromScript = scriptShown;
         boolean onDocument = !isPanelTab(chromeTab);
         row.addView(documentTab(activity, placeName != null ? placeName : "Place", "InsertableObjects/Dark/Standard/Place",
@@ -1703,6 +1716,7 @@ public final class MobileOverlay {
                     if (!onDocument || !"view".equals(chromeTab)) selectTab(activity, "view");
                     if (fromScript && editorCrop != null) {
                         sendCommand(activity, "viewtab " + editorCrop[0] + " " + editorCrop[1]);
+                        tapTab(activity, "");
                         showDocumentNow(activity, false);
                     }
                 }, null));
@@ -1714,7 +1728,7 @@ public final class MobileOverlay {
             org.json.JSONObject t = tabs.optJSONObject(i);
             if (t == null) continue;
             String id = t.optString("id");
-            boolean active = t.optBoolean("active");
+            boolean active = tabTapped != null ? id.equals(tabTapped) : t.optBoolean("active");
             if (active) lastScriptTab = id;
             row.addView(documentTab(activity, t.optString("name"), "InsertableObjects/Dark/Standard/" + t.optString("class"),
                     active && onDocument, v -> {
@@ -1722,6 +1736,7 @@ public final class MobileOverlay {
                         if (fromPanel) selectTab(activity, "view");
                         if (active && scriptOpen) return;   // (from a panel tab: Studio has it in front already)
                         sendCommand(activity, "scripttab " + id);
+                        tapTab(activity, id);
                         if (editorCrop != null)
                             showDocumentNow(activity, true);   // the script window, which switches its own tab
                     },
@@ -1773,6 +1788,12 @@ public final class MobileOverlay {
         if (tab.equals(chromeTab)) selectTab(activity, "view");
         else updateTabStrip(activity);
         updateChrome(activity);
+    }
+
+    private static void tapTab(MainActivity activity, String id) {
+        tabTapped = id;
+        tabTappedUntil = android.os.SystemClock.uptimeMillis() + 3000;
+        updateTabStrip(activity);
     }
 
     private static void showDocumentNow(MainActivity activity, boolean script) {
