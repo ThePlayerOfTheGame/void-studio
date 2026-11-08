@@ -619,6 +619,13 @@ class Controls:
                 self.wanted = set()
                 self.key_queue.append((self.session, set()))
 
+    def redraw(self):
+        """The 3D view drawn again soon (the touch plugin nudges the camera): a plugin panel dragged over it
+        left it black where it had been, with no compositor to keep what was under the panel."""
+        with self.cv:
+            self.redraw_seq = getattr(self, 'redraw_seq', 0) + 1
+            self.cv.notify_all()
+
     def editor(self, wait=0.0):
         """The edit-mode stick/look/zoom since the last call. With wait, block up to that many
         seconds until there is some (a long poll: no requests while nothing moves). A stick change
@@ -630,8 +637,9 @@ class Controls:
                 self._expire()
                 now = time.monotonic()
                 held = any(self.move)
+                redraw = getattr(self, 'redraw_seq', 0) != getattr(self, 'redraw_sent', 0)
                 pending = (self.dx or self.dy or self.zoom or self.move_seq != self.move_sent
-                           or (held and now >= refresh))
+                           or (held and now >= refresh) or redraw)
                 left = deadline - now
                 if pending or left <= 0 or self.mode != 'edit':
                     break
@@ -639,9 +647,12 @@ class Controls:
                     left = min(left, refresh - now, self.move_at + MOVE_EXPIRY - now + 0.01)
                 self.cv.wait(max(0.001, left))
             self.move_sent = self.move_seq
+            self.redraw_sent = getattr(self, 'redraw_seq', 0)
             if self.mode != 'edit':
                 return {'move': [0, 0], 'look': [0, 0], 'zoom': 0}
             result = {'move': self.move, 'look': [self.dx, self.dy], 'zoom': self.zoom}
+            if redraw:
+                result['redraw'] = True
             self.dx = self.dy = self.zoom = 0.0
             return result
 

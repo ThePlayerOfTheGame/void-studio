@@ -106,6 +106,59 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private boolean script;
     /** A tap in the script editor brings up the keyboard; a plugin panel asks for it only for its text fields. */
     public boolean keyboardOnTap = true;
+    /** A plugin's panel floating over the 3D view (X screen rectangle, its title bar the top BAR pixels), or null.
+     *  Touches that start on it are the panel's (taps click, drags scroll, a drag on its title bar moves it, as a
+     *  mouse drag); the others are the 3D view's as usual (with the whole screen taken as panel, a drag beside it
+     *  scrolled the camera and a pinch resized text). */
+    private volatile int[] pluginArea;
+    private volatile int pluginBar;
+    private boolean pluginGesture, pluginDrag;
+    /** The 3D view drawn again while a panel is dragged over it: with no compositor, where the panel had been
+     *  stayed black, a trail behind it. One request at a time, at most every 60 ms. */
+    private final java.util.concurrent.atomic.AtomicBoolean redrawing = new java.util.concurrent.atomic.AtomicBoolean();
+    private long redrawAt;
+
+    private void redrawStudio(boolean last) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (!last && now - redrawAt < 60) return;
+        if (!redrawing.compareAndSet(false, true)) {
+            if (last) handler.postDelayed(() -> redrawStudio(true), 120);
+            return;
+        }
+        redrawAt = now;
+        new Thread(() -> {
+            try { postRedraw(); } finally { redrawing.set(false); }
+            // Once more when the window has settled where it was dropped.
+            if (last) handler.postDelayed(() -> new Thread(StudioInput::postRedraw, "redraw").start(), 250);
+        }, "redraw").start();
+    }
+
+    /** fill.py's /redraw: the touch plugin draws the 3D view again (it nudges the camera). */
+    private static void postRedraw() {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:8791/redraw").openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(500);
+            c.setReadTimeout(1000);
+            c.setDoOutput(true);
+            c.getOutputStream().close();
+            c.getResponseCode();
+        } catch (java.io.IOException ignored) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    public void setPluginPanel(int[] area, int bar) {
+        pluginArea = area;
+        pluginBar = bar;
+    }
+
+    private boolean onPlugin(float[] p) {
+        int[] a = pluginArea;
+        return a != null && p[0] >= a[0] && p[0] < a[0] + a[2] && p[1] >= a[1] && p[1] < a[1] + a[3];
+    }
 
     public void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
                    boolean tool, boolean panelTab, boolean scriptOpen) {
@@ -261,8 +314,32 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             playTouch(event, view, action);
             return true;
         }
-        if (script) {
+        if (action == MotionEvent.ACTION_DOWN) {
+            float[] p = toX(event.getX(), event.getY());
+            pluginGesture = !script && onPlugin(p);
+            int[] a = pluginArea;
+            pluginDrag = pluginGesture && a != null && p[1] < a[1] + pluginBar;
+            if (pluginDrag) {   // pressed on its title bar: Qtitan drags the window with the mouse
+                view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+                view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
+                return true;
+            }
+        }
+        if (pluginDrag) {
+            float[] p = toX(event.getX(0), event.getY(0));
+            if (action == MotionEvent.ACTION_MOVE) {
+                view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+                redrawStudio(false);
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
+                pluginDrag = pluginGesture = false;
+                redrawStudio(true);
+            }
+            return true;
+        }
+        if (script || pluginGesture) {
             scriptTouch(activity, event, view, action);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) pluginGesture = false;
             return true;
         }
         int present = 0;
@@ -373,7 +450,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             case MotionEvent.ACTION_POINTER_DOWN:
                 handler.removeCallbacks(scriptHold);
                 if (scriptGesture == SELECT) releaseSelect(view, event.getX(0), event.getY(0));
-                if (scriptGesture != PINCH) {
+                if (pluginGesture) {   // a plugin's panel has no text size: the gesture is dropped
+                    scriptGesture = NONE;
+                } else if (scriptGesture != PINCH) {
                     scriptGesture = PINCH;
                     scriptSpan = span(event);
                     zoomSteps = 0;

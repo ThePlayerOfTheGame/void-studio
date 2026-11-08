@@ -137,6 +137,43 @@ typedef void (*SetGeometryFn)(void *, const int *);           /* QWidget::setGeo
 typedef void (*WidgetVoidFn)(void *);                         /* QWidget::show() / hide() / raise() */
 static TopWindowFn qtn_top_window;
 static SetGeometryFn qt_set_geometry;
+/* A plugin panel's own title bar made tall enough to drag with a finger ("tool bar"): Qtitan's DockTitleBar takes
+   its height from its font (Builder Sans at FIntDockPanelsFontSize, read once when the bar is made), so the bar's
+   font is made larger and the bar given a minimum height. */
+typedef void *(*TitleBarFn)(const void *);                     /* DockWidgetPanel::titleBar() const */
+typedef int *(*AreasFn)(const void *, int *);                  /* DockWidgetPanel::allowedAreas() const (QFlags) */
+typedef void (*SetAreasFn)(void *, int);                       /* DockWidgetPanel::setAllowedAreas(QFlags) */
+typedef void (*SetIntFn)(void *, int);                         /* QWidget::setMinimumHeight, QFont::setPixelSize */
+typedef const void *(*FontOfFn)(const void *);                 /* QWidget::font() const */
+typedef void (*FontCopyFn)(void *, const void *);              /* QFont::QFont(const QFont &) */
+typedef double (*FontPointsFn)(const void *);                  /* QFont::pointSizeF() const */
+typedef int (*FontPixelsFn)(const void *);                     /* QFont::pixelSize() const */
+typedef void (*FontSetPointsFn)(void *, double);               /* QFont::setPointSizeF(qreal) */
+typedef void (*SetFontFn)(void *, const void *);               /* QWidget::setFont(const QFont &) */
+static TitleBarFn qtn_title_bar;
+static void (*qtn_set_allow_docking)(void *, char);   /* DockPanelManager::setAllowDocking(bool) */
+static void (*qtn_set_full_drag)(void *, char);       /* DockPanelManager::setDockPanelFullContentsWhileDraggingShown */
+static AreasFn qtn_allowed_areas;
+static SetAreasFn qtn_set_allowed_areas;
+static SetIntFn qt_set_min_height, qt_font_set_pixels;
+static FontOfFn qt_font_of;
+static FontCopyFn qt_font_copy;
+static FontPointsFn qt_font_points;
+static FontPixelsFn qt_font_pixels;
+static FontSetPointsFn qt_font_set_points;
+static SetFontFn qt_set_font;
+static void (*qt_font_dtor)(void *);
+static void *(*qt_widget_layout)(const void *);   /* QWidget::layout() const */
+static void (*qt_add_strut)(void *, int);          /* QBoxLayout::addStrut(int) */
+static char (*qt_layout_activate)(void *);         /* QLayout::activate() */
+static const void *qt_button_meta;                 /* QAbstractButton::staticMetaObject */
+static void (*qt_set_fixed_size)(void *, int, int); /* QWidget::setFixedSize(int, int) */
+static void (*qt_set_icon_size)(void *, const int *); /* QAbstractButton::setIconSize(const QSize &) */
+/* Each bar made larger once (its font scaled from its own), and the panel's docking areas before "tool bar" took
+   them away (given back by "tool dock"). */
+static void *tall_bars[16];
+static void *undockable[16];
+static int undockable_areas[16];
 static WidgetVoidFn qt_show, qt_hide, qt_raise, qt_activate_window, qt_set_focus;
 typedef void (*PanelVoidFn)(void *);                          /* DockWidgetPanel::activate() */
 typedef uintptr_t (*WinIdFn)(const void *);                   /* QWidget::winId() const */
@@ -997,6 +1034,8 @@ static void run(const char *cmd)
              tool park W H NAME      the same, floated first at (6, 4) W x H if it is docked in the main window
                                      (Studio docks Explorer beside the 3D view when it starts)
              tool dock NAME          back in the main window (desktop mode)
+             tool bar H NAME         its own title bar at least H pixels tall, its text larger to match (dragged
+                                     with a finger); dragged, it no longer docks into the main window
            NAME is the caption's start: Properties is "Properties - Part "Baseplate"" with a selection. */
         char op[8] = {0}, name[128] = {0};
         int x = 0, y = 0, w = 0, h = 0, n = 0;
@@ -1004,6 +1043,9 @@ static void run(const char *cmd)
         if (!strncmp(cmd + 5, "show ", 5) || fresh) {
             n = sscanf(cmd + (fresh ? 11 : 10), "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "show");
+        } else if (!strncmp(cmd + 5, "bar ", 4)) {
+            n = sscanf(cmd + 9, "%d %127[^\n]", &h, name) == 2;
+            strcpy(op, "bar");
         } else if (!strncmp(cmd + 5, "move ", 5)) {
             n = sscanf(cmd + 10, "%d %d %127[^\n]", &x, &y, name) == 3;
             strcpy(op, "move");
@@ -1039,7 +1081,76 @@ static void run(const char *cmd)
             RECT at;
             ok = hwnd && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &at);
             if (ok) SetWindowPos(hwnd, HWND_TOP, at.left + x, at.top + y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        } else if (!strcmp(op, "bar")) {
+            void *bar = qtn_title_bar ? qtn_title_bar(panel) : NULL;
+            ok = bar != NULL && h > 0 && h < 400;
+            /* Dragged by that bar, Qtitan showed the main window as docking targets ("Empty Docking Area" over a
+               black 3D view) until it was dropped: no docking by dragging while the app floats panels. */
+            if (ok && qtn_set_allow_docking) qtn_set_allow_docking(manager, 0);
+            /* And the window itself moves with the finger (not outlines drawn over the screen). */
+            if (ok && qtn_set_full_drag) qtn_set_full_drag(manager, 1);
+            if (ok && qtn_allowed_areas && qtn_set_allowed_areas) {
+                int known = 0, free_slot = -1;
+                for (int i = 0; i < 16; i++) {
+                    if (undockable[i] == panel) known = 1;
+                    if (!undockable[i] && free_slot < 0) free_slot = i;
+                }
+                if (!known && free_slot >= 0) {
+                    int areas = 0;
+                    qtn_allowed_areas(panel, &areas);
+                    undockable[free_slot] = panel;
+                    undockable_areas[free_slot] = areas;
+                    qtn_set_allowed_areas(panel, 0);   /* Qtitan::NoDockPanelArea */
+                }
+            }
+            int done = 0, free_slot = -1;
+            for (int i = 0; i < 16; i++) {
+                if (tall_bars[i] == bar) done = 1;
+                if (!tall_bars[i] && free_slot < 0) free_slot = i;
+            }
+            void *bi = ok ? qt_query(bar) : NULL;
+            int br[4] = {0};
+            if (bi) VCALL(bi, V_RECT, RectFn)(bi, br);
+            int now = br[3] - br[1] + 1;
+            if (ok && !done && now > 4 && h > now && qt_font_of && qt_font_copy && qt_set_font && qt_font_dtor) {
+                double k = (double)h / now;
+                if (k > 2.4) k = 2.4;
+                void *font[4] = {0};   /* QFont: a pointer and the resolve mask */
+                qt_font_copy(font, qt_font_of(bar));
+                double points = qt_font_points ? qt_font_points(font) : -1;
+                if (points > 0 && qt_font_set_points) qt_font_set_points(font, points * k);
+                else if (qt_font_pixels && qt_font_set_pixels && qt_font_pixels(font) > 0)
+                    qt_font_set_pixels(font, (int)(qt_font_pixels(font) * k + 0.5));
+                qt_set_font(bar, font);
+                qt_font_dtor(font);
+                if (free_slot >= 0) tall_bars[free_slot] = bar;
+            }
+            /* The bar lays itself out once, its height then fixed by a strut (the larger of its font's line height and
+               its buttons'): a strut of H on its layout makes it that tall. */
+            void *layout = ok && !done && qt_widget_layout ? qt_widget_layout(bar) : NULL;
+            if (layout && qt_add_strut) qt_add_strut(layout, h);
+            if (layout && qt_layout_activate) qt_layout_activate(layout);
+            if (ok && qt_set_min_height) qt_set_min_height(bar, h);
+            /* Its buttons (close, the menu) as big as a fingertip too. */
+            if (ok && !done && qt_find_children && qt_list_null && qt_from_utf8 && qt_button_meta && qt_set_fixed_size) {
+                void *none = NULL;
+                qt_from_utf8(&none, "", 0);
+                ListData *list = (ListData *)qt_list_null;
+                qt_find_children(bar, &none, qt_button_meta, (void *)&list, 1);
+                qt_string_dtor(&none);
+                int side = h * 3 / 4, icon[2] = {h / 2, h / 2};   /* QSize */
+                for (int k = list->begin; k < list->end; k++) {
+                    qt_set_fixed_size(list->array[k], side, side);
+                    if (qt_set_icon_size) qt_set_icon_size(list->array[k], icon);
+                }
+            }
         } else if (!strcmp(op, "dock")) {
+            if (qtn_set_allow_docking) qtn_set_allow_docking(manager, 1);
+            for (int i = 0; i < 16; i++)
+                if (undockable[i] == panel) {
+                    if (qtn_set_allowed_areas) qtn_set_allowed_areas(panel, undockable_areas[i]);
+                    undockable[i] = NULL;
+                }
             if (!docked && qtn_set_float) qtn_set_float(panel, 0);
         } else if (!strcmp(op, "show") && w > 100 && h > 100) {
             int rect[4] = {x, y, x + w - 1, y + h - 1};
@@ -1477,8 +1588,31 @@ static int resolve(void)
             "?closeDockPanel@DockPanelManager@Qtitan@@QEAAXPEAVDockWidgetPanel@2@@Z");
         qtn_widget_list = (PanelListFn)(void *)GetProcAddress(docking,
             "?widgetPanelList@DockPanelManager@Qtitan@@QEBA?AV?$QList@PEAVDockWidgetPanel@Qtitan@@@@XZ");
+        qtn_title_bar = (TitleBarFn)(void *)GetProcAddress(docking, "?titleBar@DockWidgetPanel@Qtitan@@QEBAPEAVQWidget@@XZ");
+        qtn_set_allow_docking = (void (*)(void *, char))(void *)GetProcAddress(docking, "?setAllowDocking@DockPanelManager@Qtitan@@QEAAX_N@Z");
+        qtn_set_full_drag = (void (*)(void *, char))(void *)GetProcAddress(docking,
+            "?setDockPanelFullContentsWhileDraggingShown@DockPanelManager@Qtitan@@QEAAX_N@Z");
+        qtn_allowed_areas = (AreasFn)(void *)GetProcAddress(docking,
+            "?allowedAreas@DockWidgetPanel@Qtitan@@QEBA?AV?$QFlags@W4DockPanelArea@Qtitan@@@@XZ");
+        qtn_set_allowed_areas = (SetAreasFn)(void *)GetProcAddress(docking,
+            "?setAllowedAreas@DockWidgetPanel@Qtitan@@QEAAXV?$QFlags@W4DockPanelArea@Qtitan@@@@@Z");
     }
     qt_set_geometry = (SetGeometryFn)(void *)GetProcAddress(widgets, "?setGeometry@QWidget@@QEAAXAEBVQRect@@@Z");
+    qt_set_min_height = (SetIntFn)(void *)GetProcAddress(widgets, "?setMinimumHeight@QWidget@@QEAAXH@Z");
+    qt_widget_layout = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?layout@QWidget@@QEBAPEAVQLayout@@XZ");
+    qt_add_strut = (void (*)(void *, int))(void *)GetProcAddress(widgets, "?addStrut@QBoxLayout@@QEAAXH@Z");
+    qt_layout_activate = (char (*)(void *))(void *)GetProcAddress(widgets, "?activate@QLayout@@QEAA_NXZ");
+    qt_button_meta = (const void *)GetProcAddress(widgets, "?staticMetaObject@QAbstractButton@@2UQMetaObject@@B");
+    qt_set_fixed_size = (void (*)(void *, int, int))(void *)GetProcAddress(widgets, "?setFixedSize@QWidget@@QEAAXHH@Z");
+    qt_set_icon_size = (void (*)(void *, const int *))(void *)GetProcAddress(widgets, "?setIconSize@QAbstractButton@@QEAAXAEBVQSize@@@Z");
+    qt_font_of = (FontOfFn)(void *)GetProcAddress(widgets, "?font@QWidget@@QEBAAEBVQFont@@XZ");
+    qt_set_font = (SetFontFn)(void *)GetProcAddress(widgets, "?setFont@QWidget@@QEAAXAEBVQFont@@@Z");
+    qt_font_copy = (FontCopyFn)(void *)GetProcAddress(gui, "??0QFont@@QEAA@AEBV0@@Z");
+    qt_font_points = (FontPointsFn)(void *)GetProcAddress(gui, "?pointSizeF@QFont@@QEBANXZ");
+    qt_font_pixels = (FontPixelsFn)(void *)GetProcAddress(gui, "?pixelSize@QFont@@QEBAHXZ");
+    qt_font_set_points = (FontSetPointsFn)(void *)GetProcAddress(gui, "?setPointSizeF@QFont@@QEAAXN@Z");
+    qt_font_set_pixels = (SetIntFn)(void *)GetProcAddress(gui, "?setPixelSize@QFont@@QEAAXH@Z");
+    qt_font_dtor = (void (*)(void *))(void *)GetProcAddress(gui, "??1QFont@@QEAA@XZ");
     qt_show = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?show@QWidget@@QEAAXXZ");
     qt_hide = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?hide@QWidget@@QEAAXXZ");
     qt_raise = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?raise@QWidget@@QEAAXXZ");

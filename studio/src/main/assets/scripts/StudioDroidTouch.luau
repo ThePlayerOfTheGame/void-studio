@@ -1637,6 +1637,26 @@ end)
 -- It occupies only the camera area; the tool row and tabs remain independently clickable.
 local stickHeld = false
 local cameraZoomPending = 0
+-- The 3D view drawn again (the app asks while a plugin's panel is dragged over it): Studio draws it only when
+-- something changes, and with no compositor where the panel had been stayed black. The camera's field of view
+-- nudged by a thousandth of a degree for a few frames, then put back exactly.
+local redrawLeft, redrawFov = 0, nil
+function redrawView()
+	local idle = redrawLeft == 0
+	redrawLeft = 8
+	if idle then
+		redrawFov = cam().FieldOfView
+		task.spawn(function()
+			while redrawLeft > 0 do
+				redrawLeft -= 1
+				local c = cam()
+				if redrawLeft == 0 then c.FieldOfView = redrawFov
+				else c.FieldOfView = redrawFov + (redrawLeft % 2 == 1 and 0.001 or 0) end
+				RunService.Heartbeat:Wait()
+			end
+		end)
+	end
+end
 cameraSurface = make("TextButton", { Name = "CameraNavigation", Text = "", AutoButtonColor = false,
 	BackgroundTransparency = 1, Active = true, Visible = false, ZIndex = 1, Parent = root })
 on(cameraSurface.InputBegan, function(input)
@@ -1828,6 +1848,7 @@ if not PLAY_DM then task.spawn(function()
 					end
 				end
 				if z and z == z and math.abs(z) <= 4 then cameraZoomPending += z end
+				if result.redraw then redrawView() end
 			elseif not ok and not stickHeld and appStick.axis.Magnitude > 0 then
 				releaseStick()   -- no answer: never keep flying on the last one
 			end

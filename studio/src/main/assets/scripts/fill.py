@@ -885,6 +885,12 @@ class ModeHandler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if self.path == '/redraw':
+            CONTROLS.redraw()
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path in ('/controls/layout', '/controls/input'):
             try:
                 length = int(self.headers.get('Content-Length', '0'))
