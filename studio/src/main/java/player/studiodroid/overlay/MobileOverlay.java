@@ -282,7 +282,7 @@ public final class MobileOverlay {
 
     public static void install() {
         MainActivity.cameraPinchMode = () -> enabled && !signingIn && !playReady && !playStarting
-                && uiReady && "view".equals(chromeTab) && chromeTool == null;
+                && uiReady && "view".equals(chromeTab);   // (with a tool too: a pinch is never a tool drag)
         MainActivity.cameraZoomHook = MobileOverlay::sendCameraZoom;
         MainActivity.touchControlsHook = controls;
         MainActivity.overlayHook = MobileOverlay::attach;
@@ -907,14 +907,30 @@ public final class MobileOverlay {
      *  for 32 Colors), by title: floated again at that size, not stretched over the view. */
     private static final java.util.Map<String, int[]> pluginSizes = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** The touch plugin shows a plugin's panel UI this much larger (StudioDroidTouch PLUGIN_UI_SCALE): a panel
+     *  that asked for a size is floated that much larger too. */
+    private static final float PLUGIN_UI_SCALE = 1.5f;
+
+    /** Where a panel was dragged to by its bar (X, Y of its top left), by title: floated there again. */
+    private static final java.util.Map<String, int[]> pluginMoved = new java.util.concurrent.ConcurrentHashMap<>();
+
     /** The panel's rectangle (X, Y, W, H, X screen pixels) over the 3D view's crop V; its own size SIZE (W, H)
-     *  when known, kept within the view. */
+     *  when known (made larger as its UI is), kept within the view; where it was dragged to, if it was. */
     private static int[] pluginPlace(String title, int[] v, int[] size) {
+        int[] at = pluginPlaceFor(title, v, size), moved = pluginMoved.get(title);
+        if (moved != null) {
+            at[0] = Math.max(v[0], Math.min(moved[0], v[0] + v[2] - at[2]));
+            at[1] = Math.max(v[1], Math.min(moved[1], v[1] + v[3] - at[3]));
+        }
+        return at;
+    }
+
+    private static int[] pluginPlaceFor(String title, int[] v, int[] size) {
         String place = PLUGIN_PLACES.getOrDefault(title, "bottom");
         int w, h;
         if (size != null) {
-            w = Math.min(size[0], v[2] * 94 / 100);
-            h = Math.min(size[1], v[3] * 80 / 100);
+            w = Math.min(Math.round(size[0] * PLUGIN_UI_SCALE), v[2] * 94 / 100);
+            h = Math.min(Math.round(size[1] * PLUGIN_UI_SCALE), v[3] * 80 / 100);
             if ("corner".equals(place))
                 return new int[] {v[0] + v[2] - w - v[2] / 40, v[1] + v[3] - h - v[3] / 40, w, h};
             return new int[] {v[0] + (v[2] - w) / 2, v[1] + v[3] - h - v[3] / 20, w, h};
@@ -929,6 +945,136 @@ public final class MobileOverlay {
         return new int[] {v[0] + (v[2] - w) / 2, v[1] + v[3] - h - v[3] / 20, w, h};
     }
 
+    /** Closes the plugin's panel where it floats (docked back first, it changed Studio's layout); its window out
+     *  of sight first. */
+    private static void closePluginPanel(MainActivity activity) {
+        String panel = pluginPanel;
+        if (panel == null) return;
+        if (pluginWatch != null) handler.removeCallbacks(pluginWatch);   // or it floats it again
+        floatedPlugin = null;
+        new Thread(() -> {
+            // Closed as its window's own close button does (a built-in plugin's panel, Manage Plugins, is not
+            // the touch plugin's to close), then out of sight.
+            PluginMenus.ask("tool close " + panel);
+            PluginMenus.ask("tool hide " + panel);
+            sendCommand(activity, "closepluginui");
+        }, "plugin panel close").start();
+    }
+
+    /**
+     * A bar over the top of a plugin's panel, the app's: Studio's own title bar is a few pixels on the phone, too
+     * thin to drag. Dragged, the panel's window moves with it (studiomenu.dll "tool move", a few times a second;
+     * the bar follows the finger at once), and is floated there again next time; its ✕ closes the panel.
+     */
+    private static LinearLayout pluginBar;
+    private static final java.util.concurrent.ExecutorService pluginMoves = java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    private static void placePluginBar(MainActivity activity) {
+        FrameLayout root = chromeRoot(activity);
+        int[] r = pluginCrop;
+        String title = pluginPanel;
+        LorieView view = activity.getLorieView();
+        if (root == null || r == null || title == null || view == null || playReady || !"view".equals(chromeTab)) {
+            if (pluginBar != null) pluginBar.setVisibility(View.GONE);
+            return;
+        }
+        Rect vp = view.getInputViewport();
+        android.graphics.RectF src = view.getInputSourceRect();
+        if (vp.width() <= 0 || src.width() <= 0) return;
+        float k = vp.width() / src.width();
+        int[] at = new int[2], base = new int[2];
+        view.getLocationInWindow(at);
+        root.getLocationInWindow(base);
+        int left = at[0] - base[0] + vp.left + Math.round((r[0] - src.left) * k);
+        int top = at[1] - base[1] + vp.top + Math.round((r[1] - src.top) * k);
+        int width = Math.round(r[2] * k), height = dp(activity, 34);
+        if (pluginBar == null || pluginBar.getParent() != root) {
+            if (pluginBar != null && pluginBar.getParent() instanceof ViewGroup)
+                ((ViewGroup) pluginBar.getParent()).removeView(pluginBar);
+            pluginBar = new LinearLayout(activity);
+            pluginBar.setOrientation(LinearLayout.HORIZONTAL);
+            pluginBar.setGravity(Gravity.CENTER_VERTICAL);
+            GradientDrawable shape = new GradientDrawable();
+            shape.setColor(0xf02b2b2b);
+            shape.setCornerRadii(new float[] {dp(activity, 8), dp(activity, 8), dp(activity, 8), dp(activity, 8), 0, 0, 0, 0});
+            pluginBar.setBackground(shape);
+            pluginBar.setElevation(dp(activity, 5));
+            TextView name = new TextView(activity);
+            name.setTag("title");
+            name.setTextColor(0xffffffff);
+            name.setTextSize(13);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setPadding(dp(activity, 12), 0, dp(activity, 6), 0);
+            pluginBar.addView(name, new LinearLayout.LayoutParams(0, -1, 1));
+            name.setGravity(Gravity.CENTER_VERTICAL);
+            TextView close = new TextView(activity);
+            close.setText("\u2715");
+            close.setTextColor(0xffffffff);
+            close.setTextSize(16);
+            close.setGravity(Gravity.CENTER);
+            close.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
+            close.setOnClickListener(v -> closePluginPanel(activity));
+            pluginBar.addView(close, new LinearLayout.LayoutParams(dp(activity, 44), -1));
+            pluginBar.setOnTouchListener(new View.OnTouchListener() {
+                float downX, downY;
+                int sentX, sentY;
+                long sentAt;
+                @Override public boolean onTouch(View v, android.view.MotionEvent e) {
+                    String panel = pluginPanel;
+                    int[] crop = pluginCrop;
+                    if (panel == null || crop == null) return false;
+                    float scale = view.getInputSourceRect().width() / Math.max(1, view.getInputViewport().width());
+                    switch (e.getActionMasked()) {
+                        case android.view.MotionEvent.ACTION_DOWN:
+                            downX = e.getRawX();
+                            downY = e.getRawY();
+                            sentX = sentY = 0;
+                            return true;
+                        case android.view.MotionEvent.ACTION_MOVE:
+                        case android.view.MotionEvent.ACTION_UP: {
+                            float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
+                            v.setTranslationX(dx);
+                            v.setTranslationY(dy);
+                            int x = Math.round(dx * scale), y = Math.round(dy * scale);
+                            boolean up = e.getActionMasked() == android.view.MotionEvent.ACTION_UP;
+                            long now = android.os.SystemClock.uptimeMillis();
+                            if ((x != sentX || y != sentY) && (up || now - sentAt > 90)) {
+                                int mx = x - sentX, my = y - sentY;
+                                sentX = x;
+                                sentY = y;
+                                sentAt = now;
+                                pluginMoves.execute(() -> PluginMenus.ask("tool move " + mx + " " + my + " " + panel));
+                            }
+                            if (up) {
+                                // Where it is now: touches over it go to it, and it floats there again.
+                                pluginCrop = new int[] {crop[0] + x, crop[1] + y, crop[2], crop[3]};
+                                pluginMoved.put(panel, new int[] {crop[0] + x, crop[1] + y});
+                                v.setTranslationX(0);
+                                v.setTranslationY(0);
+                                applyCrop(activity);
+                            }
+                            return true;
+                        }
+                        case android.view.MotionEvent.ACTION_CANCEL:
+                            v.setTranslationX(0);
+                            v.setTranslationY(0);
+                            return true;
+                    }
+                    return false;
+                }
+            });
+            root.addView(pluginBar);
+        }
+        ((TextView) pluginBar.findViewWithTag("title")).setText(title);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(Math.max(width, dp(activity, 120)), height);
+        lp.leftMargin = left;
+        lp.topMargin = Math.max(0, top - height);
+        pluginBar.setLayoutParams(lp);
+        pluginBar.setVisibility(View.VISIBLE);
+        pluginBar.bringToFront();
+    }
+
     private static void watchPluginPanel(MainActivity activity) {
         if (pluginWatch != null) handler.removeCallbacks(pluginWatch);
         pluginWatch = null;
@@ -939,6 +1085,7 @@ public final class MobileOverlay {
         }
         if (pluginPanel == null) {
             pluginCrop = null;
+            if (pluginBar != null) pluginBar.setVisibility(View.GONE);
             applyCrop(activity);
             return;
         }
@@ -1239,6 +1386,9 @@ public final class MobileOverlay {
     private static void applyCrop(MainActivity activity) {
         if (!enabled)
             return;
+        // The plugin panel's bar follows the picture (after this crop is applied, and once it has settled).
+        handler.post(() -> placePluginBar(activity));
+        handler.postDelayed(() -> placePluginBar(activity), 400);
         String text;
         try {
             text = new String(Files.readAllBytes(new File(XServerService.tmpDir(activity), CROP).toPath()));
@@ -2022,21 +2172,11 @@ public final class MobileOverlay {
         chromeScript.setPadding(dp(activity, 8), 0, dp(activity, 6), 0);
         chromeScript.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
         chromeScript.setOnClickListener(v -> {
-            String panel = pluginPanel;
-            if (scriptOpen || panel == null) {
+            if (scriptOpen || pluginPanel == null) {
                 sendCommand(activity, "closescript");
                 return;
             }
-            // Closed where it floats (docked back first, it changed Studio's layout); its window out of sight first.
-            if (pluginWatch != null) handler.removeCallbacks(pluginWatch);   // or it floats it again
-            floatedPlugin = null;
-            new Thread(() -> {
-                // Closed as its window's own close button does (a built-in plugin's panel, Manage Plugins, is not
-                // the touch plugin's to close), then out of sight.
-                PluginMenus.ask("tool close " + panel);
-                PluginMenus.ask("tool hide " + panel);
-                sendCommand(activity, "closepluginui");
-            }, "plugin panel close").start();
+            closePluginPanel(activity);
         });
         chromeScript.setVisibility(scriptOpen ? View.VISIBLE : View.GONE);
         bar.addView(chromeScript);

@@ -3029,6 +3029,81 @@ elseif plugin then
 	-- A panel opened from the app's Plugins ribbon (it says "pluginpress" first) stays open: the app shows it
 	-- as its own screen (studiomenu.dll finds where Studio docked it by its title), one at a time.
 	local allowWidgetsUntil = 0
+	-- A shown panel's UI larger, as the app shows Explorer and Properties larger: a UIScale in the panel itself
+	-- (one under a LayerCollector scales what is sized in pixels, while what fills the panel still just fills
+	-- it), so Archimedes' buttons and text are big enough to tap. The app floats a panel that asked for a size
+	-- that much larger (MobileOverlay.PLUGIN_UI_SCALE). Not added to a panel that has its own UIScale.
+	local PLUGIN_UI_SCALE = 1.5
+	local scaledGuis = setmetatable({}, { __mode = "k" })   -- plugins' ScreenGuis scaled (below)
+	-- A plugin that sizes its UI from what it measures (AbsoluteContentSize, as Archimedes' Roact components do)
+	-- would be scaled twice (the measure is already scaled), its sections stretched past the panel. Once it has
+	-- laid itself out, its UIScale is taken off for a moment: sizes that shrink back by the scale mean it measures
+	-- itself, and its UI is left as it is from then on (that plugin's, for the session); otherwise the UIScale goes
+	-- back on.
+	local unscalable = {}
+	local function offsets(g)
+		local sizes = {}
+		local n = 0
+		for _, d in g:GetDescendants() do
+			if d:IsA("GuiObject") then
+				sizes[d] = d.Size
+				if d:IsA("ScrollingFrame") then sizes[{ d }] = d.CanvasSize end
+				n += 1
+				if n > 3000 then break end
+			end
+		end
+		return sizes
+	end
+	local function grewByScale(before)   -- BEFORE: the sizes unscaled, compared with now (scaled)
+		local function grew(a, b)
+			return math.abs(a) >= 8 and math.abs(b - a * PLUGIN_UI_SCALE) <= math.max(3, math.abs(a) * 0.08)
+		end
+		for d, size in before do
+			local now
+			if typeof(d) == "table" then
+				local ok, v = pcall(function() return d[1].CanvasSize end)
+				now = ok and v or nil
+			else
+				local ok, v = pcall(function() return d.Size end)
+				now = ok and v or nil
+			end
+			if now and now ~= size and (grew(size.X.Offset, now.X.Offset) or grew(size.Y.Offset, now.Y.Offset)) then
+				return true
+			end
+		end
+		return false
+	end
+	local function scaleWidget(g, on)
+		pcall(function()
+			local mine = g:FindFirstChild("StudioDroidScale")
+			if not on then
+				if mine then mine:Destroy() end
+				return
+			end
+			if mine or unscalable[g.Name] then return end
+			for _, c in g:GetChildren() do
+				if c:IsA("UIScale") then return end
+			end
+			local u = Instance.new("UIScale")
+			u.Name = "StudioDroidScale"
+			u.Scale = PLUGIN_UI_SCALE
+			u.Archivable = false
+			u.Parent = g
+			task.delay(1.2, function()
+				if u.Parent ~= g then return end
+				u.Parent = nil
+				task.wait(0.4)
+				local unscaled = offsets(g)
+				u.Parent = g
+				task.wait(0.4)
+				if u.Parent == g and grewByScale(unscaled) then
+					unscalable[g.Name] = true
+					u:Destroy()
+					print("[StudioDroid] plugin UI kept at its size (it measures itself): " .. g.Name)
+				end
+			end)
+		end)
+	end
 	local function showWidget(g)
 		if shownWidget and shownWidget ~= g then
 			local old = shownWidget
@@ -3036,6 +3111,7 @@ elseif plugin then
 		end
 		shownWidget = g
 		allowWidgetsUntil = 0
+		scaleWidget(g, true)
 		local title = g.Title ~= "" and g.Title or g.Name
 		print("[StudioDroid] pluginui " .. title:gsub("[\r\n]", " "))
 	end
@@ -3064,6 +3140,11 @@ elseif plugin then
 		local ok, guis = pcall(function() return game:GetService("PluginGuiService"):GetChildren() end)
 		if not ok then return end
 		for _, g in guis do
+			if not appMobile and g:IsA("DockWidgetPluginGui") then scaleWidget(g, false) end
+			if not appMobile then
+				for s in scaledGuis do scaleWidget(s, false) end
+				table.clear(scaledGuis)
+			end
 			if appMobile then hideWidget(g)
 			elseif hiddenWidgets[g] then
 				hiddenWidgets[g] = nil
@@ -3075,6 +3156,17 @@ elseif plugin then
 		local service = game:GetService("PluginGuiService")
 		for _, g in service:GetChildren() do watchWidget(g) end
 		on(service.ChildAdded, watchWidget)
+	end)
+	-- A plugin that draws its window in the 3D view instead (Archimedes: a ScreenGui in CoreGui) gets the same
+	-- larger UI: a ScreenGui added to CoreGui while a pressed plugin may open its UI is that plugin's (Studio's
+	-- own are there from the start).
+	pcall(function()
+		on(game:GetService("CoreGui").ChildAdded, function(g)
+			if appMobile and os.clock() < allowWidgetsUntil and g:IsA("ScreenGui") and g ~= gui then
+				scaledGuis[g] = true
+				scaleWidget(g, true)
+			end
+		end)
 	end)
 	local function update()
 		syncWidgets()

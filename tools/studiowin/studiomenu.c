@@ -992,6 +992,7 @@ static void run(const char *cmd)
              tool show X Y W H NAME  floated at the rectangle (raised, when it is already up)
              tool float X Y W H NAME the same for a plugin's panel: made again unless it is up (a plugin
                                      closes its panel, and its window moved back showed only Qtitan's frame)
+             tool move DX DY NAME    its window moved by DX, DY (the app's bar over a plugin's panel dragged)
              tool hide NAME          its window out of sight (Win32 only: still open and floating for Qt)
              tool park W H NAME      the same, floated first at (6, 4) W x H if it is docked in the main window
                                      (Studio docks Explorer beside the 3D view when it starts)
@@ -1003,6 +1004,9 @@ static void run(const char *cmd)
         if (!strncmp(cmd + 5, "show ", 5) || fresh) {
             n = sscanf(cmd + (fresh ? 11 : 10), "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "show");
+        } else if (!strncmp(cmd + 5, "move ", 5)) {
+            n = sscanf(cmd + 10, "%d %d %127[^\n]", &x, &y, name) == 3;
+            strcpy(op, "move");
         } else if (!strncmp(cmd + 5, "park ", 5)) {
             n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "park");
@@ -1031,6 +1035,10 @@ static void run(const char *cmd)
         if (!strcmp(op, "close")) {   /* tool close NAME: closed, as its window's close button does */
             if (qtn_close_panel) qtn_close_panel(manager, panel);
             ok = qtn_close_panel != NULL;
+        } else if (!strcmp(op, "move")) {
+            RECT at;
+            ok = hwnd && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &at);
+            if (ok) SetWindowPos(hwnd, HWND_TOP, at.left + x, at.top + y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         } else if (!strcmp(op, "dock")) {
             if (!docked && qtn_set_float) qtn_set_float(panel, 0);
         } else if (!strcmp(op, "show") && w > 100 && h > 100) {
