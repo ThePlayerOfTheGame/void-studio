@@ -652,6 +652,11 @@ class MobileFit:
         self.attempts = 0
         self.pending = None
         self.changed = 0
+        # Fitted (a crop reported) for the last key: a new target on the same Studio window (the tools row shown
+        # or hidden, the phone turned) is then refitted at once, without the start's pauses (seconds of a
+        # blank view each time the tools were toggled).
+        self.fitted = False
+        self.quick = False
 
     def reset(self):
         self.key = None
@@ -660,8 +665,9 @@ class MobileFit:
         now = time.monotonic()
         key = (main.id, target, page, PLAY, SIDE)
         if key != self.key:
-            self.key, self.attempts, self.pending = key, 0, None
-            self.changed = now
+            self.quick = bool(self.fitted and self.key and self.key[0] == main.id and self.key[2:] == key[2:])
+            self.key, self.attempts, self.pending, self.fitted = key, 0, None, False
+            self.changed = now - (2 if self.quick else 0)
         if page == 'home':
             report_page(size, 'crop off', page, False)
             return
@@ -713,7 +719,7 @@ class MobileFit:
         if self.pending:
             if size != self.pending and now - self.changed < 8:
                 return
-            if now - self.changed < 3:
+            if now - self.changed < (0.5 if self.quick and size == self.pending else 3):
                 return
             self.pending = None
         if now - self.changed < 2:
@@ -778,6 +784,7 @@ class MobileFit:
         if vx >= 0 and vy >= 0 and vx + vw <= sw and vy + vh <= sh:
             uncover(tree, view)
             report_page(size, 'crop %d %d %d %d' % (vx, vy, vw, vh), page, ui)
+            self.fitted = True
         else:
             report_page(size, 'crop off', page, ui)
 
@@ -1518,8 +1525,20 @@ def main():
     # The Plugins bar's icons, from the plugins' own files (Studio's menu has none for them).
     threading.Thread(target=pluginicons.watch, args=(os.path.dirname(LOGS),), name='plugin icons',
                      daemon=True).start()
+    mode_at = None
     while True:
-        time.sleep(1)
+        # A second between looks, cut short when the app writes a new mode (the tools row toggled: the screen
+        # is refitted now, not up to a second later).
+        for _ in range(20):
+            time.sleep(0.05)
+            try:
+                at = os.stat(MODE).st_mtime_ns
+            except OSError:
+                at = None
+            if at != mode_at:
+                changed, mode_at = mode_at is not None, at
+                if changed:
+                    break
         if studio_running():
             seen = time.monotonic()
         elif time.monotonic() - seen > 30:

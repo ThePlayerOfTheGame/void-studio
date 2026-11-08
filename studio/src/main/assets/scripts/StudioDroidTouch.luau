@@ -3148,36 +3148,47 @@ elseif plugin then
 		end
 		return false
 	end
-	local function scaleWidget(g, on)
-		pcall(function()
+	-- DONE runs once the panel's UI has its final size (the app shows the panel then: it waits off screen, kept
+	-- there by studiomenu.dll, so it is seen once, not shrinking and growing again while it is checked).
+	local function scaleWidget(g, on, done)
+		local finished = false
+		local function finish()
+			if not finished then
+				finished = true
+				if done then done() end
+			end
+		end
+		local ok = pcall(function()
 			local mine = g:FindFirstChild("StudioDroidScale")
 			if not on then
 				if mine then mine:Destroy() end
-				return
+				return finish()
 			end
-			if mine or unscalable[g.Name] then return end
+			if mine or unscalable[g.Name] then return finish() end
 			for _, c in g:GetChildren() do
-				if c:IsA("UIScale") then return end
+				if c:IsA("UIScale") then return finish() end
 			end
 			local u = Instance.new("UIScale")
 			u.Name = "StudioDroidScale"
 			u.Scale = PLUGIN_UI_SCALE
 			u.Archivable = false
 			u.Parent = g
-			task.delay(1.2, function()
-				if u.Parent ~= g then return end
+			task.delay(0.35, function()
+				if u.Parent ~= g then return finish() end
 				u.Parent = nil
-				task.wait(0.4)
+				task.wait(0.2)
 				local unscaled = offsets(g)
 				u.Parent = g
-				task.wait(0.4)
+				task.wait(0.25)
 				if u.Parent == g and grewByScale(unscaled) then
 					unscalable[g.Name] = true
 					u:Destroy()
 					print("[StudioDroid] plugin UI kept at its size (it measures itself): " .. g.Name)
 				end
+				finish()
 			end)
 		end)
+		if not ok then finish() end
 	end
 	local function showWidget(g)
 		if shownWidget and shownWidget ~= g then
@@ -3186,9 +3197,13 @@ elseif plugin then
 		end
 		shownWidget = g
 		allowWidgetsUntil = 0
-		scaleWidget(g, true)
-		local title = g.Title ~= "" and g.Title or g.Name
-		print("[StudioDroid] pluginui " .. title:gsub("[\r\n]", " "))
+		-- Where Studio showed it for a moment before it was taken off screen: the 3D view drawn again there.
+		redrawView()
+		scaleWidget(g, true, function()
+			if shownWidget ~= g then return end
+			local title = g.Title ~= "" and g.Title or g.Name
+			print("[StudioDroid] pluginui " .. title:gsub("[\r\n]", " "))
+		end)
 	end
 	local function hideWidget(g)
 		if appMobile and g:IsA("DockWidgetPluginGui") and g.Enabled and g ~= shownWidget then

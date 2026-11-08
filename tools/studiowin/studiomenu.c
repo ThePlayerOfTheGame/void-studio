@@ -774,13 +774,65 @@ static void hide_all_menus(void)
 
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp);
 static HHOOK window_hook;
+/* A request that floats or places panels is running (the windows shown meanwhile are the app's own doing). */
+static volatile int in_run;
+
+/* Mobile mode: a panel Studio floats by itself (a plugin's, InitialDockState.Float, or Manage Plugins) is kept off
+   screen as it is shown, until the app places it ("tool float" moves that window): shown first where Studio put
+   it, it was seen there, then moved, then laid out again. Panels the app floats (during a request) are left. */
+/* Panels' windows kept off screen until the app places them: Studio moves a floating window to its saved place
+   right after showing it, so it is moved off again whenever it comes back (up to 10 s, or until a request that
+   places panels moves it, which takes it out of this list). */
+static HWND kept_away[8];
+static DWORD kept_since[8];
+
+static void keep_away(HWND hwnd, const RECT *r)
+{
+    SetWindowPos(hwnd, NULL, OFF_SCREEN + r->left, r->top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    int slot = -1;
+    for (int i = 0; i < 8; i++) {
+        if (kept_away[i] == hwnd) { slot = i; break; }
+        if (slot < 0 && (!kept_away[i] || GetTickCount() - kept_since[i] > 10000)) slot = i;
+    }
+    if (slot >= 0) {
+        if (kept_away[slot] != hwnd) kept_since[slot] = GetTickCount();
+        kept_away[slot] = hwnd;
+    }
+}
+
+static void moved(HWND hwnd)
+{
+    RECT r;
+    for (int i = 0; i < 8; i++) {
+        if (kept_away[i] != hwnd) continue;
+        if (in_run || GetTickCount() - kept_since[i] > 10000) kept_away[i] = NULL;   /* placed by the app */
+        else if (hide_menus && GetWindowRect(hwnd, &r) && r.left > OFF_SCREEN / 2) keep_away(hwnd, &r);
+        return;
+    }
+}
+
+static void hide_if_panel_window(HWND hwnd)
+{
+    RECT r;
+    if (!hide_menus || in_run || !main_window || hwnd == main_window || GetAncestor(hwnd, GA_ROOT) != hwnd
+            || !GetWindowRect(hwnd, &r) || r.left <= OFF_SCREEN / 2 || !qt_find || !qt_class_name) return;
+    /* (Matched by class: as it is shown, the window is not yet its panel's topDockWindow.) */
+    void *widget = qt_find((uintptr_t)hwnd);
+    const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
+    if (meta && !strcmp(qt_class_name(meta), "Qtitan::DockWindow"))
+        keep_away(hwnd, &r);
+}
 
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
 {
     CWPRETSTRUCT *m = (CWPRETSTRUCT *)lp;
     if (code == HC_ACTION && hide_menus && ((m->message == WM_SHOWWINDOW && m->wParam)
-            || (m->message == WM_WINDOWPOSCHANGED && (((WINDOWPOS *)m->lParam)->flags & SWP_SHOWWINDOW))))
+            || (m->message == WM_WINDOWPOSCHANGED && (((WINDOWPOS *)m->lParam)->flags & SWP_SHOWWINDOW)))) {
         hide_if_menu(m->hwnd);
+        hide_if_panel_window(m->hwnd);
+    } else if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGED) {
+        moved(m->hwnd);
+    }
     return CallNextHookEx(window_hook, code, wp, lp);
 }
 
@@ -1152,6 +1204,16 @@ static void run(const char *cmd)
                     undockable[i] = NULL;
                 }
             if (!docked && qtn_set_float) qtn_set_float(panel, 0);
+        } else if (!strcmp(op, "show") && w > 100 && h > 100 && fresh && hwnd && shown && IsWindowVisible(hwnd)
+                   && GetWindowRect(hwnd, &wnd_away) && wnd_away.left < 4000 && qt_set_geometry) {
+            /* A plugin's panel Studio floated itself (InitialDockState.Float), up on the screen: its window moved and
+               sized where the app wants it, in one step. Made again (docked, then floated) it showed up three times
+               before it settled. */
+            int rect[4] = {x, y, x + w - 1, y + h - 1};
+            qt_set_geometry(own, rect);
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (qtn_activate) qtn_activate(panel);
+            RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         } else if (!strcmp(op, "show") && w > 100 && h > 100) {
             int rect[4] = {x, y, x + w - 1, y + h - 1};
             /* Floated again whenever it is not on screen: a closed panel opens that way, and showing the hidden
@@ -1502,7 +1564,13 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
 {
     MSG *msg = (MSG *)lp;
     if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == 0x5d1) {
+        /* The requests that float or place panels themselves (a plugin's button pressed, "pluginpress", opens the
+           plugin's panel the way Studio does). */
+        in_run = !strncmp(pending, "tool ", 5) || !strncmp(pending, "float", 5) || !strncmp(pending, "docfloat ", 9)
+            || !strncmp(pending, "dock", 4) || !strncmp(pending, "placescript ", 12) || !strncmp(pending, "showscript", 10)
+            || !strncmp(pending, "showplace ", 10) || !strncmp(pending, "qd ", 3);
         run(pending);
+        in_run = 0;
         SetEvent(done_event);
     }
     return CallNextHookEx(hook, code, wp, lp);

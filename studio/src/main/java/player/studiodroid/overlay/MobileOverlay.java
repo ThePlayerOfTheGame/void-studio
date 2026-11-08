@@ -1038,16 +1038,13 @@ public final class MobileOverlay {
                             pluginSizes.put(title, size);
                         }
                     }
-                    // The window with Studio's title bar over the panel: made tall (and no longer docking when dragged),
-                    // then floated again to lay the window out around it.
+                    // Studio's title bar over the panel made tall first (and no longer docking when dragged), so the
+                    // window is laid out around it when it is floated: one step (floated, then the bar, then floated
+                    // again, it was seen three times before it settled).
                     int[] at = pluginPlace(title, v, size);
                     int x = at[0], y = Math.max(v[1], at[1] - bar), w = at[2], h = at[3] + bar;
-                    String flt = "tool float " + x + " " + y + " " + w + " " + h + " " + title;
-                    org.json.JSONObject f = PluginMenus.ask(flt);
-                    if (f != null && f.optBoolean("ok")) {
-                        PluginMenus.ask("tool bar " + bar + " " + title);
-                        f = PluginMenus.ask(flt);
-                    }
+                    PluginMenus.ask("tool bar " + bar + " " + title);
+                    org.json.JSONObject f = PluginMenus.ask("tool float " + x + " " + y + " " + w + " " + h + " " + title);
                     // Touches over the whole window go to it, its title bar too (dragged, it moves the window).
                     org.json.JSONObject found = f != null && f.optBoolean("ok") ? PluginMenus.ask("find " + title) : null;
                     org.json.JSONArray r = found != null && found.optBoolean("floating") ? found.optJSONArray("rect") : null;
@@ -2295,9 +2292,11 @@ public final class MobileOverlay {
         chromeToolsRow = tools;
         stack.addView(tools, new LinearLayout.LayoutParams(-1, dp(activity, TOOLS_DP)));
 
+        // Four columns as the tools' above (same padding and margins), so each tab sits under a tool's icon.
         LinearLayout tabs = new LinearLayout(activity);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setBackgroundColor(C_TABBAR);
+        tabs.setPadding(dp(activity, 4), 0, dp(activity, 4), 0);
         for (int i = 0; i < TABS.length; i++) {
             final String tab = TABS[i];
             if ("view".equals(tab)) continue;   // no VIEW button: the place's tab of the top strip is the 3D view
@@ -2310,9 +2309,13 @@ public final class MobileOverlay {
                 selectTab(activity, tab);
             });
             chromeTabCells[i] = cell;
-            tabs.addView(cell, new LinearLayout.LayoutParams(0, -1, 1));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1);
+            lp.setMargins(dp(activity, 2), 0, dp(activity, 2), 0);
+            tabs.addView(cell, lp);
         }
-        tabs.addView(insertCell(activity), new LinearLayout.LayoutParams(0, -1, 0.6f));   // at the right end
+        LinearLayout.LayoutParams insertLp = new LinearLayout.LayoutParams(0, -1, 1);   // at the right end
+        insertLp.setMargins(dp(activity, 2), 0, dp(activity, 2), 0);
+        tabs.addView(insertCell(activity), insertLp);
         stack.addView(tabs, new LinearLayout.LayoutParams(-1, dp(activity, TABS_DP)));
         return stack;
     }
@@ -2329,7 +2332,7 @@ public final class MobileOverlay {
         TextView plus = classicText(activity, "+", 26, C_TEXT);
         plus.setGravity(Gravity.CENTER);
         plus.setIncludeFontPadding(false);
-        cell.addView(plus, new LinearLayout.LayoutParams(-2, dp(activity, 24)));
+        cell.addView(plus, new LinearLayout.LayoutParams(-2, dp(activity, 22)));   // as tall as the tabs' icons
         TextView label = classicText(activity, "INSERT", 12, C_TAB_TEXT);
         label.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
