@@ -115,6 +115,9 @@ public final class MobileOverlay {
      * panel; toolSize the windows' size (fill.py's "toolsize" line, with no line: the plugin's own panels). */
     private static volatile int[] toolCrop, toolSize;
     private static String toolWanted, toolShown;
+    /** Each panel's rectangle as studiomenu.dll last reported it, by "name W H X SLOT": the panels do not move, so
+     * a tab shows one at once and the DLL only confirms it. */
+    private static final java.util.Map<String, int[]> toolRects = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.ExecutorService TOOL_WINDOWS =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private static Runnable pluginWatch;
@@ -824,8 +827,8 @@ public final class MobileOverlay {
     }
 
     /** The EXPLORER or PROPERTIES tab's window shown, or none (another tab, a script, Play, a plugin panel). The
-     * panels live in a strip of the X screen right of Studio's window (fill.py SIDE), so the 3D view is never
-     * under one: leaving a panel only changes the crop, and the panel stays where it is. */
+     * panels live in a strip of the X screen right of Studio's window (fill.py SIDE), each in a place of its own,
+     * so nothing is ever under one: a tab only changes the crop, and the panels stay where they are. */
     private static void syncToolWindow(MainActivity activity) {
         int[] size = toolSize;
         String want = size == null || scriptOpen || playReady || pluginPanel != null ? null
@@ -841,23 +844,28 @@ public final class MobileOverlay {
             }
             return;
         }
+        int x = size[2] + ("Properties".equals(want) ? size[3] : 0);
+        int[] known = toolRects.get(key);
+        if (known != null && !java.util.Arrays.equals(known, toolCrop)) {
+            toolCrop = known;
+            applyCrop(activity);
+        }
         TOOL_WINDOWS.execute(() -> {
-            String shown = toolShown;
             int[] next = null;
-            org.json.JSONObject r = PluginMenus.ask("tool show " + size[2] + " 4 " + size[0] + " " + size[1] + " " + want);
+            // (Where it already is: made there by fill.py. This only checks it is up, and puts it back if not.)
+            org.json.JSONObject r = PluginMenus.ask("tool show " + x + " 4 " + size[0] + " " + size[1] + " " + want);
             org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
             if (rect != null && rect.length() == 4 && rect.optInt(2) > 100 && rect.optInt(3) > 100)
                 next = new int[] {rect.optInt(0), rect.optInt(1), rect.optInt(2), rect.optInt(3)};
             toolShown = next != null ? want : null;
+            if (next != null) toolRects.put(key, next); else toolRects.remove(key);
             final int[] crop = next;
             handler.post(() -> {
                 if (!java.util.Objects.equals(key, toolWanted)) return;   // another tab since
+                if (java.util.Arrays.equals(crop, toolCrop)) return;
                 toolCrop = crop;
                 applyCrop(activity);
             });
-            // The other one, under it now, out of the strip (shown again from there at once).
-            if (shown != null && !shown.equals(want))
-                PluginMenus.ask("tool hide " + shown);
         });
     }
 
@@ -1196,8 +1204,9 @@ public final class MobileOverlay {
             if (line.startsWith("toolsize ")) {
                 String[] t = line.trim().split("\\s+");
                 try {
-                    if (t.length == 4)   // toolsize W H X: the panels' size and their strip's left edge
-                        tool = new int[] {Integer.parseInt(t[1]), Integer.parseInt(t[2]), Integer.parseInt(t[3])};
+                    if (t.length == 5)   // toolsize W H X SLOT: the panels' size, their strip, each one's width there
+                        tool = new int[] {Integer.parseInt(t[1]), Integer.parseInt(t[2]), Integer.parseInt(t[3]),
+                                Integer.parseInt(t[4])};
                 } catch (NumberFormatException ignored) {
                 }
                 continue;

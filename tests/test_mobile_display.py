@@ -326,12 +326,13 @@ class ScriptWindowTests(unittest.TestCase):
         with patch.dict(fill.SCRIPT_WINDOW, rect=None), patch.dict(fill.TOOL_WINDOW, size=None):
             self.assertTrue(fill.is_dialog(floating, main))
 
-    def test_tool_panel_leaves_room_for_the_script_tabs(self):
-        with patch.dict(os.environ, SD_DENSITY='440'):
-            with patch.object(fill, 'TABS', ''):
-                self.assertEqual(fill.tool_area((648, 946), 1080), (648, 946))
-            with patch.object(fill, 'TABS', '[{"name":"A"}]'):
-                self.assertEqual(fill.tool_area((648, 946), 1080), (648, 890))
+    def test_panel_strip_surfaces_are_not_the_3d_view(self):
+        view = window(632, 1037, x=18, y=371, name=None, depth=2, id=8)
+        view.cls = ''
+        explorer = window(648, 1064, x=2, y=17, name=None, depth=2, id=9)
+        explorer.cls = ''
+        with patch.dict(fill.TOOL_WINDOW, size=(650, 1088)):
+            self.assertIs(fill.view_window([explorer, view]), view)
 
 
 class OrphanWebViewTests(unittest.TestCase):

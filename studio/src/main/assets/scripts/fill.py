@@ -118,7 +118,16 @@ PLAY = False       # the play client reported that the game and local character 
 def surfaces(tree):
     """Wine's Direct3D surfaces (the 3D view, some panels): X windows without a name or class of their
     own, under a 1x1 holder, placed on the screen rather than inside Studio's window."""
-    return [w for w in tree if w.name is None and not w.cls and w.depth > 1]
+    return [w for w in tree if w.name is None and not w.cls and w.depth > 1 and not tool_surface(w)]
+
+
+def tool_surface(w):
+    """The Explorer plugin's panel (tool_window_step): a Direct3D surface too, as large as the 3D view or larger.
+    Wine keeps it at the top left of the screen (not where its window is), under the window's title bar: the
+    panel's size there. The 3D view is always lower down, below Studio's ribbon."""
+    size = TOOL_WINDOW['size']
+    return bool(size) and w.y < 60 and abs(w.w - (size[0] - TOOL_CHROME[0])) <= 4 \
+        and abs(w.h - (size[1] - TOOL_CHROME[1])) <= 4
 
 
 def uncover(tree, view):
@@ -598,8 +607,8 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
            + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
            + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
            + ('pluginui %s\n' % PLUGIN_UI if PLUGIN_UI and not PLAY and not TESTING else '')
-           + ('toolsize %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'],))
-              if TOOL_WINDOW['size'] and not PLAY and not TESTING else '')
+           + ('toolsize %d %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'], TOOL_WINDOW['slot']))
+              if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
            + ('dialogread 1\n' if reading and not dialog else ''))
 
@@ -1207,34 +1216,28 @@ def script_window(w):
 
 
 TOOL_PANELS = ('Explorer', 'Properties')   # the app's EXPLORER and PROPERTIES tabs: Studio's own panels
-TOOL_WINDOW = {'size': None, 'x': 6, 'busy': False, 'park_at': 0.0,
+TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'busy': False, 'park_at': 0.0,
                'native': os.environ.get('SD_NATIVE_PANELS', '1') != '0'}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
 
 
-def tool_area(target, phone_w):
-    """The panel's size in X pixels: the app's area, less the script tab strip while scripts are open."""
-    return script_area(target, phone_w) if TABS and TABS != '[]' else target
-
-
 def tool_window(w):
-    """Explorer's or Properties' own window (not a dialog): in the panel strip at the size the app asks for, or
-    moved off the screen's right edge for the other tab (studiomenu.dll AWAY_X)."""
+    """Explorer's or Properties' own window (not a dialog): in its place in the panel strip, at the panels' size."""
     size = TOOL_WINDOW['size']
     if not size or w.name != 'RobloxStudio':
         return False
     if w.x >= 4100:   # off the screen (studiomenu.dll AWAY_X): never something to answer
         return True
-    return abs(w.x - TOOL_WINDOW['x']) <= 16 and abs(w.y - 4) <= 16 and abs(w.w - size[0]) <= 16 \
+    return w.x >= TOOL_WINDOW['x'] - 16 and abs(w.y - 4) <= 16 and abs(w.w - size[0]) <= 16 \
         and abs(w.h - size[1]) <= 16
 
 
-def park_tool_windows(x, size):
-    """Explorer and Properties in windows of their own, out of sight: Studio docks them beside the 3D view as it
-    starts. The app shows one in the panel strip (studiomenu.dll "tool show") for its tab, nothing to wait for."""
+def park_tool_windows(x, slot, size):
+    """Explorer and Properties each in a window of its own, in its own place in the panel strip (Studio docks them
+    beside the 3D view as it starts). They stay there: the app's tabs only choose which one it shows."""
     try:
-        for name in TOOL_PANELS:
-            MENUS.ask('tool park %d 4 %d %d %s' % (x, size[0], size[1], name), timeout=6)
+        for i, name in enumerate(TOOL_PANELS):
+            MENUS.ask('tool park %d 4 %d %d %s' % (x + i * slot, size[0], size[1], name), timeout=6)
     finally:
         TOOL_WINDOW['busy'] = False
 
@@ -1252,18 +1255,22 @@ def tool_window_step(m, size):
         target, phone_w = (int(m[1]), int(m[2])), int(m[3])
     except ValueError:
         return
-    W, H = tool_area(target, phone_w)
-    SIDE = (target[0] + TOOL_CHROME[0] + 8 + 7) // 8 * 8   # the full area's width (the strip's width stays put)
-    TOOL_WINDOW['x'] = max(6, size[0] - SIDE + 4)
-    want = (min(SIDE - 8, W + TOOL_CHROME[0]), min(size[1] - 16, H + TOOL_CHROME[1]))
+    # The app's whole area (with script tabs open the app fits it a little smaller under their strip): a size
+    # that never changes while editing, so the panels are never made again.
+    W, H = target
+    slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
+    SIDE = 2 * slot   # a place for each panel: switching between them moves nothing (moved in, one showed black)
+    TOOL_WINDOW['x'], TOOL_WINDOW['slot'] = max(6, size[0] - SIDE + 4), slot
+    want = (W + TOOL_CHROME[0], min(size[1] - 16, H + TOOL_CHROME[1]))
     if want != TOOL_WINDOW['size']:
-        # A new size (the script tab strip came or went, the phone turned): the hidden one is made again at
-        # it now, out of sight, so showing it never has to.
-        TOOL_WINDOW['park_at'] = 0.0
+        TOOL_WINDOW['park_at'] = 0.0   # (the phone turned): made again at once
     TOOL_WINDOW['size'] = want
-    if not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
+    # Not before the screen has grown by the strip: placed over Studio's window instead, the panels left a stray
+    # window that was taken for a dialog, and with a dialog up the screen never grew.
+    room = size[0] - SIDE >= 480
+    if room and not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
         TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + 10, True
-        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['x'], TOOL_WINDOW['size']),
+        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['x'], slot, TOOL_WINDOW['size']),
                          name='tool windows', daemon=True).start()
 
 

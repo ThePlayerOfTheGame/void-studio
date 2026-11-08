@@ -976,20 +976,18 @@ static void run(const char *cmd)
             HWND shown_hwnd = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
             if (shown_hwnd) RedrawWindow(shown_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         } else if (!strcmp(op, "park") && app_shown(panel) && !(hwnd && w > 100 && h > 100 && panel_slot(panel) >= 0
-                   && (made_size[panel_slot(panel)][0] != w || made_size[panel_slot(panel)][1] != h)
-                   && GetWindowRect(hwnd, &wnd_away) && IS_AWAY(wnd_away.left))) {
-            /* Parked already, the app's since (maybe on screen right now): left alone, unless it is out of sight
-               and made for another size (the phone turned, the script tab strip came or went). */
+                   && (made_size[panel_slot(panel)][0] != w || made_size[panel_slot(panel)][1] != h))) {
+            /* Made already: left alone, unless it was made for another size (the phone turned). */
+            (void)wnd_away;
         } else if (!strcmp(op, "park") && w > 100 && h > 100) {
-            /* Its window made now, off the screen at the app's size: the first "tool show" only moves it in.
-               (Made then, it was made in front of the 3D view the app was still showing: a black square.) */
+            /* Its window made now at X, Y: its own place in the panel strip right of Studio's window, where it stays
+               (each tab only changes the app's crop, nothing to paint). Places of their own: floated onto one
+               rectangle, the second panel joined the first's window as a tab. */
             if (!docked && qtn_set_float) qtn_set_float(panel, 0);
             int slot = panel_slot(panel);
             for (int i = 0; i < 8 && slot < 0; i++)
                 if (!painted_panels[i]) painted_panels[slot = i] = panel;
-            /* Each in a place of its own: floated onto the same rectangle, the second panel joined the first's
-               window as a tab (one window for both, with a tab bar, and an empty window left on the screen). */
-            int ax = away_x(slot < 0 ? 0 : slot), rect[4] = {ax, y, ax + w - 1, y + h - 1};
+            int ax = x, rect[4] = {ax, y, ax + w - 1, y + h - 1};
             qtn_add_window(manager, panel, rect);
             void *top = qtn_top_window(panel);
             if (top && qt_set_geometry) qt_set_geometry(top, rect);
