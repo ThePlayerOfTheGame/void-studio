@@ -109,6 +109,14 @@ public final class MobileOverlay {
      *  script editor: where Studio docked it, found by its title (studiomenu.dll "find"). */
     private static String pluginPanel;
     private static volatile int[] pluginCrop;
+    /** The EXPLORER and PROPERTIES tabs are Studio's own Explorer and Properties, each kept open in a window of
+     * its own the app's shape (studiomenu.dll "tool"): a tab shows its window and hides the other at the
+     * Win32 level, at once, without Studio closing, reopening or docking anything. toolCrop is the shown
+     * panel; toolSize the windows' size (fill.py's "toolsize" line, with no line: the plugin's own panels). */
+    private static volatile int[] toolCrop, toolSize;
+    private static String toolWanted, toolShown;
+    private static final java.util.concurrent.ExecutorService TOOL_WINDOWS =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
     private static Runnable pluginWatch;
     /** The sign-in went through: the cover stays up until the places screen opens. */
     private static boolean signInComplete;
@@ -815,6 +823,38 @@ public final class MobileOverlay {
         handler.post(editorWatch);
     }
 
+    /** The EXPLORER or PROPERTIES tab's window shown, or none (another tab, a script, Play, a plugin panel). */
+    private static void syncToolWindow(MainActivity activity) {
+        int[] size = toolSize;
+        String want = size == null || scriptOpen || playReady || pluginPanel != null ? null
+                : "explorer".equals(chromeTab) ? "Explorer" : "properties".equals(chromeTab) ? "Properties" : null;
+        String key = want == null ? null : want + " " + size[0] + " " + size[1];
+        if (java.util.Objects.equals(key, toolWanted))
+            return;
+        toolWanted = key;
+        // The crop changes once studiomenu.dll answers: the window hidden and Studio's window under it redrawn, or
+        // the shown one painted (switched at once, the old panel or a blank window showed for a moment).
+        TOOL_WINDOWS.execute(() -> {
+            String shown = toolShown;
+            if (shown != null && !shown.equals(want))
+                PluginMenus.ask("tool hide " + shown);
+            int[] next = null;
+            if (want != null) {
+                org.json.JSONObject r = PluginMenus.ask("tool show 6 4 " + size[0] + " " + size[1] + " " + want);
+                org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
+                if (rect != null && rect.length() == 4 && rect.optInt(2) > 100 && rect.optInt(3) > 100)
+                    next = new int[] {rect.optInt(0), rect.optInt(1), rect.optInt(2), rect.optInt(3)};
+            }
+            toolShown = next != null ? want : null;
+            final int[] crop = next;
+            handler.post(() -> {
+                if (!java.util.Objects.equals(key, toolWanted)) return;   // another tab since
+                toolCrop = crop;
+                applyCrop(activity);
+            });
+        });
+    }
+
     /** Follows where Studio drew the open plugin panel (it can move as Studio lays out its docks). */
     /** The panel the app floated (it is docked back when it closes). */
     private static String floatedPanel;
@@ -1133,6 +1173,7 @@ public final class MobileOverlay {
         String panel = null;
         String dialogInfo = null;
         String tabs = null;
+        int[] tool = null;
         for (String line : text.split("\n")) {
             if (line.startsWith("dialog {")) {   // the dialog read through UI Automation (fill.py)
                 dialogInfo = line.substring(7);
@@ -1144,6 +1185,15 @@ public final class MobileOverlay {
             }
             if (line.startsWith("tabs ")) {
                 tabs = line.substring(5).trim();
+                continue;
+            }
+            if (line.startsWith("toolsize ")) {
+                String[] t = line.trim().split("\\s+");
+                try {
+                    if (t.length == 3)
+                        tool = new int[] {Integer.parseInt(t[1]), Integer.parseInt(t[2])};
+                } catch (NumberFormatException ignored) {
+                }
                 continue;
             }
             String[] f = line.trim().split("\\s+");
@@ -1201,12 +1251,14 @@ public final class MobileOverlay {
             setResolution(activity, screen);
         showDialogSheet(activity, dialog ? dialogInfo : null);
         scriptTabsText = tabs;
+        toolSize = tool != null && tool[0] > 100 && tool[1] > 100 ? tool : null;
         updateTabStrip(activity);
         if (script != scriptOpen) {
             scriptOpen = script;
             refreshChrome(activity);
             watchEditor(activity);
         }
+        syncToolWindow(activity);
         if (!java.util.Objects.equals(panel, pluginPanel)) {
             pluginPanel = panel;
             if (panel != null) {   // the panel replaces the ribbon it was opened from
@@ -1263,7 +1315,17 @@ public final class MobileOverlay {
         ScriptEditor.show(activity, root, nativeEditor ? scriptArea : null);
         ScriptEditor.showSwitch(activity, root, !nativeEditor ? scriptArea : null);
         int[] editor = scriptOpen ? editorCrop : null;
-        if (!scriptOpen && pluginPanel != null && pluginCrop != null && dialogCrop == null && !playReady) {
+        int[] panelWindow = !scriptOpen ? toolCrop : null;
+        if (panelWindow != null && dialogCrop == null && !playReady) {
+            // Studio's Explorer or Properties, made the shape of the space below the tab strip: shown whole.
+            Rect area = view.getAvailableRect();
+            int strip = tabStrip != null ? dp(activity, STRIP_DP) : 0;
+            float k = Math.min(area.width() / (float) panelWindow[2], (area.height() - strip) / (float) panelWindow[3]);
+            int w = Math.round(panelWindow[2] * k), h = Math.round(panelWindow[3] * k);
+            int left = area.left + (area.width() - w) / 2;
+            view.setCrop(panelWindow[0], panelWindow[1], panelWindow[2], panelWindow[3],
+                    new Rect(left, area.top + strip, left + w, area.top + strip + h));
+        } else if (!scriptOpen && pluginPanel != null && pluginCrop != null && dialogCrop == null && !playReady) {
             // A plugin's panel, fitted whole (it floats at the space's proportions, so it fills it).
             Rect area = view.getAvailableRect();
             float k = Math.min(area.width() / (float) pluginCrop[2], area.height() / (float) pluginCrop[3]);
@@ -1321,7 +1383,7 @@ public final class MobileOverlay {
             boolean panels = base && !camera && !playReady;
             // The Select tool keeps one-finger camera drags (a tap still selects); the transform tools take the
             // finger for their handles, and two fingers move the camera.
-            boolean panelShown = pluginPanel != null && pluginCrop != null;
+            boolean panelShown = (pluginPanel != null && pluginCrop != null) || (!scriptOpen && toolCrop != null);
             controls.configure(activity, input, crop, base && (camera || panels || script || panelShown), playReady, chromeClient,
                     chromeTool != null && !"select".equals(chromeTool), panels, (script || panelShown) && !playReady);
             controls.keyboardOnTap = script;   // a plugin panel asks for the keyboard when one of its fields takes focus
@@ -1962,6 +2024,7 @@ public final class MobileOverlay {
                 chromeTab = tab;
                 sendCommand(activity, "tab:" + tab);
                 updateChrome(activity);
+                syncToolWindow(activity);
             });
             chromeTabCells[i] = cell;
             tabs.addView(cell, new LinearLayout.LayoutParams(0, -1, 1));

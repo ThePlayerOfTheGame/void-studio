@@ -188,7 +188,7 @@ installed_plugin_dirs() {
 
 trim_mobile_plugins() {
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile=3
+        marker="$1/.studio-droid-mobile-profile" profile=4
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -210,7 +210,7 @@ trim_mobile_plugins() {
             case "$base" in
                 LoginPage.rbxm|SystemMenu.rbxm|Dialog.rbxm|CancellableDialog.rbxm|\
                 SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
-                StudioCameraUI.rbxm|Assistant.rbxm) continue ;;
+                StudioCameraUI.rbxm|Assistant.rbxm|ExplorerPlugin.rbxm) continue ;;   # Explorer: the EXPLORER tab
             esac
             local rel="${f#"$dir"/}"
             local dest="$stash/$rel"

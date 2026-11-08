@@ -313,6 +313,22 @@ class ScriptWindowTests(unittest.TestCase):
         with patch.dict(fill.SCRIPT_WINDOW, rect=None):
             self.assertTrue(fill.is_dialog(floating, main))
 
+    def test_tool_window_is_not_a_dialog(self):
+        main = window(984, 1176, name='Place - Roblox Studio', depth=1, id=1)
+        floating = window(652, 932, x=6, y=4, name='RobloxStudio', depth=1, id=6)
+        floating.cls = 'steam_proton'
+        with patch.dict(fill.SCRIPT_WINDOW, rect=None), patch.dict(fill.TOOL_WINDOW, size=(652, 932)):
+            self.assertFalse(fill.is_dialog(floating, main))
+        with patch.dict(fill.SCRIPT_WINDOW, rect=None), patch.dict(fill.TOOL_WINDOW, size=None):
+            self.assertTrue(fill.is_dialog(floating, main))
+
+    def test_tool_panel_leaves_room_for_the_script_tabs(self):
+        with patch.dict(os.environ, SD_DENSITY='440'):
+            with patch.object(fill, 'TABS', ''):
+                self.assertEqual(fill.tool_area((648, 946), 1080), (648, 946))
+            with patch.object(fill, 'TABS', '[{"name":"A"}]'):
+                self.assertEqual(fill.tool_area((648, 946), 1080), (648, 890))
+
 
 class OrphanWebViewTests(unittest.TestCase):
     GPU = (5, r'C:\webview2\155\msedgewebview2.exe --type=gpu-process')

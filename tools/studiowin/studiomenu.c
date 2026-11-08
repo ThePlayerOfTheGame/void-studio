@@ -341,16 +341,20 @@ static void *panel_manager(void)
 
 /* Studio's document panels (the place and each open script), from the manager. The panels are not QObject
  * children of any window, so findChildren from the windows found none. */
-static int document_panels(void **found, int max)
+static PanelListFn qtn_widget_list;   /* DockPanelManager::widgetPanelList() const: the tool panels */
+
+static int panel_list(PanelListFn fn, void **found, int max)
 {
     void *manager = panel_manager();
-    if (!manager || !qtn_panel_list || !qtn_widget) return 0;
+    if (!manager || !fn || !qtn_widget) return 0;
     ListData *list = (ListData *)qt_list_null;
-    qtn_panel_list(manager, &list);   /* returned by value: through a hidden pointer after this */
+    fn(manager, &list);   /* returned by value: through a hidden pointer after this */
     int n = 0;
     for (int k = list->begin; k < list->end && n < max; k++) found[n++] = list->array[k];
     return n;
 }
+
+static int document_panels(void **found, int max) { return panel_list(qtn_panel_list, found, max); }
 
 /* The panel floatscript put in a window of its own (its window holds the scripts opened since), while it is
  * still one of Studio's document panels. */
@@ -376,6 +380,27 @@ static void *script_window_panel(void)
 }
 
 static int same_text(const unsigned short *a, const char *b);
+
+/* Tool panels the app has shown ("tool show"): painted in their own window, and the app's to hide. */
+static void *painted_panels[8];
+
+static int app_shown(void *panel)
+{
+    for (int i = 0; i < 8; i++)
+        if (painted_panels[i] == panel) return 1;
+    return 0;
+}
+
+/* Whether PANEL's caption is NAME or starts with NAME and a space (ASCII names). */
+static int caption_starts(void *panel, const char *name)
+{
+    const void *caption = qtn_caption ? qtn_caption(panel) : NULL;
+    const unsigned short *text = caption ? qt_utf16(caption) : NULL;
+    size_t k = 0;
+    for (; text && name[k]; k++)
+        if (text[k] != (unsigned char)name[k]) return 0;
+    return text && k && (text[k] == 0 || text[k] == ' ');
+}
 
 /* The caption of PANEL, compared with UTF-8 NAME. */
 static int panel_named(void *panel, const char *name)
@@ -745,9 +770,9 @@ static void run(const char *cmd)
             emit("]}");
         }
         emit("]}\n");
-    } else if (!strcmp(cmd, "docpanels")) {
+    } else if (!strcmp(cmd, "docpanels") || !strcmp(cmd, "widgetpanels")) {
         void *panels[64];
-        int n = document_panels(panels, 64);
+        int n = cmd[0] == 'd' ? document_panels(panels, 64) : panel_list(qtn_widget_list, panels, 64);
         void *focus = qt_focus ? qt_focus() : NULL;
         emit("{\"panels\":[");
         for (int i = 0; i < n; i++) {
@@ -839,6 +864,119 @@ static void run(const char *cmd)
         if (docked && shown && qtn_activate) qtn_activate(shown);
         floated_panel = NULL;
         emit("{\"ok\":%s}\n", docked ? "true" : "false");
+    } else if (!strncmp(cmd, "tool ", 5)) {
+        /* Studio's own tool panels (Explorer, Properties) as the app's EXPLORER and PROPERTIES tabs, each in a
+           window of its own the app's shape, like the script window (floatscript):
+             tool show X Y W H NAME  floated at the rectangle (raised, when it is already up)
+             tool hide NAME          its window out of sight (Win32 only: still open and floating for Qt)
+             tool park W H NAME      the same, floated first at (6, 4) W x H if it is docked in the main window
+                                     (Studio docks Explorer beside the 3D view when it starts)
+             tool dock NAME          back in the main window (desktop mode)
+           NAME is the caption's start: Properties is "Properties - Part "Baseplate"" with a selection. */
+        char op[8] = {0}, name[128] = {0};
+        int x = 0, y = 0, w = 0, h = 0, n = 0;
+        if (!strncmp(cmd + 5, "show ", 5)) {
+            n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
+            strcpy(op, "show");
+        } else if (!strncmp(cmd + 5, "park ", 5)) {
+            n = sscanf(cmd + 10, "%d %d %127[^\n]", &w, &h, name) == 3;
+            x = 6, y = 4;
+            strcpy(op, "park");
+        } else {
+            n = sscanf(cmd + 5, "%7s %127[^\n]", op, name) == 2;
+        }
+        void *panels[64], *panel = NULL;
+        int count = n ? panel_list(qtn_widget_list, panels, 64) : 0;
+        for (int i = 0; i < count && !panel; i++)
+            if (caption_starts(panels[i], name)) panel = panels[i];
+        void *manager = panel ? panel_manager() : NULL;
+        void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
+        void *widget = panel ? qtn_widget(panel) : NULL;
+        if (!manager || !widget || !main_widget || !qt_window_of || !qtn_add_window || !qtn_top_window) {
+            emit("{\"ok\":false}\n");
+            return;
+        }
+        int r[4], shown = panel_rect(panel, r), docked = qt_window_of(widget) == main_widget;
+        int ok = 1, created = 0;
+        /* Its own window, hidden or shown only at the Win32 level: Qt and Qtitan keep it open and floating, so
+           showing it again is immediate (re-floating took seconds and docked it into the main window for a
+           moment, narrowing the 3D view). */
+        void *own = !docked ? qtn_top_window(panel) : NULL;
+        HWND hwnd = own && qt_win_id ? (HWND)qt_win_id(own) : NULL;
+        if (!strcmp(op, "dock")) {
+            if (!docked && qtn_set_float) qtn_set_float(panel, 0);
+        } else if (!strcmp(op, "show") && w > 100 && h > 100) {
+            int rect[4] = {x, y, x + w - 1, y + h - 1};
+            /* Floated again whenever it is not on screen: a closed panel opens that way, and showing the hidden
+               window again brought back only Qtitan's frame strips, not the panel. A hidden window of its own
+               (one Studio restored from its saved layout) is docked first: floated into it, the panel kept
+               that window's old size whatever geometry it was given. */
+            /* Panels shown here before: their window has been painted. One parked straight after it was made
+               never was, and shown again at the Win32 level it was only Qtitan's frame: made again the first time. */
+            int painted = 0;
+            for (int i = 0; i < 8; i++) painted |= painted_panels[i] == panel;
+            if (!painted)
+                for (int i = 0; i < 8; i++)
+                    if (!painted_panels[i]) { painted_panels[i] = panel; break; }
+            RECT wr;
+            if (hwnd && (!painted || (GetWindowRect(hwnd, &wr)
+                    && (abs(wr.right - wr.left - w) > 3 || abs(wr.bottom - wr.top - h) > 3)))) {
+                /* Made for another size (the phone turned, the script tab strip came or went), or never painted:
+                   made again. */
+                if (qtn_set_float) qtn_set_float(panel, 0);
+                docked = 1;
+                hwnd = NULL;
+            } else if (shown && hwnd && !IsWindowVisible(hwnd)) {
+                ShowWindow(hwnd, SW_SHOWNA);
+                SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            } else if (!shown && !docked && qtn_set_float) {
+                qtn_set_float(panel, 0);
+                docked = 1;
+                hwnd = NULL;
+            }
+            if (docked || !shown) {
+                qtn_add_window(manager, panel, rect);
+                created = 1;
+            }
+            void *top = qtn_top_window(panel);
+            if (top && created && qt_set_geometry) qt_set_geometry(top, rect);
+            if (top && qt_show) qt_show(top);
+            if (top && qt_raise) qt_raise(top);
+            if (qtn_activate) qtn_activate(panel);
+            ok = top != NULL;
+            /* Painted before the answer: the app shows the window once it has it, never its blank first frame. */
+            HWND shown_hwnd = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
+            if (shown_hwnd) RedrawWindow(shown_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        } else if (!strcmp(op, "park") && hwnd && app_shown(panel)) {
+            /* The app's (maybe on screen right now): fill.py's periodic park leaves it alone. */
+        } else if (!strcmp(op, "hide") || (!strcmp(op, "park") && w > 100 && h > 100)) {
+            if (docked && shown && op[0] == 'p') {   /* docked beside the 3D view: its own window, out of sight */
+                int rect[4] = {x, y, x + w - 1, y + h - 1};
+                qtn_add_window(manager, panel, rect);
+                void *top = qtn_top_window(panel);
+                if (top && qt_set_geometry) qt_set_geometry(top, rect);
+            }
+            if (docked && shown && op[0] == 'p') {   /* just floated: its window (never the main window's) */
+                own = qtn_top_window(panel);
+                hwnd = own && qt_win_id ? (HWND)qt_win_id(own) : NULL;
+            }
+            if (hwnd) {
+                ShowWindow(hwnd, SW_HIDE);
+                /* With no compositor the uncovered part of Studio's window kept the panel's pixels (a grey block
+                   over the 3D view for seconds, until Studio drew its next frame): redrawn now. */
+                RedrawWindow(main_window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+        } else {
+            ok = 0;
+        }
+        shown = panel_rect(panel, r);
+        if (!hwnd && qt_window_of(widget) != main_widget) {
+            own = qtn_top_window(panel);
+            hwnd = own && qt_win_id ? (HWND)qt_win_id(own) : NULL;
+        }
+        emit("{\"ok\":%s,\"created\":%s,\"visible\":%s,\"rect\":", ok ? "true" : "false", created ? "true" : "false",
+             hwnd && IsWindowVisible(hwnd) ? "true" : "false");
+        if (shown) emit("[%d,%d,%d,%d]}\n", r[0], r[1], r[2], r[3]); else emit("null}\n");
     } else if (!strncmp(cmd, "qd ", 3)) {
         /* qd OP CAPTION [ARGS]: OP setfloat N | groupfrom N | insertgroup | insertdoc | insertcentral N |
            activate | floatnamed X Y W H | reacquire (no caption) | track (floated_panel = it) */
@@ -848,6 +986,10 @@ static void run(const char *cmd)
         int count = document_panels(panels, 64), result = -1;
         for (int i = 0; i < count && n >= 2 && !panel; i++)
             if (panel_named(panels[i], name)) panel = panels[i];
+        count = panel_list(qtn_widget_list, panels, 64);
+        for (int i = 0; i < count && n >= 2 && !panel; i++)
+            if (panel_named(panels[i], name)) panel = panels[i];
+        if (!panel && name[0] == '#' && atoi(name + 1) < count) panel = panels[atoi(name + 1)];   /* #N: tool panel N */
         if (!strcmp(op, "reacquire") && manager && qtn_reacquire) { qtn_reacquire(manager); result = 1; }
         else if (!panel || !manager) result = -2;
         else if (!strcmp(op, "setfloat") && qtn_set_float) { qtn_set_float(panel, (char)a); result = 1; }
@@ -1057,6 +1199,8 @@ static int resolve(void)
             "?insertDocumentPanelIntoCentralPanel@DockPanelManager@Qtitan@@QEAA_NPEAVDockDocumentPanel@2@H@Z");
         qtn_panel_list = (PanelListFn)(void *)GetProcAddress(docking,
             "?documentPanelList@DockPanelManager@Qtitan@@QEBA?AV?$QList@PEAVDockDocumentPanel@Qtitan@@@@XZ");
+        qtn_widget_list = (PanelListFn)(void *)GetProcAddress(docking,
+            "?widgetPanelList@DockPanelManager@Qtitan@@QEBA?AV?$QList@PEAVDockWidgetPanel@Qtitan@@@@XZ");
     }
     qt_set_geometry = (SetGeometryFn)(void *)GetProcAddress(widgets, "?setGeometry@QWidget@@QEAAXAEBVQRect@@@Z");
     qt_show = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?show@QWidget@@QEAAXXZ");

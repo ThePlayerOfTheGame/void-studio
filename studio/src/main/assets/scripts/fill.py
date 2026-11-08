@@ -595,6 +595,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
            + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
            + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
            + ('pluginui %s\n' % PLUGIN_UI if PLUGIN_UI and not PLAY and not TESTING else '')
+           + ('toolsize %d %d\n' % TOOL_WINDOW['size'] if TOOL_WINDOW['size'] and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
            + ('dialogread 1\n' if reading and not dialog else ''))
 
@@ -748,6 +749,10 @@ class ModeHandler(BaseHTTPRequestHandler):
             # (A script tab is fill.py's own: handle_command, show_script.)
             if cmd and plugin_command(cmd) and not cmd.startswith('scripttab '):
                 clear_command()
+                if cmd in ('tab:explorer', 'tab:properties') and TOOL_WINDOW['size']:
+                    # Studio's own panel is the tab (the app shows its window): the touch plugin stays on its 3D
+                    # view under it instead of drawing its own copy.
+                    cmd = 'tab:view'
             else:
                 cmd = ''
             global CAMERA_ZOOM
@@ -1189,8 +1194,54 @@ def script_window_step(m, size):
 def script_window(w):
     """The floating script window (not a dialog): Studio names it RobloxStudio."""
     r = SCRIPT_WINDOW['rect']
-    return bool(r) and w.name == 'RobloxStudio' and abs(w.x - r[0]) <= 16 and abs(w.y - r[1]) <= 16 \
-        and abs(w.w - r[2]) <= 16 and abs(w.h - r[3]) <= 16
+    if bool(r) and w.name == 'RobloxStudio' and abs(w.x - r[0]) <= 16 and abs(w.y - r[1]) <= 16 \
+            and abs(w.w - r[2]) <= 16 and abs(w.h - r[3]) <= 16:
+        return True
+    return tool_window(w)
+
+
+TOOL_PANELS = ('Explorer', 'Properties')   # the app's EXPLORER and PROPERTIES tabs: Studio's own panels
+TOOL_WINDOW = {'size': None, 'busy': False, 'park_at': 0.0, 'native': os.environ.get('SD_NATIVE_PANELS', '1') != '0'}
+TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
+
+
+def tool_area(target, phone_w):
+    """The panel's size in X pixels: the app's area, less the script tab strip while scripts are open."""
+    return script_area(target, phone_w) if TABS and TABS != '[]' else target
+
+
+def tool_window(w):
+    """Explorer's or Properties' own window (not a dialog): at (6, 4) and the size the app asks for."""
+    size = TOOL_WINDOW['size']
+    return bool(size) and w.name == 'RobloxStudio' and abs(w.x - 6) <= 16 and abs(w.y - 4) <= 16 \
+        and abs(w.w - size[0]) <= 16 and abs(w.h - size[1]) <= 16
+
+
+def park_tool_windows(size):
+    """Explorer and Properties in windows of their own, out of sight: Studio docks them beside the 3D view as it
+    starts. The app shows one (studiomenu.dll "tool show") for its tab, with nothing to wait for."""
+    try:
+        for name in TOOL_PANELS:
+            MENUS.ask('tool park %d %d %s' % (size[0], size[1], name), timeout=6)
+    finally:
+        TOOL_WINDOW['busy'] = False
+
+
+def tool_window_step(m, size):
+    """The tool windows' size ("toolsize", for the app) and, every 10 s, both parked."""
+    if not TOOL_WINDOW['native'] or not (m and m[0] == 'mobile' and len(m) >= 5):
+        TOOL_WINDOW['size'] = None
+        return
+    try:
+        target, phone_w = (int(m[1]), int(m[2])), int(m[3])
+    except ValueError:
+        return
+    W, H = tool_area(target, phone_w)
+    TOOL_WINDOW['size'] = (min(size[0] - 16, W + TOOL_CHROME[0]), min(size[1] - 16, H + TOOL_CHROME[1]))
+    if not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
+        TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + 10, True
+        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['size'],), name='tool windows',
+                         daemon=True).start()
 
 
 def show_place(caption, x, y):
@@ -1377,6 +1428,7 @@ def main():
         CONTROLS.mode_changed(TESTING or PLAY)
         reap_webview()
         script_window_step(m, size)
+        tool_window_step(m, size)
         handle_command(tree)
         try:
             target = tuple(map(int, m[1:3]))

@@ -40,8 +40,13 @@ class StudioSettingsTests(unittest.TestCase):
 
     def test_mobile_profile_keeps_the_mcp_integration(self):
         script = (ROOT / 'studio/src/main/assets/scripts/studio.sh').read_text()
-        self.assertIn('Assistant.rbxm) continue', script)
-        self.assertIn('profile=3', script)
+        self.assertRegex(script, r'Assistant\.rbxm[|)][^\n]*continue')
+        self.assertIn('profile=4', script)
+
+    def test_mobile_profile_keeps_the_explorer_plugin(self):
+        # The EXPLORER tab is Studio's own Explorer in a window (fill.py tool_window_step).
+        script = (ROOT / 'studio/src/main/assets/scripts/studio.sh').read_text()
+        self.assertRegex(script, r'ExplorerPlugin\.rbxm\) continue')
 
     def test_edit_quality_is_inserted_when_the_token_is_absent(self):
         text = (
