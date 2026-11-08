@@ -1255,9 +1255,15 @@ def tool_window_step(m, size):
         target, phone_w = (int(m[1]), int(m[2])), int(m[3])
     except ValueError:
         return
-    # The app's whole area (with script tabs open the app fits it a little smaller under their strip): a size
-    # that never changes while editing, so the panels are never made again.
-    W, H = target
+    # The app's whole area (with script tabs open their strip covers the panel's bottom edge): a size that never
+    # changes while editing, so the panels are never made again. In Studio's pixels it is smaller by
+    # SD_PANEL_SCALE: the app shows it as large as its area, so the panels' text and rows come out that much
+    # bigger (Studio's desktop sizes were small on a phone).
+    try:
+        k = min(3.0, max(1.0, float(os.environ.get('SD_PANEL_SCALE') or 1.4)))
+    except ValueError:
+        k = 1.4
+    W, H = round(target[0] / k), round(target[1] / k)
     slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
     SIDE = 2 * slot   # a place for each panel: switching between them moves nothing (moved in, one showed black)
     TOOL_WINDOW['x'], TOOL_WINDOW['slot'] = max(6, size[0] - SIDE + 4), slot

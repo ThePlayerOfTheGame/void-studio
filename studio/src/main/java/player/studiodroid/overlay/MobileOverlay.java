@@ -1332,14 +1332,14 @@ public final class MobileOverlay {
         int[] editor = scriptOpen ? editorCrop : null;
         int[] panelWindow = !scriptOpen ? toolCrop : null;
         if (panelWindow != null && dialogCrop == null && !playReady) {
-            // Studio's Explorer or Properties, made the shape of the space below the tab strip: shown whole.
+            // Studio's Explorer or Properties, made the shape of the whole space: as wide as it, below the script
+            // tab strip when there is one (which takes the panel's bottom edge, not a smaller panel with bars).
             Rect area = view.getAvailableRect();
             int strip = tabStrip != null ? dp(activity, STRIP_DP) : 0;
-            float k = Math.min(area.width() / (float) panelWindow[2], (area.height() - strip) / (float) panelWindow[3]);
-            int w = Math.round(panelWindow[2] * k), h = Math.round(panelWindow[3] * k);
-            int left = area.left + (area.width() - w) / 2;
-            view.setCrop(panelWindow[0], panelWindow[1], panelWindow[2], panelWindow[3],
-                    new Rect(left, area.top + strip, left + w, area.top + strip + h));
+            float k = area.width() / (float) panelWindow[2];
+            int h = Math.min(area.height() - strip, Math.round(panelWindow[3] * k));
+            view.setCrop(panelWindow[0], panelWindow[1], panelWindow[2], Math.round(h / k),
+                    new Rect(area.left, area.top + strip, area.right, area.top + strip + h));
         } else if (!scriptOpen && pluginPanel != null && pluginCrop != null && dialogCrop == null && !playReady) {
             // A plugin's panel, fitted whole (it floats at the space's proportions, so it fills it).
             Rect area = view.getAvailableRect();
