@@ -138,7 +138,11 @@ public final class MobileOverlay {
     public static volatile String placeName;
 
     /** The native top bar (play controls, Client/Server) and bottom bar (the four transform tools). */
-    private static final int TOP_DP = 52, TOOLS_DP = 56, TABS_DP = 56;
+    private static final int TOP_DP = 52, TOOLS_DP = 56, TABS_DP = 56, STRIP_DP = 34;
+    /** Studio's open script tabs (fill.py's "tabs" line, from the touch plugin) and the strip showing them with
+     * the place's own tab first, like Studio's document tabs; only while a script is open in a tab. */
+    private static String scriptTabsText, tabStripKey;
+    private static android.widget.HorizontalScrollView tabStrip;
     private static final String[] TOOLS = {"select", "move", "scale", "rotate"};
     private static final String[] TOOL_GLYPHS = {"\u2196", "\u2725", "\u2922", "\u21bb"};
     private static final String[] TOOL_LABELS = {"Select", "Move", "Scale", "Rotate"};
@@ -1122,6 +1126,7 @@ public final class MobileOverlay {
         boolean signedIn = false, signedOut = false, script = false, dialogReading = false;
         String panel = null;
         String dialogInfo = null;
+        String tabs = null;
         for (String line : text.split("\n")) {
             if (line.startsWith("dialog {")) {   // the dialog read through UI Automation (fill.py)
                 dialogInfo = line.substring(7);
@@ -1129,6 +1134,10 @@ public final class MobileOverlay {
             }
             if (line.startsWith("pluginui ")) {
                 panel = line.substring(9).trim();
+                continue;
+            }
+            if (line.startsWith("tabs ")) {
+                tabs = line.substring(5).trim();
                 continue;
             }
             String[] f = line.trim().split("\\s+");
@@ -1185,6 +1194,8 @@ public final class MobileOverlay {
         else if (screen != null)
             setResolution(activity, screen);
         showDialogSheet(activity, dialog ? dialogInfo : null);
+        scriptTabsText = tabs;
+        updateTabStrip(activity);
         if (script != scriptOpen) {
             scriptOpen = script;
             refreshChrome(activity);
@@ -1256,11 +1267,14 @@ public final class MobileOverlay {
         } else if (editor != null && dialogCrop == null && !playReady) {
             // The script editor, whole and as wide as the screen (text is never trimmed off the sides like the
             // 3D view's edges); what is left below it stays empty.
+            // Below the tab strip, which lies over the top of the picture.
             Rect area = view.getAvailableRect();
+            int strip = tabStrip != null ? dp(activity, STRIP_DP) : 0;
             float k = area.width() / (float) editor[2];
-            int h = Math.min(area.height(), Math.round(editor[3] * k));
+            int h = Math.min(area.height() - strip, Math.round(editor[3] * k));
             int srcH = Math.round(h / k);
-            view.setCrop(editor[0], editor[1], editor[2], srcH, new Rect(area.left, area.top, area.right, area.top + h));
+            view.setCrop(editor[0], editor[1], editor[2], srcH,
+                    new Rect(area.left, area.top + strip, area.right, area.top + strip + h));
         } else if (dialogCrop != null && dialogCrop[2] > 0 && (sheetKey != null || dialogReading)) {
             // The dialog is the app's own sheet, laid over what was showing: the place's 3D view as it last was
             // (or the loading screen, when the dialog came up while the place was opening). Studio's dialog is
@@ -1515,6 +1529,145 @@ public final class MobileOverlay {
         int bottom = !bars ? 0 : dp(activity, TABS_DP)
                 + ((edit ? toolsShown : playBarsShown) ? dp(activity, TOOLS_DP) : 0);
         setLorieMargins(activity, dp(activity, TOP_DP), bottom);
+    }
+
+    /**
+     * Studio's document tabs: the place first (the 3D view), then each open script with its class icon and a
+     * close button, the shown one raised. Tapping the place tab clicks Studio's own (fill.py), so the scripts
+     * stay open; a script tab is shown or closed through ScriptEditorService (the touch plugin). Laid over the
+     * top of the picture: a margin would resize Studio's whole screen each time a script opens or closes.
+     */
+    private static void updateTabStrip(MainActivity activity) {
+        FrameLayout frame = chromeRoot(activity);
+        org.json.JSONArray tabs = null;
+        try {
+            if (scriptTabsText != null) tabs = new org.json.JSONArray(scriptTabsText);
+        } catch (org.json.JSONException e) {
+            tabs = null;
+        }
+        boolean show = frame != null && enabled && tabs != null && tabs.length() > 0 && !playReady && !playStarting;
+        if (!show) {
+            if (tabStrip != null && tabStrip.getParent() instanceof ViewGroup)
+                ((ViewGroup) tabStrip.getParent()).removeView(tabStrip);
+            if (tabStrip != null) {
+                tabStrip = null;
+                tabStripKey = null;
+                refreshChrome(activity);
+            }
+            return;
+        }
+        String key = scriptTabsText + "|" + placeName + "|" + themeDark;
+        if (tabStrip != null && tabStrip.getParent() == frame && key.equals(tabStripKey))
+            return;
+        boolean created = tabStrip == null;
+        if (tabStrip == null || tabStrip.getParent() != frame) {
+            if (tabStrip != null && tabStrip.getParent() instanceof ViewGroup)
+                ((ViewGroup) tabStrip.getParent()).removeView(tabStrip);
+            tabStrip = new android.widget.HorizontalScrollView(activity);
+            tabStrip.setHorizontalScrollBarEnabled(false);
+            tabStrip.setFillViewport(true);
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            tabStrip.addView(row, new FrameLayout.LayoutParams(-2, -1));
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, dp(activity, STRIP_DP), Gravity.TOP);
+            lp.topMargin = dp(activity, TOP_DP);
+            frame.addView(tabStrip, lp);
+            tabStrip.setElevation(dp(activity, 2));
+        }
+        tabStripKey = key;
+        tabStrip.setBackgroundColor(C_TABBAR);
+        LinearLayout row = (LinearLayout) tabStrip.getChildAt(0);
+        row.removeAllViews();
+        boolean scriptShown = false;
+        for (int i = 0; i < tabs.length(); i++)
+            scriptShown |= tabs.optJSONObject(i) != null && tabs.optJSONObject(i).optBoolean("active");
+        final boolean fromScript = scriptShown;
+        row.addView(documentTab(activity, placeName != null ? placeName : "Place", "InsertableObjects/Dark/Standard/Place",
+                !scriptShown, v -> {
+                    if (fromScript && editorCrop != null)
+                        sendCommand(activity, "viewtab " + editorCrop[0] + " " + editorCrop[1]);
+                }, null));
+        for (int i = 0; i < tabs.length(); i++) {
+            org.json.JSONObject t = tabs.optJSONObject(i);
+            if (t == null) continue;
+            String id = t.optString("id");
+            boolean active = t.optBoolean("active");
+            row.addView(documentTab(activity, t.optString("name"), "InsertableObjects/Dark/Standard/" + t.optString("class"),
+                    active, v -> { if (!active) sendCommand(activity, "scripttab " + id); },
+                    v -> sendCommand(activity, "closetab " + id)));
+        }
+        if (created)
+            refreshChrome(activity);   // the top bar's close-script button gives way to the tabs
+    }
+
+    private static View documentTab(MainActivity activity, String name, String icon, boolean active,
+                                    View.OnClickListener open, View.OnClickListener close) {
+        LinearLayout tab = new LinearLayout(activity);
+        tab.setOrientation(LinearLayout.HORIZONTAL);
+        tab.setGravity(Gravity.CENTER_VERTICAL);
+        tab.setPadding(dp(activity, 10), 0, dp(activity, close != null ? 2 : 12), 0);
+        GradientDrawable fill = new GradientDrawable();
+        fill.setColor(active ? C_TAB_SELECTED : C_TABBAR);
+        GradientDrawable edge = new GradientDrawable();
+        edge.setColor(C_BORDER);
+        android.graphics.drawable.LayerDrawable look;
+        if (active) {
+            GradientDrawable accent = new GradientDrawable();
+            accent.setColor(C_TAB_TOPBAR);
+            look = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[] {edge, fill, accent});
+            look.setLayerInset(1, 0, 0, 1, 0);
+            look.setLayerInset(2, 0, 0, 1, 0);
+            look.setLayerHeight(2, dp(activity, 2));
+        } else {
+            look = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[] {edge, fill});
+            look.setLayerInset(1, 0, 0, 1, 1);
+        }
+        tab.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), look, null));
+        Bitmap picture = sharedIcon(activity, icon);
+        if (picture == null && icon.contains("Script"))
+            picture = sharedIcon(activity, "InsertableObjects/Dark/Standard/Script");
+        if (picture != null) {
+            ImageView glyph = new ImageView(activity);
+            glyph.setImageBitmap(picture);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(activity, 16), dp(activity, 16));
+            lp.rightMargin = dp(activity, 7);
+            tab.addView(glyph, lp);
+        }
+        TextView label = classicText(activity, name, 12.5f, active ? C_TAB_TEXT_SELECTED : C_TAB_TEXT);
+        label.setSingleLine(true);
+        label.setMaxWidth(dp(activity, 160));
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tab.addView(label, new LinearLayout.LayoutParams(-2, -2));
+        if (close != null) {
+            ImageView x = new ImageView(activity);
+            Bitmap cross = sharedIcon(activity, "Navigation/Dark/Standard/CloseWidget");
+            if (cross != null) x.setImageBitmap(cross);
+            x.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            x.setPadding(dp(activity, 9), dp(activity, 10), dp(activity, 9), dp(activity, 10));
+            x.setAlpha(active ? 0.9f : 0.55f);
+            x.setContentDescription("Close " + name);
+            x.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
+            x.setOnClickListener(close);
+            tab.addView(x, new LinearLayout.LayoutParams(dp(activity, 32), -1));
+        }
+        tab.setContentDescription(name);
+        tab.setOnClickListener(open);
+        tab.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
+        return tab;
+    }
+
+    /** An icon from the installed Studio's Shared textures (PATH without "@2x.png"), cached. */
+    private static Bitmap sharedIcon(Context ctx, String path) {
+        String key = "shared:" + path;
+        if (studioIcons.containsKey(key))
+            return studioIcons.get(key);
+        Bitmap icon = null;
+        for (File dir : studioVersions(ctx)) {
+            icon = BitmapFactory.decodeFile(new File(dir, "content/studio_svg_textures/Shared/" + path + "@2x.png").getPath());
+            if (icon != null) break;
+        }
+        studioIcons.put(key, icon);
+        return icon;
     }
 
     private static void removeChrome() {
@@ -1965,7 +2118,9 @@ public final class MobileOverlay {
         chromeTitle.setText(placeName != null ? placeName : "Roblox Studio");
         boolean test = playReady || playStarting;
         if (chromeScript != null) {
-            chromeScript.setVisibility((scriptOpen || pluginPanel != null) && !test ? View.VISIBLE : View.GONE);
+            // Scripts close from their tabs; the button stays for a plugin panel (or scripts without the strip).
+            chromeScript.setVisibility(!test && ((scriptOpen && tabStrip == null) || (!scriptOpen && pluginPanel != null))
+                    ? View.VISIBLE : View.GONE);
             chromeScript.setText(scriptOpen || pluginPanel == null ? "\u2715 SCRIPT"
                     : "\u2715 " + (pluginPanel.length() > 18 ? pluginPanel.substring(0, 17) + "\u2026" : pluginPanel).toUpperCase());
         }

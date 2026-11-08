@@ -61,6 +61,15 @@ class MobileDisplayTests(unittest.TestCase):
         self.assertEqual(len(self.reports), before)
         self.assertNotEqual(requested, (1080, 2028))
 
+    def test_landscape_screen_for_an_upright_phone_goes_back_upright(self):
+        # The simulated phone (the view) already has the target's shape, letterboxed in a wide viewport: the
+        # screen used to stay 1912x540 for good.
+        view = window(229, 336, x=980, y=132)
+        self.step((1912, 540), view, target=(648, 946))
+        report = self.step((1912, 540), view, target=(648, 946))
+        self.assertGreater(report[0][1], report[0][0])
+        self.assertEqual(report[1], 'crop off')
+
     def test_fitted_view_uses_actual_rectangle_without_cutting_ui(self):
         view = window(822, 1533, x=0, y=240)
         self.step((1280, 1880), view)

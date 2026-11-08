@@ -109,6 +109,19 @@ if os.environ.get('SD_LOW_MEMORY') == '2':
 else:
     flags.pop('FIntMininumRequiredMemoryInMB', None)
     flags.pop('DFIntMininumRequiredMemoryInMB', None)
+# Mobile mode: built-in plugins Studio delivers over the air (OTAPlugins/Deployed) load from the version
+# folder instead, where mobile mode has set them aside (trim_mobile_plugins). Studio deploys them again
+# on every start, so moving the OTA copies is not enough. The Toolbox docked beside the 3D view, which
+# the app never shows, and its Direct3D surface was taken for the 3D view. Studio's log names the flag:
+# "collectOTAPlugins: skipping OTA for plugin '...' (listed in FString::DisableOTAForPlugins)".
+try:
+    mobile = open('/tmp/studio-droid-mode').read().startswith('mobile')
+except OSError:
+    mobile = False
+if mobile:
+    flags['FStringDisableOTAForPlugins'] = 'Toolbox,AssetManager,SuperTemplate'
+else:
+    flags.pop('FStringDisableOTAForPlugins', None)
 # Background work that costs CPU/RAM but does not help this phone's editing session.
 flags['DFFlagDebugEnableRemoteProfiling2'] = False
 flags['FIntOpenTelemetrySampleRateHundredthPercent'] = 0
@@ -153,6 +166,7 @@ restore_mobile_plugins() {
         local dest
         case "$rel" in
             *InstalledPlugins*) dest="$users/$rel" ;;  # legacy cloud-plugin stash
+            OTA/*) dest="$users/OTAPlugins/Deployed/${rel#OTA/}" ;;   # (stashed by one build; see set_flags)
             *) dest="$dir/$rel" ;;
         esac
         mkdir -p "$(dirname "$dest")"

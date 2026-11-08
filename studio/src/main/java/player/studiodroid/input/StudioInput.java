@@ -294,6 +294,16 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private static final int NONE = 0, TAP = 1, SCROLL = 2, SELECT = 3, PINCH = 4;
     private int scriptGesture = NONE;
     private float scriptDownX, scriptDownY, scriptLastY, scriptSpan;
+    /**
+     * Studio rebuilds its script editor's text for every zoom step, about a second each under FEX on a POCO
+     * F1, so a pinch sent live (a step per 6% of spread, back and forth) kept Studio busy for many seconds.
+     * The pinch only counts steps (shown in a label); the net change goes to Studio when the fingers lift.
+     */
+    private static final float ZOOM_STEP = 1.09f;
+    private static final int ZOOM_MAX = 8;
+    private int zoomSteps;
+    private android.widget.TextView zoomLabel;
+    private final Runnable hideZoomLabel = () -> { if (zoomLabel != null) zoomLabel.setVisibility(android.view.View.GONE); };
     private final Runnable scriptHold = () -> {
         if (scriptGesture != TAP) return;
         scriptGesture = SELECT;
@@ -325,18 +335,21 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             case MotionEvent.ACTION_POINTER_DOWN:
                 handler.removeCallbacks(scriptHold);
                 if (scriptGesture == SELECT) releaseSelect(view, event.getX(0), event.getY(0));
-                scriptGesture = PINCH;
-                scriptSpan = span(event);
+                if (scriptGesture != PINCH) {
+                    scriptGesture = PINCH;
+                    scriptSpan = span(event);
+                    zoomSteps = 0;
+                    showZoomLabel(activity, zoomText(0), 0);
+                }
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (scriptGesture == PINCH && event.getPointerCount() >= 2) {
-                    float now = span(event);
-                    // One wheel notch per 6% of spread, sent as one Ctrl+wheel event per move (a loop of
-                    // them made each pinch sluggish: three X events per notch, a burst on fast pinches).
-                    int steps = 0;
-                    while (now > scriptSpan * 1.06f && steps < 4) { steps++; scriptSpan *= 1.06f; }
-                    while (now < scriptSpan / 1.06f && steps > -4) { steps--; scriptSpan /= 1.06f; }
-                    if (steps != 0) ctrlWheel(view, -steps);
+                    int steps = Math.round((float) (Math.log(span(event) / Math.max(1f, scriptSpan)) / Math.log(ZOOM_STEP)));
+                    steps = Math.max(-ZOOM_MAX, Math.min(ZOOM_MAX, steps));
+                    if (steps != zoomSteps) {
+                        zoomSteps = steps;
+                        showZoomLabel(activity, zoomText(steps), 0);
+                    }
                 } else if (scriptGesture == TAP && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
                     handler.removeCallbacks(scriptHold);
                     scriptGesture = SCROLL;
@@ -373,12 +386,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     }, "autocomplete tap").start();
                 } else if (scriptGesture == SELECT) {
                     releaseSelect(view, event.getX(), event.getY());
+                } else if (scriptGesture == PINCH) {
+                    commitZoom(activity, view);
                 }
                 scriptGesture = NONE;
                 break;
             case MotionEvent.ACTION_CANCEL:
                 handler.removeCallbacks(scriptHold);
                 if (scriptGesture == SELECT) releaseSelect(view, event.getX(), event.getY());
+                if (scriptGesture == PINCH) { zoomSteps = 0; handler.post(hideZoomLabel); }
                 scriptGesture = NONE;
                 break;
         }
@@ -391,6 +407,53 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
 
     private static float span(MotionEvent e) {
         return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
+    }
+
+    private static String zoomText(int steps) {
+        return steps == 0 ? "Text size" : steps > 0 ? "Text size  +" + steps : "Text size  \u2212" + -steps;
+    }
+
+    /** The pinch's net steps to Studio, one Ctrl+wheel notch at a time; the label stays while Studio resizes. */
+    private void commitZoom(MainActivity activity, LorieView view) {
+        int steps = zoomSteps;
+        zoomSteps = 0;
+        if (steps == 0) { handler.post(hideZoomLabel); return; }
+        for (int i = 0; i < Math.abs(steps); i++)
+            handler.postDelayed(() -> ctrlWheel(view, steps > 0 ? -1 : 1), 40L * i);
+        showZoomLabel(activity, "Resizing text\u2026", 1100L * Math.abs(steps));
+    }
+
+    /** A small label at the top of the editor; HIDE_AFTER 0 keeps it up. */
+    private void showZoomLabel(MainActivity activity, String text, long hideAfter) {
+        LorieView view = activity.getLorieView();
+        if (!(view.getParent() instanceof android.view.ViewGroup)) return;
+        android.view.ViewGroup parent = (android.view.ViewGroup) view.getParent();
+        float density = activity.getResources().getDisplayMetrics().density;
+        if (zoomLabel == null) {
+            zoomLabel = new android.widget.TextView(activity);
+            zoomLabel.setTextColor(0xffffffff);
+            zoomLabel.setTextSize(14);
+            zoomLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+            zoomLabel.setPadding((int) (16 * density), (int) (8 * density), (int) (16 * density), (int) (8 * density));
+            android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
+            pill.setColor(0xe0202227);
+            pill.setCornerRadius(100 * density);
+            zoomLabel.setBackground(pill);
+            zoomLabel.setElevation(8 * density);
+        }
+        if (zoomLabel.getParent() != parent) {
+            if (zoomLabel.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) zoomLabel.getParent()).removeView(zoomLabel);
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(-2, -2,
+                    android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+            lp.topMargin = view.getInputViewport().top + (int) (16 * density);
+            parent.addView(zoomLabel, lp);
+        }
+        zoomLabel.setText(text);
+        zoomLabel.setVisibility(android.view.View.VISIBLE);
+        zoomLabel.bringToFront();
+        handler.removeCallbacks(hideZoomLabel);
+        if (hideAfter > 0) handler.postDelayed(hideZoomLabel, hideAfter);
     }
 
     private static void ctrlWheel(LorieView view, int notches) {

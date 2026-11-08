@@ -54,6 +54,7 @@ SIGNIN_CARD = ''
 MENUS = StudioMenus()
 MENUS_CHECK = [0.0, None]   # next check time, the running check
 SCRIPT = False      # a script is open in Studio's editor (the touch plugin's "script"/"noscript")
+TABS = ''           # Studio's open script tabs, JSON from the touch plugin ("tabs [...]"), for the app's tab strip
 PLUGIN_UI = ''      # title of the plugin panel opened from the app's Plugins ribbon ("pluginui TITLE"/"pluginui0")
 SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
 SIGNIN_READY_AT = 0.0  # login plugin started; allow its first frames to render before revealing it
@@ -471,7 +472,7 @@ def plugin_command(cmd):
     """Commands the touch plugin handles (the rest are Studio-level, handled here)."""
     return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject', 'closescript',
                    'pluginui', 'pluginpress', 'closepluginui') \
-        or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat '))
+        or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat ', 'scripttab ', 'closetab '))
 
 
 def studio_log(path):
@@ -506,7 +507,7 @@ class StudioLog:
         self.pos += len(data)
         # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
         # File > NAME through Studio's menu ("menu NAME", "export NAME") carries the item's name.
-        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export) [^\r\n]+|\w+)', data)
+        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export|tabs) [^\r\n]+|\w+)', data)
         # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
         # auth code arriving). Studio's page turns white from here until the app leaves it.
         if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
@@ -524,6 +525,7 @@ class StudioLog:
             # Recover layout/play readiness on helper restart, but never replay old file/place actions.
             keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
             keep.extend([e for e in events if e in (b'script', b'noscript')][-1:])
+            keep.extend([e for e in events if e.startswith(b'tabs ')][-1:])
             keep.extend([e for e in events if e == b'pluginui0' or e.startswith(b'pluginui ')][-1:])
             keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
             keep.extend(e for e in events if e in (b'signinready', b'signedin', b'signedout'))
@@ -580,6 +582,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
                                                               1 if TESTING else 0)
            + SIGNIN_CARD
            + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
+           + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
            + ('pluginui %s\n' % PLUGIN_UI if PLUGIN_UI and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
            + ('dialogread 1\n' if reading and not dialog else ''))
@@ -642,6 +645,12 @@ class MobileFit:
         if not view:
             report_page(size, 'crop off', page, ui)
             return
+        if SCRIPT and not PLAY and not TESTING:
+            # A script tab is in front: the 3D view is hidden, so the largest surface left is some panel's
+            # (the Toolbox's took over the screen: 960x1161 became 1912x540). The app shows the editor;
+            # the screen keeps the size it had for the 3D view.
+            report_page(size, 'crop %d %d %d %d' % picture_rect(view, main), page, ui)
+            return
         # Let Wine, Qt and DXVK finish the previous resize before measuring again. Reissuing a
         # different size every poll can allocate several generations of swapchains simultaneously.
         if self.pending:
@@ -659,6 +668,13 @@ class MobileFit:
         # Estimate desktop chrome from the current layout. Shrink the requested viewport until the
         # entire X screen fits the pixel budget, including the panels outside the visible crop.
         chrome_w, chrome_h = max(0, sw - vw), max(0, sh - vh)
+        # A landscape screen for an upright phone. In edit mode the view is the simulated phone, letterboxed
+        # inside a much wider viewport, so the "chrome" measured around it was mostly letterbox and the
+        # screen never shrank back (a Toolbox mistaken for the view had made it 1912x540; scripts opened
+        # on it were a thin strip). Back to an upright screen with ordinary panel room.
+        landscape = H > W and sw > sh * 1.2
+        if landscape:
+            chrome_w, chrome_h = min(chrome_w, 320), min(chrome_h, 460)
         budget = 2_000_000 if os.environ.get('SD_LOW_MEMORY', '0') != '0' else 6_000_000
         # A play-test client or a stale surface can be larger than the current X screen. Grow the
         # screen to contain it instead of giving up with the loading cover over a hidden Studio.
@@ -685,12 +701,12 @@ class MobileFit:
                 want = (ww, wh)
                 break
             scale *= 0.95
-        fits = abs(vw - W) <= 24 and abs(vh - H) <= 24
+        fits = abs(vw - W) <= 24 and abs(vh - H) <= 24 and not landscape
         # Edit mode simulates the phone (touch input): Studio letterboxes the device inside its
         # viewport and this view is the device itself. Its aspect is the target's (the plugin
         # resizes the device with the app's area); the letterbox is not chrome, so growing the
         # screen to remove it only chases the bars (the screen grew 107 px per step).
-        if not fits and vw > 0 and vh > 0 and W > 0 and H > 0 and abs(vw / vh - W / H) <= 0.015 * W / H:
+        if not fits and not landscape and vw > 0 and vh > 0 and W > 0 and H > 0 and abs(vw / vh - W / H) <= 0.015 * W / H:
             fits = True
         if not fits and want and want != size and self.attempts < 3:
             self.attempts += 1
@@ -1064,6 +1080,14 @@ def start_menu_job(*args, **kwargs):
     FILE_JOB[0].start()
 
 
+def click_place_tab(x, y):
+    xd = xlib.Display()
+    try:
+        xd.click_paced(x + 40, y - 12)
+    finally:
+        xd.close()
+
+
 def handle_command(tree):
     """Studio-level controls from the app's top bar. F5 plays or pauses, Shift+F5 stops (Studio's own
     shortcuts); Client and Server are the play test's tabs, above the 3D view."""
@@ -1097,6 +1121,15 @@ def handle_command(tree):
         display().press(0xffc2, shift=True)
     elif cmd in STUDIO_KEYS:
         studio_key(cmd)
+    elif cmd.startswith('viewtab '):
+        # The app's place tab: Studio's own, the first tab of the strip right above the script editor
+        # (X, Y: the editor's top left), so Studio shows the 3D view and keeps the scripts open.
+        try:
+            x, y = (int(v) for v in cmd.split()[1:3])
+        except ValueError:
+            x = y = -1
+        if x >= 0 and y >= 20:
+            threading.Thread(target=click_place_tab, args=(x, y), name='place tab', daemon=True).start()
     elif cmd in ('client', 'server'):
         CONTROLS.set_view(cmd)
         # Studio's own switch, Test > Toggle Client View (the ribbon's "Current: Client/Server"); the app's
@@ -1110,7 +1143,7 @@ def handle_command(tree):
 
 
 def main():
-    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI
+    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI, TABS
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
@@ -1142,6 +1175,8 @@ def main():
                 request(what.decode())
             elif what in (b'script', b'noscript'):
                 SCRIPT = what == b'script'
+            elif what.startswith(b'tabs '):
+                TABS = what[5:].decode(errors='replace').strip()
             elif what == b'pluginui0' or what.startswith(b'pluginui '):
                 PLUGIN_UI = what[9:].decode(errors='replace').strip()
             elif what == b'signedin':

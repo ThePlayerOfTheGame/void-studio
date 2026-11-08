@@ -3209,6 +3209,17 @@ elseif plugin then
 					elseif cmd:sub(1, 6) == "tapat " then
 						local x, y = cmd:match("^tapat ([%d%.]+) ([%d%.]+)$")
 						if x then task.spawn(tapAt, tonumber(x), tonumber(y)) end
+					elseif cmd:sub(1, 10) == "scripttab " or cmd:sub(1, 9) == "closetab " then
+						-- The app's tab strip: show (Studio's own OpenScript) or close one script tab.
+						local close = cmd:sub(1, 9) == "closetab "
+						local id = close and cmd:sub(10) or cmd:sub(11)
+						for _, doc in game:GetService("ScriptEditorService"):GetScriptDocuments() do
+							local okScript, s = pcall(function() return doc:GetScript() end)
+							if not doc:IsCommandBar() and okScript and s and s:GetDebugId() == id then
+								if close then doc:CloseAsync() else plugin:OpenScript(s) end
+								break
+							end
+						end
 					elseif cmd == "closescript" then
 						-- Back to the 3D view: close the open script tabs (Studio keeps unsaved edits in the place).
 						for _, doc in game:GetService("ScriptEditorService"):GetScriptDocuments() do
@@ -3306,6 +3317,30 @@ elseif plugin then
 			push()
 		end
 		on(StudioService:GetPropertyChangedSignal("ActiveScript"), follow)
+		-- Studio's script tabs for the app's tab strip (fill.py follows "tabs" in Studio's log): the open
+		-- scripts in Studio's order, the one on screen marked. The place's own tab is the app's.
+		local lastTabs = nil
+		local function reportTabs()
+			local list = {}
+			for _, doc in SES:GetScriptDocuments() do
+				local okScript, s = pcall(function() return doc:GetScript() end)
+				if not doc:IsCommandBar() and okScript and s then
+					known[s:GetDebugId()] = s
+					table.insert(list, { id = s:GetDebugId(), name = s.Name, class = s.ClassName,
+						active = StudioService.ActiveScript == s })
+				end
+			end
+			local text = http:JSONEncode(list)
+			if text ~= lastTabs then
+				lastTabs = text
+				print("[StudioDroid] tabs " .. text)
+			end
+		end
+		local function tabsChanged() task.defer(reportTabs) end
+		on(StudioService:GetPropertyChangedSignal("ActiveScript"), tabsChanged)
+		on(SES.TextDocumentDidOpen, tabsChanged)
+		on(SES.TextDocumentDidClose, tabsChanged)
+		reportTabs()
 		on(SES.TextDocumentDidChange, function(doc)
 			local ok, s = pcall(function() return doc:GetScript() end)
 			if ok and s and s == editing then push() end
