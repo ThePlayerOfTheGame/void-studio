@@ -609,6 +609,8 @@ public class LorieView extends SurfaceView implements InputStub {
     }
 
     ClipboardManager.OnPrimaryClipChangedListener clipboardListener = this::handleClipboardChange;
+    private long cachedClipStamp = -1;
+    private String cachedClipText;
 
     public void reloadPreferences(Prefs p) {
         String filtering = p.displayFilteringMode.get();
@@ -634,8 +636,18 @@ public class LorieView extends SurfaceView implements InputStub {
     void requestClipboard() {
         ClipDescription desc = clipboardSyncEnabled ? clipboard.getPrimaryClipDescription() : null;
         boolean isText = desc != null && (desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML));
-        CharSequence clip = isText ? clipboard.getText() : null;
-        String text = clip != null ? clip.toString() : "";
+        // Read once per clip: Android shows "pasted from your clipboard" for every read, and Wine asks for the
+        // clipboard each time one of its windows gets the focus (every script or panel switch in Void Studio).
+        long stamp = desc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? desc.getTimestamp() : -1;
+        String text;
+        if (isText && stamp != -1 && stamp == cachedClipStamp && cachedClipText != null) {
+            text = cachedClipText;
+        } else {
+            CharSequence clip = isText ? clipboard.getText() : null;
+            text = clip != null ? clip.toString() : "";
+            cachedClipStamp = stamp;
+            cachedClipText = isText ? text : null;
+        }
 
         // A requesting X11 client blocks on a SelectionNotify, so this must always answer, even
         // with an empty string, or the request is left unresolved.

@@ -776,7 +776,7 @@ class ModeHandler(BaseHTTPRequestHandler):
             # (A script tab is fill.py's own: handle_command, show_script.)
             if cmd and plugin_command(cmd) and not cmd.startswith('scripttab '):
                 clear_command()
-                if cmd in ('tab:explorer', 'tab:properties') and TOOL_WINDOW['size']:
+                if cmd in ('tab:explorer', 'tab:properties', 'tab:output') and TOOL_WINDOW['size']:
                     # Studio's own panel is the tab (the app shows its window): the touch plugin stays on its 3D
                     # view under it instead of drawing its own copy.
                     cmd = 'tab:view'
@@ -1141,10 +1141,10 @@ def script_area(target, phone_w, k=1.0):
 
 
 def arrange_script_window(target, phone_w, screen, active):
-    """A script in front: in a window of its own (Studio's script dock group, which scripts Studio opens later
-    join as tabs), its editor exactly the app's area under the tab strip, so it fills the phone instead of
-    keeping the 3D view's shape. Only the script on screen floats: another one shown from the main window
-    takes its place (moving the open scripts into the group made a second window over the 3D view)."""
+    """A script in front: in the script window, in its place in the panel strip, its editor the app's area under
+    the tab strip (smaller by panel_scale, the app shows it larger). Each script gets a window of its own there,
+    made once, the windows stacked: switching scripts raises one (studiomenu.dll showplace), nothing docked back
+    or made again (slow, and the app showed Studio's own editor, smaller, while it happened)."""
     try:
         info = MENUS.ask('scriptwindow', timeout=6) or {}
         if 'rect' not in info:
@@ -1152,13 +1152,18 @@ def arrange_script_window(target, phone_w, screen, active):
         W, H = script_area(target, phone_w, panel_scale())
         W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
         # Its place in the panel strip, right of Studio's window (the 3D view is never under it).
-        sx = TOOL_WINDOW['x'] + 2 * TOOL_WINDOW['slot'] if SIDE and TOOL_WINDOW['x'] > 6 else 6
+        sx = TOOL_WINDOW['x'] + len(TOOL_PANELS) * TOOL_WINDOW['slot'] if SIDE and TOOL_WINDOW['x'] > 6 else 6
         if info.get('rect') is not None and active:
             shown = (MENUS.ask('scripteditor', timeout=6) or {}).get('caption')
             if shown is not None and shown != active:
-                MENUS.ask('dockscript', timeout=6)
-                time.sleep(0.8)
-                info = {'rect': None}
+                raise_x((MENUS.ask('showplace ' + active, timeout=6) or {}).get('xid'))   # its window, made before
+                time.sleep(0.3)
+                shown = (MENUS.ask('scripteditor', timeout=6) or {}).get('caption')
+            if shown is not None and shown != active and SCRIPT_WINDOW.get('size'):
+                # In Studio's window (opened since): a window of its own in the same place, over the others.
+                ww, wh = SCRIPT_WINDOW['size']
+                MENUS.ask('floatscript %d 4 %d %d %s' % (sx, ww, wh, active), timeout=6)
+                time.sleep(0.5)
         if info.get('rect') is None:
             # The window gets its final size as it is made: Qtitan's resize frame (4 px strips around it) stays
             # where the window was first put, so a window resized afterwards had a black strip across the
@@ -1232,7 +1237,7 @@ def script_window(w):
     return tool_window(w)
 
 
-TOOL_PANELS = ('Explorer', 'Properties')   # the app's EXPLORER and PROPERTIES tabs: Studio's own panels
+TOOL_PANELS = ('Explorer', 'Properties', 'Output')   # the app's EXPLORER, PROPERTIES and OUTPUT: Studio's own
 TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'busy': False, 'park_at': 0.0,
                'native': os.environ.get('SD_NATIVE_PANELS', '1') != '0'}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
@@ -1298,7 +1303,7 @@ def tool_window_step(m, size):
     k = panel_scale()
     W, H = round(target[0] / k), round(target[1] / k)
     slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
-    SIDE = 3 * slot   # Explorer, Properties, the script window: a tab moves nothing (moved in, one showed black)
+    SIDE = (len(TOOL_PANELS) + 1) * slot   # each panel, then the scripts: a tab moves nothing (moved in: black)
     TOOL_WINDOW['x'], TOOL_WINDOW['slot'] = max(6, size[0] - SIDE + 4), slot
     want = (W + TOOL_CHROME[0], min(size[1] - 16, H + TOOL_CHROME[1]))
     if want != TOOL_WINDOW['size']:
@@ -1326,25 +1331,56 @@ def show_place(caption, x, y):
 
 
 def show_script(name, tab_id=None):
-    """A script tab: the floating script back in the main window and the chosen one's document activated
-    (studiomenu.dll; the "script" that follows floats it). Studio's OpenScript, from the touch plugin, left a
-    script docked in the main window behind the floating one, and did not always bring it forward at all."""
-    if SCRIPT_WINDOW['rect'] and (MENUS.ask('scripteditor', timeout=6) or {}).get('caption') == name:
-        # The one in the script window (the place's tab was in front): made the active document again.
-        MENUS.ask('showplace ' + name, timeout=6)
-        SCRIPT_WINDOW['want'] = True
-        return
-    SCRIPT_WINDOW['place_at'] = time.monotonic()
-    MENUS.ask('dockscript', timeout=6)
-    SCRIPT_WINDOW['rect'] = None
-    MENUS.ask('showplace ' + name, timeout=6)
-    SCRIPT_WINDOW['place_at'] = 0.0
+    """A script tab: that script made the active document (studiomenu.dll): its window raised at once, or, one
+    still in Studio's window, floated into the script place by the "script" that follows (arrange_script_window)."""
+    raise_x((MENUS.ask('showplace ' + name, timeout=6) or {}).get('xid'))
     SCRIPT_WINDOW['want'] = True
     # A script whose floating window had closed (another script was closed from it) stayed out of sight for
     # Qtitan's activate; Studio's own OpenScript (the touch plugin) finds it.
     time.sleep(2.0)
     if tab_id and not SCRIPT:
         write_command('openscript ' + tab_id)
+
+
+def raise_x(xid):
+    """A script's window on top of the others in the script place (studiomenu.dll gives its X window)."""
+    if not xid:
+        return
+    xd = xlib.Display()
+    try:
+        xd.raise_(int(xid))
+    finally:
+        xd.close()
+
+
+PLACE_CAPTION = ['']   # the place's document caption, from Studio's window title (the main loop keeps it)
+
+
+def tab_commands():
+    """The app's document tabs, taken at once (the main loop reads commands once a second): a script's tab makes
+    it the active document and raises its window (show_script); the place's tab, the place's (show_place; X, Y:
+    the editor's top left, for the fallback)."""
+    while True:
+        time.sleep(0.05)
+        cmd = read_command()
+        if cmd.startswith('scripttab '):
+            tab_id = cmd[10:].strip()
+            try:
+                name = next((t.get('name') for t in json.loads(TABS or '[]')
+                             if isinstance(t, dict) and t.get('id') == tab_id), None)
+            except ValueError:
+                name = None
+            if not name:
+                continue   # (not one of the tabs yet: the touch plugin's OpenScript takes it)
+            clear_command()
+            threading.Thread(target=show_script, args=(name, tab_id), name='script tab', daemon=True).start()
+        elif cmd.startswith('viewtab '):
+            clear_command()
+            try:
+                x, y = (int(v) for v in cmd.split()[1:3])
+            except ValueError:
+                x = y = -1
+            threading.Thread(target=show_place, args=(PLACE_CAPTION[0], x, y), name='place tab', daemon=True).start()
 
 
 def click_place_tab(x, y):
@@ -1367,17 +1403,7 @@ def handle_command(tree):
             pass
         clear_command()
         return
-    if cmd and cmd.startswith('scripttab '):
-        try:
-            name = next((t.get('name') for t in json.loads(TABS or '[]')
-                         if isinstance(t, dict) and t.get('id') == cmd[10:].strip()), None)
-        except ValueError:
-            name = None
-        if name:
-            clear_command()
-            threading.Thread(target=show_script, args=(name, cmd[10:].strip()), name='script tab', daemon=True).start()
-            return
-    if not cmd or plugin_command(cmd):
+    if not cmd or plugin_command(cmd) or cmd.startswith('viewtab '):   # (tab_commands takes the tabs)
         return   # the touch plugin takes its own commands (it reads them over HTTP)
     if cmd.startswith('dialog '):
         DIALOG.answer(cmd)
@@ -1398,16 +1424,6 @@ def handle_command(tree):
         display().press(0xffc2, shift=True)
     elif cmd in STUDIO_KEYS:
         studio_key(cmd)
-    elif cmd.startswith('viewtab '):
-        # The app's place tab: the script window hidden and the place's document active, so Studio shows
-        # the 3D view and keeps the scripts open (show_place; X, Y: the editor's top left, for the fallback).
-        try:
-            x, y = (int(v) for v in cmd.split()[1:3])
-        except ValueError:
-            x = y = -1
-        main = main_window(tree)
-        caption = re.split(r'[\\/]', (main.name if main and main.name else '').split(' - ')[0])[-1].strip()
-        threading.Thread(target=show_place, args=(caption, x, y), name='place tab', daemon=True).start()
     elif cmd in ('client', 'server'):
         CONTROLS.set_view(cmd)
         # Studio's own switch, Test > Toggle Client View (the ribbon's "Current: Client/Server"); the app's
@@ -1425,6 +1441,7 @@ def main():
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
+    threading.Thread(target=tab_commands, name='tab commands', daemon=True).start()
     start_mode_server()
     while True:
         time.sleep(1)
@@ -1440,6 +1457,8 @@ def main():
             continue
         tree = display().tree()
         size, win = screen(), main_window(tree)
+        if win and win.name:
+            PLACE_CAPTION[0] = re.split(r'[\\/]', win.name.split(' - ')[0])[-1].strip()
         if not size or not win:
             continue
         events = log.poll()

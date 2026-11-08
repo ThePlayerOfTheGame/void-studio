@@ -837,6 +837,11 @@ static void run(const char *cmd)
            is made active again. (Not Studio's script dock group: a script docked back with insertDocumentPanel
            went straight back into that window, and moving the open scripts into it made a second window.) */
         if (window && qtn_activate) qtn_activate(panel);
+        /* The keyboard focus in it too (Studio's active script follows it): left in Studio's window, Studio went
+           back to the place. */
+        void *pw = window && qtn_widget ? qtn_widget(panel) : NULL;
+        if (top && qt_activate_window) qt_activate_window(top);
+        if (pw && qt_set_focus) qt_set_focus(pw);
         emit("{\"ok\":%s}\n", window ? "true" : "false");
     } else if (!strncmp(cmd, "placescript ", 12) || !strcmp(cmd, "hidescript") || !strcmp(cmd, "showscript")) {
         /* The script window: moved and sized (placescript X Y W H), hidden for the 3D view, shown again. */
@@ -1079,15 +1084,16 @@ static void run(const char *cmd)
         else
             emit("{\"rect\":null}\n");
     } else if (!strcmp(cmd, "scripteditor")) {
-        /* The shown script of the script window: the panel there with a real rectangle, the focused one first. */
-        void *floated = script_window_panel();
-        void *top = floated && qtn_top_window ? qtn_top_window(floated) : NULL;
+        /* The script on screen in the script windows (each script floats in one of its own, stacked in the panel
+           strip): the one with the keyboard focus, else the active one, else any shown. */
+        void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
         void *panels[64], *best = NULL, *focus = qt_focus ? qt_focus() : NULL;
-        int n = document_panels(panels, 64), r[4], best_rect[4] = {0};
-        for (int i = 0; i < n && top; i++) {
+        int n = document_panels(panels, 64), r[4], best_rect[4] = {0}, best_score = -1;
+        for (int i = 0; i < n && main_widget && qt_window_of; i++) {
             void *w = qtn_widget(panels[i]);
-            if (!w || !inside(w, top) || !panel_rect(panels[i], r)) continue;
-            if (!best || (focus && inside(focus, w))) { best = panels[i]; memcpy(best_rect, r, sizeof r); }
+            if (!w || qt_window_of(w) == main_widget || !panel_rect(panels[i], r)) continue;
+            int score = focus && inside(focus, w) ? 2 : qtn_active && qtn_active(panels[i]) ? 1 : 0;
+            if (score > best_score) { best = panels[i]; best_score = score; memcpy(best_rect, r, sizeof r); }
         }
         if (!best) {
             emit("{\"rect\":null}\n");
@@ -1117,9 +1123,21 @@ static void run(const char *cmd)
            panel strip (not hidden) the focus stayed in it, so the place's tab still showed the script. */
         void *pw = place && qtn_widget ? qtn_widget(place) : NULL;
         void *pwin = pw && qt_window_of ? qt_window_of(pw) : NULL;
+        /* A script's own window, stacked with the others' in the script place: on top (Qt's raise left the X
+           stacking as it was). */
+        HWND pwin_hwnd = pwin && qt_win_id && pwin != (main_window ? qt_find((uintptr_t)main_window) : NULL)
+                         ? (HWND)qt_win_id(pwin) : NULL;
+        if (pwin && qt_raise) qt_raise(pwin);
+        if (pwin_hwnd) {
+            SetWindowPos(pwin_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            BringWindowToTop(pwin_hwnd);
+        }
         if (pwin && qt_activate_window) qt_activate_window(pwin);
         if (pw && qt_set_focus) qt_set_focus(pw);
-        emit("{\"ok\":%s}\n", place && qtn_activate ? "true" : "false");
+        /* Its X window (Wine keeps the id on the window): fill.py raises it there, as neither raise above changes
+           the X stacking of these frameless windows. */
+        unsigned long xid = pwin_hwnd ? (unsigned long)(uintptr_t)GetPropA(pwin_hwnd, "__wine_x11_whole_window") : 0;
+        emit("{\"ok\":%s,\"xid\":%lu}\n", place && qtn_activate ? "true" : "false", xid);
     } else if (!strcmp(cmd, "focus")) {
         void *w = qt_focus();
         void *iface = w ? qt_query(w) : NULL;

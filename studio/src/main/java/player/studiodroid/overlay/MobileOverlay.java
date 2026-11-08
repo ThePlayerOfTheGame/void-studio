@@ -171,8 +171,8 @@ public final class MobileOverlay {
     private static final String[] TAB_GLYPHS = {"\u25c8", "\u2261", "\u24d8", "\u25a4"};
     private static final String[] TAB_LABELS = {"View", "Explorer", "Properties", "Output"};
     private static String chromeTab = "view";
-    /** Explorer and Properties as tabs of the top strip, in the order opened: the EXPLORER and PROPERTIES buttons
-     * open one (and select it), and close it again when it is the one shown; so do the tabs' close buttons. */
+    /** Explorer, Properties and Output as tabs of the top strip, in the order opened: their buttons open one (and
+     * select it), and close it again when it is the one shown; so do the tabs' close buttons. */
     private static final java.util.LinkedHashSet<String> openPanels = new java.util.LinkedHashSet<>();
     private static final View[] chromeTabCells = new View[TABS.length];
     private static View chromeToolsRow;
@@ -843,8 +843,8 @@ public final class MobileOverlay {
      * so nothing is ever under one: a tab only changes the crop, and the panels stay where they are. */
     private static void syncToolWindow(MainActivity activity) {
         int[] size = toolSize;
-        String want = size == null || playReady || pluginPanel != null ? null
-                : "explorer".equals(chromeTab) ? "Explorer" : "properties".equals(chromeTab) ? "Properties" : null;
+        String want = size == null || playReady || pluginPanel != null || !isPanelTab(chromeTab) ? null
+                : panelName(chromeTab);
         String key = want == null ? null : want + " " + size[0] + " " + size[1] + " " + size[2];
         if (java.util.Objects.equals(key, toolWanted))
             return;
@@ -856,7 +856,7 @@ public final class MobileOverlay {
             }
             return;
         }
-        int x = size[2] + ("Properties".equals(want) ? size[3] : 0);
+        int x = size[2] + panelPlace(chromeTab) * size[3];
         int[] known = toolRects.get(key);
         if (known != null && !java.util.Arrays.equals(known, toolCrop)) {
             toolCrop = known;
@@ -1707,7 +1707,7 @@ public final class MobileOverlay {
                     }
                 }, null));
         for (String panel : openPanels)   // Explorer, Properties: Studio's own, each in its window
-            row.addView(documentTab(activity, "explorer".equals(panel) ? "Explorer" : "Properties", "@" + panel,
+            row.addView(documentTab(activity, panelName(panel), "@" + panel,
                     panel.equals(chromeTab), v -> { if (!panel.equals(chromeTab)) selectTab(activity, panel); },
                     v -> closePanelTab(activity, panel)));
         for (int i = 0; i < tabs.length(); i++) {
@@ -1722,8 +1722,8 @@ public final class MobileOverlay {
                         if (fromPanel) selectTab(activity, "view");
                         if (active && scriptOpen) return;   // (from a panel tab: Studio has it in front already)
                         sendCommand(activity, "scripttab " + id);
-                        if (id.equals(lastScriptTab) && editorCrop != null)
-                            showDocumentNow(activity, true);   // still in the script window
+                        if (editorCrop != null)
+                            showDocumentNow(activity, true);   // the script window, which switches its own tab
                     },
                     v -> sendCommand(activity, "closetab " + id)));
         }
@@ -1746,7 +1746,16 @@ public final class MobileOverlay {
     }
 
     private static boolean isPanelTab(String tab) {
-        return "explorer".equals(tab) || "properties".equals(tab);
+        return "explorer".equals(tab) || "properties".equals(tab) || "output".equals(tab);
+    }
+
+    /** A panel's caption in Studio and its place in the panel strip (fill.py TOOL_PANELS). */
+    private static String panelName(String tab) {
+        return "explorer".equals(tab) ? "Explorer" : "properties".equals(tab) ? "Properties" : "Output";
+    }
+
+    private static int panelPlace(String tab) {
+        return "explorer".equals(tab) ? 0 : "properties".equals(tab) ? 1 : 2;
     }
 
     /** What the screen shows: "view" (the place, or the script Studio has in front), a panel, the output. */
@@ -2130,23 +2139,18 @@ public final class MobileOverlay {
                     closePanelTab(activity, tab);
                     return;
                 }
-                if (!isPanelTab(tab) && tab.equals(chromeTab)) {   // OUTPUT again: back to the 3D view
-                    selectTab(activity, "view");
-                    return;
-                }
                 if (isPanelTab(tab)) openPanels.add(tab);
                 selectTab(activity, tab);
             });
             chromeTabCells[i] = cell;
             tabs.addView(cell, new LinearLayout.LayoutParams(0, -1, 1));
-            if ("properties".equals(tab))
-                tabs.addView(insertCell(activity), new LinearLayout.LayoutParams(0, -1, 0.6f));
         }
+        tabs.addView(insertCell(activity), new LinearLayout.LayoutParams(0, -1, 0.6f));   // at the right end
         stack.addView(tabs, new LinearLayout.LayoutParams(-1, dp(activity, TABS_DP)));
         return stack;
     }
 
-    /** Beside Properties: "+" opens Studio's Insert Object menu (as the 3D view's double tap does); new
+    /** At the right end of the tabs: "+" opens Studio's Insert Object menu (as the 3D view's double tap does); new
      * objects go into the selected instance, as in Studio's Explorer. */
     private static View insertCell(MainActivity activity) {
         LinearLayout cell = new LinearLayout(activity);
