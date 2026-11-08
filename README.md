@@ -1,4 +1,25 @@
-# Void Studio
+<p align="center">
+  <img src="docs/images/banner.svg" width="100%" alt="Void Studio: Roblox Studio on your Android phone">
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-478061?style=flat-square&labelColor=1a2a20" alt="License: GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/Android-8.0%2B-478061?style=flat-square&labelColor=1a2a20&logo=android&logoColor=white" alt="Android 8.0 or newer">
+  <img src="https://img.shields.io/badge/arch-arm64%20%7C%20x86__64-478061?style=flat-square&labelColor=1a2a20" alt="Architectures: arm64 and x86_64">
+  <img src="https://img.shields.io/badge/RAM-4%20GB%2B-478061?style=flat-square&labelColor=1a2a20" alt="4 GB of RAM or more">
+  <img src="https://img.shields.io/badge/root-not%20needed-478061?style=flat-square&labelColor=1a2a20" alt="No root needed">
+  <img src="https://img.shields.io/badge/status-experimental-b5893a?style=flat-square&labelColor=1a2a20" alt="Status: experimental">
+</p>
+
+<p align="center">
+  <a href="#what-it-does">Features</a> &nbsp;•&nbsp;
+  <a href="#requirements">Requirements</a> &nbsp;•&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;•&nbsp;
+  <a href="#building">Building</a> &nbsp;•&nbsp;
+  <a href="CREDITS.md">Credits</a>
+</p>
+
+<br>
 
 Roblox Studio on Android phones. The real Windows Studio runs under Wine inside a small
 Void Linux userland, and it is drawn by a built-in X server. You can edit with a touch-first
@@ -36,7 +57,7 @@ layout or use the full desktop window. No root needed.
 |---|---|
 | Android | 8.0 or newer (API 26+) |
 | CPU | 64-bit ARM (arm64-v8a), or an x86_64 emulator |
-| RAM | **4 GB or more.** On 3 GB phones setup works, but Studio usually runs out of memory at sign-in. The app warns and those phones are unsupported. |
+| RAM | **4 GB or more.** On 3 GB phones setup works, but Studio usually runs out of memory at sign-in. Warning provided for those with less than adequate memory. |
 | Storage | Several GB free. Setup checks the space before each big download and says how much it needs. |
 | Network | Needed for the first setup and for Studio itself |
 
@@ -46,7 +67,7 @@ The project has been tested on these:
 |---|---|---|
 | POCO F1 | Snapdragon 845, 6 GB | FEX + Turnip; works |
 | Android emulator | x86_64 with lavapipe, 4 GB | Works |
-| Galaxy A20 | Exynos 7904, Mali, 3 GB | box64 + lavapipe; reaches sign-in, then runs out of memory |
+| Galaxy A20 | Exynos 7904, Mali, 3 GB | box64 + lavapipe; reaches sign-in, runs out of memory |
 
 ## How it works
 
