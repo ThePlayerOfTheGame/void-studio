@@ -392,6 +392,18 @@ local gui = make("ScreenGui", { Name = NAME, IgnoreGuiInset = true, ScreenInsets
 	DisplayOrder = 50, ResetOnSpawn = false, Archivable = false })
 local scaler = make("UIScale")
 local root = make("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = gui }, { scaler })
+-- The camera's touch surface in a layer of its own under every other GUI: plugins that draw their windows in
+-- the 3D view (Moon Animator, Archimedes: ScreenGuis in CoreGui, DisplayOrder 0) are above it and get their
+-- touches. In this GUI (DisplayOrder 50) it covered them, and they could only be used with a tool on (which
+-- hides it). Follows the GUI in and out of CoreGui, shown and scaled with it.
+local cameraGui = make("ScreenGui", { Name = NAME .. "Camera", IgnoreGuiInset = true, ScreenInsets = Enum.ScreenInsets.None,
+	DisplayOrder = -1000, ResetOnSpawn = false, Archivable = false })
+local cameraScaler = make("UIScale")
+local cameraRoot = make("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+	Parent = cameraGui }, { cameraScaler })
+gui:GetPropertyChangedSignal("Parent"):Connect(function() cameraGui.Parent = gui.Parent end)
+gui:GetPropertyChangedSignal("Enabled"):Connect(function() cameraGui.Enabled = gui.Enabled end)
+gui.Destroying:Connect(function() cameraGui:Destroy() end)
 
 -- Repaint the live layout in the other palette. Every colour a helper set carries its key (sdBg, sdText,
 -- sdImage, sdStroke); one set directly is matched by value against the old palette, in this order so the
@@ -485,6 +497,8 @@ function rescale()
 	s = math.max(s, 0.1)
 	scaler.Scale = s
 	root.Size = UDim2.fromScale(1 / s, 1 / s)
+	cameraScaler.Scale = s
+	cameraRoot.Size = root.Size
 	if relayout then relayout() end
 end
 
@@ -1658,7 +1672,7 @@ function redrawView()
 	end
 end
 cameraSurface = make("TextButton", { Name = "CameraNavigation", Text = "", AutoButtonColor = false,
-	BackgroundTransparency = 1, Active = true, Visible = false, ZIndex = 1, Parent = root })
+	BackgroundTransparency = 1, Active = true, Visible = false, ZIndex = 1, Parent = cameraRoot })
 on(cameraSurface.InputBegan, function(input)
 	if testing or not RunService:IsEdit() then return end
 	local touch = input.UserInputType == Enum.UserInputType.Touch
@@ -1782,6 +1796,43 @@ end)
 -- Simultaneous edit controls. Wine passes Studio only one finger, so in mobile mode the app owns
 -- the stick and camera fingers (StudioInput -> controlbridge) and only taps and touches on these
 -- overlays reach Studio. Published rectangles are viewport pixels, like the play layout.
+-- Studio's own GUIs in CoreGui (a play test's, the chat's): never another plugin's window.
+local STUDIO_GUIS = { RobloxGui = true, RobloxPromptGui = true, RobloxLoadingGui = true, PurchasePromptApp = true,
+	TeleportGui = true, DevConsoleMaster = true, ExperienceChat = true, BubbleChat = true, TopBarApp = true,
+	PlayerList = true, HeadsetDisconnectedDialog = true, ThemeProvider = true }
+function foreignWindows(blocks, vs)
+	local inset = Vector2.zero
+	pcall(function() inset = game:GetService("GuiService"):GetGuiInset() end)
+	local whole = vs.X * vs.Y
+	local function windows(parent, off, depth)
+		for _, f in parent:GetChildren() do
+			if #blocks >= 120 then return end
+			if f:IsA("GuiObject") and f.Visible then
+				local size = f.AbsoluteSize
+				if size.X * size.Y >= whole * 0.6 then
+					-- A container over the whole view (windows inside it): its windows, not it.
+					if depth < 4 then windows(f, off, depth + 1) end
+				elseif size.X >= 8 and size.Y >= 8 and (f.BackgroundTransparency < 1 or f:IsA("GuiButton")
+					or f:IsA("TextBox") or f:IsA("ScrollingFrame") or #f:GetChildren() > 0) then
+					table.insert(blocks, { f.AbsolutePosition.X + off.X, f.AbsolutePosition.Y + off.Y, size.X, size.Y })
+				end
+			end
+		end
+	end
+	local function layers(parent, depth)
+		for _, c in parent:GetChildren() do
+			if #blocks >= 120 then return end
+			if c:IsA("ScreenGui") then
+				if c ~= gui and c ~= cameraGui and c.Enabled and not STUDIO_GUIS[c.Name] then
+					windows(c, c.IgnoreGuiInset and Vector2.zero or inset, 0)
+				end
+			elseif (c:IsA("Folder") or c:IsA("Configuration")) and depth < 3 then
+				layers(c, depth + 1)
+			end
+		end
+	end
+	pcall(layers, CoreGui, 0)
+end
 function editLayout()
 	local vs = cam().ViewportSize
 	-- Also with a transform tool on: the app then gives one finger to the tool and two to the camera.
@@ -1802,6 +1853,9 @@ function editLayout()
 			if shown then table.insert(blocks, rect(o)) end
 		end
 	end
+	-- Other plugins' windows in the 3D view (ScreenGuis in CoreGui: Moon Animator, Archimedes): touches on them are
+	-- theirs, not the camera's (each window as one block, so no gap between its buttons turns the camera).
+	if active then foreignWindows(blocks, vs) end
 	return { mode = "edit", screen = { vs.X, vs.Y }, camera = active, scale = scaler.Scale,
 		stick = stick.Visible and rect(stick) or { 0, 0, 0, 0 }, jump = { 0, 0, 0, 0 }, blocks = blocks }
 end
