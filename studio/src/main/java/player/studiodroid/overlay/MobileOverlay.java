@@ -1714,7 +1714,7 @@ public final class MobileOverlay {
         row.addView(documentTab(activity, placeName != null ? placeName : "Place", "InsertableObjects/Dark/Standard/Place",
                 onDocument && !scriptShown, v -> {
                     if (!onDocument || !"view".equals(chromeTab)) selectTab(activity, "view");
-                    if (fromScript && editorCrop != null) {
+                    if ((fromScript || scriptOpen) && editorCrop != null) {
                         sendCommand(activity, "viewtab " + editorCrop[0] + " " + editorCrop[1]);
                         tapTab(activity, "");
                         showDocumentNow(activity, false);
@@ -1732,9 +1732,9 @@ public final class MobileOverlay {
             if (active) lastScriptTab = id;
             row.addView(documentTab(activity, t.optString("name"), "InsertableObjects/Dark/Standard/" + t.optString("class"),
                     active && onDocument, v -> {
-                        boolean fromPanel = !onDocument;
-                        if (fromPanel) selectTab(activity, "view");
-                        if (active && scriptOpen) return;   // (from a panel tab: Studio has it in front already)
+                        if (!onDocument) selectTab(activity, "view");
+                        // Always sent: whether it is the one in front was decided when the strip was drawn, and with
+                        // quick taps that was stale (a tap on the other script was dropped as "already in front").
                         sendCommand(activity, "scripttab " + id);
                         tapTab(activity, id);
                         if (editorCrop != null)

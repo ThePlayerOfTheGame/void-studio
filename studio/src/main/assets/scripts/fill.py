@@ -486,6 +486,26 @@ def read_command():
         return ''
 
 
+def take_command():
+    """The command, taken (renamed away, then read): a newer one the app writes meanwhile is a new file, where
+    reading then removing the file had removed it unread (a quick tap on another tab was lost)."""
+    taken = COMMAND + '.taken'
+    try:
+        os.replace(COMMAND, taken)
+    except OSError:
+        return ''
+    try:
+        with open(taken) as stream:
+            return stream.read().strip()
+    except OSError:
+        return ''
+    finally:
+        try:
+            os.remove(taken)
+        except OSError:
+            pass
+
+
 def write_command(cmd):
     """A command as the app writes them, for the touch plugin to take (fill.py's own fallbacks)."""
     try:
@@ -1155,13 +1175,13 @@ def arrange_script_window(target, phone_w, screen, active):
         sx = TOOL_WINDOW['x'] + len(TOOL_PANELS) * TOOL_WINDOW['slot'] if SIDE and TOOL_WINDOW['x'] > 6 else 6
         if info.get('rect') is not None and active:
             shown = (MENUS.ask('scripteditor', timeout=6) or {}).get('caption')
-            if shown is not None and shown != active:
-                raise_x((MENUS.ask('showplace ' + active, timeout=6) or {}).get('xid'))   # its window, made before
-                time.sleep(0.3)
-                shown = (MENUS.ask('scripteditor', timeout=6) or {}).get('caption')
-            if shown is not None and shown != active and SCRIPT_WINDOW.get('size'):
+            # Only a script still in Studio's window is moved: which of the script windows is in front is the
+            # tabs' (show_script). Switching here too, after Studio's report naming the script before, brought
+            # that one back over the one just tapped.
+            if shown is not None and shown != active \
+                    and (MENUS.ask('docfloat ' + active, timeout=6) or {}).get('floating') is False:
                 # In Studio's window (opened since): a window of its own in the same place, over the others.
-                ww, wh = SCRIPT_WINDOW['size']
+                ww, wh = SCRIPT_WINDOW.get('size') or (W + SCRIPT_CHROME[0], H + SCRIPT_CHROME[1])
                 MENUS.ask('floatscript %d 4 %d %d %s' % (sx, ww, wh, active), timeout=6)
                 time.sleep(0.5)
         if info.get('rect') is None:
@@ -1223,6 +1243,8 @@ def script_window_step(m, size):
         active = next((t.get('name') for t in json.loads(TABS or '[]') if isinstance(t, dict) and t.get('active')), None)
     except ValueError:
         active = None
+    if SCRIPT_WINDOW.get('target') and time.monotonic() - SCRIPT_WINDOW.get('target_at', 0) < 3:
+        active = SCRIPT_WINDOW['target']   # a script tab just tapped: Studio's report may still name the one before
     SCRIPT_WINDOW['want'], SCRIPT_WINDOW['busy'] = False, True
     threading.Thread(target=arrange_script_window, args=(target, phone_w, size, active),
                      name='script window', daemon=True).start()
@@ -1334,12 +1356,17 @@ def show_script(name, tab_id=None):
     """A script tab: that script made the active document (studiomenu.dll): its window raised at once, or, one
     still in Studio's window, floated into the script place by the "script" that follows (arrange_script_window)."""
     raise_x((MENUS.ask('showplace ' + name, timeout=6) or {}).get('xid'))
+    # (The script tapped, not the tabs' report: that came through Studio's log a moment later, still naming the
+    # script before, which arrange_script_window then brought back.)
+    SCRIPT_WINDOW['target'], SCRIPT_WINDOW['target_at'] = name, time.monotonic()
     SCRIPT_WINDOW['want'] = True
     # A script whose floating window had closed (another script was closed from it) stayed out of sight for
-    # Qtitan's activate; Studio's own OpenScript (the touch plugin) finds it.
-    time.sleep(2.0)
-    if tab_id and not SCRIPT:
-        write_command('openscript ' + tab_id)
+    # Qtitan's activate; Studio's own OpenScript (the touch plugin) finds it. (Checked later, not waited for:
+    # the next tab waits behind this one.)
+    def fallback():
+        if tab_id and not SCRIPT and SCRIPT_WINDOW.get('target') == name:
+            write_command('openscript ' + tab_id)
+    threading.Timer(2.0, fallback).start()
 
 
 def raise_x(xid):
@@ -1360,9 +1387,28 @@ def tab_commands():
     """The app's document tabs, taken at once (the main loop reads commands once a second): a script's tab makes
     it the active document and raises its window (show_script); the place's tab, the place's (show_place; X, Y:
     the editor's top left, for the fallback)."""
+    checks = 0
     while True:
         time.sleep(0.05)
-        cmd = read_command()
+        if not read_command().startswith(('scripttab ', 'viewtab ')):
+            # Taps over: the script last tapped is the one Studio reports in front (1.5 s on, its report having
+            # caught up), else it is made so again, twice at most (tapped quickly, an earlier one now and then
+            # ended up in front).
+            target, at = SCRIPT_WINDOW.get('target'), SCRIPT_WINDOW.get('target_at', 0)
+            if checks < 2 and target and time.monotonic() - at > 1.5 * (checks + 1):
+                checks += 1
+                try:
+                    active = next((t.get('name') for t in json.loads(TABS or '[]')
+                                   if isinstance(t, dict) and t.get('active')), None)
+                except ValueError:
+                    active = None
+                if active is not None and active != target:
+                    raise_x((MENUS.ask('showplace ' + target, timeout=6) or {}).get('xid'))
+                else:
+                    checks = 2
+            continue
+        checks = 0
+        cmd = take_command()
         if cmd.startswith('scripttab '):
             tab_id = cmd[10:].strip()
             try:
@@ -1371,16 +1417,18 @@ def tab_commands():
             except ValueError:
                 name = None
             if not name:
-                continue   # (not one of the tabs yet: the touch plugin's OpenScript takes it)
-            clear_command()
-            threading.Thread(target=show_script, args=(name, tab_id), name='script tab', daemon=True).start()
+                write_command('openscript ' + tab_id)   # not one of the tabs yet: the touch plugin's OpenScript
+                continue
+            show_script(name, tab_id)   # here, in order: tabs tapped quickly, a later raise could land first
         elif cmd.startswith('viewtab '):
-            clear_command()
             try:
                 x, y = (int(v) for v in cmd.split()[1:3])
             except ValueError:
                 x = y = -1
-            threading.Thread(target=show_place, args=(PLACE_CAPTION[0], x, y), name='place tab', daemon=True).start()
+            SCRIPT_WINDOW['target'] = None
+            show_place(PLACE_CAPTION[0], x, y)
+        elif cmd:
+            write_command(cmd)   # another command the app wrote just then: left for whoever takes it
 
 
 def click_place_tab(x, y):

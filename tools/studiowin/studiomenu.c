@@ -1103,6 +1103,18 @@ static void run(const char *cmd)
         const void *caption = qtn_caption ? qtn_caption(best) : NULL;
         if (caption) emit_utf16(qt_utf16(caption)); else emit("\"\"");
         emit("}\n");
+    } else if (!strncmp(cmd, "docfloat ", 9)) {
+        /* docfloat NAME: whether that document is in a window of its own (else in Studio's window). */
+        void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
+        void *panels[64];
+        int n = document_panels(panels, 64), found = 0, floating = 0;
+        for (int i = 0; i < n && !found; i++)
+            if (panel_named(panels[i], cmd + 9)) {
+                void *w = qtn_widget(panels[i]);
+                found = 1;
+                floating = w && qt_window_of && main_widget && qt_window_of(w) != main_widget;
+            }
+        emit("{\"found\":%s,\"floating\":%s}\n", found ? "true" : "false", floating ? "true" : "false");
     } else if (!strncmp(cmd, "showplace ", 10)) {
         void *floated = script_window_panel();
         void *top = floated && qtn_top_window ? qtn_top_window(floated) : NULL;
