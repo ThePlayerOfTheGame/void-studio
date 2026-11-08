@@ -384,7 +384,7 @@ static int same_text(const unsigned short *a, const char *b);
 /* Tool panels the app has shown ("tool show"): painted in their own window, and the app's to hide. */
 static void *painted_panels[8];
 static int made_size[8][2];   /* the W x H each of their windows was made for (Wine reports a slightly different one) */
-static POINT shown_at[8];     /* where each window was when it was moved away */
+static POINT frame_off[8];    /* each window's Win32 position less the rectangle Qtitan was given (its frame) */
 #define AWAY_X 4200           /* "hidden": right of any X screen (fill.py keeps it within 4096). Hidden for real, Qt
                                  stopped painting the window and showing it again drew nothing; moved away, it stays
                                  painted. (Windows end up at x <= ~6000 whatever they are given.) */
@@ -894,8 +894,7 @@ static void run(const char *cmd)
             n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "show");
         } else if (!strncmp(cmd + 5, "park ", 5)) {
-            n = sscanf(cmd + 10, "%d %d %127[^\n]", &w, &h, name) == 3;
-            x = 6, y = 4;
+            n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "park");
         } else {
             n = sscanf(cmd + 5, "%7s %127[^\n]", op, name) == 2;
@@ -939,10 +938,12 @@ static void run(const char *cmd)
             if (slot >= 0) made_size[slot][0] = w, made_size[slot][1] = h;   /* made (again) for it below if not */
             RECT away;
             (void)sized;   /* another size is shown as it is (the app fits it); "tool park" remakes it out of sight */
-            if (hwnd && painted && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &away) && IS_AWAY(away.left)) {
-                /* Moved away by "tool hide" (or made away by "tool park"): back where it was, on top. */
-                if (shown_at[slot].x >= 0) {
-                    SetWindowPos(hwnd, HWND_TOP, shown_at[slot].x, shown_at[slot].y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            if (hwnd && painted && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &away)) {
+                /* (Also one already shown: the strip moves when the screen changes size.) */
+                /* Moved away by "tool hide" (or made away by "tool park"): at X, Y (the panel strip), on top. */
+                if (frame_off[slot].x > -10000) {
+                    SetWindowPos(hwnd, HWND_TOP, x + frame_off[slot].x, y + frame_off[slot].y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE);
                 } else {
                     int rect[4] = {x, y, x + w - 1, y + h - 1};
                     if (qt_set_geometry) qt_set_geometry(own, rect);
@@ -996,11 +997,11 @@ static void run(const char *cmd)
             RECT made;
             if (slot >= 0) {
                 made_size[slot][0] = w, made_size[slot][1] = h;
-                /* Where "tool show" puts it: (X, Y) the way Wine placed it here (its frame offsets the window). */
+                /* How Wine placed it against the rectangle (its frame): "tool show X Y" puts it at X, Y the same way. */
                 if (hwnd && GetWindowRect(hwnd, &made))
-                    shown_at[slot].x = made.left - ax + x, shown_at[slot].y = made.top;
+                    frame_off[slot].x = made.left - ax, frame_off[slot].y = made.top - y;
                 else
-                    shown_at[slot].x = shown_at[slot].y = -1;   /* placed by Qt instead (see show) */
+                    frame_off[slot].x = frame_off[slot].y = -10000;   /* placed by Qt instead (see show) */
             }
         } else if (!strcmp(op, "hide") || (!strcmp(op, "park") && w > 100 && h > 100)) {
             if (docked && shown && op[0] == 'p') {   /* docked beside the 3D view: its own window, out of sight */
@@ -1017,7 +1018,6 @@ static void run(const char *cmd)
             RECT at;
             if (hwnd && slot >= 0 && op[0] == 'h' && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &at)) {
                 /* The app's: moved off the screen, still painted, so it comes back at once. */
-                if (!IS_AWAY(at.left)) shown_at[slot].x = at.left, shown_at[slot].y = at.top;
                 SetWindowPos(hwnd, NULL, away_x(slot), at.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 RedrawWindow(main_window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             } else if (hwnd) {

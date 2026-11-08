@@ -823,29 +823,31 @@ public final class MobileOverlay {
         handler.post(editorWatch);
     }
 
-    /** The EXPLORER or PROPERTIES tab's window shown, or none (another tab, a script, Play, a plugin panel). */
+    /** The EXPLORER or PROPERTIES tab's window shown, or none (another tab, a script, Play, a plugin panel). The
+     * panels live in a strip of the X screen right of Studio's window (fill.py SIDE), so the 3D view is never
+     * under one: leaving a panel only changes the crop, and the panel stays where it is. */
     private static void syncToolWindow(MainActivity activity) {
         int[] size = toolSize;
         String want = size == null || scriptOpen || playReady || pluginPanel != null ? null
                 : "explorer".equals(chromeTab) ? "Explorer" : "properties".equals(chromeTab) ? "Properties" : null;
-        String key = want == null ? null : want + " " + size[0] + " " + size[1];
+        String key = want == null ? null : want + " " + size[0] + " " + size[1] + " " + size[2];
         if (java.util.Objects.equals(key, toolWanted))
             return;
         toolWanted = key;
-        // The crop changes once studiomenu.dll answers: the window hidden and Studio's window under it redrawn, or
-        // the shown one painted (switched at once, the old panel or a blank window showed for a moment).
+        if (want == null) {
+            if (toolCrop != null) {
+                toolCrop = null;
+                applyCrop(activity);
+            }
+            return;
+        }
         TOOL_WINDOWS.execute(() -> {
             String shown = toolShown;
-            boolean hideFirst = shown != null && want == null;
-            if (hideFirst)   // back to the 3D view: shown once the window is gone and Studio's window redrawn
-                PluginMenus.ask("tool hide " + shown);
             int[] next = null;
-            if (want != null) {   // raised over the other one, which hides after the switch
-                org.json.JSONObject r = PluginMenus.ask("tool show 6 4 " + size[0] + " " + size[1] + " " + want);
-                org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
-                if (rect != null && rect.length() == 4 && rect.optInt(2) > 100 && rect.optInt(3) > 100)
-                    next = new int[] {rect.optInt(0), rect.optInt(1), rect.optInt(2), rect.optInt(3)};
-            }
+            org.json.JSONObject r = PluginMenus.ask("tool show " + size[2] + " 4 " + size[0] + " " + size[1] + " " + want);
+            org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
+            if (rect != null && rect.length() == 4 && rect.optInt(2) > 100 && rect.optInt(3) > 100)
+                next = new int[] {rect.optInt(0), rect.optInt(1), rect.optInt(2), rect.optInt(3)};
             toolShown = next != null ? want : null;
             final int[] crop = next;
             handler.post(() -> {
@@ -853,7 +855,8 @@ public final class MobileOverlay {
                 toolCrop = crop;
                 applyCrop(activity);
             });
-            if (!hideFirst && shown != null && !shown.equals(want))
+            // The other one, under it now, out of the strip (shown again from there at once).
+            if (shown != null && !shown.equals(want))
                 PluginMenus.ask("tool hide " + shown);
         });
     }
@@ -1193,8 +1196,8 @@ public final class MobileOverlay {
             if (line.startsWith("toolsize ")) {
                 String[] t = line.trim().split("\\s+");
                 try {
-                    if (t.length == 3)
-                        tool = new int[] {Integer.parseInt(t[1]), Integer.parseInt(t[2])};
+                    if (t.length == 4)   // toolsize W H X: the panels' size and their strip's left edge
+                        tool = new int[] {Integer.parseInt(t[1]), Integer.parseInt(t[2]), Integer.parseInt(t[3])};
                 } catch (NumberFormatException ignored) {
                 }
                 continue;

@@ -45,6 +45,7 @@ SCREEN = '/tmp/studio-droid-screen'
 # Android 12+ counts towards the app's child processes (its phantom process killer took the X server).
 XD = None
 LAST_SCREEN = None
+SIDE = 0              # mobile mode: the X screen's strip right of Studio's window for Explorer and Properties
 TESTING = False
 # While the app shows Studio's sign-in page (it creates this file), the page's card for the app's portrait
 # layout: "signin X Y W H" in X pixels, else ''.
@@ -69,13 +70,15 @@ def display():
 
 
 def screen():
+    """The X screen's size. studiowin fills /tmp/studio-droid-screen's rectangle with Studio's main window: the
+    screen less the panel strip on its right in mobile mode (SIDE)."""
     global LAST_SCREEN
     size = display().size()
-    if size != LAST_SCREEN:
-        LAST_SCREEN = size
+    if (size, SIDE) != LAST_SCREEN:
+        LAST_SCREEN = (size, SIDE)
         try:
             with open(SCREEN + '.part', 'w') as f:
-                f.write('%d %d\n' % size)
+                f.write('%d %d\n' % (max(200, size[0] - SIDE), size[1]))
             os.replace(SCREEN + '.part', SCREEN)
         except OSError:
             pass
@@ -595,7 +598,8 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
            + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
            + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
            + ('pluginui %s\n' % PLUGIN_UI if PLUGIN_UI and not PLAY and not TESTING else '')
-           + ('toolsize %d %d\n' % TOOL_WINDOW['size'] if TOOL_WINDOW['size'] and not PLAY and not TESTING else '')
+           + ('toolsize %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'],))
+              if TOOL_WINDOW['size'] and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
            + ('dialogread 1\n' if reading and not dialog else ''))
 
@@ -613,7 +617,7 @@ class MobileFit:
 
     def step(self, tree, target, size, main, page='place', ui=False):
         now = time.monotonic()
-        key = (main.id, target, page, PLAY)
+        key = (main.id, target, page, PLAY, SIDE)
         if key != self.key:
             self.key, self.attempts, self.pending = key, 0, None
             self.changed = now
@@ -675,7 +679,9 @@ class MobileFit:
             report_page(size, 'crop off', page, ui)
             return
         vx, vy, vw, vh = picture_rect(view, main)
-        sw, sh = size
+        # Studio's window is the screen less the panel strip (SIDE): fitted as if that were the screen, which is
+        # then asked for with the strip added again.
+        sw, sh = size[0] - SIDE, size[1]
         W, H = target
         # Estimate desktop chrome from the current layout. Shrink the requested viewport until the
         # entire X screen fits the pixel budget, including the panels outside the visible crop.
@@ -693,9 +699,9 @@ class MobileFit:
         mx, my, mw, mh = main.geometry()
         far_w, far_h = max(mx + mw, vx + vw), max(my + mh, vy + vh)
         if far_w > sw + 12 or far_h > sh + 12:
-            gw = (max(sw, far_w + 12) + 7) // 8 * 8
+            gw = (max(sw, far_w + 12) + 7) // 8 * 8 + SIDE
             gh = max(sh, far_h + 12)
-            if gw <= 4096 and gh <= 4096 and gw * gh <= budget and (gw, gh) != size:
+            if gw <= 4096 and gh <= 4096 and (gw - SIDE) * gh <= budget and (gw, gh) != size:
                 self.pending, self.changed = (gw, gh), now
                 print('mobile grow %s -> %s' % (size, (gw, gh)), flush=True)
                 report_page((gw, gh), 'crop off', page, ui)
@@ -709,8 +715,8 @@ class MobileFit:
             # height to that actual width so fitting it on the phone does not create black bars.
             viewport_w = max(1, ww - chrome_w)
             wh = max(540, round(viewport_w * H / max(1, W)) + chrome_h)
-            if ww <= 4096 and wh <= 4096 and ww * wh <= budget:
-                want = (ww, wh)
+            if ww + SIDE <= 4096 and wh <= 4096 and ww * wh <= budget:
+                want = (ww + SIDE, wh)
                 break
             scale *= 0.95
         fits = abs(vw - W) <= 24 and abs(vh - H) <= 24 and not landscape
@@ -1201,7 +1207,8 @@ def script_window(w):
 
 
 TOOL_PANELS = ('Explorer', 'Properties')   # the app's EXPLORER and PROPERTIES tabs: Studio's own panels
-TOOL_WINDOW = {'size': None, 'busy': False, 'park_at': 0.0, 'native': os.environ.get('SD_NATIVE_PANELS', '1') != '0'}
+TOOL_WINDOW = {'size': None, 'x': 6, 'busy': False, 'park_at': 0.0,
+               'native': os.environ.get('SD_NATIVE_PANELS', '1') != '0'}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
 
 
@@ -1211,37 +1218,44 @@ def tool_area(target, phone_w):
 
 
 def tool_window(w):
-    """Explorer's or Properties' own window (not a dialog): at (6, 4) and the size the app asks for, or moved off
-    the screen's right edge for another tab (studiomenu.dll AWAY_X)."""
+    """Explorer's or Properties' own window (not a dialog): in the panel strip at the size the app asks for, or
+    moved off the screen's right edge for the other tab (studiomenu.dll AWAY_X)."""
     size = TOOL_WINDOW['size']
     if not size or w.name != 'RobloxStudio':
         return False
     if w.x >= 4100:   # off the screen (studiomenu.dll AWAY_X): never something to answer
         return True
-    return abs(w.x - 6) <= 16 and abs(w.y - 4) <= 16 and abs(w.w - size[0]) <= 16 and abs(w.h - size[1]) <= 16
+    return abs(w.x - TOOL_WINDOW['x']) <= 16 and abs(w.y - 4) <= 16 and abs(w.w - size[0]) <= 16 \
+        and abs(w.h - size[1]) <= 16
 
 
-def park_tool_windows(size):
+def park_tool_windows(x, size):
     """Explorer and Properties in windows of their own, out of sight: Studio docks them beside the 3D view as it
-    starts. The app shows one (studiomenu.dll "tool show") for its tab, with nothing to wait for."""
+    starts. The app shows one in the panel strip (studiomenu.dll "tool show") for its tab, nothing to wait for."""
     try:
         for name in TOOL_PANELS:
-            MENUS.ask('tool park %d %d %s' % (size[0], size[1], name), timeout=6)
+            MENUS.ask('tool park %d 4 %d %d %s' % (x, size[0], size[1], name), timeout=6)
     finally:
         TOOL_WINDOW['busy'] = False
 
 
 def tool_window_step(m, size):
-    """The tool windows' size ("toolsize", for the app) and, every 10 s, both parked."""
+    """The panel strip (SIDE), the tool windows' size and place there ("toolsize", for the app) and, every 10 s,
+    both parked. The strip is a part of the X screen of its own, right of Studio's window: a panel shown there
+    covers none of the 3D view, so the view never waits for Studio to draw what a panel had covered (black)."""
+    global SIDE
     if not TOOL_WINDOW['native'] or not (m and m[0] == 'mobile' and len(m) >= 5):
         TOOL_WINDOW['size'] = None
+        SIDE = 0
         return
     try:
         target, phone_w = (int(m[1]), int(m[2])), int(m[3])
     except ValueError:
         return
     W, H = tool_area(target, phone_w)
-    want = (min(size[0] - 16, W + TOOL_CHROME[0]), min(size[1] - 16, H + TOOL_CHROME[1]))
+    SIDE = (target[0] + TOOL_CHROME[0] + 8 + 7) // 8 * 8   # the full area's width (the strip's width stays put)
+    TOOL_WINDOW['x'] = max(6, size[0] - SIDE + 4)
+    want = (min(SIDE - 8, W + TOOL_CHROME[0]), min(size[1] - 16, H + TOOL_CHROME[1]))
     if want != TOOL_WINDOW['size']:
         # A new size (the script tab strip came or went, the phone turned): the hidden one is made again at
         # it now, out of sight, so showing it never has to.
@@ -1249,8 +1263,8 @@ def tool_window_step(m, size):
     TOOL_WINDOW['size'] = want
     if not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
         TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + 10, True
-        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['size'],), name='tool windows',
-                         daemon=True).start()
+        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['x'], TOOL_WINDOW['size']),
+                         name='tool windows', daemon=True).start()
 
 
 def show_place(caption, x, y):
