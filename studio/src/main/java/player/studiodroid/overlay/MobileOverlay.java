@@ -175,7 +175,7 @@ public final class MobileOverlay {
     private static final String[] TAB_GLYPHS = {"\u25c8", "\u2261", "\u24d8", "\u25a4"};
     private static final String[] TAB_LABELS = {"View", "Explorer", "Properties", "Output"};
     private static String chromeTab = "view";
-    private static int lastToolsInset = -1, lastStripInset = -1;
+    private static int lastToolsInset = -1;
     private static View chromePluginsBar;
     /** Explorer, Properties and Output as tabs of the top strip, in the order opened: their buttons open one (and
      * select it), and close it again when it is the one shown; so do the tabs' close buttons. */
@@ -1497,7 +1497,7 @@ public final class MobileOverlay {
             // tab strip when there is one (which takes the panel's bottom edge, not a smaller panel with bars).
             Rect area = new Rect(view.getAvailableRect());
             area.bottom += toolsBand(activity);
-            int strip = 0;   // (the tab strip's room is the picture's top inset: the area starts below it)
+            int strip = tabStrip != null ? dp(activity, STRIP_DP) : 0;
             float k = area.width() / (float) panelWindow[2];
             int h = Math.min(area.height() - strip, Math.round(panelWindow[3] * k));
             view.setCrop(panelWindow[0], panelWindow[1], panelWindow[2], Math.round(h / k),
@@ -1508,7 +1508,7 @@ public final class MobileOverlay {
             // Below the tab strip, which lies over the top of the picture.
             Rect area = new Rect(view.getAvailableRect());
             area.bottom += toolsBand(activity);
-            int strip = 0;   // (the tab strip's room is the picture's top inset: the area starts below it)
+            int strip = tabStrip != null ? dp(activity, STRIP_DP) : 0;
             float k = area.width() / (float) editor[2];
             int h = Math.min(area.height() - strip, Math.round(editor[3] * k));
             int srcH = Math.round(h / k);
@@ -1791,7 +1791,6 @@ public final class MobileOverlay {
         int bottom = !bars ? 0 : dp(activity, TABS_DP);
         setLorieMargins(activity, dp(activity, TOP_DP), bottom);
         int toolsInset = bars && (edit ? toolsShown : playBarsShown) ? dp(activity, TOOLS_DP) : 0;
-        syncStripInset(activity);
         if (toolsInset != lastToolsInset) {
             // An inset is no layout change: nothing else re-fits the picture (or tells fill.py the new area)
             // when the tools are toggled, which left the picture where it was and a black bar in their place.
@@ -1808,18 +1807,6 @@ public final class MobileOverlay {
      * stay open; a script tab is shown or closed through ScriptEditorService (the touch plugin). Laid over the
      * top of the picture: a margin would resize Studio's whole screen each time a script opens or closes.
      */
-    /** The document tabs' room, at the top: the 3D view is fitted below them (laid over the picture, they hid the
-     *  top of it, menus Studio opens there included). Studio's screen is refitted when they come or go: with the
-     *  first tab opened and the last closed, not with each one. */
-    private static void syncStripInset(MainActivity activity) {
-        int stripInset = tabStrip != null && !playReady && !playStarting ? dp(activity, STRIP_DP) : 0;
-        if (stripInset == lastStripInset) return;
-        lastStripInset = stripInset;
-        activity.getLorieView().setExtraTopInset(stripInset);
-        applyMode(activity);
-        applyCrop(activity);
-    }
-
     private static void updateTabStrip(MainActivity activity) {
         FrameLayout frame = chromeRoot(activity);
         org.json.JSONArray tabs = null;
@@ -1838,7 +1825,6 @@ public final class MobileOverlay {
                 tabStripKey = null;
                 refreshChrome(activity);
             }
-            syncStripInset(activity);
             return;
         }
         if (tabTapped != null && android.os.SystemClock.uptimeMillis() > tabTappedUntil) tabTapped = null;
@@ -1910,7 +1896,6 @@ public final class MobileOverlay {
         }
         if (created)
             refreshChrome(activity);   // the top bar's close-script button gives way to the tabs
-        syncStripInset(activity);
     }
 
     /** Explorer, Properties or a script is on screen instead of the 3D view. */
