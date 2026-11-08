@@ -1116,15 +1116,16 @@ SCRIPT_WINDOW = {'rect': None, 'want': False, 'busy': False, 'place_at': 0.0, 'd
 SCRIPT_CHROME = [4, 42]   # its title and tab bars around the editor (Studio 0.7xx on a POCO F1), measured again
 
 
-def script_area(target, phone_w):
-    """The editor's size in X pixels: the app's area for the picture less its tab strip (34 dp)."""
+def script_area(target, phone_w, k=1.0):
+    """The editor's size in X pixels: the app's area for the picture less its tab strip (34 dp), smaller by K
+    (the app shows it that much larger)."""
     W, H = target
     try:
         density = float(os.environ.get('SD_DENSITY') or 440)
     except ValueError:
         density = 440.0
     strip = round(34 * density / 160 * W / max(1, phone_w))
-    return W, H - strip
+    return round(W / k), round((H - strip) / k)
 
 
 def arrange_script_window(target, phone_w, screen, active):
@@ -1136,8 +1137,10 @@ def arrange_script_window(target, phone_w, screen, active):
         info = MENUS.ask('scriptwindow', timeout=6) or {}
         if 'rect' not in info:
             return   # an older studiomenu.dll: scripts stay in the main window
-        W, H = script_area(target, phone_w)
+        W, H = script_area(target, phone_w, panel_scale())
         W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
+        # Its place in the panel strip, right of Studio's window (the 3D view is never under it).
+        sx = TOOL_WINDOW['x'] + 2 * TOOL_WINDOW['slot'] if SIDE and TOOL_WINDOW['x'] > 6 else 6
         if info.get('rect') is not None and active:
             shown = (MENUS.ask('scripteditor', timeout=6) or {}).get('caption')
             if shown is not None and shown != active:
@@ -1152,9 +1155,9 @@ def arrange_script_window(target, phone_w, screen, active):
             for attempt in range(2):
                 cw, ch = SCRIPT_CHROME
                 ww, wh = min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
-                # (6, 4): Wine does not follow a move of a window without a frame to negative coordinates.
+                # (y 4: Wine does not follow a move of a window without a frame to negative coordinates.)
                 # By name: Qtitan's focus can still be the place's while Studio already shows the script.
-                if not (MENUS.ask(('floatscript 6 4 %d %d %s' % (ww, wh, active or '')).strip(), timeout=6)
+                if not (MENUS.ask(('floatscript %d 4 %d %d %s' % (sx, ww, wh, active or '')).strip(), timeout=6)
                         or {}).get('ok'):
                     return
                 time.sleep(0.8)
@@ -1183,10 +1186,11 @@ def dock_script_window():
 def script_window_step(m, size):
     if time.monotonic() - SCRIPT_WINDOW['place_at'] < 3:
         return
-    if SCRIPT_WINDOW['dock'] and not SCRIPT and not SCRIPT_WINDOW['busy']:
-        # No script in front (the place's tab, or the shown script closed and Studio went back to the place):
-        # nothing may float over the 3D view. Closing the floated script made Studio show another one for a
-        # moment, which floated, then the place, which it covered.
+    mobile = bool(m and m[0] == 'mobile' and SIDE)
+    if SCRIPT_WINDOW['rect'] and not mobile and not SCRIPT_WINDOW['busy']:
+        # Out of mobile mode: the script back in Studio's window. (In mobile mode it stays in its place in the
+        # panel strip with no script in front: nothing of the 3D view is under it, and going back to it is
+        # immediate.)
         SCRIPT_WINDOW['dock'], SCRIPT_WINDOW['busy'] = False, True
         threading.Thread(target=dock_script_window, name='script window', daemon=True).start()
         return
@@ -1219,6 +1223,14 @@ TOOL_PANELS = ('Explorer', 'Properties')   # the app's EXPLORER and PROPERTIES t
 TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'busy': False, 'park_at': 0.0,
                'native': os.environ.get('SD_NATIVE_PANELS', '1') != '0'}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
+
+
+def panel_scale():
+    """How much larger the app shows Studio's panels and the script window than Studio draws them."""
+    try:
+        return min(3.0, max(1.0, float(os.environ.get('SD_PANEL_SCALE') or 1.8)))
+    except ValueError:
+        return 1.8
 
 
 def tool_window(w):
@@ -1259,13 +1271,10 @@ def tool_window_step(m, size):
     # changes while editing, so the panels are never made again. In Studio's pixels it is smaller by
     # SD_PANEL_SCALE (1.8): the app shows it as large as its area, so the panels' text and rows come out that much
     # bigger (Studio's desktop sizes were small on a phone).
-    try:
-        k = min(3.0, max(1.0, float(os.environ.get('SD_PANEL_SCALE') or 1.8)))
-    except ValueError:
-        k = 1.8
+    k = panel_scale()
     W, H = round(target[0] / k), round(target[1] / k)
     slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
-    SIDE = 2 * slot   # a place for each panel: switching between them moves nothing (moved in, one showed black)
+    SIDE = 3 * slot   # Explorer, Properties, the script window: a tab moves nothing (moved in, one showed black)
     TOOL_WINDOW['x'], TOOL_WINDOW['slot'] = max(6, size[0] - SIDE + 4), slot
     want = (W + TOOL_CHROME[0], min(size[1] - 16, H + TOOL_CHROME[1]))
     if want != TOOL_WINDOW['size']:
@@ -1285,9 +1294,7 @@ def show_place(caption, x, y):
     (studiomenu.dll), so nothing floats over the 3D view; else a click on Studio's own place tab above the
     editor of the main window."""
     if SCRIPT_WINDOW['rect'] and caption:
-        SCRIPT_WINDOW['place_at'] = time.monotonic()   # docking it back shows the script for a moment
-        MENUS.ask('dockscript', timeout=6)
-        SCRIPT_WINDOW['rect'] = None
+        # The script window stays in its place in the panel strip (the app shows the 3D view at once).
         if (MENUS.ask('showplace ' + caption, timeout=6) or {}).get('ok'):
             return
     if x >= 0 and y >= 20:
@@ -1298,6 +1305,11 @@ def show_script(name, tab_id=None):
     """A script tab: the floating script back in the main window and the chosen one's document activated
     (studiomenu.dll; the "script" that follows floats it). Studio's OpenScript, from the touch plugin, left a
     script docked in the main window behind the floating one, and did not always bring it forward at all."""
+    if SCRIPT_WINDOW['rect'] and (MENUS.ask('scripteditor', timeout=6) or {}).get('caption') == name:
+        # The one in the script window (the place's tab was in front): made the active document again.
+        MENUS.ask('showplace ' + name, timeout=6)
+        SCRIPT_WINDOW['want'] = True
+        return
     SCRIPT_WINDOW['place_at'] = time.monotonic()
     MENUS.ask('dockscript', timeout=6)
     SCRIPT_WINDOW['rect'] = None

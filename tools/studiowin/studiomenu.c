@@ -29,7 +29,7 @@
  *   placescript X Y W H | hidescript | showscript    the script window moved, hidden or shown: {"ok":b}
  *   scriptwindow           the script window: {"rect":[x,y,w,h],"visible":b} or {"rect":null}
  *   scripteditor           the script shown in it, the area the app shows: {"rect":[x,y,w,h],"caption":..}
- *   showplace CAPTION      the script window hidden and the place's document (that caption) made active
+ *   showplace CAPTION      the place's document (that caption) made active (the script window hidden if over it)
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
  * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true][,"icon":KEY]} or
@@ -117,7 +117,7 @@ typedef void (*SetGeometryFn)(void *, const int *);           /* QWidget::setGeo
 typedef void (*WidgetVoidFn)(void *);                         /* QWidget::show() / hide() / raise() */
 static TopWindowFn qtn_top_window;
 static SetGeometryFn qt_set_geometry;
-static WidgetVoidFn qt_show, qt_hide, qt_raise;
+static WidgetVoidFn qt_show, qt_hide, qt_raise, qt_activate_window, qt_set_focus;
 typedef void (*PanelVoidFn)(void *);                          /* DockWidgetPanel::activate() */
 typedef uintptr_t (*WinIdFn)(const void *);                   /* QWidget::winId() const */
 static PanelVoidFn qtn_activate;
@@ -1104,8 +1104,21 @@ static void run(const char *cmd)
         int n = document_panels(panels, 64);
         for (int i = 0; i < n && !place; i++)
             if (panel_named(panels[i], cmd + 10)) place = panels[i];
-        if (top && qt_hide) qt_hide(top);
+        /* Hidden only over Studio's window (with no panel strip). In the strip it stays as it is: nothing of the
+           3D view is under it, and a window Qt has hidden came back without its contents. */
+        HWND top_hwnd = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
+        RECT tr;
+        RECT mr;
+        int beside = top_hwnd && main_window && GetWindowRect(top_hwnd, &tr) && GetWindowRect(main_window, &mr)
+                     && tr.left >= mr.right - 16;
+        if (top && qt_hide && !beside) qt_hide(top);
         if (place && qtn_activate) qtn_activate(place);
+        /* The keyboard focus there too: Studio's active script follows it, and with the script window left in the
+           panel strip (not hidden) the focus stayed in it, so the place's tab still showed the script. */
+        void *pw = place && qtn_widget ? qtn_widget(place) : NULL;
+        void *pwin = pw && qt_window_of ? qt_window_of(pw) : NULL;
+        if (pwin && qt_activate_window) qt_activate_window(pwin);
+        if (pw && qt_set_focus) qt_set_focus(pw);
         emit("{\"ok\":%s}\n", place && qtn_activate ? "true" : "false");
     } else if (!strcmp(cmd, "focus")) {
         void *w = qt_focus();
@@ -1267,6 +1280,8 @@ static int resolve(void)
     qt_show = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?show@QWidget@@QEAAXXZ");
     qt_hide = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?hide@QWidget@@QEAAXXZ");
     qt_raise = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?raise@QWidget@@QEAAXXZ");
+    qt_activate_window = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?activateWindow@QWidget@@QEAAXXZ");
+    qt_set_focus = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?setFocus@QWidget@@QEAAXXZ");
     qt_win_id = (WinIdFn)(void *)GetProcAddress(widgets, "?winId@QWidget@@QEBA_KXZ");
     qt_window_of = (WindowOfFn)(void *)GetProcAddress(widgets, "?window@QWidget@@QEBAPEAV1@XZ");
     qt_find_children = (FindChildrenFn)(void *)GetProcAddress(core,

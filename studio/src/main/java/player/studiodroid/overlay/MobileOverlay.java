@@ -113,7 +113,16 @@ public final class MobileOverlay {
      * its own the app's shape (studiomenu.dll "tool"): a tab shows its window and hides the other at the
      * Win32 level, at once, without Studio closing, reopening or docking anything. toolCrop is the shown
      * panel; toolSize the windows' size (fill.py's "toolsize" line, with no line: the plugin's own panels). */
+    /** The app's own script editor over Studio's (and its "App editor" switch). Off for now: it got in the way;
+     * scripts are Studio's editor in its window. */
+    static final boolean APP_SCRIPT_EDITOR = false;
     private static volatile int[] toolCrop, toolSize;
+    /** A document tab just tapped: what it shows (the script window or the 3D view), at once, until fill.py reports
+     * Studio caught up (or 3 s). The script window lives in the panel strip, so neither has to wait for Studio. */
+    private static Boolean scriptShownNow;
+    private static long scriptShownUntil;
+    /** The script the script window last showed (the active tab then): tapping its tab again shows it at once. */
+    private static String lastScriptTab;
     private static String toolWanted, toolShown;
     /** Each panel's rectangle as studiomenu.dll last reported it, by "name W H X SLOT": the panels do not move, so
      * a tab shows one at once and the DLL only confirms it. */
@@ -162,6 +171,9 @@ public final class MobileOverlay {
     private static final String[] TAB_GLYPHS = {"\u25c8", "\u2261", "\u24d8", "\u25a4"};
     private static final String[] TAB_LABELS = {"View", "Explorer", "Properties", "Output"};
     private static String chromeTab = "view";
+    /** Explorer and Properties as tabs of the top strip, in the order opened: the EXPLORER and PROPERTIES buttons
+     * open one (and select it), and close it again when it is the one shown; so do the tabs' close buttons. */
+    private static final java.util.LinkedHashSet<String> openPanels = new java.util.LinkedHashSet<>();
     private static final View[] chromeTabCells = new View[TABS.length];
     private static View chromeToolsRow;
     private static final int ACCENT = 0xff335fff, PLAY_GREEN = 0xff39c582, PLAY_AMBER = 0xffffb02e,
@@ -795,7 +807,7 @@ public final class MobileOverlay {
         if (editorWatch != null) handler.removeCallbacks(editorWatch);
         editorWatch = null;
         if (!scriptOpen) {
-            editorCrop = null;
+            // (editorCrop kept: the script window stays where it is, in the panel strip, for its tab.)
             applyCrop(activity);
             return;
         }
@@ -831,7 +843,7 @@ public final class MobileOverlay {
      * so nothing is ever under one: a tab only changes the crop, and the panels stay where they are. */
     private static void syncToolWindow(MainActivity activity) {
         int[] size = toolSize;
-        String want = size == null || scriptOpen || playReady || pluginPanel != null ? null
+        String want = size == null || playReady || pluginPanel != null ? null
                 : "explorer".equals(chromeTab) ? "Explorer" : "properties".equals(chromeTab) ? "Properties" : null;
         String key = want == null ? null : want + " " + size[0] + " " + size[1] + " " + size[2];
         if (java.util.Objects.equals(key, toolWanted))
@@ -1266,9 +1278,20 @@ public final class MobileOverlay {
             setResolution(activity, screen);
         showDialogSheet(activity, dialog ? dialogInfo : null);
         scriptTabsText = tabs;
+        if (scriptShownNow != null) {
+            if (script == scriptShownNow || android.os.SystemClock.uptimeMillis() > scriptShownUntil)
+                scriptShownNow = null;   // caught up (or never will)
+            else
+                script = scriptShownNow;
+        }
         toolSize = tool != null && tool[0] > 100 && tool[1] > 100 ? tool : null;
         updateTabStrip(activity);
         if (script != scriptOpen) {
+            if (script && isPanelTab(chromeTab)) {   // a script opened (from Explorer, say): shown, the panel kept
+                chromeTab = "view";
+                sendCommand(activity, "tab:view");
+                updateChrome(activity);
+            }
             scriptOpen = script;
             refreshChrome(activity);
             watchEditor(activity);
@@ -1316,8 +1339,8 @@ public final class MobileOverlay {
             crop = lastViewportCrop;
         view.setClearColor(0);
         // The app's own script editor over Studio's (or a switch back to it over Studio's, when that is used).
-        boolean scriptShown = scriptOpen && dialogCrop == null && !playReady;
-        boolean nativeEditor = scriptShown && ScriptEditor.wanted(activity);
+        boolean scriptShown = scriptOpen && !isPanelTab(chromeTab) && dialogCrop == null && !playReady;
+        boolean nativeEditor = APP_SCRIPT_EDITOR && scriptShown && ScriptEditor.wanted(activity);
         Rect scriptArea = null;
         FrameLayout root = chromeRoot(activity);
         if (scriptShown && root != null) {   // the picture's space, from the view's to the window frame's
@@ -1328,9 +1351,9 @@ public final class MobileOverlay {
             scriptArea.offset(at[0] - rootAt[0], at[1] - rootAt[1]);
         }
         ScriptEditor.show(activity, root, nativeEditor ? scriptArea : null);
-        ScriptEditor.showSwitch(activity, root, !nativeEditor ? scriptArea : null);
-        int[] editor = scriptOpen ? editorCrop : null;
-        int[] panelWindow = !scriptOpen ? toolCrop : null;
+        ScriptEditor.showSwitch(activity, root, APP_SCRIPT_EDITOR && !nativeEditor ? scriptArea : null);
+        int[] panelWindow = isPanelTab(chromeTab) ? toolCrop : null;   // a panel's tab over whatever Studio shows
+        int[] editor = scriptOpen && panelWindow == null ? editorCrop : null;
         if (panelWindow != null && dialogCrop == null && !playReady) {
             // Studio's Explorer or Properties, made the shape of the whole space: as wide as it, below the script
             // tab strip when there is one (which takes the panel's bottom edge, not a smaller panel with bars).
@@ -1398,10 +1421,11 @@ public final class MobileOverlay {
             boolean panels = base && !camera && !playReady;
             // The Select tool keeps one-finger camera drags (a tap still selects); the transform tools take the
             // finger for their handles, and two fingers move the camera.
-            boolean panelShown = (pluginPanel != null && pluginCrop != null) || (!scriptOpen && toolCrop != null);
-            controls.configure(activity, input, crop, base && (camera || panels || script || panelShown), playReady, chromeClient,
-                    chromeTool != null && !"select".equals(chromeTool), panels, (script || panelShown) && !playReady);
-            controls.keyboardOnTap = script;   // a plugin panel asks for the keyboard when one of its fields takes focus
+            boolean panelShown = (pluginPanel != null && pluginCrop != null) || (isPanelTab(chromeTab) && toolCrop != null);
+            boolean editing = script && !isPanelTab(chromeTab);   // (a panel's tab is over the script)
+            controls.configure(activity, input, crop, base && (camera || panels || editing || panelShown), playReady, chromeClient,
+                    chromeTool != null && !"select".equals(chromeTool), panels, (editing || panelShown) && !playReady);
+            controls.keyboardOnTap = editing;   // a plugin panel asks for the keyboard when one of its fields takes focus
         } catch (IOException error) {
             controls.cancel();
         }
@@ -1628,7 +1652,8 @@ public final class MobileOverlay {
         } catch (org.json.JSONException e) {
             tabs = null;
         }
-        boolean show = frame != null && enabled && tabs != null && tabs.length() > 0 && !playReady && !playStarting;
+        if (tabs == null) tabs = new org.json.JSONArray();
+        boolean show = frame != null && enabled && (tabs.length() > 0 || !openPanels.isEmpty()) && !playReady && !playStarting;
         if (!show) {
             if (tabStrip != null && tabStrip.getParent() instanceof ViewGroup)
                 ((ViewGroup) tabStrip.getParent()).removeView(tabStrip);
@@ -1639,7 +1664,7 @@ public final class MobileOverlay {
             }
             return;
         }
-        String key = scriptTabsText + "|" + placeName + "|" + themeDark;
+        String key = scriptTabsText + "|" + placeName + "|" + themeDark + "|" + openPanels + "|" + chromeTab;
         if (tabStrip != null && tabStrip.getParent() == frame && key.equals(tabStripKey))
             return;
         boolean created = tabStrip == null;
@@ -1665,22 +1690,65 @@ public final class MobileOverlay {
         for (int i = 0; i < tabs.length(); i++)
             scriptShown |= tabs.optJSONObject(i) != null && tabs.optJSONObject(i).optBoolean("active");
         final boolean fromScript = scriptShown;
+        boolean onDocument = !isPanelTab(chromeTab);
         row.addView(documentTab(activity, placeName != null ? placeName : "Place", "InsertableObjects/Dark/Standard/Place",
-                !scriptShown, v -> {
-                    if (fromScript && editorCrop != null)
+                onDocument && !scriptShown, v -> {
+                    if (!onDocument || !"view".equals(chromeTab)) selectTab(activity, "view");
+                    if (fromScript && editorCrop != null) {
                         sendCommand(activity, "viewtab " + editorCrop[0] + " " + editorCrop[1]);
+                        showDocumentNow(activity, false);
+                    }
                 }, null));
+        for (String panel : openPanels)   // Explorer, Properties: Studio's own, each in its window
+            row.addView(documentTab(activity, "explorer".equals(panel) ? "Explorer" : "Properties", "@" + panel,
+                    panel.equals(chromeTab), v -> { if (!panel.equals(chromeTab)) selectTab(activity, panel); },
+                    v -> closePanelTab(activity, panel)));
         for (int i = 0; i < tabs.length(); i++) {
             org.json.JSONObject t = tabs.optJSONObject(i);
             if (t == null) continue;
             String id = t.optString("id");
             boolean active = t.optBoolean("active");
+            if (active) lastScriptTab = id;
             row.addView(documentTab(activity, t.optString("name"), "InsertableObjects/Dark/Standard/" + t.optString("class"),
-                    active, v -> { if (!active) sendCommand(activity, "scripttab " + id); },
+                    active && onDocument, v -> {
+                        boolean fromPanel = !onDocument;
+                        if (fromPanel) selectTab(activity, "view");
+                        if (active && scriptOpen) return;   // (from a panel tab: Studio has it in front already)
+                        sendCommand(activity, "scripttab " + id);
+                        if (id.equals(lastScriptTab) && editorCrop != null)
+                            showDocumentNow(activity, true);   // still in the script window
+                    },
                     v -> sendCommand(activity, "closetab " + id)));
         }
         if (created)
             refreshChrome(activity);   // the top bar's close-script button gives way to the tabs
+    }
+
+    private static boolean isPanelTab(String tab) {
+        return "explorer".equals(tab) || "properties".equals(tab);
+    }
+
+    /** What the screen shows: "view" (the place, or the script Studio has in front), a panel, the output. */
+    private static void selectTab(MainActivity activity, String tab) {
+        chromeTab = tab;
+        sendCommand(activity, "tab:" + tab);
+        updateChrome(activity);
+        syncToolWindow(activity);
+        updateTabStrip(activity);
+        applyCrop(activity);
+    }
+
+    private static void closePanelTab(MainActivity activity, String tab) {
+        openPanels.remove(tab);
+        if (tab.equals(chromeTab)) selectTab(activity, "view");
+        else updateTabStrip(activity);
+        updateChrome(activity);
+    }
+
+    private static void showDocumentNow(MainActivity activity, boolean script) {
+        scriptShownNow = script;
+        scriptShownUntil = android.os.SystemClock.uptimeMillis() + 3000;
+        applyCrop(activity);
     }
 
     private static View documentTab(MainActivity activity, String name, String icon, boolean active,
@@ -1706,7 +1774,7 @@ public final class MobileOverlay {
             look.setLayerInset(1, 0, 0, 1, 1);
         }
         tab.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), look, null));
-        Bitmap picture = sharedIcon(activity, icon);
+        Bitmap picture = icon.startsWith("@") ? studioIcon(activity, icon.substring(1)) : sharedIcon(activity, icon);
         if (picture == null && icon.contains("Script"))
             picture = sharedIcon(activity, "InsertableObjects/Dark/Standard/Script");
         if (picture != null) {
@@ -2036,10 +2104,12 @@ public final class MobileOverlay {
         for (int i = 0; i < TABS.length; i++) {
             final String tab = TABS[i];
             View cell = barCell(activity, tab, TAB_LABELS[i], true, v -> {
-                chromeTab = tab;
-                sendCommand(activity, "tab:" + tab);
-                updateChrome(activity);
-                syncToolWindow(activity);
+                if (openPanels.contains(tab) && tab.equals(chromeTab)) {   // toggled off
+                    closePanelTab(activity, tab);
+                    return;
+                }
+                if (isPanelTab(tab)) openPanels.add(tab);
+                selectTab(activity, tab);
             });
             chromeTabCells[i] = cell;
             tabs.addView(cell, new LinearLayout.LayoutParams(0, -1, 1));
@@ -2242,7 +2312,8 @@ public final class MobileOverlay {
         for (int i = 0; i < TOOLS.length; i++)
             cellStyle((LinearLayout) chromeTools[i], view && TOOLS[i].equals(chromeTool), activity);
         for (int i = 0; i < TABS.length; i++)
-            cellStyle((LinearLayout) chromeTabCells[i], bars && TABS[i].equals(chromeTab), activity);
+            // (An open panel's button stays lit: it is a toggle.)
+            cellStyle((LinearLayout) chromeTabCells[i], bars && (TABS[i].equals(chromeTab) || openPanels.contains(TABS[i])), activity);
     }
 
     /** A selected ribbon tab: its own background with the blue line along the top. */
