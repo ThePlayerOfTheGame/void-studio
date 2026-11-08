@@ -164,3 +164,32 @@ provider_changed:
     mt_forget(tracker);
     return MT_APPLY_EMIT_FAILED;
 }
+
+int mt_find_context_layout(const unsigned char *code, size_t size, MTContextLayout *out) {
+    size_t i, j;
+    uint32_t ring = 0;
+    for (i = 0; i + 14 <= size; ++i) {
+        /* The first "cmp qword [rbx+disp32],0" before the provider is read: the ring. */
+        if (!ring && code[i] == 0x48 && code[i + 1] == 0x83 && code[i + 2] == 0xbb && code[i + 7] == 0x00)
+            ring = read_u32(code + i + 3);
+        if (code[i] != 0x48 || code[i + 1] != 0x8b || code[i + 2] != 0x93
+            || code[i + 7] != 0x48 || code[i + 8] != 0x85 || code[i + 9] != 0xd2)
+            continue;
+        uint32_t weak = read_u32(code + i + 3);
+        int counted = 0;
+        for (j = i + 10; j + 3 <= size && j < i + 20; ++j)
+            if (code[j] == 0x8b && code[j + 1] == 0x42 && code[j + 2] == 0x08) { counted = 1; break; }
+        if (!counted || weak < 8) continue;
+        for (j = i + 10; j + 7 <= size && j < i + 96; ++j) {
+            if (code[j] == 0x48 && code[j + 1] == 0x8b && code[j + 2] == 0x83
+                && read_u32(code + j + 3) == weak - 8) {
+                if (!ring) return 0;
+                out->ring = ring;
+                out->provider = weak - 8;
+                out->weak = weak;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}

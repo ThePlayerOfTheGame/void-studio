@@ -31,6 +31,17 @@ class Config(C.Structure):
     _fields_ = [('nonce', C.c_char * 65), ('valid', C.c_int), ('enabled', C.c_int)]
 
 
+class Layout(C.Structure):
+    _fields_ = [('ring', C.c_uint32), ('provider', C.c_uint32), ('weak', C.c_uint32)]
+
+
+# The send routine's provider block in RobloxStudioBeta.exe version-67c8b1dedbb74fed (0x146b05cbe):
+# cmp [rbx+0xb0],0 ... mov rdx,[rbx+0x1120]; test rdx,rdx ... mov eax,[rdx+8] ... mov rax,[rbx+0x1118].
+SEND_67C8 = bytes.fromhex(
+    '4883bbb000000000740e4883bba0000000000f85270100000f57c0f30f7f442430488b93201100004885d2742f'
+    '8b420885c074288d4801f00fb14a08740685c075f2eb18488b83181100004889442430488b83201100004889442438')
+
+
 class Tracker(C.Structure):
     _fields_ = [('mask', C.c_uint32), ('sequence', C.c_uint32), ('epoch', C.c_uint32),
                 ('width', C.c_float), ('height', C.c_float), ('have_frame', C.c_int),
@@ -76,6 +87,7 @@ class NativeTouchProtocolTests(unittest.TestCase):
             'mt_release': ([C.POINTER(Tracker), Emit, C.c_void_p], C.c_int),
             'mt_apply_snapshot': ([C.POINTER(Tracker), C.POINTER(Snapshot), Emit, C.c_void_p],
                                   C.c_int),
+            'mt_find_context_layout': ([C.c_char_p, C.c_size_t, C.POINTER(Layout)], C.c_int),
         }
         for name, (arguments, result) in signatures.items():
             function = getattr(cls.lib, name)
@@ -352,6 +364,24 @@ class NativeTouchProtocolTests(unittest.TestCase):
             self.assertEqual(self.events, expected)
             self.assertEqual(self.tracker.mask, sum(1 << i for i in current))
             previous, old_epoch, old_size = current, epoch, (width, height)
+
+
+    def layout(self, code):
+        out = Layout()
+        found = self.lib.mt_find_context_layout(code, len(code), C.byref(out))
+        return (out.ring, out.provider, out.weak) if found else None
+
+    def test_context_layout_of_studio_67c8(self):
+        self.assertEqual(self.layout(b'\x90' * 40 + SEND_67C8), (0xb0, 0x1118, 0x1120))
+
+    def test_context_layout_of_the_first_validated_build(self):
+        old = SEND_67C8.replace(b'\x20\x11\x00\x00', b'\x10\x11\x00\x00') \
+            .replace(b'\x18\x11\x00\x00', b'\x08\x11\x00\x00')
+        self.assertEqual(self.layout(old), (0xb0, 0x1108, 0x1110))
+
+    def test_no_layout_without_the_provider_read(self):
+        self.assertIsNone(self.layout(SEND_67C8[:60]))   # cut before mov rax,[rbx+provider]
+        self.assertIsNone(self.layout(b'\x90' * 200))
 
 
 if __name__ == '__main__':

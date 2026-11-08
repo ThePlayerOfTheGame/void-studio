@@ -147,7 +147,9 @@ class NativeTouchBridge:
             if reply != b'SDT1' + struct.pack('<I', 0):
                 raise OSError('native touch handshake rejected')
 
-    def _status(self, timeout=1.5):
+    def _status(self, timeout=20):
+        # The DLL scans Studio's code (over 100 MB) for its entry points before it reports anything:
+        # translated by FEX on a POCO F1 that took longer than the 1.5 s once allowed here.
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -187,6 +189,14 @@ class NativeTouchBridge:
         status = self._status()
         if not status:
             raise OSError('native touch did not report a state after loading')
+        layout = str(status.get('layout', ''))
+        if layout.startswith('guessed'):
+            # The DLL didn't recognise how this Studio's send routine reads the touch provider: it uses the
+            # first validated build's offsets, and handshakes during Play are refused if those moved.
+            print('[studio-droid] native touch: provider offsets not found in this Studio, guessing (%s);'
+                  ' multi-touch may not work until the DLL learns the new layout' % layout[8:], flush=True)
+        elif layout:
+            print('[studio-droid] native touch: provider offsets %s' % layout[6:], flush=True)
         if status.get('state') == 'unsupported':
             self.unsupported_pid = pid
             raise ValueError(status.get('error') or 'this Studio build is not supported; using single-touch input')

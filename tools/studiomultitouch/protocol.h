@@ -65,4 +65,16 @@ int mt_release(MTTracker *tracker, MTEmit emit, void *opaque);
 int mt_apply_snapshot(MTTracker *tracker, const MTSnapshot *snapshot,
                       MTEmit emit, void *opaque);
 
+/* Where the input context keeps its touch provider: the pointer, its weak reference and the
+ * fallback ring, as offsets into the context. */
+typedef struct MTContextLayout { uint32_t ring, provider, weak; } MTContextLayout;
+/* Reads the layout out of the engine's own send routine (CODE, SIZE bytes from its start):
+ *   cmp qword [rbx+RING],0              48 83 bb RING 00
+ *   mov rdx,[rbx+WEAK]; test rdx,rdx    48 8b 93 WEAK 48 85 d2
+ *   mov eax,[rdx+8]                     8b 42 08 (the weak reference's count, a few bytes on)
+ *   mov rax,[rbx+PROVIDER]              48 8b 83 PROVIDER, PROVIDER = WEAK - 8
+ * Studio updates moved these fields (0x1108/0x1110 became 0x1118/0x1120) while the routine's
+ * prologue stayed the same. Returns 1 and fills OUT, or 0 when the shape isn't there. */
+int mt_find_context_layout(const unsigned char *code, size_t size, MTContextLayout *out);
+
 #endif

@@ -40,6 +40,8 @@ typedef struct Runtime {
     unsigned char *image;
     GetInputContext get_context;
     SendNativeTouch send_touch;
+    MTContextLayout layout;
+    int layout_found;   /* 0: the layout wasn't recognised in this Studio, the old offsets are guessed */
     SOCKET listener;
     HANDLE singleton;
     int winsock_ready, blocked_nonce_valid;
@@ -156,6 +158,14 @@ static int valid_build(Runtime *r) {
     /* scan_signature returns an offset within .text, not an RVA. */
     r->get_context = (GetInputContext)(text + context);
     r->send_touch = (SendNativeTouch)(text + send);
+    /* The provider's place in the context, read from the send routine itself; the offsets of the
+     * first validated build (version-7062aec9dbe74b14) when its shape isn't recognised. */
+    r->layout_found = size - send >= 0x600 && mt_find_context_layout(text + send, 0x600, &r->layout);
+    if (!r->layout_found) {
+        r->layout.ring = 0xb0;
+        r->layout.provider = 0x1108;
+        r->layout.weak = 0x1110;
+    }
     return 1;
 }
 
@@ -164,9 +174,9 @@ static int capture_identity(Runtime *r, ProviderIdentity *out) {
     memset(out, 0, sizeof(*out));
     if (!context) return 0;
     out->context = context;
-    if (!copy_memory(context + 0x1108, &out->provider, sizeof(out->provider))
-        || !copy_memory(context + 0x1110, &out->weak, sizeof(out->weak))
-        || !copy_memory(context + 0xb0, &out->ring, sizeof(out->ring))) return 0;
+    if (!copy_memory(context + r->layout.provider, &out->provider, sizeof(out->provider))
+        || !copy_memory(context + r->layout.weak, &out->weak, sizeof(out->weak))
+        || !copy_memory(context + r->layout.ring, &out->ring, sizeof(out->ring))) return 0;
     return out->provider != 0 || out->ring != 0;
 }
 
@@ -201,9 +211,11 @@ static void publish_status(Runtime *r) {
     length = snprintf(json, sizeof(json),
         "{\"protocol\":1,\"state\":\"%s\",\"pid\":%lu,\"active\":%u,"
         "\"begins\":%" PRIu64 ",\"moves\":%" PRIu64 ",\"ends\":%" PRIu64 ","
-        "\"watchdogReleases\":%" PRIu64 ",\"error\":\"%s\"}\n",
+        "\"watchdogReleases\":%" PRIu64 ",\"layout\":\"%s %#x %#x %#x\",\"error\":\"%s\"}\n",
         r->state, (unsigned long)GetCurrentProcessId(), mt_active_count(&r->client.contacts),
-        r->begins, r->moves, r->ends, r->watchdog_releases, r->error);
+        r->begins, r->moves, r->ends, r->watchdog_releases,
+        r->layout_found ? "found" : "guessed", (unsigned)r->layout.ring, (unsigned)r->layout.provider,
+        (unsigned)r->layout.weak, r->error);
     r->last_status = GetTickCount64();
     if (length < 0 || length >= (int)sizeof(json)) return;
     file = CreateFileA(temporary, GENERIC_WRITE, FILE_SHARE_READ, NULL,
