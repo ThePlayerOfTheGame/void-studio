@@ -86,6 +86,20 @@ public final class Runtime {
     }
 
     /**
+     * "Memory saver" (Studio settings): the strictest trims (SD_LOW_MEMORY=2) on any phone. A 1.8 MB
+     * place with meshes held 2.5 GB in Studio plus 600 MB in WebView2's GPU process on a 6 GB POCO F1
+     * and filled its 3 GB of swap, so large places can need them even on phones that don't get them
+     * automatically.
+     */
+    public static boolean memorySaver(Context ctx) {
+        return ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getBoolean("memorySaver", false);
+    }
+
+    public static void setMemorySaver(Context ctx, boolean on) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("memorySaver", on).apply();
+    }
+
+    /**
      * 3 GB phones and smaller: unsupported. Studio peaks at about 2 GB (more under box64); a 2.7 GB
      * Galaxy A20 was killed at the sign-in page, and a simulated 3 GB emulator took 7 minutes to open
      * a place. Android reports 4 GB phones as about 3.5-3.8 GB and 3 GB phones as 2.7-2.9 GB, so the
@@ -200,7 +214,7 @@ public final class Runtime {
             cmd.addAll(Arrays.asList("-b", "/apex"));
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
-                "SD_LOW_MEMORY=" + (veryLowMemoryDevice(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
+                "SD_LOW_MEMORY=" + (memorySaver(ctx) || veryLowMemoryDevice(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
                 "SD_DISPLAY_W=" + realSize(ctx).x, "SD_DISPLAY_H=" + realSize(ctx).y,

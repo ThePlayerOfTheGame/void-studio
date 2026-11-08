@@ -512,23 +512,28 @@ public final class MobileOverlay {
 
         FrameLayout sheet = new FrameLayout(activity);
         sheet.setTag(DIALOG_SHEET);
-        sheet.setBackgroundColor(0xcc000000);
+        // A light scrim: the editor (or the place's loading screen) stays visible around the card.
+        sheet.setBackgroundColor(0x73000000);
         sheet.setClickable(true);   // Studio's dialog behind it isn't touched by accident
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(pad, pad, pad, (int) (14 * density));
-        card.setBackground(round(0xff1f2024, (int) (18 * density), 0xff34363d, (int) density));
-        card.setElevation(12 * density);
+        card.setPadding(pad + (int) (4 * density), pad + (int) (4 * density), pad, (int) (16 * density));
+        card.setBackground(round(themeDark ? 0xff202227 : 0xffffffff, (int) (20 * density), LINE, (int) density));
+        card.setElevation(16 * density);
 
         String title = info.optString("title").replace(" - Roblox Studio", "");
-        card.addView(coverText(activity, title.isEmpty() ? "Roblox Studio" : title, 19, 0xffffffff, true));
+        TextView heading = coverText(activity, title.isEmpty() ? "Roblox Studio" : title, 19, TEXT, true);
+        heading.setGravity(Gravity.START);
+        card.addView(heading);
         org.json.JSONArray texts = info.optJSONArray("text");
         for (int i = 0; texts != null && i < texts.length(); i++) {
             String t = texts.optString(i).trim();
             if (t.isEmpty() || t.equals(title))
                 continue;
-            TextView line = coverText(activity, t, 15, 0xffc9cbd2, false);
-            line.setPadding(0, (int) (10 * density), 0, 0);
+            TextView line = coverText(activity, t, 14.5f, TEXT2, false);
+            line.setGravity(Gravity.START);
+            line.setLineSpacing(0, 1.15f);
+            line.setPadding(0, (int) ((i == 0 ? 10 : 8) * density), 0, 0);
             card.addView(line);
         }
         org.json.JSONArray checks = info.optJSONArray("checks");
@@ -538,10 +543,10 @@ public final class MobileOverlay {
                 continue;
             android.widget.CheckBox box = new android.widget.CheckBox(activity);
             box.setText(c.optString("name"));
-            box.setTextColor(0xffc9cbd2);
-            box.setTextSize(15);
+            box.setTextColor(TEXT2);
+            box.setTextSize(14.5f);
             box.setChecked(c.optBoolean("on"));
-            box.setButtonTintList(ColorStateList.valueOf(0xff335fff));
+            box.setButtonTintList(ColorStateList.valueOf(ACCENT));
             box.setEnabled(c.optBoolean("enabled", true));
             final int index = i;
             box.setOnClickListener(v -> sendCommand(activity, "dialog toggle " + index));
@@ -549,19 +554,27 @@ public final class MobileOverlay {
             lp.topMargin = (int) (10 * density);
             card.addView(box, lp);
         }
+        // Up to two buttons side by side, Studio's default (its first) on the right; more stack, default on top.
         org.json.JSONArray buttons = info.optJSONArray("buttons");
-        for (int i = 0; buttons != null && i < buttons.length(); i++) {
+        int count = buttons == null ? 0 : buttons.length();
+        boolean row = count <= 2;
+        LinearLayout actions = new LinearLayout(activity);
+        actions.setOrientation(row ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, -2);
+        actionsLp.topMargin = (int) (22 * density);
+        card.addView(actions, actionsLp);
+        for (int n = 0; n < count; n++) {
+            int i = row ? count - 1 - n : n;
             org.json.JSONObject b = buttons.optJSONObject(i);
             if (b == null)
                 continue;
             boolean primary = i == 0;
-            TextView button = coverText(activity, b.optString("name").replace("&", ""), 16,
-                    primary ? 0xffffffff : 0xffdfe1e6, true);
-            button.setGravity(Gravity.CENTER);
-            GradientDrawable shape = round(primary ? 0xff335fff : 0x00000000, (int) (12 * density),
-                    primary ? 0 : 0xff4a4d57, primary ? 0 : (int) density);
+            TextView button = coverText(activity, b.optString("name").replace("&", ""), 15,
+                    primary ? 0xffffffff : TEXT, true);
+            GradientDrawable shape = round(primary ? ACCENT : (themeDark ? 0xff2d3037 : 0xffeceef2),
+                    (int) (12 * density), 0, 0);
             GradientDrawable mask = round(0xffffffff, (int) (12 * density), 0, 0);
-            button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40ffffff), shape, mask));
+            button.setBackground(new RippleDrawable(ColorStateList.valueOf(primary ? 0x40ffffff : RIPPLE), shape, mask));
             button.setEnabled(b.optBoolean("enabled", true));
             button.setAlpha(button.isEnabled() ? 1f : 0.45f);
             final int index = i;
@@ -571,13 +584,16 @@ public final class MobileOverlay {
                 root.removeView(sheet);
                 sheetKey = null;
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, (int) (50 * density));
-            lp.topMargin = (int) ((i == 0 ? 20 : 10) * density);
-            card.addView(button, lp);
+            LinearLayout.LayoutParams lp = row ? new LinearLayout.LayoutParams(0, (int) (46 * density), 1)
+                    : new LinearLayout.LayoutParams(-1, (int) (46 * density));
+            if (n > 0) {
+                if (row) lp.leftMargin = (int) (10 * density);
+                else lp.topMargin = (int) (8 * density);
+            }
+            actions.addView(button, lp);
         }
-        TextView studio = coverText(activity, "Show Studio's dialog", 13, 0xff8a8c95, false);
-        studio.setGravity(Gravity.CENTER);
-        studio.setPadding(0, (int) (12 * density), 0, (int) (4 * density));
+        TextView studio = coverText(activity, "Use Studio's dialog instead", 12.5f, DIM, false);
+        studio.setPadding(0, (int) (14 * density), 0, (int) (2 * density));
         studio.setOnClickListener(v -> {
             dismissedKey = answeredKey;
             root.removeView(sheet);
@@ -586,7 +602,7 @@ public final class MobileOverlay {
         });
         card.addView(studio, new LinearLayout.LayoutParams(-1, -2));
 
-        int width = Math.min(root.getWidth() > 0 ? root.getWidth() - 2 * pad : (int) (360 * density), (int) (440 * density));
+        int width = Math.min(root.getWidth() > 0 ? root.getWidth() - 2 * pad : (int) (360 * density), (int) (400 * density));
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(width, -2, Gravity.CENTER);
         sheet.addView(card, cardLp);
         root.addView(sheet, new FrameLayout.LayoutParams(-1, -1));
@@ -1246,11 +1262,17 @@ public final class MobileOverlay {
             int srcH = Math.round(h / k);
             view.setCrop(editor[0], editor[1], editor[2], srcH, new Rect(area.left, area.top, area.right, area.top + h));
         } else if (dialogCrop != null && dialogCrop[2] > 0 && (sheetKey != null || dialogReading)) {
-            // The dialog is the app's own sheet: nothing behind it but a plain dark background (Studio's dialog,
-            // zoomed and cropped, showed through around the sheet), also while fill.py is still reading it.
-            // Studio's dialog is shown only when it can't be read, or with "Show Studio's dialog".
-            view.setClearColor(0x16171a);
-            view.setCrop(dialogCrop[0], dialogCrop[1], 1, 1, new Rect(0, 0, 1, 1));
+            // The dialog is the app's own sheet, laid over what was showing: the place's 3D view as it last was
+            // (or the loading screen, when the dialog came up while the place was opening). Studio's dialog is
+            // zoomed in only when it can't be read, or with "Use Studio's dialog instead".
+            if (lastViewportCrop != null && opening == null) {
+                Rect area = view.getAvailableRect();
+                int[] src = fillCrop(lastViewportCrop, area.width(), area.height());
+                view.setCrop(src[0], src[1], src[2], src[3], area);
+            } else {
+                view.setClearColor(NAV & 0xffffff);
+                view.setCrop(dialogCrop[0], dialogCrop[1], 1, 1, new Rect(0, 0, 1, 1));
+            }
         } else if (dialogCrop != null && dialogCrop[2] > 0 && dialogCrop[3] > 0) {
             // A dialog is fitted whole (letterboxed, centred), never trimmed like the 3D view: every
             // button stays on the screen, as large as the space allows. Touches map through the same rect.
@@ -1346,7 +1368,11 @@ public final class MobileOverlay {
             Log.i(TAG, "sign-in: crop " + (crop != null) + " home " + home + " ui " + uiReady);
             return;
         }
-        if (dialog)
+        if (dialog && opening != null && (sheetKey != null || dialogReading))
+            // The app's sheet for a dialog that came up while the place opens (Auto Recovery): over the loading
+            // screen, which stays until the place is ready.
+            showCover(activity, true);
+        else if (dialog)
             // A dialog to answer (Auto Recovery, Save changes): shown, but the place being opened stays pending,
             // so the cover comes back until it is ready instead of showing half-drawn frames after the dialog.
             hideCoverKeepOpening(activity);

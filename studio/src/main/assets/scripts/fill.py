@@ -16,6 +16,7 @@ import re
 import math
 import json
 import shlex
+import signal
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -252,7 +253,7 @@ class DialogMirror:
                 if info and info.get('buttons'):
                     info['via'] = 'qt'
                 else:
-                    info = save_prompt(dlg, main_name) if info is not None else None
+                    info = (save_prompt(dlg, main_name) or recovery_prompt(dlg, main_name)) if info is not None else None
                 if not info:
                     done = self.helper('read', name, w, h)
                     try:
@@ -363,6 +364,74 @@ def save_prompt(dlg, main_name):
             'text': ['Save changes to %s?' % place if place else 'Save your changes before closing?'],
             'buttons': [{'name': n, 'rect': r, 'enabled': True} for n, r in zip(("Save", "Don't Save", "Cancel"), buttons)],
             'checks': []}
+
+
+AUTOSAVES = os.path.join(os.path.dirname(LOGS), 'RobloxStudio', 'AutoSaves')
+
+
+def recovery_files(place=None):
+    """Studio's auto-recovery copies (AutoSaves/<place>_AutoRecovery_<n>.rbxl), of PLACE or of any place."""
+    try:
+        names = os.listdir(AUTOSAVES)
+    except OSError:
+        return []
+    return [n for n in names if re.fullmatch(r'(.+)_AutoRecovery_\d+\.rbxl', n)
+            and (place is None or n.rsplit('_AutoRecovery_', 1)[0] == place)]
+
+
+def recovery_prompt(dlg, main_name):
+    """Studio's "Auto Recovery File Found" prompt, shown when a place with an auto-recovery copy opens. Like
+    the save prompt it is drawn as one surface with nothing for Qt or UI Automation to read, so its known
+    contents with the buttons where they are drawn (Review, Ignore). None for anything else."""
+    if dlg.name != 'RobloxStudio':
+        return None
+    place = re.split(r'[\\/]', (main_name or '').replace(' - Roblox Studio', '').strip())[-1]
+    place = re.sub(r'\.rbxlx?$', '', place) if place and place != 'Roblox Studio' else None
+    if not recovery_files(place):   # (the main window can still be titled "Roblox Studio" while it opens)
+        return None
+    buttons = button_row(dlg.x, dlg.y, dlg.w, dlg.h)
+    if len(buttons) != 2:
+        return None
+    return {'title': 'Recovered work found', 'rect': [dlg.x, dlg.y, dlg.w, dlg.h], 'via': 'qt',
+            'text': ['Studio kept a recovery copy of %s that may have newer work than the saved file.'
+                     % (place or 'this place'),
+                     'Review opens the copy. Ignore opens the saved file.'],
+            'buttons': [{'name': n, 'rect': r, 'enabled': True} for n, r in zip(('Review', 'Ignore'), buttons)],
+            'checks': []}
+
+
+def orphan_webview(procs=None):
+    """WebView2 helpers (--type=gpu-process, renderer...) whose browser process is gone. Studio's WebView2
+    browser exits after the start page or sign-in but its GPU process stayed, holding 618 MB of a 6 GB
+    POCO F1 that a large place needed. PROCS: [(pid, cmdline)], read from /proc when None."""
+    if procs is None:
+        procs = []
+        for entry in os.listdir('/proc'):
+            if entry.isdigit():
+                try:
+                    with open('/proc/%s/cmdline' % entry, 'rb') as f:
+                        procs.append((int(entry), f.read().replace(b'\0', b' ').decode(errors='replace')))
+                except OSError:
+                    continue
+    webview = [(pid, cmd) for pid, cmd in procs if 'msedgewebview2.exe' in cmd]
+    if any('--type=' not in cmd for _, cmd in webview):
+        return []
+    return [pid for pid, _ in webview]
+
+
+WEBVIEW_CHECK = [0.0]
+
+
+def reap_webview():
+    if time.monotonic() < WEBVIEW_CHECK[0]:
+        return
+    WEBVIEW_CHECK[0] = time.monotonic() + 10
+    for pid in orphan_webview():
+        try:
+            os.kill(pid, signal.SIGKILL)
+            print('[studio-droid] ended WebView2 helper %d (its browser had exited)' % pid, flush=True)
+        except OSError:
+            pass
 
 
 def plugin_init_dialog(tree, main):
@@ -1114,6 +1183,7 @@ def main():
             MENUS_CHECK[1] = threading.Thread(target=MENUS.ask, args=('menubar',), daemon=True)
             MENUS_CHECK[1].start()
         CONTROLS.mode_changed(TESTING or PLAY)
+        reap_webview()
         handle_command(tree)
         try:
             target = tuple(map(int, m[1:3]))

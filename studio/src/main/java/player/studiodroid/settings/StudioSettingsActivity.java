@@ -318,6 +318,15 @@ public class StudioSettingsActivity extends Activity {
             theme.cat = "General";
             theme.value = theme();
             got.computeIfAbsent("Studio", k -> new ArrayList<>()).add(0, theme);
+            // The app's own memory tier for Studio (Runtime.memorySaver), shown with Studio's settings
+            // because it takes effect the same way: the next time Studio starts.
+            Setting saver = new Setting();
+            saver.section = "Studio";
+            saver.name = MEMORY_SAVER;
+            saver.tag = "memory";
+            saver.cat = "Performance";
+            saver.value = String.valueOf(Runtime.memorySaver(this));
+            got.get("Studio").add(1, saver);
         }
         JSONObject names = api != null && api.optJSONObject("enums") != null ? api.optJSONObject("enums") : new JSONObject();
         String failed = problem;
@@ -332,6 +341,8 @@ public class StudioSettingsActivity extends Activity {
             draw();
         });
     }
+
+    private static final String MEMORY_SAVER = "Memory saver";
 
     /** Studio's theme as the registry has it ("Default" when it was never changed); read from user.reg. */
     private String theme() {
@@ -373,7 +384,7 @@ public class StudioSettingsActivity extends Activity {
                 return true;
             case "token":
                 return s.enumName != null;
-            case "theme":
+            case "theme": case "memory":
                 return true;
             default:
                 return false;   // folders (QDir), fonts (QFont) and binary data stay as Studio has them
@@ -436,6 +447,8 @@ public class StudioSettingsActivity extends Activity {
                 }
                 String theme = changes.remove("Studio\nTheme");
                 if (theme != null) setTheme(theme);
+                String saver = changes.remove("Studio\n" + MEMORY_SAVER);
+                if (saver != null) Runtime.setMemorySaver(this, Boolean.parseBoolean(saver));
                 String xml = new String(Files.readAllBytes(target.toPath()), StandardCharsets.UTF_8);
                 for (Map.Entry<String, String> c : changes.entrySet()) {
                     String[] key = c.getKey().split("\n", 2);
@@ -632,7 +645,7 @@ public class StudioSettingsActivity extends Activity {
 
     private View row(Setting s) {
         String v = current(s);
-        if (s.tag.equals("bool")) {
+        if (s.tag.equals("bool") || s.tag.equals("memory")) {
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setMinimumHeight(px(50));

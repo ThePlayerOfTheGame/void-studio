@@ -18,7 +18,7 @@ with patch.dict(sys.modules, {'xlib': types.ModuleType('xlib')}):
 
 
 def window(w, h, *, x=0, y=0, name=None, depth=2, id=2):
-    return types.SimpleNamespace(w=w, h=h, x=x, y=y, name=name, cls='', depth=depth,
+    return types.SimpleNamespace(w=w, h=h, x=x, y=y, name=name, cls='', depth=depth, popup=False,
                                  id=id, viewable=True, geometry=lambda: (x, y, w, h))
 
 
@@ -236,9 +236,14 @@ class DialogMirrorTests(unittest.TestCase):
     def test_read_keeps_a_dialog_with_buttons(self):
         mirror = fill.DialogMirror()
         done = types.SimpleNamespace(returncode=0, stdout=__import__('json').dumps(self.INFO) + '\n')
-        with patch.object(mirror, 'helper', return_value=done) as helper:
-            info = mirror.read(window(360, 160, name='Roblox Studio', depth=1, id=9))
-            mirror.read(window(360, 160, name='Roblox Studio', depth=1, id=9))
+        dlg = window(360, 160, name='Roblox Studio', depth=1, id=9)
+        # Qt's accessibility (studiomenu.dll) finds nothing; UI Automation (the helper) reads it.
+        with patch.object(mirror, 'helper', return_value=done) as helper, \
+                patch.object(fill.MENUS, 'ask', return_value=None):
+            mirror.read(dlg)   # the read runs in the background
+            mirror.thread.join(5)
+            info = mirror.read(dlg)
+            mirror.read(dlg)
         self.assertEqual(helper.call_count, 1)
         self.assertEqual(info['window'], 9)
 
@@ -251,6 +256,48 @@ class DialogMirrorTests(unittest.TestCase):
             mirror.answer('dialog press 1')
         self.assertEqual(clicks.at, [(455, 715)])
         self.assertIsNone(mirror.info)
+
+
+class RecoveryPromptTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        for name in ('Boneheads1_AutoRecovery_0.rbxl', 'Other_AutoRecovery_2.rbxl', 'notes.txt'):
+            Path(self.dir.name, name).touch()
+        patcher = patch.object(fill, 'AUTOSAVES', self.dir.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.dlg = window(358, 203, x=288, y=478, name='RobloxStudio', depth=1, id=7)
+
+    def test_recovery_files_by_place(self):
+        self.assertEqual(fill.recovery_files('Boneheads1'), ['Boneheads1_AutoRecovery_0.rbxl'])
+        self.assertEqual(sorted(fill.recovery_files()), ['Boneheads1_AutoRecovery_0.rbxl', 'Other_AutoRecovery_2.rbxl'])
+
+    def test_prompt_of_a_place_with_a_recovery_copy(self):
+        buttons = [[508, 641, 55, 24], [574, 641, 50, 24]]
+        with patch.object(fill, 'button_row', return_value=buttons):
+            info = fill.recovery_prompt(self.dlg, r'C:\users\user\Documents\Places\Boneheads1.rbxl - Roblox Studio')
+        self.assertEqual([b['name'] for b in info['buttons']], ['Review', 'Ignore'])
+        self.assertEqual(info['buttons'][1]['rect'], [574, 641, 50, 24])
+        self.assertEqual(info['via'], 'qt')   # answered by clicking where Studio drew the button
+        self.assertIn('Boneheads1', info['text'][0])
+
+    def test_no_prompt_without_a_recovery_copy_or_two_buttons(self):
+        with patch.object(fill, 'button_row', return_value=[[1, 2, 3, 4], [5, 6, 7, 8]]):
+            self.assertIsNone(fill.recovery_prompt(self.dlg, 'C:/Places/ClassicObby1.rbxl - Roblox Studio'))
+        with patch.object(fill, 'button_row', return_value=[[1, 2, 3, 4]]):
+            self.assertIsNone(fill.recovery_prompt(self.dlg, 'C:/Places/Boneheads1.rbxl - Roblox Studio'))
+
+
+class OrphanWebViewTests(unittest.TestCase):
+    GPU = (5, r'C:\webview2\155\msedgewebview2.exe --type=gpu-process')
+    BROWSER = (4, r'C:\webview2\155\msedgewebview2.exe --embedded-browser-webview=1')
+
+    def test_helpers_without_their_browser_are_ended(self):
+        self.assertEqual(fill.orphan_webview([self.GPU, (9, 'RobloxStudioBeta.exe')]), [5])
+
+    def test_helpers_of_a_running_browser_stay(self):
+        self.assertEqual(fill.orphan_webview([self.BROWSER, self.GPU]), [])
 
 
 class SettingsApiTests(unittest.TestCase):
