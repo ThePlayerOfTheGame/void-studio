@@ -1584,8 +1584,9 @@ def main():
     mode_at = None
     while True:
         # A second between looks, cut short when the app writes a new mode (the tools row toggled: the screen
-        # is refitted now, not up to a second later).
-        for _ in range(2 if fit.busy() or time.monotonic() < MENU_WAIT[0] else 20):
+        # is refitted now, not up to a second later). A tenth while a popup is up (a tap in its search field
+        # brings up the keyboard at once).
+        for _ in range(2 if fit.busy() or time.monotonic() < MENU_WAIT[0] or POPUPS[0] else 20):
             time.sleep(0.05)
             if time.monotonic() < MENU_WAIT[0] - 5:   # a File item just tapped: the app covers it at once
                 break

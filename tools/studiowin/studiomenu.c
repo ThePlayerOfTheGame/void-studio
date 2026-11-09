@@ -946,8 +946,9 @@ static void studio_widget_move(void *widget, const int *at)
     const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
     int frame[4];
     LONG x, y;
-    if (hide_menus && main_window && meta && qt_frame_geometry && qt_win_id
-            && !strcmp(qt_class_name(meta), "ObjectInsertionContainerWidget")) {
+    /* (Only as its own window: in another one, its point is in that window, and winId would make it a native one.) */
+    if (hide_menus && main_window && meta && qt_frame_geometry && qt_win_id && qt_window_of
+            && !strcmp(qt_class_name(meta), "ObjectInsertionContainerWidget") && qt_window_of(widget) == widget) {
         qt_frame_geometry(widget, frame);
         RECT p = {at[0], at[1], at[0] + frame[2] - frame[0] + 1, at[1] + frame[3] - frame[1] + 1};
         if (popup_place(p, &x, &y)) {
@@ -1014,6 +1015,18 @@ static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
         moved(m->hwnd);
     }
     return CallNextHookEx(window_hook, code, wp, lp);
+}
+
+/* A popup of Studio's other than a menu: a frameless window, not the main one or a floating panel's. */
+static int is_popup(HWND h)
+{
+    LONG style = GetWindowLongW(h, GWL_STYLE);
+    if (h == main_window || !(style & WS_POPUP) || (style & WS_CAPTION) == WS_CAPTION) return 0;
+    void *widget = qt_find((uintptr_t)h);
+    const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
+    if (!meta || !strcmp(qt_class_name(meta), "Qtitan::DockWindow")) return 0;
+    void *iface = iface_of(h);
+    return !iface || VCALL(iface, V_ROLE, RoleFn)(iface) != ROLE_POPUPMENU;
 }
 
 /* Runs on Studio's UI thread. */
@@ -1554,24 +1567,16 @@ static void run(const char *cmd)
         }
         emit("{\"ok\":%s,\"enabled\":%s}\n", enabled && qt_action_trigger ? "true" : "false", enabled ? "true" : "false");
     } else if (!strcmp(cmd, "popups")) {
-        /* Studio's popups up now other than menus (Explorer's Insert Object list, from its "+"): {"popups":[[x,y,w,h]]}.
-           Qt puts one beside its button, outside the panel's window the app shows: the app shows both. (Moved into
-           the panel's window instead, its Roblox content was not drawn there.) */
+        /* Studio's popups up now other than menus (Explorer's Insert Object list, from its "+"; put in its panel,
+           studio_widget_move): {"popups":[[x,y,w,h]]}. The app shows them with the panel. */
         emit("{\"popups\":[");
         int shown = 0;
         for (int i = 0; i < nwindows; i++) {
             HWND h = windows[i];
             RECT r;
-            LONG style = GetWindowLongW(h, GWL_STYLE);
-            if (h == main_window || h == popup_hwnd || !IsWindowVisible(h) || !(style & WS_POPUP)
-                    || (style & WS_CAPTION) == WS_CAPTION
-                    || !GetWindowRect(h, &r) || r.left <= OFF_SCREEN / 2 || r.right - r.left < 40 || r.bottom - r.top < 40)
+            if (h == popup_hwnd || !IsWindowVisible(h) || !is_popup(h) || !GetWindowRect(h, &r) || r.left <= OFF_SCREEN / 2
+                    || r.right - r.left < 40 || r.bottom - r.top < 40)
                 continue;
-            void *widget = qt_find((uintptr_t)h);
-            const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
-            if (!meta || !strcmp(qt_class_name(meta), "Qtitan::DockWindow")) continue;
-            void *iface = iface_of(h);
-            if (iface && VCALL(iface, V_ROLE, RoleFn)(iface) == ROLE_POPUPMENU) continue;
             emit("%s[%ld,%ld,%ld,%ld]", shown++ ? "," : "", r.left, r.top, r.right - r.left, r.bottom - r.top);
         }
         emit("],\"texttaps\":%d}\n", text_taps);
@@ -1785,7 +1790,7 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
         popup_painted = popup_ticks + 1;
     MSG *msg = (MSG *)lp;
     if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_LBUTTONUP && hide_menus && main_window
-            && GetAncestor(msg->hwnd, GA_ROOT) != main_window)
+            && is_popup(GetAncestor(msg->hwnd, GA_ROOT)))
         click_at = msg->pt, PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_CLICK);
     if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_CLICK) {
         void *focus = qt_focus ? qt_focus() : NULL;
