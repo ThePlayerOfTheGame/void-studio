@@ -1056,6 +1056,9 @@ MENU_WAIT = [0.0]
 # too (Explorer's Insert Object list opens to the left of its "+", out of the panel's window).
 PANEL_TAB = [False]
 POPUPS = [[]]
+# Taps in a popup that put the focus in a text field (the Insert Object list's "Search object"), as the DLL counts
+# them: each brings up Android's keyboard, which goes again with the popup. [count seen, keyboard shown]
+POPUP_TEXT = [None, False]
 
 
 def click_studio_menu(name, menu='File'):
@@ -1670,9 +1673,19 @@ def main():
         script_window_step(m, size)
         tool_window_step(m, size)
         if PANEL_TAB[0] and TOOL_WINDOW['size'] and not PLAY and not TESTING:
-            POPUPS[0] = (MENUS.ask('popups', 2) or {}).get('popups') or []
+            answer = MENUS.ask('popups', 2) or {}
+            POPUPS[0] = answer.get('popups') or []
+            taps = answer.get('texttaps')
+            if taps is not None and POPUP_TEXT[0] is not None and taps > POPUP_TEXT[0] and POPUPS[0]:
+                request('keyboard show')
+                POPUP_TEXT[1] = True
+            if taps is not None:
+                POPUP_TEXT[0] = taps
         else:
             POPUPS[0] = []
+        if POPUP_TEXT[1] and not POPUPS[0]:
+            request('keyboard hide')
+            POPUP_TEXT[1] = False
         handle_command(tree)
         try:
             target = tuple(map(int, m[1:3]))

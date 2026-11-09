@@ -30,7 +30,8 @@
  *   scriptwindow           the script window: {"rect":[x,y,w,h],"visible":b} or {"rect":null}
  *   scripteditor           the script shown in it, the area the app shows: {"rect":[x,y,w,h],"caption":..}
  *   showplace CAPTION      the place's document (that caption) made active (the script window hidden if over it)
- *   popups                 Studio's popups up other than menus: {"popups":[[x,y,w,h],...]}
+ *   popups                 Studio's popups up other than menus: {"popups":[[x,y,w,h],...],"texttaps":N}
+ *                          (texttaps: clicks in a popup that left the focus in a text field, so far)
  *   menupress MENU|NAME    that menu bar item pressed without its menu opening (alternatives: NAME|NAME2)
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
@@ -403,6 +404,12 @@ static void *find_action(void *menu, const char *names, int depth)
    the dialog closes: pressed during the request, the request would wait for that). */
 static void *deferred_action;
 #define DEFERRED_PRESS 0x5d2
+/* A click let go in a popup (Explorer's Insert Object list): after it is handled, was it on the text field with the
+   focus (the list's "Search object"; it has the focus from the first, so a click elsewhere in the list is not)?
+   Counted in "popups": the app brings up Android's keyboard. */
+#define DEFERRED_CLICK 0x5d4
+static int text_taps;
+static POINT click_at;
 
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
 static int emit_item(void *item, int first)
@@ -446,7 +453,7 @@ static int emit_children(void *iface)
  * A dialog's texts, buttons or checkboxes, in tree order. UI Automation under Wine reads Studio's
  * QMessageBox ("Save changes?") as an empty tree; Qt's own interface has its labels and buttons.
  */
-enum { ROLE_STATICTEXT = 0x29, ROLE_PUSHBUTTON = 0x2B, ROLE_CHECKBOX = 0x2C, ST_INVISIBLE = 17 };
+enum { ROLE_STATICTEXT = 0x29, ROLE_EDITABLETEXT = 0x2A, ROLE_PUSHBUTTON = 0x2B, ROLE_CHECKBOX = 0x2C, ST_INVISIBLE = 17 };
 static int dialog_shown;
 
 static int dialog_items(void *iface, int want, int depth)
@@ -1567,7 +1574,7 @@ static void run(const char *cmd)
             if (iface && VCALL(iface, V_ROLE, RoleFn)(iface) == ROLE_POPUPMENU) continue;
             emit("%s[%ld,%ld,%ld,%ld]", shown++ ? "," : "", r.left, r.top, r.right - r.left, r.bottom - r.top);
         }
-        emit("]}\n");
+        emit("],\"texttaps\":%d}\n", text_taps);
     } else if (!strcmp(cmd, "floaters")) {
         /* Panels shown in windows of their own other than the app's (Explorer, Properties, Output: "tool"): what
            a built-in plugin opened (Plugins > Manage Plugins), which the touch plugin does not report. */
@@ -1777,6 +1784,19 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
             && ((MSG *)lp)->message == WM_PAINT && !popup_painted)
         popup_painted = popup_ticks + 1;
     MSG *msg = (MSG *)lp;
+    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_LBUTTONUP && hide_menus && main_window
+            && GetAncestor(msg->hwnd, GA_ROOT) != main_window)
+        click_at = msg->pt, PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_CLICK);
+    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_CLICK) {
+        void *focus = qt_focus ? qt_focus() : NULL;
+        void *iface = focus ? qt_query(focus) : NULL;
+        int r[4] = {0};   /* QRect: left, top, right, bottom (inclusive) */
+        if (iface && VCALL(iface, V_ROLE, RoleFn)(iface) == ROLE_EDITABLETEXT) {
+            VCALL(iface, V_RECT, RectFn)(iface, r);
+            if (click_at.x >= r[0] && click_at.x <= r[2] && click_at.y >= r[1] && click_at.y <= r[3])
+                text_taps++;
+        }
+    }
     if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == 0x5d1) {
         /* The requests that float or place panels themselves (a plugin's button pressed, "pluginpress", opens the
            plugin's panel the way Studio does). */
