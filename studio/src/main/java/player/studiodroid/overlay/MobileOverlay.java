@@ -1830,6 +1830,7 @@ public final class MobileOverlay {
             }
             return;
         }
+        if (tabDrag != null) return;   // a tab held: the strip is drawn again when it is dropped
         if (tabTapped != null && android.os.SystemClock.uptimeMillis() > tabTappedUntil) tabTapped = null;
         if (tabTapped != null) {   // Studio caught up: its own report from now on
             String reported = "";
@@ -1866,7 +1867,7 @@ public final class MobileOverlay {
         if (tabTapped != null) scriptShown = !tabTapped.isEmpty();
         final boolean fromScript = scriptShown;
         boolean onDocument = !isPanelTab(chromeTab);
-        row.addView(documentTab(activity, placeName != null ? placeName : "Place", "InsertableObjects/Dark/Standard/Place",
+        row.addView(tabKey("doctab:place", documentTab(activity, placeName != null ? placeName : "Place", "InsertableObjects/Dark/Standard/Place",
                 onDocument && !scriptShown, v -> {
                     if (!onDocument || !"view".equals(chromeTab)) selectTab(activity, "view");
                     if ((fromScript || scriptOpen) && editorCrop != null) {
@@ -1874,18 +1875,18 @@ public final class MobileOverlay {
                         tapTab(activity, "");
                         showDocumentNow(activity, false);
                     }
-                }, null));
+                }, null)));
         for (String panel : openPanels)   // Explorer, Properties: Studio's own, each in its window
-            row.addView(documentTab(activity, panelName(panel), "@" + panel,
+            row.addView(tabKey("doctab:panel:" + panel, documentTab(activity, panelName(panel), "@" + panel,
                     panel.equals(chromeTab), v -> { if (!panel.equals(chromeTab)) selectTab(activity, panel); },
-                    v -> closePanelTab(activity, panel)));
+                    v -> closePanelTab(activity, panel))));
         for (int i = 0; i < tabs.length(); i++) {
             org.json.JSONObject t = tabs.optJSONObject(i);
             if (t == null) continue;
             String id = t.optString("id");
             boolean active = tabTapped != null ? id.equals(tabTapped) : t.optBoolean("active");
             if (active) lastScriptTab = id;
-            row.addView(documentTab(activity, t.optString("name"), "InsertableObjects/Dark/Standard/" + t.optString("class"),
+            row.addView(tabKey("doctab:script:" + id, documentTab(activity, t.optString("name"), "InsertableObjects/Dark/Standard/" + t.optString("class"),
                     active && onDocument, v -> {
                         if (!onDocument) selectTab(activity, "view");
                         // Always sent: whether it is the one in front was decided when the strip was drawn, and with
@@ -1895,8 +1896,9 @@ public final class MobileOverlay {
                         if (editorCrop != null)
                             showDocumentNow(activity, true);   // the script window, which switches its own tab
                     },
-                    v -> sendCommand(activity, "closetab " + id)));
+                    v -> sendCommand(activity, "closetab " + id))));
         }
+        orderTabs(activity, row);
         if (created) {
             refreshChrome(activity);   // the top bar's close-script button gives way to the tabs
             applyMode(activity);       // the touch plugin's menus below the tabs
@@ -1957,6 +1959,89 @@ public final class MobileOverlay {
         scriptShownNow = script;
         scriptShownUntil = android.os.SystemClock.uptimeMillis() + 3000;
         applyCrop(activity);
+    }
+
+    /** The document tabs in the order they were dragged into (keys "doctab:place", "doctab:panel:explorer",
+     *  "doctab:script:ID"); tabs not dragged yet keep Studio's order, after these. */
+    private static final java.util.List<String> tabOrder = new java.util.ArrayList<>();
+    /** The tab being dragged (held, then moved: it follows the finger and takes its neighbours' places). */
+    private static View tabDrag;
+
+    private static View tabKey(String key, View tab) {
+        tab.setTag(key);
+        return tab;
+    }
+
+    private static void orderTabs(MainActivity activity, LinearLayout row) {
+        java.util.List<View> tabs = new java.util.ArrayList<>();
+        for (int i = 0; i < row.getChildCount(); i++) tabs.add(row.getChildAt(i));
+        tabs.sort(java.util.Comparator.comparingInt(v -> {   // (stable: the others keep their order)
+            int at = tabOrder.indexOf(String.valueOf(v.getTag()));
+            return at < 0 ? Integer.MAX_VALUE : at;
+        }));
+        row.removeAllViews();
+        for (View tab : tabs) {
+            row.addView(tab);
+            draggableTab(activity, row, tab);
+        }
+    }
+
+    /** A long press picks the tab up; dragged along the strip it swaps places with the tab it passes the middle
+     *  of; let go, the order stays. A tap still opens it, and a quick swipe still scrolls the strip. */
+    private static void draggableTab(MainActivity activity, LinearLayout row, View tab) {
+        tab.setOnLongClickListener(v -> {
+            tabDrag = v;
+            if (tabStrip != null) tabStrip.requestDisallowInterceptTouchEvent(true);
+            v.setElevation(dp(activity, 8));
+            v.setAlpha(0.85f);
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            return true;
+        });
+        tab.setOnTouchListener(new View.OnTouchListener() {
+            float lastX;
+            boolean settling;   // a swap waits for the row's next layout before the next one
+            @Override public boolean onTouch(View v, android.view.MotionEvent e) {
+                if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) lastX = e.getRawX();
+                if (tabDrag != v) return false;
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_MOVE: {
+                        v.setTranslationX(v.getTranslationX() + e.getRawX() - lastX);
+                        lastX = e.getRawX();
+                        if (settling) return true;
+                        int i = row.indexOfChild(v);
+                        float middle = v.getLeft() + v.getTranslationX() + v.getWidth() / 2f;
+                        View next = i + 1 < row.getChildCount() ? row.getChildAt(i + 1) : null;
+                        View prev = i > 0 ? row.getChildAt(i - 1) : null;
+                        if (next != null && middle > next.getLeft() + next.getWidth() / 2f) {
+                            row.removeView(next);
+                            row.addView(next, i);
+                            v.setTranslationX(v.getTranslationX() - next.getWidth());
+                        } else if (prev != null && middle < prev.getLeft() + prev.getWidth() / 2f) {
+                            row.removeView(prev);
+                            row.addView(prev, i);
+                            v.setTranslationX(v.getTranslationX() + prev.getWidth());
+                        } else {
+                            return true;
+                        }
+                        settling = true;
+                        row.post(() -> settling = false);
+                        return true;
+                    }
+                    case android.view.MotionEvent.ACTION_UP:
+                    case android.view.MotionEvent.ACTION_CANCEL:
+                        v.setTranslationX(0);
+                        v.setElevation(0);
+                        v.setAlpha(1f);
+                        tabDrag = null;
+                        tabOrder.clear();
+                        for (int k = 0; k < row.getChildCount(); k++) tabOrder.add(String.valueOf(row.getChildAt(k).getTag()));
+                        tabStripKey = null;
+                        updateTabStrip(activity);
+                        return true;
+                }
+                return true;
+            }
+        });
     }
 
     private static View documentTab(MainActivity activity, String name, String icon, boolean active,
