@@ -1543,21 +1543,20 @@ public final class MobileOverlay {
         ScriptEditor.showSwitch(activity, root, APP_SCRIPT_EDITOR && !nativeEditor ? scriptArea : null);
         int[] panelWindow = isPanelTab(chromeTab) ? toolCrop : null;   // a panel's tab over whatever Studio shows
         if (panelWindow != null) {
-            // A popup of the panel's (Explorer's Insert Object list) opens beside it, outside its window: shown with
-            // it while it is up, the two together fitted to the width (moved into the panel, it was not drawn).
-            int left = panelWindow[0], top = panelWindow[1];
-            int right = left + panelWindow[2], bottom = top + panelWindow[3];
+            // A popup of the panel's (Explorer's Insert Object list) opens beside it, outside its window: Explorer
+            // asks for it left of its "+" (a desktop's Explorer sits at the screen's right edge), and Studio keeps it
+            // there (moved, it was put back at once). While it is up the app shows a panel-sized part of the screen
+            // centred on it instead: the list in the middle of the phone, as large as the panel's text.
             for (int[] p : popups) {
-                boolean across = p[1] < bottom && p[1] + p[3] > top;
+                boolean across = p[1] < panelWindow[1] + panelWindow[3] && p[1] + p[3] > panelWindow[1];
                 int gap = p[0] + p[2] < panelWindow[0] ? panelWindow[0] - (p[0] + p[2])
                         : p[0] > panelWindow[0] + panelWindow[2] ? p[0] - (panelWindow[0] + panelWindow[2]) : 0;
                 if (!across || gap > 400) continue;
-                left = Math.min(left, p[0]);
-                right = Math.max(right, p[0] + p[2]);
-                bottom = Math.max(bottom, p[1] + p[3]);
+                int w = Math.max(panelWindow[2], p[2]);
+                panelWindow = new int[] {Math.max(0, p[0] + p[2] / 2 - w / 2), panelWindow[1], w,
+                        Math.max(panelWindow[3], p[1] + p[3] - panelWindow[1])};
+                break;
             }
-            if (left != panelWindow[0] || right != panelWindow[0] + panelWindow[2] || bottom != panelWindow[1] + panelWindow[3])
-                panelWindow = new int[] {left, top, right - left, bottom - top};
         }
         int[] editor = scriptOpen && panelWindow == null ? editorCrop : null;
         if (panelWindow != null && dialogCrop == null && !playReady) {
