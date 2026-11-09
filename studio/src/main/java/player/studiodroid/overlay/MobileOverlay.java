@@ -1379,6 +1379,7 @@ public final class MobileOverlay {
         boolean dialog = false, home = false, stopped = false;
         int[] dialogCrop = null, signinCard = null;
         boolean signedIn = false, signedOut = false, script = false, dialogReading = false, menuJob = false;
+        java.util.List<int[]> popups = new java.util.ArrayList<>();
         String panel = null;
         String dialogInfo = null;
         String tabs = null;
@@ -1433,6 +1434,8 @@ public final class MobileOverlay {
                     dialogReading = true;
                 else if (f[0].equals("menujob") && f.length == 2)
                     menuJob = true;
+                else if (f[0].equals("popup") && f.length == 5)
+                    popups.add(new int[] {Integer.parseInt(f[1]), Integer.parseInt(f[2]), Integer.parseInt(f[3]), Integer.parseInt(f[4])});
                 else if (f[0].equals("signin") && f.length == 2 && f[1].equals("done"))
                     signedIn = true;
                 else if (f[0].equals("signin") && f.length == 2 && f[1].equals("out"))
@@ -1539,6 +1542,23 @@ public final class MobileOverlay {
         ScriptEditor.show(activity, root, nativeEditor ? scriptArea : null);
         ScriptEditor.showSwitch(activity, root, APP_SCRIPT_EDITOR && !nativeEditor ? scriptArea : null);
         int[] panelWindow = isPanelTab(chromeTab) ? toolCrop : null;   // a panel's tab over whatever Studio shows
+        if (panelWindow != null) {
+            // A popup of the panel's (Explorer's Insert Object list) opens beside it, outside its window: shown with
+            // it while it is up, the two together fitted to the width (moved into the panel, it was not drawn).
+            int left = panelWindow[0], top = panelWindow[1];
+            int right = left + panelWindow[2], bottom = top + panelWindow[3];
+            for (int[] p : popups) {
+                boolean across = p[1] < bottom && p[1] + p[3] > top;
+                int gap = p[0] + p[2] < panelWindow[0] ? panelWindow[0] - (p[0] + p[2])
+                        : p[0] > panelWindow[0] + panelWindow[2] ? p[0] - (panelWindow[0] + panelWindow[2]) : 0;
+                if (!across || gap > 400) continue;
+                left = Math.min(left, p[0]);
+                right = Math.max(right, p[0] + p[2]);
+                bottom = Math.max(bottom, p[1] + p[3]);
+            }
+            if (left != panelWindow[0] || right != panelWindow[0] + panelWindow[2] || bottom != panelWindow[1] + panelWindow[3])
+                panelWindow = new int[] {left, top, right - left, bottom - top};
+        }
         int[] editor = scriptOpen && panelWindow == null ? editorCrop : null;
         if (panelWindow != null && dialogCrop == null && !playReady) {
             // Studio's Explorer or Properties, made the shape of the whole space: as wide as it, below the script

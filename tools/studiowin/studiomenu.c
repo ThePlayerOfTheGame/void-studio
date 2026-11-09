@@ -30,6 +30,7 @@
  *   scriptwindow           the script window: {"rect":[x,y,w,h],"visible":b} or {"rect":null}
  *   scripteditor           the script shown in it, the area the app shows: {"rect":[x,y,w,h],"caption":..}
  *   showplace CAPTION      the place's document (that caption) made active (the script window hidden if over it)
+ *   popups                 Studio's popups up other than menus: {"popups":[[x,y,w,h],...]}
  *   menupress MENU|NAME    that menu bar item pressed without its menu opening (alternatives: NAME|NAME2)
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
@@ -1419,6 +1420,27 @@ static void run(const char *cmd)
             PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_PRESS);
         }
         emit("{\"ok\":%s,\"enabled\":%s}\n", enabled && qt_action_trigger ? "true" : "false", enabled ? "true" : "false");
+    } else if (!strcmp(cmd, "popups")) {
+        /* Studio's popups up now other than menus (Explorer's Insert Object list, from its "+"): {"popups":[[x,y,w,h]]}.
+           Qt puts one beside its button, outside the panel's window the app shows: the app shows both. (Moved into
+           the panel's window instead, its Roblox content was not drawn there.) */
+        emit("{\"popups\":[");
+        int shown = 0;
+        for (int i = 0; i < nwindows; i++) {
+            HWND h = windows[i];
+            RECT r;
+            LONG style = GetWindowLongW(h, GWL_STYLE);
+            if (h == main_window || !IsWindowVisible(h) || !(style & WS_POPUP) || (style & WS_CAPTION) == WS_CAPTION
+                    || !GetWindowRect(h, &r) || r.left <= OFF_SCREEN / 2 || r.right - r.left < 40 || r.bottom - r.top < 40)
+                continue;
+            void *widget = qt_find((uintptr_t)h);
+            const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
+            if (!meta || !strcmp(qt_class_name(meta), "Qtitan::DockWindow")) continue;
+            void *iface = iface_of(h);
+            if (iface && VCALL(iface, V_ROLE, RoleFn)(iface) == ROLE_POPUPMENU) continue;
+            emit("%s[%ld,%ld,%ld,%ld]", shown++ ? "," : "", r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
+        emit("]}\n");
     } else if (!strcmp(cmd, "floaters")) {
         /* Panels shown in windows of their own other than the app's (Explorer, Properties, Output: "tool"): what
            a built-in plugin opened (Plugins > Manage Plugins), which the touch plugin does not report. */

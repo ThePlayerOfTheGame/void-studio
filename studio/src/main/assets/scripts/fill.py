@@ -643,7 +643,8 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
               if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
            + ('dialogread 1\n' if reading and not dialog else '')
-           + ('menujob 1\n' if not dialog and time.monotonic() < MENU_WAIT[0] else ''))
+           + ('menujob 1\n' if not dialog and time.monotonic() < MENU_WAIT[0] else '')
+           + ''.join('popup %d %d %d %d\n' % tuple(p) for p in POPUPS[0][:4] if len(p) == 4))
 
 
 class MobileFit:
@@ -827,6 +828,8 @@ class ModeHandler(BaseHTTPRequestHandler):
             # (A script tab is fill.py's own: handle_command, show_script.)
             if cmd and plugin_command(cmd) and not cmd.startswith('scripttab '):
                 clear_command()
+                if cmd.startswith('tab:'):
+                    PANEL_TAB[0] = cmd in ('tab:explorer', 'tab:properties', 'tab:output')
                 if cmd in ('tab:explorer', 'tab:properties', 'tab:output') and TOOL_WINDOW['size']:
                     # Studio's own panel is the tab (the app shows its window): the touch plugin stays on its 3D
                     # view under it instead of drawing its own copy.
@@ -1049,6 +1052,10 @@ MENU_JOB_FLAG = '/tmp/studio-droid-menujob'   # the app does not show this menu 
 # Until when the app covers the way from a File item to its dialog ("menujob 1": a sheet that says it is opening):
 # Studio's own menu, put out of sight, and its dialog before the app has read it were seen first.
 MENU_WAIT = [0.0]
+# A panel's tab (Explorer, Properties, Output) is what the app shows; and the popups up beside it, which it shows
+# too (Explorer's Insert Object list opens to the left of its "+", out of the panel's window).
+PANEL_TAB = [False]
+POPUPS = [[]]
 
 
 def click_studio_menu(name, menu='File'):
@@ -1662,6 +1669,10 @@ def main():
         reap_webview()
         script_window_step(m, size)
         tool_window_step(m, size)
+        if PANEL_TAB[0] and TOOL_WINDOW['size'] and not PLAY and not TESTING:
+            POPUPS[0] = (MENUS.ask('popups', 2) or {}).get('popups') or []
+        else:
+            POPUPS[0] = []
         handle_command(tree)
         try:
             target = tuple(map(int, m[1:3]))
