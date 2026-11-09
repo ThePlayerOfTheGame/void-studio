@@ -1632,7 +1632,16 @@ public final class MobileOverlay {
             // A plugin's panel takes only the touches that start on it (StudioInput.setPluginPanel); an editor tab
             // covers the screen, so all of them.
             boolean tabShown = isPanelTab(chromeTab) && toolCrop != null;
-            controls.configure(activity, input, crop, base && (camera || panels || editing || panelShown), playReady, chromeClient,
+            // The Server view's surface is not the client's shape (it fills Studio's window, and the screen shows
+            // the middle of it), but its stick is laid out from the client's screen: over the part on screen, so
+            // the stick rests where it does on the Client side. Over the whole surface it came out stretched,
+            // its resting ring cut off by the bottom of the screen.
+            int[] inputCrop = crop;
+            if (playReady && !chromeClient && crop != null) {
+                Rect shown = view.getAvailableRect();
+                inputCrop = fillCrop(crop, shown.width(), shown.height());
+            }
+            controls.configure(activity, input, inputCrop, base && (camera || panels || editing || panelShown), playReady, chromeClient,
                     chromeTool != null && !"select".equals(chromeTool), panels, (editing || tabShown) && !playReady);
             controls.setPluginPanel(pluginPanel != null && !playReady && !tabShown ? pluginCrop : null, pluginBarPx);
             controls.keyboardOnTap = editing;   // a plugin panel asks for the keyboard when one of its fields takes focus

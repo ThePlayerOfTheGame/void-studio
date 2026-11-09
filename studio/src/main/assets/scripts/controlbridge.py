@@ -439,6 +439,8 @@ class Controls:
             self.view = 'Server' if view == 'server' else 'Client'
             self._configure_touch()
             # Let go of held keys when the character is no longer the one being moved.
+            # A turn or pinch still queued belongs to the side that was on screen.
+            self.dx = self.dy = self.zoom = 0.0
             if self.view == 'Server':
                 self.jump = False
                 self.native_stop = True
@@ -500,7 +502,7 @@ class Controls:
             # StudioMCP.exe (50-100 MB under FEX) and all popping the same key queue.
             if playing and self.threads and not self.started:
                 self.started = True
-                threads = [(self._probe, 'studio layout')]
+                threads = [(self._probe, 'studio layout'), (self._server_camera, 'studio server camera')]
                 if not getattr(self, '_panels_started', False):
                     self._panels_started = True
                     threads.append((self._panels, 'studio panels'))
@@ -696,6 +698,45 @@ class Controls:
                 # Not while the camera is turning: its calls would wait behind this one (~1 s).
                 while self.mode == 'play' and time.monotonic() - self.look_at < 1.5:
                     self.cv.wait(0.5)
+
+    def _server_camera(self):
+        """A play test's Server view: the app's stick, drag and pinch fly Studio's camera in the server's
+        datamodel (SERVER_CAMERA). The Client view needs none of this: its fingers are the game's own
+        touches. This is the only user of the stick and look channels in Play, so it has its own thread
+        instead of the old _camera one, which also drove the client."""
+        connection, sent_move, flying = self.connection(), [0.0, 0.0], ''
+        while True:
+            with self.cv:
+                session = self.session
+                active = self.mode == 'play' and bool(session) and self.view == 'Server'
+                if active:
+                    self._expire()   # a lost release must not keep the camera flying
+                    dx, dy, zoom, move = self.dx, self.dy, self.zoom, list(self.move)
+                    if not (dx or dy or zoom or move != sent_move):
+                        self.cv.wait(0.05)
+                        continue
+                    self.dx = self.dy = self.zoom = 0.0
+                    # The layout probe shares this connection: keep it out of the way while flying.
+                    self.look_at = time.monotonic()
+                else:
+                    # Left the Server view with the stick held: stop the camera it was flying.
+                    stop = flying == session and self.mode == 'play' and any(sent_move)
+                    sent_move = [0.0, 0.0]
+                    if not stop:
+                        flying = ''
+                        self.cv.wait(0.2)
+                        continue
+                    dx = dy = zoom = 0.0
+                    move = [0.0, 0.0]
+            try:
+                connection.luau(SERVER_CAMERA % {'dx': max(-2000, min(2000, dx)), 'dy': max(-2000, min(2000, dy)),
+                                                 'zoom': max(-4.0, min(4.0, zoom)), 'mx': move[0], 'my': move[1]},
+                                'Server')
+                sent_move, flying = move, session
+            except StudioError as error:
+                print('[studio-droid] controls: server camera failed: %s' % error, flush=True)
+                flying = ''
+                time.sleep(0.25)
 
     def _keys(self):
         connection, held = self.connection(), set()

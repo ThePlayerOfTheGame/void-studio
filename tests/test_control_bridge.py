@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -218,6 +219,40 @@ class ControlBridgeTests(unittest.TestCase):
         self.assertTrue(self.controls.submit({'session': session, 'look': [5, 0]}))
         self.assertEqual((self.controls.dx, self.controls.wanted), (5.0, {'W', 'Space'}))
 
+
+    def test_server_view_flies_the_server_camera_and_stops_on_leaving(self):
+        calls, seen = [], threading.Event()
+
+        class Studio:
+            timeout = 20
+
+            def luau(self, code, datamodel='Client'):
+                calls.append((datamodel, code))
+                seen.set()
+                return 'ok'
+
+        controls = bridge.Controls(Path(self.directory.name) / 'input3', factory=Studio, threads=False)
+        controls.mode_changed(True)
+        controls.publish({'mode': 'play', 'screen': [640, 960], 'camera': True, 'scale': 1,
+                          'stick': [0, 528, 320, 432], 'jump': [520, 800, 100, 100], 'blocks': []})
+        session = controls.session
+        # A turn made on the Client side must not turn the server's camera after the switch.
+        self.assertTrue(controls.submit({'session': session, 'look': [300, 0]}))
+        controls.set_view('server')
+        self.assertEqual((controls.dx, controls.dy), (0.0, 0.0))
+        threading.Thread(target=controls._server_camera, daemon=True).start()
+        self.assertFalse(seen.wait(0.3))   # nothing to do: no calls
+        self.assertTrue(controls.submit({'session': session, 'move': [1, 0], 'look': [12, -4]}))
+        self.assertTrue(seen.wait(2))
+        datamodel, code = calls[0]
+        self.assertEqual(datamodel, 'Server')
+        self.assertIn('s.dx += 12.0', code)
+        self.assertIn('s.mx = 1.0', code)
+        seen.clear()
+        controls.set_view('client')
+        self.assertTrue(seen.wait(2))
+        self.assertEqual(calls[-1][0], 'Server')
+        self.assertIn('s.mx = 0.0', calls[-1][1])
 
     def test_play_panel_commands_go_to_the_side_on_screen(self):
         self.assertFalse(self.controls.panel('tab:explorer'))   # not in a test

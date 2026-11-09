@@ -205,6 +205,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 StudioControls.Rect[] blocks = new StudioControls.Rect[list == null ? 0 : list.length()];
                 for (int i = 0; i < blocks.length; i++) blocks[i] = rect(list.getJSONArray(i));
                 if (panels) blocks = new StudioControls.Rect[] {new StudioControls.Rect(0, 0, width, height)};
+                // The Server view shows none of the game's buttons (the layout is the client's): nothing to tap.
+                else if (play && !client) blocks = new StudioControls.Rect[0];
                 StudioControls.Rect stick = rect(data.getJSONArray("stick"));
                 stickRect = stick;
                 if (!game && !panels && stick.w > 0 && stick.h > 0) {
