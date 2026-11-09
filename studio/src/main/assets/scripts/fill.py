@@ -642,7 +642,8 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
            + ('toolsize %d %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'], TOOL_WINDOW['slot']))
               if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 and not PLAY and not TESTING else '')
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
-           + ('dialogread 1\n' if reading and not dialog else ''))
+           + ('dialogread 1\n' if reading and not dialog else '')
+           + ('menujob 1\n' if not dialog and time.monotonic() < MENU_WAIT[0] else ''))
 
 
 class MobileFit:
@@ -1045,23 +1046,39 @@ def windows_path(path):
 
 
 MENU_JOB_FLAG = '/tmp/studio-droid-menujob'   # the app does not show this menu as one Studio opened
+# Until when the app covers the way from a File item to its dialog ("menujob 1": a sheet that says it is opening):
+# Studio's own menu, put out of sight, and its dialog before the app has read it were seen first.
+MENU_WAIT = [0.0]
 
 
 def click_studio_menu(name, menu='File'):
     """Click MENU > NAME in Studio's menu bar (studiomenu.dll); False when it is not there or disabled.
     NAME can be a tuple of names, the first one present is clicked."""
     open(MENU_JOB_FLAG, 'w').close()
+    MENU_WAIT[0] = time.monotonic() + 6
+    clicked = False
     try:
-        return click_studio_menu_item(name, menu)
+        clicked = click_studio_menu_item(name, menu)
+        return clicked
     finally:
         try:
             os.remove(MENU_JOB_FLAG)
         except OSError:
             pass
+        if not clicked:
+            MENU_WAIT[0] = 0.0
+        # Where Studio's menu was (taken off screen as it opened), the 3D view drawn again: it stayed black.
+        CONTROLS.redraw()
+        threading.Timer(0.4, CONTROLS.redraw).start()
 
 
 def click_studio_menu_item(name, menu):
     names = name if isinstance(name, tuple) else (name,)
+    # Pressed through its action, the menu never opened (opened, it showed for a moment and left a black block
+    # where it had been). The menu's own click is the way when the action is not found.
+    pressed = MENUS.ask('menupress %s|%s' % (menu, '|'.join(names)), 15) or {}
+    if pressed.get('ok'):
+        return True
     # Generous timeouts: in a play test Studio's UI thread can take seconds to answer studiomenu.dll.
     if not (MENUS.ask('clickmenubar ' + menu, 15) or {}).get('ok'):
         return False
@@ -1558,8 +1575,10 @@ def main():
     while True:
         # A second between looks, cut short when the app writes a new mode (the tools row toggled: the screen
         # is refitted now, not up to a second later).
-        for _ in range(2 if fit.busy() else 20):
+        for _ in range(2 if fit.busy() or time.monotonic() < MENU_WAIT[0] else 20):
             time.sleep(0.05)
+            if time.monotonic() < MENU_WAIT[0] - 5:   # a File item just tapped: the app covers it at once
+                break
             try:
                 at = os.stat(MODE).st_mtime_ns
             except OSError:

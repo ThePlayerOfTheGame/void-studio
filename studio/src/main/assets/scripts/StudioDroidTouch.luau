@@ -1026,7 +1026,11 @@ fileMenuItems()
 local fileButton = make("TextButton", { AutoButtonColor = false, Text = "File", TextSize = 13, FontFace = Font.new(FONT, W.Bold),
 	TextColor3 = T.text2[1], Size = UDim2.fromOffset(40, 34), LayoutOrder = 1, BackgroundTransparency = 1, Parent = topBar },
 	{ corner(8), padding(0, 6) })
-onTap(fileButton, function() fileMenu.Visible = not fileMenu.Visible; colorMenu.Visible, insertMenu.Visible, modeMenu.Visible = false, false, false end)
+onTap(fileButton, function()
+	fileMenu.Visible = not fileMenu.Visible
+	if fileMenu.Visible then fileMenu.CanvasPosition = Vector2.zero end
+	colorMenu.Visible, insertMenu.Visible, modeMenu.Visible = false, false, false
+end)
 
 colorMenu = menuFrame("ColorMenu", UDim2.fromOffset(214, 168))
 text({ text = "Part color", size = 14, weight = W.Bold, color = "text", frame = UDim2.new(1, 0, 0, 24) }).Parent = colorMenu
@@ -2842,7 +2846,7 @@ function relayout()
 	toolPill.AnchorPoint, toolPill.Position = Vector2.zero, UDim2.fromOffset(0, 0)
 	-- Top left, not over the thumbstick: the selection's name and its Duplicate/Delete actions.
 	-- Mobile mode: flush under the app's own bar (y = 0), like a ribbon dropdown, not floating below it.
-	local fileTop = appMobile and top or top + 16
+	local fileTop = appMobile and top + appTopCover or top + 16   -- (below the app's document tabs)
 	-- No taller than the room under it (landscape), so its last rows can be scrolled to.
 	fileMenu.Size = UDim2.fromOffset(248, math.clamp(bottom - fileTop - 8, 120, 420))
 	local selectionTop = fileMenu.Visible and fileTop + fileMenu.Size.Y.Offset + 8 or top + 24
@@ -3296,7 +3300,9 @@ elseif plugin then
 				local w, h = string.match(result, "^mobile (%d+) (%d+)")
 				local dw, dh = string.match(result, "^mobile %d+ %d+ (%d+) (%d+)")
 				local display = dw and Vector2.new(tonumber(dw), tonumber(dh)) or nil
-				appTopCover = tonumber(string.match(result, "^mobile %d+ %d+ %d+ %d+ %d+ (%d+)")) or 0
+				local cover = tonumber(string.match(result, "^mobile %d+ %d+ %d+ %d+ %d+ (%d+)")) or 0
+				local coverChanged = cover ~= appTopCover
+				appTopCover = cover
 				local themeName, themeChoice = string.match(result, "\ntheme (%a+) (%a+)")
 				-- A choice made on the places screen; just after a tap here the app may not have stored it yet.
 				if themeChoice and themeChoice ~= THEME_CHOICE and os.clock() - THEME_TAPPED > 3 then
@@ -3305,7 +3311,7 @@ elseif plugin then
 				end
 				if themeName == "light" or themeName == "dark" then retheme(themeName) end
 				local area = w and Vector2.new(tonumber(w), tonumber(h)) or nil
-				if mobile ~= appMobile or area ~= appArea or display ~= displayArea then
+				if mobile ~= appMobile or area ~= appArea or display ~= displayArea or coverChanged then
 					displayArea = display
 					appArea, appMobile = area, mobile
 					update()
@@ -3427,6 +3433,7 @@ elseif plugin then
 						end
 					elseif cmd == "file" then
 						fileMenu.Visible = not fileMenu.Visible
+						if fileMenu.Visible then fileMenu.CanvasPosition = Vector2.zero end   -- from its first item
 						colorMenu.Visible, insertMenu.Visible, modeMenu.Visible = false, false, false
 					elseif cmd == "play" then task.spawn(play)
 					elseif cmd:sub(1, 5) == "play:" then

@@ -498,7 +498,50 @@ public final class MobileOverlay {
         }
     }
 
-    private static final String DIALOG_SHEET = "studio-droid-dialog-sheet";
+    private static final String DIALOG_SHEET = "studio-droid-dialog-sheet", DIALOG_WAIT = "studio-droid-dialog-wait";
+
+    /**
+     * The sheet's place while a File item is on its way to its dialog, or the dialog is being read: Studio's own
+     * menu (opened and put out of sight) and its dialog as Studio drew it were seen first, then the app's sheet
+     * for the same thing.
+     */
+    private static void showDialogWait(MainActivity activity, boolean show) {
+        FrameLayout root = chromeRoot(activity);
+        if (root == null) return;
+        View old = root.findViewWithTag(DIALOG_WAIT);
+        if (!show) {
+            if (old != null) root.removeView(old);
+            return;
+        }
+        if (old != null) return;
+        float density = activity.getResources().getDisplayMetrics().density;
+        FrameLayout wait = new FrameLayout(activity);
+        wait.setTag(DIALOG_WAIT);
+        wait.setBackgroundColor(0x73000000);   // the sheet's scrim
+        wait.setClickable(true);
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = (int) (20 * density);
+        card.setPadding(pad, pad, pad + (int) (8 * density), pad);
+        card.setBackground(round(themeDark ? 0xff202227 : 0xffffffff, (int) (20 * density), LINE, (int) density));
+        card.setElevation(16 * density);
+        android.widget.ProgressBar spin = new android.widget.ProgressBar(activity);
+        spin.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        card.addView(spin, new LinearLayout.LayoutParams((int) (28 * density), (int) (28 * density)));
+        TextView label = coverText(activity, "Opening\u2026", 15, TEXT, false);
+        label.setPadding((int) (14 * density), 0, 0, 0);
+        card.addView(label);
+        // As wide and about as tall as the sheet that follows, so Studio's own dialog, drawn behind meanwhile, is not
+        // seen around it.
+        card.setGravity(Gravity.CENTER);
+        card.setMinimumHeight((int) (300 * density));
+        int width = Math.min(root.getWidth() > 0 ? root.getWidth() - 2 * pad : (int) (360 * density), (int) (400 * density));
+        wait.addView(card, new FrameLayout.LayoutParams(width, -2, Gravity.CENTER));
+        root.addView(wait, new FrameLayout.LayoutParams(-1, -1));
+        wait.setElevation(999f);   // (under the sheet, 1000, over everything else)
+        wait.bringToFront();
+    }
     /** The dialog the sheet shows, and one the user answered or sent back to Studio's own window. */
     private static String sheetKey, dismissedKey;
 
@@ -1335,7 +1378,7 @@ public final class MobileOverlay {
         String screen = null;
         boolean dialog = false, home = false, stopped = false;
         int[] dialogCrop = null, signinCard = null;
-        boolean signedIn = false, signedOut = false, script = false, dialogReading = false;
+        boolean signedIn = false, signedOut = false, script = false, dialogReading = false, menuJob = false;
         String panel = null;
         String dialogInfo = null;
         String tabs = null;
@@ -1388,6 +1431,8 @@ public final class MobileOverlay {
                     script = f[1].equals("1");
                 else if (f[0].equals("dialogread") && f.length == 2)
                     dialogReading = true;
+                else if (f[0].equals("menujob") && f.length == 2)
+                    menuJob = true;
                 else if (f[0].equals("signin") && f.length == 2 && f[1].equals("done"))
                     signedIn = true;
                 else if (f[0].equals("signin") && f.length == 2 && f[1].equals("out"))
@@ -1417,6 +1462,7 @@ public final class MobileOverlay {
         else if (screen != null)
             setResolution(activity, screen);
         showDialogSheet(activity, dialog ? dialogInfo : null);
+        showDialogWait(activity, (menuJob || dialogReading) && sheetKey == null && !playReady);
         scriptTabsText = tabs;
         if (scriptShownNow != null) {
             if (script == scriptShownNow || android.os.SystemClock.uptimeMillis() > scriptShownUntil)

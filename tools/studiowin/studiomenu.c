@@ -30,6 +30,7 @@
  *   scriptwindow           the script window: {"rect":[x,y,w,h],"visible":b} or {"rect":null}
  *   scripteditor           the script shown in it, the area the app shows: {"rect":[x,y,w,h],"caption":..}
  *   showplace CAPTION      the place's document (that caption) made active (the script window hidden if over it)
+ *   menupress MENU|NAME    that menu bar item pressed without its menu opening (alternatives: NAME|NAME2)
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
  * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true][,"icon":KEY]} or
@@ -335,8 +336,8 @@ static void emit_actions(const void *menu, int parent)
     }
 }
 
-/* Studio's Plugins menu (QMenu), through the menu bar's "Plugins" item. */
-static void *plugins_menu(void)
+/* A menu of Studio's menu bar (QMenu), by its name ("File", "Plugins"). */
+static void *menubar_menu(const char *want)
 {
     void *root = main_window ? iface_of(main_window) : NULL, *bar = root ? find_menubar(root) : NULL;
     int n = bar ? VCALL(bar, V_CHILDCOUNT, CountFn)(bar) : 0;
@@ -350,12 +351,57 @@ static void *plugins_menu(void)
         for (const unsigned short *c = qt_utf16(&name); c && *c && k < 60; c++)
             if (*c != '&' && *c < 0x80) utf8[k++] = (char)*c;
         qt_string_dtor(&name);
-        if (strcmp(utf8, "Plugins")) continue;
+        if (strcmp(utf8, want)) continue;
         void *action = VCALL(item, V_OBJECT, ObjectFn)(item);
         return action && qt_action_menu ? qt_action_menu(action) : NULL;
     }
     return NULL;
 }
+
+static void *plugins_menu(void) { return menubar_menu("Plugins"); }
+
+/* An action's text as plain ASCII: no "&" mnemonics, no shortcut after a tab. */
+static void action_name(void *action, char *out, int size)
+{
+    void *text = NULL;
+    qt_action_text(action, &text);
+    int k = 0;
+    for (const unsigned short *c = qt_utf16(&text); c && *c && *c != '\t' && k < size - 1; c++)
+        if (*c != '&' && *c < 0x80) out[k++] = (char)*c;
+    out[k] = 0;
+    qt_string_dtor(&text);
+}
+
+/* The action named one of NAMES ("A|B|C") in MENU, or in a submenu of it (filled first, as opening it would). */
+static void *find_action(void *menu, const char *names, int depth)
+{
+    void *actions[256];
+    int n = list_actions(menu, actions, 256);
+    for (int i = 0; i < n; i++) {
+        if (qt_action_separator && qt_action_separator(actions[i])) continue;
+        char name[128];
+        action_name(actions[i], name, sizeof name);
+        for (const char *p = names; *p; ) {
+            const char *end = strchr(p, '|');
+            size_t len = end ? (size_t)(end - p) : strlen(p);
+            if (len && strlen(name) == len && !strncmp(name, p, len)) return actions[i];
+            p += len + (end ? 1 : 0);
+        }
+    }
+    for (int i = 0; i < n && depth < 2; i++) {
+        void *sub = qt_action_menu ? qt_action_menu(actions[i]) : NULL;
+        if (!sub) continue;
+        if (qt_menu_about_to_show) qt_menu_about_to_show(sub);
+        void *found = find_action(sub, names, depth + 1);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+/* An action pressed after the request has answered (a menu item that opens a modal dialog runs its own loop until
+   the dialog closes: pressed during the request, the request would wait for that). */
+static void *deferred_action;
+#define DEFERRED_PRESS 0x5d2
 
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
 static int emit_item(void *item, int first)
@@ -1357,6 +1403,22 @@ static void run(const char *cmd)
         emit("{\"items\":[");
         emit_actions(plugins, -1);
         emit("]}\n");
+    } else if (!strncmp(cmd, "menupress ", 10)) {
+        /* menupress MENU|NAME[|NAME...]: that menu bar item's action pressed, as a click on it would, without the menu
+           being opened (it showed for a moment, a black block where it had been): {"ok":b,"enabled":b}. */
+        char menu_name[64] = {0};
+        const char *bar = strchr(cmd + 10, '|');
+        size_t len = bar ? (size_t)(bar - (cmd + 10)) : 0;
+        if (len && len < sizeof menu_name) memcpy(menu_name, cmd + 10, len);
+        void *menu = len && qt_widget_actions && qt_action_text ? menubar_menu(menu_name) : NULL;
+        if (menu && qt_menu_about_to_show) qt_menu_about_to_show(menu);
+        void *action = menu ? find_action(menu, bar + 1, 0) : NULL;
+        int enabled = action && (!qt_action_enabled || qt_action_enabled(action));
+        if (enabled && qt_action_trigger && main_window) {
+            deferred_action = action;
+            PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_PRESS);
+        }
+        emit("{\"ok\":%s,\"enabled\":%s}\n", enabled && qt_action_trigger ? "true" : "false", enabled ? "true" : "false");
     } else if (!strcmp(cmd, "floaters")) {
         /* Panels shown in windows of their own other than the app's (Explorer, Properties, Output: "tool"): what
            a built-in plugin opened (Plugins > Manage Plugins), which the touch plugin does not report. */
@@ -1572,6 +1634,10 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
         run(pending);
         in_run = 0;
         SetEvent(done_event);
+    } else if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_PRESS) {
+        void *action = deferred_action;
+        deferred_action = NULL;
+        if (action && qt_action_trigger) qt_action_trigger(action);
     }
     return CallNextHookEx(hook, code, wp, lp);
 }
