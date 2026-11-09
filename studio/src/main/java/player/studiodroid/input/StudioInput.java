@@ -171,6 +171,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             else if (client) clientProfile = text;
             else if (clientProfile != null) text = clientProfile;
             JSONObject data = new JSONObject(text);
+            // Other plugins' 3D handles ("grips") move with the camera: applied apart, so a new set never lays the
+            // controls out again (that lets go of every finger, the camera's too).
+            JSONArray gripList = (JSONArray) data.remove("grips");
+            String key = gripList == null ? text : data.toString();
             boolean ready = allowed && nextCrop != null && data.optBoolean("ready")
                     && data.optString("mode").equals(play ? "play" : "edit");
             // Edit with only panels on screen (Explorer, Properties...): the layout is "not ready" because
@@ -186,7 +190,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             // The game's controls are only for the Client view. The Server view is Studio's editor camera
             // (no character, Studio's tools work): it takes touches exactly as editing does.
             boolean game = play && client;
-            if (!profile.equals(text) || client != this.client || game != this.play) {
+            if (!profile.equals(key) || client != this.client || game != this.play) {
                 JSONArray screen = data.getJSONArray("screen");
                 // A layout refresh may move an animated control without changing the input space.
                 // Do not release real held fingers merely because that metadata changed.
@@ -226,8 +230,11 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 controls.rest(rest != null && rest.length() == 4 ? new float[] {(float) rest.getDouble(0),
                         (float) rest.getDouble(1), (float) rest.getDouble(2), (float) rest.getDouble(3)} : null);
                 controls.nativeStick(false);
-                profile = text;
+                profile = key;
             }
+            StudioControls.Rect[] grips = new StudioControls.Rect[game || panels || gripList == null ? 0 : gripList.length()];
+            for (int i = 0; i < grips.length; i++) grips[i] = rect(gripList.getJSONArray(i));
+            controls.grips(grips);
             if (crop != null && !java.util.Arrays.equals(crop, nextCrop)) cancel();
             crop = nextCrop.clone();
             this.play = game;
@@ -840,6 +847,13 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         if (action == TouchContactState.BEGIN) raw.begin(id, px, py);
         else if (action == TouchContactState.UPDATE) raw.move(id, px, py);
         else if (action == TouchContactState.END) raw.end(id, px, py);
+    }
+
+    @Override public void hover(float x, float y) {
+        MainActivity activity = owner.get();
+        if (play || activity == null || activity.isDestroyed() || crop == null) return;
+        int px = Math.round(crop[0] + x * crop[2] / width), py = Math.round(crop[1] + y * crop[3] / height);
+        activity.getLorieView().sendMouseEvent(px, py, InputStub.BUTTON_UNDEFINED, false, false);
     }
 
     @Override public void doubleTap(float x, float y) {

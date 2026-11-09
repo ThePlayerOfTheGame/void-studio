@@ -520,7 +520,9 @@ class Controls:
                   'scale': max(0.01, min(20.0, float(body.get('scale', 1)))),
                   'stick': numbers(body.get('stick', [0, 0, 0, 0]), 4, 32768),
                   'jump': numbers(body.get('jump', [0, 0, 0, 0]), 4, 32768),
-                  'blocks': [numbers(r, 4, 32768) for r in (body.get('blocks') or [])[:128]]}
+                  'blocks': [numbers(r, 4, 32768) for r in (body.get('blocks') or [])[:128]],
+                  # Other plugins' 3D handles: a finger starting on one is the mouse (the app's tool mode there).
+                  'grips': [numbers(r, 4, 32768) for r in (body.get('grips') or [])[:32]]}
         if body.get('rest'):
             layout['rest'] = numbers(body['rest'], 4, 32768)
         if not math.isfinite(layout['scale']):

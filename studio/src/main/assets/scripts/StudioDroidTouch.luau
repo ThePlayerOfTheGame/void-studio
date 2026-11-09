@@ -747,6 +747,9 @@ local TOOLS = { { "select", Enum.RibbonTool.Select }, { "move", Enum.RibbonTool.
 	{ "rotate", Enum.RibbonTool.Rotate } }
 local currentTool = nil -- camera navigation is the default; tapping an active tool turns it off
 local cameraSurface
+-- Another plugin's 3D handles are up (handleGrips): like a transform tool, the camera surface is put away, or it
+-- took the mouse press their handles need (and turned the camera with the drag).
+handlesUp = false
 function selectTool(name, absolute)
 	if name == "none" then name = nil end
 	-- Android sends the desired state, while the plugin's own buttons toggle on a repeated tap.
@@ -763,7 +766,7 @@ function selectTool(name, absolute)
 		end
 	end
 	currentTool = name
-	if cameraSurface then cameraSurface.Visible = appMobile and name == nil and not testing end
+	if cameraSurface then cameraSurface.Visible = appMobile and name == nil and not testing and not handlesUp end
 	for n, b in toolButtons do setOn(b, n == name, "padLine") end
 end
 for k, t in TOOLS do
@@ -1839,6 +1842,111 @@ function foreignWindows(blocks, vs)
 	end
 	pcall(layers, CoreGui, 0)
 end
+-- 3D handles another plugin shows (Moon Animator's, Eclipse's: Handles, ArcHandles, HandleAdornments). A finger
+-- starting on one is the mouse, as with a transform tool (else one finger turned the camera and they never moved):
+-- each one's screen area goes to the app as a "grip".
+do
+	local handleSet = {}
+	-- (Not Studio's own dragger's, DraggerUI: its tools are the app's tool mode, and with the Select tool it draws
+	-- the hover and snap marks there. Wireframes are drawings only.)
+	local function watchHandle(o)
+		if (o:IsA("HandlesBase") or (o:IsA("HandleAdornment") and not o:IsA("WireframeHandleAdornment")))
+			and not o:FindFirstAncestor("DraggerUI") then
+			handleSet[o] = true
+		end
+	end
+	for _, where in { CoreGui, workspace } do
+		pcall(function()
+			for _, d in where:GetDescendants() do watchHandle(d) end
+			on(where.DescendantAdded, watchHandle)
+			on(where.DescendantRemoving, function(d) handleSet[d] = nil end)
+		end)
+	end
+	-- Studio draws Handles' arrows a fixed size on screen: about 130 viewport pixels.
+	local HANDLE_PX = 140
+	function handleGrips(vs)
+		local c = cam()
+		local tanHalf = math.tan(math.rad(c.FieldOfView) / 2)
+		local grips = {}
+		local function adornee(a)
+			if not a or not a:IsDescendantOf(game) or a:IsA("Terrain") then return nil end
+			if a:IsA("BasePart") then return a.CFrame, a.Size end
+			if a:IsA("Model") then return a:GetBoundingBox() end
+			return nil
+		end
+		-- The screen rectangle around world points (each with a margin of r studs), grown by pad pixels.
+		local function add(points, r, pad)
+			local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+			for _, p in points do
+				local s = c:WorldToViewportPoint(p)
+				if s.Z > 0.1 then
+					local m = r * vs.Y / (2 * s.Z * tanHalf) + pad
+					x0, y0 = math.min(x0, s.X - m), math.min(y0, s.Y - m)
+					x1, y1 = math.max(x1, s.X + m), math.max(y1, s.Y + m)
+				end
+			end
+			x0, y0, x1, y1 = math.max(x0, 0), math.max(y0, 0), math.min(x1, vs.X), math.min(y1, vs.Y)
+			-- (Never most of the view: a box drawn around a whole model would take the camera's finger everywhere.)
+			if x1 - x0 >= 4 and y1 - y0 >= 4 and (x1 - x0) * (y1 - y0) < vs.X * vs.Y * 0.4 and #grips < 32 then
+				local q = 4   -- whole multiples: a camera turning a little does not post a new layout each time
+				table.insert(grips, { math.floor(x0 / q) * q, math.floor(y0 / q) * q,
+					math.ceil((x1 - x0) / q) * q, math.ceil((y1 - y0) / q) * q })
+			end
+		end
+		-- How many studs HANDLE_PX is at a point's depth.
+		local function studs(p)
+			local z = c:WorldToViewportPoint(p).Z
+			return z > 0.1 and HANDLE_PX * 2 * z * tanHalf / vs.Y or 0
+		end
+		for o in handleSet do
+			local ok = pcall(function()
+				if not o.Parent or not o.Visible then return end
+				if o:IsA("HandlesBase") then
+					local cf, size = adornee(o.Adornee)
+					if not cf then return end
+					local half = size / 2
+					if o:IsA("ArcHandles") then
+						-- A knob at each end of each axis it turns about, past the part (measured: 1.1 times the
+						-- part's half diagonal, and 1 stud).
+						local r = half.Magnitude * 1.1 + 1
+						for _, axis in { { "X", cf.RightVector }, { "Y", cf.UpVector }, { "Z", cf.LookVector } } do
+							if o.Axes[axis[1]] then
+								for _, sign in { -1, 1 } do add({ cf.Position + axis[2] * sign * r }, 0, 30) end
+							end
+						end
+					else
+						-- An arrow (or a resize ball) out of each of its faces.
+						for _, face in { { "Right", cf.RightVector, half.X }, { "Left", -cf.RightVector, half.X },
+							{ "Top", cf.UpVector, half.Y }, { "Bottom", -cf.UpVector, half.Y },
+							{ "Front", cf.LookVector, half.Z }, { "Back", -cf.LookVector, half.Z } } do
+							if o.Faces[face[1]] then
+								local at = cf.Position + face[2] * face[3]
+								add({ at, at + face[2] * studs(at) }, 0, 24)
+							end
+						end
+					end
+				else
+					local cf = adornee(o.Adornee)
+					if not cf or o.Transparency >= 1 then return end
+					local at = cf * o.CFrame
+					if o:IsA("LineHandleAdornment") then
+						add({ at.Position, at.Position + at.LookVector * o.Length }, 0, 18 + o.Thickness / 2)   -- (Thickness: pixels)
+					else
+						local r = 1
+						if o:IsA("BoxHandleAdornment") then r = o.Size.Magnitude / 2
+						elseif o:IsA("SphereHandleAdornment") then r = o.Radius
+						elseif o:IsA("ConeHandleAdornment") or o:IsA("CylinderHandleAdornment") then
+							r = math.max(o.Radius, o.Height)
+						elseif o:IsA("ImageHandleAdornment") then r = o.Size.Magnitude / 2 end
+						add({ at.Position }, r, 16)
+					end
+				end
+			end)
+			if not ok then handleSet[o] = nil end
+		end
+		return grips
+	end
+end
 function editLayout()
 	local vs = cam().ViewportSize
 	-- Also with a transform tool on: the app then gives one finger to the tool and two to the camera.
@@ -1862,15 +1970,22 @@ function editLayout()
 	-- Other plugins' windows in the 3D view (ScreenGuis in CoreGui: Moon Animator, Archimedes): touches on them are
 	-- theirs, not the camera's (each window as one block, so no gap between its buttons turns the camera).
 	if active then foreignWindows(blocks, vs) end
+	local grips = active and handleGrips(vs) or {}
 	return { mode = "edit", screen = { vs.X, vs.Y }, camera = active, scale = scaler.Scale,
-		stick = stick.Visible and rect(stick) or { 0, 0, 0, 0 }, jump = { 0, 0, 0, 0 }, blocks = blocks }
+		stick = stick.Visible and rect(stick) or { 0, 0, 0, 0 }, jump = { 0, 0, 0, 0 }, blocks = blocks, grips = grips }
 end
 if not PLAY_DM then task.spawn(function()
 	local http = game:GetService("HttpService")
 	local sent, sentAt, layout, scannedAt, posting = nil, 0, nil, 0, false
 	while alive do
-		if appMobile and (not layout or os.clock() - scannedAt > 1.0) then
+		-- Every second; five times a second while another plugin's handles are up (they move with the camera).
+		if appMobile and (not layout or os.clock() - scannedAt > (layout.grips and #layout.grips > 0 and 0.2 or 1.0)) then
 			layout, scannedAt = editLayout(), os.clock()
+			if (#layout.grips > 0) ~= handlesUp then
+				handlesUp = #layout.grips > 0
+				cameraSurface.Visible = appMobile and current == nil and currentTool == nil and not testing and not handlesUp
+				if handlesUp then cameraDrag = nil end
+			end
 			local body = http:JSONEncode(layout)
 			if not posting and (body ~= sent or os.clock() - sentAt > 2) then
 				-- Off the poll's path: posted inline, it held the stick's release up by a round trip.
@@ -2794,7 +2909,7 @@ function setTab(name)
 	drawTabs(name or "view")
 	panel.Visible = name ~= nil
 	cameraDrag = nil
-	cameraSurface.Visible = appMobile and name == nil and currentTool == nil and not testing
+	cameraSurface.Visible = appMobile and name == nil and currentTool == nil and not testing and not handlesUp
 	stick.Visible = appMobile and name == nil and not testing
 	releaseStick()
 	-- the View tab's own controls only show on the View tab (WebStudio shows the panels instead of the view)
@@ -2841,7 +2956,7 @@ function relayout()
 	stick.Position = UDim2.fromOffset(left + 16, bottom - 16 - 88)
 	cameraSurface.Position = UDim2.fromOffset(left, top)
 	cameraSurface.Size = UDim2.fromOffset(w - left, math.max(0, bottom - top))
-	cameraSurface.Visible = appMobile and current == nil and currentTool == nil and not testing
+	cameraSurface.Visible = appMobile and current == nil and currentTool == nil and not testing and not handlesUp
 	-- View controls live in the top bar; keep the remaining overlays limited to selection feedback and toast.
 	toolPill.AnchorPoint, toolPill.Position = Vector2.zero, UDim2.fromOffset(0, 0)
 	-- Top left, not over the thumbstick: the selection's name and its Duplicate/Delete actions.
