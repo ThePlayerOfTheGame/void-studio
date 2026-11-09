@@ -7,7 +7,7 @@
         {
           "name": "Termux:X11",
           "url": "https://github.com/termux/termux-x11",
-          "use": "The X server and display Void Studio is built on: the lorie module (native X server and renderer), lorie-app and shell-loader. Void Studio is a fork of it.",
+          "use": "The X server and display Void Studio is built on: the lorie module (native X server and renderer) and its API stub (lorie-stub). Void Studio is a fork of it.",
           "license": "GPL-3.0",
           "how": "compiled",
           "licenses": [

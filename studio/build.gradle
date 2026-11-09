@@ -3,11 +3,19 @@ apply from: '../lorie/version.gradle'
 
 // One signing key for every build: Android only updates an app in place (keeping its data, and with
 // it the Wine prefix and the Studio sign-in) when the new APK has the same signature. The key stays
-// outside the repository; STUDIO_DROID_SIGNING points at its properties file.
+// outside the repository: STUDIO_DROID_SIGNING, or studio.signing in local.properties, points at its
+// properties file (storeFile, storePassword, keyAlias, keyPassword). Without either, Gradle signs
+// with its own debug key, and such an APK cannot update one signed with yours.
+def localProps = new Properties()
+def localFile = rootProject.file('local.properties')
+if (localFile.exists())
+    localFile.withInputStream { localProps.load(it) }
 def signingProps = new Properties()
-def signingFile = file(System.getenv('STUDIO_DROID_SIGNING') ?: '/mnt/storage/Android/keys/studio-droid.properties')
-if (signingFile.exists())
-    signingFile.withInputStream { signingProps.load(it) }
+def signingPath = System.getenv('STUDIO_DROID_SIGNING') ?: localProps.getProperty('studio.signing')
+if (signingPath && file(signingPath).exists())
+    file(signingPath).withInputStream { signingProps.load(it) }
+else if (signingPath)
+    throw new GradleException("Signing properties not found: ${signingPath}")
 
 android {
     namespace 'player.studiodroid'

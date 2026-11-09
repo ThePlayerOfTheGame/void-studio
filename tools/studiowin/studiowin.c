@@ -10,7 +10,7 @@
  * The app has no X window manager, and Wine does not pass resizes made from the X side to the
  * Windows side, so Studio kept drawing at its old size inside a bigger X window. Asking Windows
  * to do it keeps both sides in step. Prints the window's rectangle afterwards.
- * Build: x86_64-w64-mingw32-clang -O2 -o studiowin.exe studiowin.c -luser32
+ * Build: tools/studiowin/build.sh
  */
 #define _WIN32_WINNT 0x0A00  /* SetProcessDpiAwarenessContext */
 #include <windows.h>

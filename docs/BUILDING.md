@@ -1,20 +1,41 @@
 # Building Void Studio
 
-Needs the Android SDK on DEVDRIVE (`/mnt/storage/Android/Sdk`, NDK 29.0.14206865, CMake 4.1.2) and
-the signing key in `/mnt/storage/Android/keys/` (or `STUDIO_DROID_SIGNING=<properties file>`).
+Needs the Android SDK (NDK 29.0.14206865, CMake 4.1.2), a JDK 17+ (Android Studio's `jbr` works) and,
+for the Windows helpers, `x86_64-w64-mingw32-gcc`.
 
 ```sh
 git submodule update --init --depth 1        # Termux:X11's X server sources
 tools/fetch-proot.sh                          # PRoot for both ABIs (checksum-pinned, not in git)
 tools/pack-webstudio.sh ~/Projects/webstudio-android   # WebStudio android branch -> assets
-sh tools/studiomultitouch/build.sh             # MinGW-w64: native touch DLL + scoped loader
-export JAVA_HOME=/mnt/storage/Android/android-studio/jbr ANDROID_HOME=/mnt/storage/Android/Sdk
+export JAVA_HOME=<jdk> ANDROID_HOME=<android sdk>
 ./gradlew :studio:assembleDebug               # studio/build/outputs/apk/debug/studio-droid-debug.apk
+python3 -m unittest discover -s tests         # unit tests (no device needed)
 ```
 
+`local.properties` (not in git) holds the machine's paths:
+
+```properties
+sdk.dir=/path/to/Android/Sdk
+studio.signing=/path/to/signing.properties   # storeFile, storePassword, keyAlias, keyPassword
+```
+
+`STUDIO_DROID_SIGNING` overrides `studio.signing`. Always build with the same key: Android only
+updates the app in place, keeping the Wine prefix and the sign-in, when the signature matches.
+
+The Windows helpers are committed as binaries in `studio/src/main/assets/scripts/`. Rebuild them
+only after changing their sources (see [ARCHITECTURE.md](ARCHITECTURE.md) for which is which):
+
+```sh
+tools/studiowin/build.sh            # studiowin, studiodialog, studiomenu.dll, studiotouch.dll
+tools/studiowin/build.sh --check    # compile only, install nothing
+tools/studiomultitouch/build.sh     # native touch DLL + loader, runs the protocol tests
+```
+
+The ARM64 `studiowin`/`studiodialog` need llvm-mingw (`ARM64_CC=aarch64-w64-mingw32-clang`); without
+it they are left as they are.
+
 The native touch bridge is an experimental, build-pinned Windows DLL, not a Wine/kernel patch.
-Its two custom binaries live in `studio/src/main/assets/scripts/`; rebuilding them requires
-`x86_64-w64-mingw32-gcc`. The loader and Python manager refuse an unknown Studio executable.
+The loader and Python manager refuse an unknown Studio executable.
 Only Studio SHA-256 `781b36ed6fb62e61292b9e6a64327280c7da12b00f3ea8b2c91a3f4834f860ec`
 (`version-7062aec9dbe74b14`) has been validated; newer builds keep the old single-touch path until
 their native ABI is checked. Set `SD_NATIVE_TOUCH=0` in the runtime environment to disable loading.

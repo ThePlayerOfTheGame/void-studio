@@ -1,5 +1,5 @@
 /* Studio-only Wine pointer-release compatibility shim.
- * Build: x86_64-w64-mingw32-gcc -O2 -shared -s -o studiotouch.dll studiotouch.c -luser32
+ * Build: tools/studiowin/build.sh
  * Loaded by the existing studiowin watcher, never installed into Windows/system DLLs.
  *
  * Z:\tmp\studiotouch.conf selects how the compatibility mouse button is paired, so the modes can

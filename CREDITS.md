@@ -18,7 +18,7 @@ Studio are trademarks of Roblox Corporation; all other names are the property of
 
 ### [Termux:X11](https://github.com/termux/termux-x11)
 
-The X server and display Void Studio is built on: the lorie module (native X server and renderer), lorie-app and shell-loader. Void Studio is a fork of it.
+The X server and display Void Studio is built on: the lorie module (native X server and renderer) and its API stub (lorie-stub). Void Studio is a fork of it.
 
 - **License:** GPL-3.0
 - **Reaches users:** compiled into the app

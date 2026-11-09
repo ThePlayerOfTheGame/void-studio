@@ -10,7 +10,7 @@
  * whose size is closest. Studio is Qt, its dialogs' contents are not windows, so they are read through
  * UI Automation (Qt's accessibility), and pressed with their Invoke pattern: Studio's own button,
  * not a click at a guessed place. Exit 0 on success, 2 no such dialog, 3 nothing readable / pressable.
- * Build: {x86_64,aarch64}-w64-mingw32-clang -O2 -o studiodialog.exe studiodialog.c -lole32 -loleaut32 -luser32
+ * Build: tools/studiowin/build.sh
  */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00

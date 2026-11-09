@@ -121,11 +121,11 @@ Run the tests with `python3 -m unittest discover -s tests`.
 | &nbsp;&nbsp;`settings/` | Studio and experience settings screens |
 | &nbsp;&nbsp;`ui/` | Shared colours, fonts and Studio-style drawing |
 | `studio/src/main/assets/scripts/` | Scripts that run inside the Linux userland: setup, the Studio launcher, the window and dialog helpers |
-| `lorie/`, `lorie-app/`, `shell-loader/` | Termux:X11, the X server Void Studio is built on |
-| `tools/` | Build helpers (PRoot, the Void extras, WebStudio, native touch DLL) and the credits generator |
+| `lorie/`, `lorie-stub/` | Termux:X11's X server, which Void Studio is built on, and the API stub it compiles against |
+| `tools/` | Sources of the Windows helpers, build helpers (PRoot, the Void extras, WebStudio) and the credits generator |
 | `tests/` | Python unit tests for the scripts and the touch protocol |
 | `third_party/` | The credits list and every third-party license text |
-| `docs/` | Building, design notes, and the original Termux:X11 README |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), building, design notes, and the original Termux:X11 README |
 
 ## Credits
 
