@@ -403,6 +403,7 @@ static void *find_action(void *menu, const char *names, int depth)
    the dialog closes: pressed during the request, the request would wait for that). */
 static void *deferred_action;
 #define DEFERRED_PRESS 0x5d2
+#define DEFERRED_POPUP 0x5d3
 
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
 static int emit_item(void *item, int first)
@@ -858,6 +859,135 @@ static void moved(HWND hwnd)
     }
 }
 
+/* Explorer's Insert Object list (ObjectInsertionContainerWidget, from its "+") opens beside the button, mostly off
+   the panel's window the app shows. Just after Studio shows it, it is moved by Qt into that panel, centred. Studio's
+   event filter keeping a popup beside its anchor (it moves it back on its Move or Resize events: 0x142383120 in the
+   7062 build) is first patched so the popup stays where it is put: its "ja" past those events, at +0x25, made a "jmp". */
+static const char ANCHOR_FILTER_SIG[] =
+    "48 89 5c 24 08 48 89 74 24 10 57 48 83 ec 20 41 0f b7 40 10 49 8b f8 66 83 e8 0d 48 8b f2 48 8b d9 66 83 f8 01 "
+    "77 34 48 8b 41 10 48 85 c0 74 2b 8b 40 04 85 c0 74 24 48 83 79 18 00 74 1d";
+static int anchor_state;   /* 0 not tried, 1 patched, -1 not found */
+
+static unsigned char *find_code(const char *sig)
+{
+    unsigned char pat[256];
+    int wild[256], n = 0;
+    for (const char *c = sig; *c && n < 256; ) {
+        while (*c == ' ') c++;
+        if (!*c) break;
+        if (c[0] == '?') { wild[n] = 1; pat[n++] = 0; c += 2; continue; }
+        unsigned v = 0;
+        sscanf(c, "%2x", &v);
+        wild[n] = 0;
+        pat[n++] = (unsigned char)v;
+        c += 2;
+    }
+    unsigned char *base = (unsigned char *)GetModuleHandleW(NULL);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
+        if (memcmp(sec->Name, ".text", 5)) continue;
+        unsigned char *t = base + sec->VirtualAddress;
+        size_t size = sec->Misc.VirtualSize;
+        for (size_t k = 0; k + n <= size; k++) {
+            int j = 0;
+            while (j < n && (wild[j] || t[k + j] == pat[j])) j++;
+            if (j == n) return t + k;
+        }
+    }
+    return NULL;
+}
+
+static void write_code(unsigned char *at, const unsigned char *bytes, int n)
+{
+    DWORD old;
+    VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old);
+    memcpy(at, bytes, n);
+    VirtualProtect(at, n, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, n);
+}
+
+static int is_insertion_popup(HWND hwnd)
+{
+    void *widget = qt_find ? qt_find((uintptr_t)hwnd) : NULL;
+    const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
+    return meta && qt_class_name && !strcmp(qt_class_name(meta), "ObjectInsertionContainerWidget");
+}
+
+/* Where a popup at P goes: inside the strip panel nearest across. False when there is none. */
+static RECT strip_panels[8];
+static int nstrip_panels;
+static LONG strip_from;
+
+static BOOL CALLBACK collect_strip_panel(HWND hwnd, LPARAM unused)
+{
+    RECT r;
+    if (nstrip_panels >= 8 || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &r) || r.left < strip_from) return TRUE;
+    void *widget = qt_find((uintptr_t)hwnd);
+    const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
+    if (meta && !strcmp(qt_class_name(meta), "Qtitan::DockWindow")) strip_panels[nstrip_panels++] = r;
+    return TRUE;
+}
+
+static int popup_place(RECT p, LONG *ox, LONG *oy)
+{
+    RECT main;
+    if (!main_window || !GetWindowRect(main_window, &main)) return 0;
+    nstrip_panels = 0;
+    strip_from = main.right - 8;
+    EnumWindows(collect_strip_panel, 0);
+    int best = -1;
+    LONG distance = 0;
+    for (int i = 0; i < nstrip_panels; i++) {
+        RECT *d = &strip_panels[i];
+        LONG dx = p.right < d->left ? d->left - p.right : p.left > d->right ? p.left - d->right : 0;
+        if (dx < 400 && (best < 0 || dx < distance)) best = i, distance = dx;
+    }
+    if (best < 0) return 0;
+    RECT *d = &strip_panels[best];
+    LONG w = p.right - p.left, h = p.bottom - p.top;
+    /* Centred across the panel, at the height it opened at (kept inside the panel). */
+    LONG x = d->left + ((d->right - d->left) - w) / 2;
+    LONG y = p.top + h > d->bottom ? d->bottom - h : p.top;
+    if (x < d->left) x = d->left;
+    if (y < d->top) y = d->top;
+    *ox = x, *oy = y;
+    return 1;
+}
+
+static int unanchor_popups(void)
+{
+    if (!anchor_state) {
+        unsigned char *f = find_code(ANCHOR_FILTER_SIG);
+        anchor_state = f && f[0x25] == 0x77 ? 1 : -1;
+        if (anchor_state > 0) write_code(f + 0x25, (const unsigned char *)"\xeb", 1);
+    }
+    return anchor_state > 0;
+}
+
+static HWND popup_to_fit;
+static void (*qt_widget_move)(void *, const int *);   /* QWidget::move(const QPoint &) */
+
+static void popup_shown(HWND hwnd)
+{
+    if (!hide_menus || !main_window || !is_insertion_popup(hwnd)) return;
+    popup_to_fit = hwnd;
+    PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_POPUP);
+}
+
+static void fit_popup(void)
+{
+    HWND hwnd = popup_to_fit;
+    popup_to_fit = NULL;
+    RECT p;
+    LONG x, y;
+    if (!hwnd || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &p) || !qt_widget_move || !popup_place(p, &x, &y)
+            || (x == p.left && y == p.top) || !unanchor_popups()) return;
+    void *widget = qt_find((uintptr_t)hwnd);
+    int at[2] = {(int)x, (int)y};
+    if (widget) qt_widget_move(widget, at);
+}
+
 static void hide_if_panel_window(HWND hwnd)
 {
     RECT r;
@@ -877,6 +1007,7 @@ static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
             || (m->message == WM_WINDOWPOSCHANGED && (((WINDOWPOS *)m->lParam)->flags & SWP_SHOWWINDOW)))) {
         hide_if_menu(m->hwnd);
         hide_if_panel_window(m->hwnd);
+        popup_shown(m->hwnd);
     } else if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGED) {
         moved(m->hwnd);
     }
@@ -1656,6 +1787,8 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
         run(pending);
         in_run = 0;
         SetEvent(done_event);
+    } else if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_POPUP) {
+        fit_popup();
     } else if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_PRESS) {
         void *action = deferred_action;
         deferred_action = NULL;
@@ -1754,6 +1887,7 @@ static int resolve(void)
             "?setAllowedAreas@DockWidgetPanel@Qtitan@@QEAAXV?$QFlags@W4DockPanelArea@Qtitan@@@@@Z");
     }
     qt_set_geometry = (SetGeometryFn)(void *)GetProcAddress(widgets, "?setGeometry@QWidget@@QEAAXAEBVQRect@@@Z");
+    qt_widget_move = (void (*)(void *, const int *))(void *)GetProcAddress(widgets, "?move@QWidget@@QEAAXAEBVQPoint@@@Z");
     qt_set_min_height = (SetIntFn)(void *)GetProcAddress(widgets, "?setMinimumHeight@QWidget@@QEAAXH@Z");
     qt_widget_layout = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?layout@QWidget@@QEBAPEAVQLayout@@XZ");
     qt_add_strut = (void (*)(void *, int))(void *)GetProcAddress(widgets, "?addStrut@QBoxLayout@@QEAAXH@Z");
