@@ -20,6 +20,7 @@ fill_spec = importlib.util.spec_from_file_location('settings_fill', FILL)
 fill = importlib.util.module_from_spec(fill_spec)
 with mock.patch.dict(sys.modules, {'xlib': types.ModuleType('xlib')}):
     fill_spec.loader.exec_module(fill)
+    import studiolog  # noqa: E402  (fill.py's sibling modules, found on the path it adds)
 
 
 class Response(io.BytesIO):
@@ -181,7 +182,7 @@ class NetworkTests(unittest.TestCase):
 
 class StudioLogTests(unittest.TestCase):
     def test_settings_requests_keep_the_universe_id(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(fill, 'LOGS', directory):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(studiolog, 'LOGS', directory):
             path = Path(directory) / 'test_Studio_1_last.log'
             path.write_text('[StudioDroid] ui\n')
             log = fill.StudioLog()
@@ -193,7 +194,7 @@ class StudioLogTests(unittest.TestCase):
                                           b'touch', b'places'])
 
     def test_file_menu_requests_keep_the_item_name(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(fill, 'LOGS', directory):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(studiolog, 'LOGS', directory):
             path = Path(directory) / 'test_Studio_1_last.log'
             path.write_text('[StudioDroid] ui\n')
             log = fill.StudioLog()
@@ -206,7 +207,7 @@ class StudioLogTests(unittest.TestCase):
             self.assertIn('About Roblox Studio', fill.STUDIO_MENU)
 
     def test_settings_requests_are_not_replayed_on_restart(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(fill, 'LOGS', directory):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(studiolog, 'LOGS', directory):
             (Path(directory) / 'test_Studio_1_last.log').write_text('[StudioDroid] experiencesettings 5\n[StudioDroid] ui\n')
             self.assertEqual(fill.StudioLog().poll(), [b'ui'])
 

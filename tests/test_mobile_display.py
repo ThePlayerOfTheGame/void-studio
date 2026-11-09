@@ -15,6 +15,7 @@ spec = importlib.util.spec_from_file_location('mobile_fill', SCRIPT)
 fill = importlib.util.module_from_spec(spec)
 with patch.dict(sys.modules, {'xlib': types.ModuleType('xlib')}):
     spec.loader.exec_module(fill)
+    import studiolog, studiodialogs, webview2  # noqa: E402  (fill.py's sibling modules, found on the path it adds)
 
 
 def window(w, h, *, x=0, y=0, name=None, depth=2, id=2):
@@ -121,14 +122,14 @@ class MobileDisplayTests(unittest.TestCase):
             self.assertEqual(self.fit.attempts, 0)
 
     def test_log_retains_play_end_after_readiness(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(fill, 'LOGS', directory):
+        with tempfile.TemporaryDirectory() as directory, patch.object(studiolog, 'LOGS', directory):
             path = Path(directory) / 'test_Studio_1_last.log'
             path.write_text('[StudioDroid] ui\n[StudioDroid] playstarting\n'
                             '[StudioDroid] play\n[StudioDroid] playend\n')
             self.assertEqual(fill.StudioLog().poll(), [b'ui', b'playstarting', b'play', b'playend'])
 
     def test_log_recovers_readiness_without_replaying_actions(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(fill, 'LOGS', directory):
+        with tempfile.TemporaryDirectory() as directory, patch.object(studiolog, 'LOGS', directory):
             path = Path(directory) / 'test_Studio_1_last.log'
             path.write_text('[StudioDroid] openfile\n[StudioDroid] ui\n')
             log = fill.StudioLog()
@@ -214,11 +215,11 @@ if __name__ == '__main__':
 class DialogCropTests(unittest.TestCase):
     def test_dialog_is_reported_with_a_margin_inside_the_screen(self):
         dlg = types.SimpleNamespace(x=300, y=700, w=470, h=160)
-        self.assertEqual(fill.dialog_crop(dlg, (1080, 1577)), 'crop 288 688 494 184 dialog')
+        self.assertEqual(studiodialogs.dialog_crop(dlg, (1080, 1577)), 'crop 288 688 494 184 dialog')
 
     def test_dialog_at_the_edge_stays_on_the_screen(self):
         dlg = types.SimpleNamespace(x=0, y=1500, w=500, h=77)
-        self.assertEqual(fill.dialog_crop(dlg, (1080, 1577)), 'crop 0 1488 512 89 dialog')
+        self.assertEqual(studiodialogs.dialog_crop(dlg, (1080, 1577)), 'crop 0 1488 512 89 dialog')
 
     def test_largest_answerable_dialog_wins(self):
         main = window(1080, 1500, depth=1, id=1, name='Roblox Studio')
@@ -243,7 +244,7 @@ class DialogMirrorTests(unittest.TestCase):
         self.assertIn('"Don\'t Save"', dialog[0])
 
     def test_read_keeps_a_dialog_with_buttons(self):
-        mirror = fill.DialogMirror()
+        mirror = studiodialogs.DialogMirror(fill.MENUS)
         done = types.SimpleNamespace(returncode=0, stdout=__import__('json').dumps(self.INFO) + '\n')
         dlg = window(360, 160, name='Roblox Studio', depth=1, id=9)
         # Qt's accessibility (studiomenu.dll) finds nothing; UI Automation (the helper) reads it.
@@ -257,11 +258,10 @@ class DialogMirrorTests(unittest.TestCase):
         self.assertEqual(info['window'], 9)
 
     def test_press_without_invoke_clicks_the_button(self):
-        mirror = fill.DialogMirror()
+        mirror = studiodialogs.DialogMirror(display=lambda: clicks)
         mirror.info = dict(self.INFO)
         clicks = types.SimpleNamespace(click=lambda x, y: clicks.at.append((x, y)), at=[])
-        with patch.object(mirror, 'helper', return_value=types.SimpleNamespace(returncode=3, stdout='')), \
-                patch.object(fill, 'display', return_value=clicks, create=True):
+        with patch.object(mirror, 'helper', return_value=types.SimpleNamespace(returncode=3, stdout='')):
             mirror.answer('dialog press 1')
         self.assertEqual(clicks.at, [(455, 715)])
         self.assertIsNone(mirror.info)
@@ -273,29 +273,29 @@ class RecoveryPromptTests(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         for name in ('Boneheads1_AutoRecovery_0.rbxl', 'Other_AutoRecovery_2.rbxl', 'notes.txt'):
             Path(self.dir.name, name).touch()
-        patcher = patch.object(fill, 'AUTOSAVES', self.dir.name)
+        patcher = patch.object(studiodialogs, 'AUTOSAVES', self.dir.name)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.dlg = window(358, 203, x=288, y=478, name='RobloxStudio', depth=1, id=7)
 
     def test_recovery_files_by_place(self):
-        self.assertEqual(fill.recovery_files('Boneheads1'), ['Boneheads1_AutoRecovery_0.rbxl'])
-        self.assertEqual(sorted(fill.recovery_files()), ['Boneheads1_AutoRecovery_0.rbxl', 'Other_AutoRecovery_2.rbxl'])
+        self.assertEqual(studiodialogs.recovery_files('Boneheads1'), ['Boneheads1_AutoRecovery_0.rbxl'])
+        self.assertEqual(sorted(studiodialogs.recovery_files()), ['Boneheads1_AutoRecovery_0.rbxl', 'Other_AutoRecovery_2.rbxl'])
 
     def test_prompt_of_a_place_with_a_recovery_copy(self):
         buttons = [[508, 641, 55, 24], [574, 641, 50, 24]]
-        with patch.object(fill, 'button_row', return_value=buttons):
-            info = fill.recovery_prompt(self.dlg, r'C:\users\user\Documents\Places\Boneheads1.rbxl - Roblox Studio')
+        with patch.object(studiodialogs, 'button_row', return_value=buttons):
+            info = studiodialogs.recovery_prompt(self.dlg, r'C:\users\user\Documents\Places\Boneheads1.rbxl - Roblox Studio')
         self.assertEqual([b['name'] for b in info['buttons']], ['Review', 'Ignore'])
         self.assertEqual(info['buttons'][1]['rect'], [574, 641, 50, 24])
         self.assertEqual(info['via'], 'qt')   # answered by clicking where Studio drew the button
         self.assertIn('Boneheads1', info['text'][0])
 
     def test_no_prompt_without_a_recovery_copy_or_two_buttons(self):
-        with patch.object(fill, 'button_row', return_value=[[1, 2, 3, 4], [5, 6, 7, 8]]):
-            self.assertIsNone(fill.recovery_prompt(self.dlg, 'C:/Places/ClassicObby1.rbxl - Roblox Studio'))
-        with patch.object(fill, 'button_row', return_value=[[1, 2, 3, 4]]):
-            self.assertIsNone(fill.recovery_prompt(self.dlg, 'C:/Places/Boneheads1.rbxl - Roblox Studio'))
+        with patch.object(studiodialogs, 'button_row', return_value=[[1, 2, 3, 4], [5, 6, 7, 8]]):
+            self.assertIsNone(studiodialogs.recovery_prompt(self.dlg, 'C:/Places/ClassicObby1.rbxl - Roblox Studio'))
+        with patch.object(studiodialogs, 'button_row', return_value=[[1, 2, 3, 4]]):
+            self.assertIsNone(studiodialogs.recovery_prompt(self.dlg, 'C:/Places/Boneheads1.rbxl - Roblox Studio'))
 
 
 class ScriptWindowTests(unittest.TestCase):
@@ -340,10 +340,10 @@ class OrphanWebViewTests(unittest.TestCase):
     BROWSER = (4, r'C:\webview2\155\msedgewebview2.exe --embedded-browser-webview=1')
 
     def test_helpers_without_their_browser_are_ended(self):
-        self.assertEqual(fill.orphan_webview([self.GPU, (9, 'RobloxStudioBeta.exe')]), [5])
+        self.assertEqual(webview2.orphan_webview([self.GPU, (9, 'RobloxStudioBeta.exe')]), [5])
 
     def test_helpers_of_a_running_browser_stay(self):
-        self.assertEqual(fill.orphan_webview([self.BROWSER, self.GPU]), [])
+        self.assertEqual(webview2.orphan_webview([self.BROWSER, self.GPU]), [])
 
 
 class SettingsApiTests(unittest.TestCase):

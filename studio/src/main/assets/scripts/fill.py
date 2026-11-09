@@ -15,9 +15,6 @@ import os
 import re
 import math
 import json
-import shlex
-import signal
-import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
@@ -28,16 +25,15 @@ import xlib  # noqa: E402
 from controlbridge import Controls  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
 import pluginicons  # noqa: E402
+from studiolog import LOGS, SIGNIN, StudioLog  # noqa: E402
+from studiodialogs import DialogMirror, dialog_crop  # noqa: E402
+from webview2 import reap_webview  # noqa: E402
+from appcommands import request, read_command, take_command, write_command, clear_command, plugin_command  # noqa: E402
 
 MODE = '/tmp/studio-droid-mode'
 THEME = '/tmp/studio-droid-theme'
-CLOSING = '/tmp/studio-droid-closing'  # studio.sh close: when Studio was last asked to close
-REQUEST = '/tmp/studio-droid-request'   # for the app: "places" (the touch layout asks for the place picker)
-COMMAND = '/tmp/studio-droid-command'    # native mobile chrome: play/pause/stop/client/server, plugin actions
 SCRIPT_DOC = '/tmp/studio-droid-script.json'        # the open script, from the touch plugin, for the app's editor
 SCRIPT_EDIT = '/tmp/studio-droid-script-edit.json'  # the app editor's latest edit, for the touch plugin
-LOGS = os.path.expanduser(os.environ.get('WINEPREFIX', '/root/prefix')) + '/drive_c/users/' + os.environ.get('USER', 'user') \
-    + '/AppData/Local/Roblox/logs'
 CROP = '/tmp/studio-droid-crop'
 # The X screen size. The persistent Windows helper reads it: Wine's monitor list in that long-running
 # process does not follow the app's portrait/landscape resolution changes.
@@ -48,10 +44,6 @@ XD = None
 LAST_SCREEN = None
 SIDE = 0              # mobile mode: the X screen's strip right of Studio's window for Explorer and Properties
 TESTING = False
-# While the app shows Studio's sign-in page (it creates this file), the page's card for the app's portrait
-# layout: "signin X Y W H" in X pixels, else ''.
-SIGNIN = '/tmp/studio-droid-signin'
-STUDIO_START = '/tmp/studio-droid-studio-start'   # touched by studio.sh as it starts Studio
 SIGNIN_CARD = ''
 MENUS = StudioMenus()
 MENUS_CHECK = [0.0, None]   # next check time, the running check
@@ -240,229 +232,7 @@ def dialog_window(tree, main):
     return max(found, key=lambda w: w.w * w.h, default=None)
 
 
-def dialog_crop(dlg, size, margin=12):
-    """The dialog plus a margin, kept on the screen: the app fits it on the phone so it can be tapped."""
-    x0, y0 = max(0, dlg.x - margin), max(0, dlg.y - margin)
-    x1, y1 = min(size[0], dlg.x + dlg.w + margin), min(size[1], dlg.y + dlg.h + margin)
-    return 'crop %d %d %d %d dialog' % (x0, y0, x1 - x0, y1 - y0)
-
-
-class DialogMirror:
-    """A Studio dialog read for the app's native sheet: its title, texts, buttons and checkboxes, from
-    studiodialog.exe (UI Automation). Read once per dialog (a few tries while Qt fills it in); None
-    when it can't be read, and the app shows Studio's dialog itself, zoomed, as before."""
-    def __init__(self):
-        self.key, self.info, self.tries, self.next = None, None, 0, 0.0
-
-    def helper(self, *args, timeout=10):
-        wine, exe = os.environ.get('WINE'), os.environ.get('STUDIODIALOG')
-        if not wine or not exe or not os.path.isfile(exe):
-            return None
-        try:
-            return subprocess.run(shlex.split(wine) + [exe] + [str(a) for a in args], capture_output=True,
-                                  timeout=timeout, text=True, errors='replace')
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-
-    def read(self, dlg, main_name=None):
-        """The dialog's contents if read, else None; a read runs in the background (UI Automation takes seconds
-        under Wine): the loop keeps reporting meanwhile, so the app learns at once when the dialog closes
-        (a place opening behind a "Save changes?" prompt got its loading cover back seconds late)."""
-        key = (dlg.id, dlg.name, dlg.w, dlg.h)
-        if key != self.key:
-            self.key, self.info, self.tries, self.next = key, None, 0, 0.0
-        now = time.monotonic()
-        busy = getattr(self, 'thread', None) is not None and self.thread.is_alive()
-        if self.info is None and self.tries < 4 and now >= self.next and not busy:
-            self.tries += 1
-            self.next = now + 1.5
-
-            def work(key=key, name=dlg.name, w=dlg.w, h=dlg.h, window=dlg.id):
-                # Qt's own accessibility first (studiomenu.dll): UI Automation under Wine is slow and
-                # finds nothing in some of Studio's dialogs.
-                info = MENUS.ask('dialog %d %d' % (w, h))
-                if info and info.get('buttons'):
-                    info['via'] = 'qt'
-                else:
-                    info = (save_prompt(dlg, main_name) or recovery_prompt(dlg, main_name)) if info is not None else None
-                if not info:
-                    done = self.helper('read', name, w, h)
-                    try:
-                        info = json.loads(done.stdout.strip().splitlines()[-1]) if done and done.returncode == 0 else None
-                    except (ValueError, IndexError):
-                        info = None
-                if info and info.get('buttons') and self.key == key:
-                    info['window'] = window
-                    self.info = info
-            self.thread = threading.Thread(target=work, name='dialog read', daemon=True)
-            self.thread.start()
-        return self.info
-
-    def reading(self):
-        """Still trying to read the dialog: the app shows a plain background, not Studio's dialog, meanwhile."""
-        busy = getattr(self, 'thread', None) is not None and self.thread.is_alive()
-        return self.info is None and (busy or self.tries < 4)
-
-    def answer(self, cmd):
-        """"dialog press N" / "dialog toggle N" from the app's sheet, on the dialog last read."""
-        parts = cmd.split()
-        info = self.info
-        if not info or len(parts) != 3 or parts[1] not in ('press', 'toggle') or not parts[2].isdigit():
-            return
-        n = int(parts[2])
-        # Read through Qt (no UI Automation patterns): a click where Studio drew it, as for a missing Invoke.
-        done = None if info.get('via') == 'qt' else \
-            self.helper(parts[1], info['title'], info['rect'][2], info['rect'][3], n)
-        if not done or done.returncode != 0:
-            items = info.get('buttons' if parts[1] == 'press' else 'checks', [])
-            if n < len(items):
-                x, y, w, h = items[n]['rect']
-                display().click(x + w // 2, y + h // 2)
-        if parts[1] == 'toggle':
-            self.key = None   # read again: the checkbox changed
-        else:
-            self.info = None
-            self.next = time.monotonic() + 1.0
-
-
-DIALOG = DialogMirror()
-
-
-def button_row(x, y, w, h):
-    """The buttons along the bottom of a dialog Studio draws as one surface, as [x, y, w, h] in X pixels,
-    left to right: runs of non-background pixels on the lower rows, apart by a background gap."""
-    xd = xlib.Display()
-    try:
-        top = y + h // 2
-        rows = xd.pixels(x, top, w, h - h // 2)
-    finally:
-        xd.close()
-    if not rows:
-        return []
-    counts = {}
-    for row in rows:
-        for px in row:
-            counts[px] = counts.get(px, 0) + 1
-    bg = max(counts, key=counts.get)   # the content's own colour, around the buttons
-    margin = max(4, w // 40)
-
-    def runs(row):
-        out, start = [], None
-        for i in range(margin, w - margin):
-            on = sum(abs(a - b) for a, b in zip(row[i], bg)) > 24
-            if on and start is None:
-                start = i
-            elif not on and start is not None:
-                out.append((start, i - start))
-                start = None
-        return [r for r in out if r[1] >= 24]   # buttons, not text specks or a frame line
-
-    found = [runs(row) for row in rows]
-    best_y = max(range(len(rows)), key=lambda k: len(found[k]))   # the first row with the most runs
-    best = found[best_y]
-    if not best:
-        return []
-    # The buttons' height: the rows around best_y where the first button's left edge is still filled
-    # (its label breaks the runs on the rows it crosses).
-    edge = best[0][0] + 3
-
-    def filled(k):
-        return sum(abs(a - b) for a, b in zip(rows[k][edge], bg)) > 24
-    first = last = best_y
-    while first > 0 and filled(first - 1):
-        first -= 1
-    while last < len(rows) - 1 and filled(last + 1):
-        last += 1
-    return [[x + bx, top + first, bw, last - first + 1] for bx, bw in best]
-
-
-def save_prompt(dlg, main_name):
-    """Studio's "Save changes?" prompt when the app asked Studio to close: it is drawn as one surface
-    (no text or buttons for UI Automation or Qt's accessibility), so its known contents with the
-    buttons where they are drawn. None for anything else (shown zoomed, as before)."""
-    try:
-        with open(CLOSING) as f:
-            asked = float(f.read().strip())
-    except (OSError, ValueError):
-        return None
-    if dlg.name != 'RobloxStudio' or not 0 <= time.time() - asked <= 120:
-        return None
-    buttons = button_row(dlg.x, dlg.y, dlg.w, dlg.h)
-    if len(buttons) != 3:
-        return None
-    place = re.split(r'[\\/]', (main_name or '').replace(' - Roblox Studio', '').strip())[-1]
-    return {'title': 'Save changes?', 'rect': [dlg.x, dlg.y, dlg.w, dlg.h], 'via': 'qt',
-            'text': ['Save changes to %s?' % place if place else 'Save your changes before closing?'],
-            'buttons': [{'name': n, 'rect': r, 'enabled': True} for n, r in zip(("Save", "Don't Save", "Cancel"), buttons)],
-            'checks': []}
-
-
-AUTOSAVES = os.path.join(os.path.dirname(LOGS), 'RobloxStudio', 'AutoSaves')
-
-
-def recovery_files(place=None):
-    """Studio's auto-recovery copies (AutoSaves/<place>_AutoRecovery_<n>.rbxl), of PLACE or of any place."""
-    try:
-        names = os.listdir(AUTOSAVES)
-    except OSError:
-        return []
-    return [n for n in names if re.fullmatch(r'(.+)_AutoRecovery_\d+\.rbxl', n)
-            and (place is None or n.rsplit('_AutoRecovery_', 1)[0] == place)]
-
-
-def recovery_prompt(dlg, main_name):
-    """Studio's "Auto Recovery File Found" prompt, shown when a place with an auto-recovery copy opens. Like
-    the save prompt it is drawn as one surface with nothing for Qt or UI Automation to read, so its known
-    contents with the buttons where they are drawn (Review, Ignore). None for anything else."""
-    if dlg.name != 'RobloxStudio':
-        return None
-    place = re.split(r'[\\/]', (main_name or '').replace(' - Roblox Studio', '').strip())[-1]
-    place = re.sub(r'\.rbxlx?$', '', place) if place and place != 'Roblox Studio' else None
-    if not recovery_files(place):   # (the main window can still be titled "Roblox Studio" while it opens)
-        return None
-    buttons = button_row(dlg.x, dlg.y, dlg.w, dlg.h)
-    if len(buttons) != 2:
-        return None
-    return {'title': 'Recovered work found', 'rect': [dlg.x, dlg.y, dlg.w, dlg.h], 'via': 'qt',
-            'text': ['Studio kept a recovery copy of %s that may have newer work than the saved file.'
-                     % (place or 'this place'),
-                     'Review opens the copy. Ignore opens the saved file.'],
-            'buttons': [{'name': n, 'rect': r, 'enabled': True} for n, r in zip(('Review', 'Ignore'), buttons)],
-            'checks': []}
-
-
-def orphan_webview(procs=None):
-    """WebView2 helpers (--type=gpu-process, renderer...) whose browser process is gone. Studio's WebView2
-    browser exits after the start page or sign-in but its GPU process stayed, holding 618 MB of a 6 GB
-    POCO F1 that a large place needed. PROCS: [(pid, cmdline)], read from /proc when None."""
-    if procs is None:
-        procs = []
-        for entry in os.listdir('/proc'):
-            if entry.isdigit():
-                try:
-                    with open('/proc/%s/cmdline' % entry, 'rb') as f:
-                        procs.append((int(entry), f.read().replace(b'\0', b' ').decode(errors='replace')))
-                except OSError:
-                    continue
-    webview = [(pid, cmd) for pid, cmd in procs if 'msedgewebview2.exe' in cmd]
-    if any('--type=' not in cmd for _, cmd in webview):
-        return []
-    return [pid for pid, _ in webview]
-
-
-WEBVIEW_CHECK = [0.0]
-
-
-def reap_webview():
-    if time.monotonic() < WEBVIEW_CHECK[0]:
-        return
-    WEBVIEW_CHECK[0] = time.monotonic() + 10
-    for pid in orphan_webview():
-        try:
-            os.kill(pid, signal.SIGKILL)
-            print('[studio-droid] ended WebView2 helper %d (its browser had exited)' % pid, flush=True)
-        except OSError:
-            pass
+DIALOG = DialogMirror(MENUS, lambda: display())
 
 
 def plugin_init_dialog(tree, main):
@@ -475,122 +245,6 @@ def fills(g, size):
     """Studio's window covers the screen: it starts at the left edge, is as wide, and reaches the bottom
     (its X window can start a little lower: Studio's menu bar is outside it)."""
     return bool(g) and abs(g[0]) <= 2 and abs(g[2] - size[0]) <= 12 and size[1] - 60 <= g[1] + g[3] <= size[1] + 12
-
-
-def request(what):
-    with open(REQUEST + '.part', 'w') as f:
-        f.write(what + '\n')
-    os.replace(REQUEST + '.part', REQUEST)
-
-
-def read_command():
-    try:
-        with open(COMMAND) as stream:
-            return stream.read().strip()
-    except OSError:
-        return ''
-
-
-def take_command():
-    """The command, taken (renamed away, then read): a newer one the app writes meanwhile is a new file, where
-    reading then removing the file had removed it unread (a quick tap on another tab was lost)."""
-    taken = COMMAND + '.taken'
-    try:
-        os.replace(COMMAND, taken)
-    except OSError:
-        return ''
-    try:
-        with open(taken) as stream:
-            return stream.read().strip()
-    except OSError:
-        return ''
-    finally:
-        try:
-            os.remove(taken)
-        except OSError:
-            pass
-
-
-def write_command(cmd):
-    """A command as the app writes them, for the touch plugin to take (fill.py's own fallbacks)."""
-    try:
-        with open(COMMAND + '.part', 'w') as f:
-            f.write(cmd)
-        os.replace(COMMAND + '.part', COMMAND)
-    except OSError:
-        pass
-
-
-def clear_command():
-    try:
-        os.remove(COMMAND)
-    except OSError:
-        pass
-
-
-def plugin_command(cmd):
-    """Commands the touch plugin handles (the rest are Studio-level, handled here)."""
-    return cmd in ('hideui', 'showui', 'undo', 'redo', 'play', 'file', 'parts', 'insertobject', 'closescript',
-                   'pluginui', 'pluginpress', 'closepluginui') \
-        or cmd.startswith(('tool:', 'tab:', 'play:', 'tapat ', 'scripttab ', 'openscript ', 'closetab '))
-
-
-def studio_log(path):
-    """Whether the log was started by the current Studio (studio.sh stamps each start)."""
-    try:
-        return os.path.getctime(path) >= os.path.getmtime(STUDIO_START) - 2
-    except OSError:
-        return False
-
-
-class StudioLog:
-    """Requests the touch plugin prints ("[StudioDroid] places"): Studio writes its output to its log."""
-    def __init__(self):
-        self.path, self.pos = None, 0
-
-    def poll(self):
-        try:
-            newest = max((os.path.join(LOGS, n) for n in os.listdir(LOGS) if n.endswith('_last.log') and '_Studio_' in n),
-                         key=os.path.getmtime)
-        except (OSError, ValueError):
-            return []
-        try:
-            length = os.path.getsize(newest)
-            fresh = newest != self.path or length < self.pos
-            if fresh:
-                self.path, self.pos = newest, 0
-            with open(newest, 'rb') as f:
-                f.seek(self.pos)
-                data = f.read(65536)
-        except OSError:
-            return []
-        self.pos += len(data)
-        # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
-        # File > NAME through Studio's menu ("menu NAME", "export NAME") carries the item's name.
-        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export|tabs) [^\r\n]+|\w+)', data)
-        # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
-        # auth code arriving). Studio's page turns white from here until the app leaves it.
-        if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
-            events.append(b'signedin')
-        # Only this Studio's log: until it creates one, the newest is the previous session's.
-        if re.search(rb'login \[end\]\[failure\]', data) and studio_log(newest):
-            events.append(b'signedout')
-        if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
-            try:
-                if os.path.getmtime(newest) >= os.path.getmtime(SIGNIN):
-                    events.append(b'signinready')
-            except OSError:
-                pass
-        if fresh:
-            # Recover layout/play readiness on helper restart, but never replay old file/place actions.
-            keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
-            keep.extend([e for e in events if e in (b'script', b'noscript')][-1:])
-            keep.extend([e for e in events if e.startswith(b'tabs ')][-1:])
-            keep.extend([e for e in events if e == b'pluginui0' or e.startswith(b'pluginui ')][-1:])
-            keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
-            keep.extend(e for e in events if e in (b'signinready', b'signedin', b'signedout'))
-            events = keep
-        return events
 
 
 def home_page(main):

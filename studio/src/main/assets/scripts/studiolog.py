@@ -1,0 +1,68 @@
+"""Studio's own log, read as it grows: the touch plugin's "[StudioDroid] ..." requests and the sign-in events."""
+import os
+import re
+
+LOGS = os.path.expanduser(os.environ.get('WINEPREFIX', '/root/prefix')) + '/drive_c/users/' + os.environ.get('USER', 'user') \
+    + '/AppData/Local/Roblox/logs'
+# While the app shows Studio's sign-in page (it creates this file), the page's card for the app's portrait
+# layout: "signin X Y W H" in X pixels, else ''.
+SIGNIN = '/tmp/studio-droid-signin'
+STUDIO_START = '/tmp/studio-droid-studio-start'   # touched by studio.sh as it starts Studio
+
+
+def studio_log(path):
+    """Whether the log was started by the current Studio (studio.sh stamps each start)."""
+    try:
+        return os.path.getctime(path) >= os.path.getmtime(STUDIO_START) - 2
+    except OSError:
+        return False
+
+
+class StudioLog:
+    """Requests the touch plugin prints ("[StudioDroid] places"): Studio writes its output to its log."""
+    def __init__(self):
+        self.path, self.pos = None, 0
+
+    def poll(self):
+        try:
+            newest = max((os.path.join(LOGS, n) for n in os.listdir(LOGS) if n.endswith('_last.log') and '_Studio_' in n),
+                         key=os.path.getmtime)
+        except (OSError, ValueError):
+            return []
+        try:
+            length = os.path.getsize(newest)
+            fresh = newest != self.path or length < self.pos
+            if fresh:
+                self.path, self.pos = newest, 0
+            with open(newest, 'rb') as f:
+                f.seek(self.pos)
+                data = f.read(65536)
+        except OSError:
+            return []
+        self.pos += len(data)
+        # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
+        # File > NAME through Studio's menu ("menu NAME", "export NAME") carries the item's name.
+        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export|tabs) [^\r\n]+|\w+)', data)
+        # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
+        # auth code arriving). Studio's page turns white from here until the app leaves it.
+        if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
+            events.append(b'signedin')
+        # Only this Studio's log: until it creates one, the newest is the previous session's.
+        if re.search(rb'login \[end\]\[failure\]', data) and studio_log(newest):
+            events.append(b'signedout')
+        if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
+            try:
+                if os.path.getmtime(newest) >= os.path.getmtime(SIGNIN):
+                    events.append(b'signinready')
+            except OSError:
+                pass
+        if fresh:
+            # Recover layout/play readiness on helper restart, but never replay old file/place actions.
+            keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
+            keep.extend([e for e in events if e in (b'script', b'noscript')][-1:])
+            keep.extend([e for e in events if e.startswith(b'tabs ')][-1:])
+            keep.extend([e for e in events if e == b'pluginui0' or e.startswith(b'pluginui ')][-1:])
+            keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
+            keep.extend(e for e in events if e in (b'signinready', b'signedin', b'signedout'))
+            events = keep
+        return events

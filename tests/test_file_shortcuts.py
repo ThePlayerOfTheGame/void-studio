@@ -14,6 +14,7 @@ spec = importlib.util.spec_from_file_location('shortcut_fill', SCRIPTS / 'fill.p
 fill = importlib.util.module_from_spec(spec)
 with patch.dict(sys.modules, {'xlib': types.ModuleType('xlib')}):
     spec.loader.exec_module(fill)
+    import studiolog  # noqa: E402  (fill.py's sibling modules, found on the path it adds)
 
 S, P = 0x73, 0x70
 
@@ -59,7 +60,7 @@ class FileShortcutTests(unittest.TestCase):
             self.assertFalse(fill.plugin_command(name))
 
     def test_log_requests_arrive_once_and_never_replay(self):
-        with tempfile.TemporaryDirectory() as logs, patch.object(fill, 'LOGS', logs):
+        with tempfile.TemporaryDirectory() as logs, patch.object(studiolog, 'LOGS', logs):
             path = os.path.join(logs, '0.1_Studio_1_last.log')
             with open(path, 'w') as f:
                 f.write('[StudioDroid] save\n')
