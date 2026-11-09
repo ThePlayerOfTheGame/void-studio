@@ -118,7 +118,8 @@ public final class MobileOverlay {
     static final boolean APP_SCRIPT_EDITOR = false;
     private static volatile int[] toolCrop, toolSize;
     /** A document tab just tapped: what it shows (the script window or the 3D view), at once, until fill.py reports
-     * Studio caught up (or 3 s). The script window lives in the panel strip, so neither has to wait for Studio. */
+     * Studio caught up and 1.5 s more (or 3 s). The script window lives in the panel strip, so neither has to wait
+     * for Studio. */
     private static Boolean scriptShownNow;
     private static long scriptShownUntil;
     /** A document tab just tapped (a script's id, or "" for the place): raised at once, before Studio reports it
@@ -1468,10 +1469,15 @@ public final class MobileOverlay {
         showDialogWait(activity, (menuJob || dialogReading) && sheetKey == null && !playReady);
         scriptTabsText = tabs;
         if (scriptShownNow != null) {
-            if (script == scriptShownNow || android.os.SystemClock.uptimeMillis() > scriptShownUntil)
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now > scriptShownUntil)
                 scriptShownNow = null;   // caught up (or never will)
-            else
+            else {
+                // Caught up: still kept a moment (Studio's active script can drop out once more as its window
+                // is placed, which showed the 3D view between the script and the script again).
+                if (script == scriptShownNow) scriptShownUntil = Math.min(scriptShownUntil, now + 1500);
                 script = scriptShownNow;
+            }
         }
         toolSize = tool != null && tool[0] > 100 && tool[1] > 100 ? tool : null;
         updateTabStrip(activity);

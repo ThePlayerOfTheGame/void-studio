@@ -56,6 +56,11 @@ SIGNIN_CARD = ''
 MENUS = StudioMenus()
 MENUS_CHECK = [0.0, None]   # next check time, the running check
 SCRIPT = False      # a script is open in Studio's editor (the touch plugin's "script"/"noscript")
+# A "noscript" counts once it has lasted NOSCRIPT_SETTLE seconds: as a script's window is floated or a panel's tab
+# changes, Studio's active script is gone for a moment ("script", "noscript", "script"), and with the two lines
+# read in different looks the app showed the script, the 3D view, then the script again.
+NOSCRIPT_SETTLE = 0.8
+NOSCRIPT_AT = [None]
 TABS = ''           # Studio's open script tabs, JSON from the touch plugin ("tabs [...]"), for the app's tab strip
 PLUGIN_UI = ''      # title of the plugin panel opened from the app's Plugins ribbon ("pluginui TITLE"/"pluginui0")
 SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
@@ -1228,6 +1233,15 @@ def arrange_script_window(target, phone_w, screen, active):
     the tab strip (smaller by panel_scale, the app shows it larger). Each script gets a window of its own there,
     made once, the windows stacked: switching scripts raises one (studiomenu.dll showplace), nothing docked back
     or made again (slow, and the app showed Studio's own editor, smaller, while it happened)."""
+    started = time.monotonic()
+
+    def reactivate():
+        # Floated, the script is no longer Studio's active one ("noscript": the app went back to the 3D view,
+        # then to the script when something made it active again): made so again, unless another tab was
+        # tapped meanwhile.
+        if active and SCRIPT_WINDOW.get('view_at', 0) < started and SCRIPT_WINDOW.get('target') in (None, active):
+            raise_x((MENUS.ask('showplace ' + active, timeout=6) or {}).get('xid'))
+
     try:
         info = MENUS.ask('scriptwindow', timeout=6) or {}
         if 'rect' not in info:
@@ -1247,6 +1261,7 @@ def arrange_script_window(target, phone_w, screen, active):
                 ww, wh = SCRIPT_WINDOW.get('size') or (W + SCRIPT_CHROME[0], H + SCRIPT_CHROME[1])
                 MENUS.ask('floatscript %d 4 %d %d %s' % (sx, ww, wh, active), timeout=6)
                 time.sleep(0.5)
+                reactivate()
         if info.get('rect') is None:
             # The window gets its final size as it is made: Qtitan's resize frame (4 px strips around it) stays
             # where the window was first put, so a window resized afterwards had a black strip across the
@@ -1268,6 +1283,7 @@ def arrange_script_window(target, phone_w, screen, active):
                 SCRIPT_CHROME[:] = [max(0, ww - editor[2]), max(0, wh - editor[3])]
                 MENUS.ask('dockscript', timeout=6)
                 time.sleep(0.8)
+            reactivate()
             info = MENUS.ask('scriptwindow', timeout=6) or {}
         elif not info.get('visible'):
             MENUS.ask('showscript', timeout=6)
@@ -1512,7 +1528,7 @@ def tab_commands():
                 x, y = (int(v) for v in cmd.split()[1:3])
             except ValueError:
                 x = y = -1
-            SCRIPT_WINDOW['target'] = None
+            SCRIPT_WINDOW['target'], SCRIPT_WINDOW['view_at'] = None, time.monotonic()
             show_place(PLACE_CAPTION[0], x, y)
         elif cmd:
             write_command(cmd)   # another command the app wrote just then: left for whoever takes it
@@ -1618,14 +1634,24 @@ def main():
         if log.path != log_path:
             log_path, ui = log.path, False
             PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
+            NOSCRIPT_AT[0] = None
+        if NOSCRIPT_AT[0] is not None and time.monotonic() - NOSCRIPT_AT[0] >= NOSCRIPT_SETTLE \
+                and b'script' not in events and not SCRIPT_WINDOW['busy']:   # (not while it is being floated)
+            SCRIPT, NOSCRIPT_AT[0] = False, None
+            SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
         for what in events:
             if what in (b'places', b'closeplace', b'openfile', b'import', b'importmodel', b'desktop') \
                     or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
                 PLAY = False
                 request(what.decode())
-            elif what in (b'script', b'noscript'):
-                SCRIPT = what == b'script'
-                SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = SCRIPT, not SCRIPT
+            elif what == b'script':
+                SCRIPT, NOSCRIPT_AT[0] = True, None
+                SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = True, False
+            elif what == b'noscript':
+                if SCRIPT and NOSCRIPT_AT[0] is None:
+                    NOSCRIPT_AT[0] = time.monotonic()
+                elif not SCRIPT:
+                    SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
             elif what.startswith(b'tabs '):
                 TABS = what[5:].decode(errors='replace').strip()
                 SCRIPT_WINDOW['want'] = SCRIPT_WINDOW['want'] or SCRIPT
