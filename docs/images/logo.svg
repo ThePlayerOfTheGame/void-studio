@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Void Studio">
+<g transform="translate(256.0 256.0)">
+<defs>
+<linearGradient id="logo-l" x1="0" y1="-142.0" x2="0" y2="142.0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#D3E3D2"/><stop offset="1" stop-color="#9EBB9F"/></linearGradient>
+<linearGradient id="logo-d" x1="0" y1="-142.0" x2="0" y2="142.0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#5FA27D"/><stop offset="1" stop-color="#3B6E52"/></linearGradient>
+<clipPath id="logo-up"><path d="M-418.512,-433.575 L433.575,418.512 L426.044,-426.044 Z"/></clipPath><clipPath id="logo-lo"><path d="M-433.575,-418.512 L418.512,433.575 L-426.044,426.044 Z"/></clipPath>
+<mask id="logo-hole" maskUnits="userSpaceOnUse" x="-284" y="-284" width="568" height="568"><rect x="-284" y="-284" width="568" height="568" fill="#fff"/><path d="M-78.463,0 a78.463,78.463 0 1,0 156.926,0 a78.463,78.463 0 1,0 -156.926,0 Z" fill="#000"/></mask>
+<filter id="logo-sh" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur in="SourceAlpha" stdDeviation="14.20"/><feOffset dy="11.36"/><feComponentTransfer><feFuncA type="linear" slope=".3"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs>
+<g filter="url(#logo-sh)">
+<g transform="rotate(15)">
+<g mask="url(#logo-hole)">
+<path d="M-133.494,-142.015 H133.494 A8.521,8.521 0 0 1 142.015,-133.494 V133.494 A8.521,8.521 0 0 1 133.494,142.015 H-133.494 A8.521,8.521 0 0 1 -142.015,133.494 V-133.494 A8.521,8.521 0 0 1 -133.494,-142.015 Z" fill="url(#logo-l)" clip-path="url(#logo-up)"/>
+<path d="M-133.494,-142.015 H133.494 A8.521,8.521 0 0 1 142.015,-133.494 V133.494 A8.521,8.521 0 0 1 133.494,142.015 H-133.494 A8.521,8.521 0 0 1 -142.015,133.494 V-133.494 A8.521,8.521 0 0 1 -133.494,-142.015 Z" fill="url(#logo-d)" clip-path="url(#logo-lo)"/>
+</g>
+<path d="M-66.747,0 a66.747,66.747 0 1,0 133.494,0 a66.747,66.747 0 1,0 -133.494,0 Z M-44.025,0 a44.025,44.025 0 1,1 88.049,0 a44.025,44.025 0 1,1 -88.049,0 Z" fill-rule="evenodd" fill="url(#logo-d)" clip-path="url(#logo-up)"/>
+<path d="M-66.747,0 a66.747,66.747 0 1,0 133.494,0 a66.747,66.747 0 1,0 -133.494,0 Z M-44.025,0 a44.025,44.025 0 1,1 88.049,0 a44.025,44.025 0 1,1 -88.049,0 Z" fill-rule="evenodd" fill="url(#logo-l)" clip-path="url(#logo-lo)"/>
+<path d="M-24.142,0 a24.142,24.142 0 1,0 48.285,0 a24.142,24.142 0 1,0 -48.285,0 Z" fill="#D3E3D2"/>
+</g></g>
+</g></svg>

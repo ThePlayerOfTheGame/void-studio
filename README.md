@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/images/banner.svg" width="100%" alt="Void Studio: Roblox Studio on your Android phone">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/banner-light.svg">
+    <img src="docs/images/banner-dark.svg" width="100%" alt="Void Studio: Roblox Studio on your Android phone">
+  </picture>
 </p>
 
 <p align="center">
@@ -14,6 +17,7 @@
 <p align="center">
   <a href="#what-it-does">Features</a> &nbsp;•&nbsp;
   <a href="#requirements">Requirements</a> &nbsp;•&nbsp;
+  <a href="#performance">Performance</a> &nbsp;•&nbsp;
   <a href="#how-it-works">How it works</a> &nbsp;•&nbsp;
   <a href="#building">Building</a> &nbsp;•&nbsp;
   <a href="CREDITS.md">Credits</a>
@@ -47,7 +51,8 @@ layout or use the full desktop window. No root needed.
   - **Memory:** phones under 6 GB of RAM run with leaner settings.
 - **Has two ways to edit:**
   - **Mobile mode:** Studio's 3D view with a touch layout, a script editor, plugin menus and
-    multi-touch in Play.
+    multi-touch in Play. Studio's own dialogs open over the place, as on a desktop, or as the
+    app's own sheet.
   - **Desktop mode:** the complete Studio window, for a mouse and keyboard or a larger screen.
 - **Keeps your sign-in and places through updates** to Studio, Wine or the app.
 
@@ -68,6 +73,18 @@ The project has been tested on these:
 | POCO F1 | Snapdragon 845, 6 GB | FEX + Turnip; works |
 | Android emulator | x86_64 with lavapipe, 4 GB | Works |
 | Galaxy A20 | Exynos 7904, Mali, 3 GB | box64 + lavapipe; reaches sign-in, runs out of memory |
+
+## Performance
+
+Studio is a desktop program translated from x86 and drawn through a translated Direct3D, so a phone has
+to work hard. What the app does to keep it usable:
+
+| | |
+|---|---|
+| **Rest when idle** | After 20 s without a touch, and whenever the app leaves the screen, Studio is told it lost the focus, which starts its own render throttle. An idle Studio otherwise kept a POCO F1's big cores busy until they overheated and dropped to half speed. |
+| **GPU path** | Turnip draws straight to memory (no tile flicker), frames are presented with MAILBOX so none tears, and the X server's copy reads cached buffers. About 55 frames/s while turning the camera on a Snapdragon 845. |
+| **Memory tiers** | Under 6 GB, or with *Memory saver* on: fewer DXVK and software-rendering threads, a small video-memory budget, single-process WebView2, a plainer edit view and a lean built-in plugin set. |
+| **Less to load** | Mobile mode sets aside Studio's built-in plugins it never shows, and Studio's crash uploader is stopped once Studio is up (about 100 MB). |
 
 ## How it works
 
