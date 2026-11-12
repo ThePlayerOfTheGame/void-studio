@@ -88,6 +88,21 @@ static const unsigned char CONTEXT_MASK[] = {
     0,0,0,0,
     1,1,1,1,1,1,1,1,1,1,1,1,1,1
 };
+/* The same getter as Studio 0.747 (version-63eb6055af4e4688, 0x146b8e2d0) compiles it: rsi saved too,
+ * the TLS index loaded into eax and scaled by an lea. Same job: type 3 has its own context, any other
+ * type (4 included) gets the shared one. */
+static const unsigned char CONTEXT_SIGNATURE_747[] = {
+    0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x20,0x8b,0xf9,0x8b,0x05,
+    0x00,0x00,0x00,0x00,
+    0x48,0x8d,0x1c,0xc5,0x00,0x00,0x00,0x00,0xbe,0x28,0x00,0x00,0x00,
+    0x65,0x48,0x8b,0x04,0x25,0x58,0x00,0x00,0x00
+};
+static const unsigned char CONTEXT_MASK_747[] = {
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    0,0,0,0,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1
+};
 
 static int text_section(Runtime *r, unsigned char **data, size_t *size) {
     IMAGE_DOS_HEADER dos;
@@ -138,13 +153,67 @@ static uintptr_t scan_signature(const unsigned char *data, size_t size,
     return count ? found : 0;
 }
 
+/* When neither prologue above matches (Studio recompiled the getter again), the getter is recognised by
+ * what it does instead: a function near the send routine (SHAPE_WINDOW either side) that keeps its type
+ * argument (mov edi,ecx), compares it with 3, returns one of two static contexts (two lea rax,[rip+..]),
+ * guards their first use with the thread-local init check (mov r64,gs:[0x58]) and sets up type 3's context
+ * (mov edx,3). Matched 0.746's and 0.747's getter, and nothing else within 4 MB of send. Exactly one
+ * match is required: none or several still fail closed, as calling the wrong function would crash Studio. */
+#define SHAPE_WINDOW 0x40000
+#define SHAPE_MAX_LENGTH 0x180
+
+static size_t count_bytes(const unsigned char *data, size_t size, const unsigned char *bytes, size_t length) {
+    size_t i, count = 0;
+    for (i = 0; i + length <= size; ++i)
+        if (!memcmp(data + i, bytes, length)) ++count;
+    return count;
+}
+
+static int getter_shaped(const unsigned char *f, size_t size) {
+    static const unsigned char keep_type[] = { 0x8b, 0xf9 };
+    static const unsigned char compare_3[] = { 0x83, 0xff, 0x03 };
+    static const unsigned char lea_rax[] = { 0x48, 0x8d, 0x05 };
+    static const unsigned char type_3[] = { 0xba, 0x03, 0x00, 0x00, 0x00 };
+    static const unsigned char tls_tail[] = { 0x25, 0x58, 0x00, 0x00, 0x00 };
+    size_t i;
+    int tls = 0;
+    if (!count_bytes(f, size < 32 ? size : 32, keep_type, sizeof(keep_type))
+        || !count_bytes(f, size, compare_3, sizeof(compare_3))
+        || count_bytes(f, size, lea_rax, sizeof(lea_rax)) != 2
+        || !count_bytes(f, size, type_3, sizeof(type_3))) return 0;
+    for (i = 0; !tls && i + 9 <= size; ++i)
+        tls = f[i] == 0x65 && f[i + 1] == 0x48 && f[i + 2] == 0x8b && !memcmp(f + i + 4, tls_tail, sizeof(tls_tail));
+    return tls;
+}
+
+static uintptr_t find_getter_by_shape(const unsigned char *text, size_t size, uintptr_t send) {
+    static const unsigned char save_rbx[] = { 0x48, 0x89, 0x5c, 0x24, 0x08 };
+    size_t start = send > SHAPE_WINDOW ? send - SHAPE_WINDOW : 1;
+    size_t end = send + SHAPE_WINDOW < size ? send + SHAPE_WINDOW : size;
+    size_t i, j;
+    uintptr_t found = 0;
+    unsigned count = 0;
+    for (i = start; i + sizeof(save_rbx) <= end; ++i) {
+        /* A function start: after int3 padding, saving rbx as both getters do. */
+        if (text[i - 1] != 0xcc || memcmp(text + i, save_rbx, sizeof(save_rbx))) continue;
+        /* Its end: the next int3 padding (the getter's slow path follows its ret). */
+        for (j = i; j + 1 < size && j < i + SHAPE_MAX_LENGTH; ++j)
+            if (text[j] == 0xcc && text[j + 1] == 0xcc) break;
+        if (j >= i + SHAPE_MAX_LENGTH || j + 1 >= size) continue;
+        if (getter_shaped(text + i, j - i)) { found = i; ++count; }
+    }
+    return count == 1 ? found : 0;
+}
+
 static int valid_build(Runtime *r) {
     static const Signature send_signature = {
         SEND_SIGNATURE, NULL, sizeof(SEND_SIGNATURE)
     };
-    static const Signature context_signature = {
-        CONTEXT_SIGNATURE, CONTEXT_MASK, sizeof(CONTEXT_SIGNATURE)
+    static const Signature context_signatures[] = {
+        { CONTEXT_SIGNATURE, CONTEXT_MASK, sizeof(CONTEXT_SIGNATURE) },
+        { CONTEXT_SIGNATURE_747, CONTEXT_MASK_747, sizeof(CONTEXT_SIGNATURE_747) },
     };
+    size_t k;
     unsigned char *text;
     size_t size;
     uintptr_t send, context;
@@ -153,7 +222,10 @@ static int valid_build(Runtime *r) {
     if (!send) return 0;
     /* Two identical context getters exist in this build; the input one is next to the
      * send routine, so prefer the nearest match rather than the first. */
-    context = scan_signature(text, size, &context_signature, send, 1);
+    context = 0;
+    for (k = 0; !context && k < sizeof(context_signatures) / sizeof(context_signatures[0]); ++k)
+        context = scan_signature(text, size, &context_signatures[k], send, 1);
+    if (!context) context = find_getter_by_shape(text, size, send);
     if (!context) return 0;
     /* scan_signature returns an offset within .text, not an RVA. */
     r->get_context = (GetInputContext)(text + context);

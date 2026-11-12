@@ -9,19 +9,23 @@ The script installs assets only after the tests pass.
 
 ## Supported engine and restrictions
 
-This implementation uses the already-proven Play Client context (`getContext(4)`)
-and queueing ABI for exactly this Studio executable:
+The DLL calls two internal engine routines of the Play Client: the input context getter
+(`getContext(4)`) and the native touch send routine. Studio exports neither, so on load the DLL finds
+them in Studio's `.text`, and adjusts to updates in three steps:
 
-* SHA-256: `781b36ed6fb62e61292b9e6a64327280c7da12b00f3ea8b2c91a3f4834f860ec`
-* AMD64 PE timestamp: `0xa317344b`; image size: `0x0decc000`
-* Context RVA: `0x6a5c600`; native touch send RVA: `0x6a62fd0`
+* **Send routine:** its prologue (16 bytes, unchanged from the first validated build through 0.747).
+* **Context getter:** a known prologue (0.746 and earlier, or 0.747's), the match nearest the send
+  routine. If neither is there, the getter is recognised by its shape within 256 KB of the send
+  routine: keeps its type argument (`mov edi,ecx`), compares it with 3, returns one of two static
+  contexts (two `lea rax,[rip+..]`), checks the thread-local init guard (`gs:[0x58]`) and sets up
+  type 3's context. Exactly one match is required; checked against 0.746 and 0.747, where nothing
+  else within 4 MB has that shape.
+* **Provider offsets** inside the context: read out of the send routine's code
+  (`mt_find_context_layout`): 0x1118 in 0.746, 0x1350 in 0.747.
 
-The DLL checks the PE signature, AMD64/PE32+ architecture, exact timestamp/image
-size and both recovered byte prefixes before calling either engine entry point.
-It does not hash the executable on startup, scan it, patch code, hook functions,
-modify script permissions, synthesize mouse input, or create UI. Only the short
-26-byte function fingerprints are retained from Studio. All other shipped native
-code is user-authored. Unsupported builds publish `unsupported` then unload.
+Anything not found fails closed: the DLL publishes `unsupported` (status file
+`/tmp/studio-droid-native-touch.status`) and the app keeps single-touch input. It does not patch code,
+hook functions, modify script permissions, synthesize mouse input, or create UI.
 The shipped DLL exports no callable bridge/helper functions; protocol symbols
 are available only in the separate host-test shared library.
 
