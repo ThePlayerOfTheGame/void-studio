@@ -19,7 +19,11 @@ public final class StudioAudio {
     private static final String TAG = "StudioDroid";
     private static final int RATE = 48000, FRAME = 4;
     /** More queued than this (the reader fell behind the sink's clock) is dropped to keep up with the picture. */
-    private static final int MAX_BACKLOG = RATE * FRAME / 8;   // 125 ms
+    private static final int MAX_BACKLOG = RATE * FRAME / 4;   // 250 ms
+    /** The track's buffer, and how much is written before it starts: the sound arrives through a PRoot pipe in
+     * uneven bursts, and a short buffer (a low-latency "fast" track drains every few ms) ran dry between them
+     * tens of thousands of times a session, which is what made it crunchy on the POCO F1. */
+    private static final int BUFFER = RATE * FRAME / 5, PREFILL = RATE * FRAME / 16;   // 200 ms, 62 ms
 
     private static Thread player, installer;
 
@@ -75,33 +79,33 @@ public final class StudioAudio {
                         .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                        .setBufferSizeInBytes(Math.max(min * 2, RATE * FRAME / 20))
-                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        .setBufferSizeInBytes(Math.max(min * 2, BUFFER))
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
-                track.play();
+                long written = 0;
+                boolean playing = false;
                 InputStream in = reader.getInputStream();
                 byte[] buf = new byte[RATE * FRAME / 100 + FRAME];   // 10 ms, and room to finish a split frame
-                int n;
-                while ((n = in.read(buf, 0, buf.length - FRAME)) > 0) {
-                    int backlog = in.available();
-                    if (backlog > MAX_BACKLOG) {
-                        long skip = backlog - backlog % FRAME;
-                        while (skip > 0) skip -= in.skip(skip);
-                        continue;
-                    }
-                    // Keep whole frames: a split frame would swap the channels and turn the rest into noise.
-                    int whole = n - n % FRAME;
-                    if (whole < n) {
-                        int rest = n - whole, got = 0;
-                        while (got < FRAME - rest) {
-                            int m = in.read(buf, n + got, FRAME - rest - got);
-                            if (m <= 0) break;
-                            got += m;
+                int n, rest = 0;
+                while ((n = in.read(buf, rest, buf.length - rest)) > 0) {
+                    int total = rest + n;
+                    int whole = total - total % FRAME;
+                    // Discard only complete frames when catching up; keep any trailing bytes even
+                    // during a drop, or the next read can permanently misalign the PCM stream.
+                    if (in.available() <= MAX_BACKLOG) {
+                        for (int offset = 0; offset < whole;) {
+                            int wrote = track.write(buf, offset, whole - offset);
+                            if (wrote <= 0) throw new IOException("AudioTrack write failed: " + wrote);
+                            offset += wrote;
                         }
-                        whole = n + got;
+                        written += whole;
+                        if (!playing && written >= PREFILL) {
+                            track.play();   // with some sound queued, so the first bursts' gaps don't starve it
+                            playing = true;
+                        }
                     }
-                    track.write(buf, 0, whole);
+                    rest = total - whole;
+                    System.arraycopy(buf, whole, buf, 0, rest);
                 }
             } catch (IOException | RuntimeException e) {
                 Log.e(TAG, "Studio audio stopped", e);
