@@ -445,6 +445,11 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                 r->renderer.setRegions((const int *) values, n / 8);
                 if (values) env->ReleaseIntArrayElements(data, values, JNI_ABORT);
             }},
+            {"setRendererDim", "(JI)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint level) {
+                auto* r = (LorieViewResources*) ptr;
+                if (!r || r->destroyed) return;
+                r->renderer.setDim(level);
+            }},
             {"setRendererClearColor", "(JI)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint rgb) {
                 auto* r = (LorieViewResources*) ptr;
                 if (!r || r->destroyed) return;

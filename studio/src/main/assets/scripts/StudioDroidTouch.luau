@@ -904,7 +904,7 @@ local scrollers = {} -- lists that scroll by dragging (touch reaches Studio as a
 local fileMenu = make("ScrollingFrame", { Name = "FileMenu", Visible = false, Active = true, ZIndex = 40,
 	Size = UDim2.fromOffset(248, 420), CanvasSize = UDim2.fromScale(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
 	ScrollingDirection = Enum.ScrollingDirection.Y, ScrollBarThickness = 3, Parent = root },
-	{ corner(10), padding(8, 8, 8, 8), column(3) })
+	{ corner(4), padding(4, 0, 4, 0), column(0) })   -- Studio's own menu: one flat panel, rows edge to edge
 bg(fileMenu, "bg2")
 stroke("stroke").Parent = fileMenu
 scrollers[fileMenu] = true   -- it outgrew its height: the Theme row and Studio's own items
@@ -921,26 +921,45 @@ function fileAction(action, message)
 	end
 	if message then say(message, "info") end
 end
+-- Studio's shortcuts beside its File items, as its menu shows them (the helper presses the save and publish
+-- ones: fill.py STUDIO_KEYS).
+FILE_KEYS = { ["New"] = "Ctrl+N", ["Open from File"] = "Ctrl+O", ["Save to Roblox"] = "Ctrl+S",
+	["Save to Roblox As"] = "Ctrl+Shift+S", ["Publish"] = "Alt+P", ["Publish As"] = "Alt+Shift+P",
+	["Studio Settings"] = "Alt+S" }
+-- Like Studio's menu rows: plain text left of a shortcut, no box around each; lit only while pressed.
+FILE_ROW, FILE_INDENT = 30, 28
 function fileItem(label, action, message)
 	local b = make("TextButton", { AutoButtonColor = false, Text = label, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
-		FontFace = Font.new(FONT, W.SemiBold), TextColor3 = T.text2[1], Size = UDim2.new(1, 0, 0, 30),
-		ZIndex = 41, Parent = fileMenu }, { corner(6), padding(0, 10) })
-	bg(b, "bg3")
-	onTap(b, function() fileAction(action, message) end)
+		FontFace = Font.new(FONT, W.Regular), TextColor3 = T.text[1], Size = UDim2.new(1, 0, 0, FILE_ROW),
+		BackgroundTransparency = 1, ZIndex = 41, Parent = fileMenu }, { padding(0, 12, 0, FILE_INDENT) })
+	b:SetAttribute("sdText", "text")
+	if FILE_KEYS[label] then
+		local k = text({ text = FILE_KEYS[label], size = 13, weight = W.Regular, color = "text3",
+			align = Enum.TextXAlignment.Right, frame = UDim2.fromScale(1, 1) })
+		k.ZIndex, k.Parent = 41, b
+	end
+	local function lit(on) setOn(b, on, "hover") end
+	b.MouseButton1Down:Connect(function() lit(true) end)
+	b.MouseButton1Up:Connect(function() lit(false) end)
+	b.MouseLeave:Connect(function() lit(false) end)
+	onTap(b, function() lit(false); fileAction(action, message) end)
 	return b
 end
 function fileSeparator()
-	return make("Frame", { BorderSizePixel = 0, BackgroundColor3 = T.stroke[1], BackgroundTransparency = T.stroke[2],
-		Size = UDim2.new(1, 0, 0, 1), ZIndex = 41, Parent = fileMenu })
+	local holder = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 9), ZIndex = 41, Parent = fileMenu })
+	local line = make("Frame", { BorderSizePixel = 0, Position = UDim2.new(0, FILE_INDENT - 4, 0.5, 0),
+		Size = UDim2.new(1, -(FILE_INDENT - 4) - 8, 0, 1), ZIndex = 41, Parent = holder })
+	bg(line, "strokeMuted")
+	return holder
 end
 -- File > Theme: Auto (the phone's dark theme setting), Light or Dark. The app keeps the choice (fill.py
 -- /theme/...) and the new theme comes back through /mode, which repaints everything (retheme).
 THEME_TAPPED = 0
 function themeRow()
-	local r = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), ZIndex = 41, Parent = fileMenu }, { row(4) })
-	local label = text({ text = "Theme", size = 14, weight = W.SemiBold, frame = UDim2.new(0, 60, 1, 0) })
+	local r = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, FILE_ROW), ZIndex = 41, Parent = fileMenu }, { row(2) })
+	local label = text({ text = "Theme", size = 14, weight = W.Regular, color = "text", frame = UDim2.new(0, FILE_INDENT + 58, 1, 0) })
 	label.ZIndex, label.Parent = 41, r
-	make("UIPadding", { PaddingLeft = UDim.new(0, 10), Parent = label })
+	make("UIPadding", { PaddingLeft = UDim.new(0, FILE_INDENT), Parent = label })
 	local buttons = {}
 	local function mark()
 		for choice, b in buttons do
@@ -952,8 +971,8 @@ function themeRow()
 	end
 	for i, choice in { "auto", "light", "dark" } do
 		local b = make("TextButton", { AutoButtonColor = false, Text = ({ auto = "Auto", light = "Light", dark = "Dark" })[choice],
-			TextSize = 13, FontFace = Font.new(FONT, W.SemiBold), Size = UDim2.fromOffset(52, 26), LayoutOrder = i,
-			ZIndex = 41, Parent = r }, { corner(6) })
+			TextSize = 13, FontFace = Font.new(FONT, W.Regular), Size = UDim2.fromOffset(48, 24), LayoutOrder = i,
+			ZIndex = 41, Parent = r }, { corner(3) })
 		buttons[choice] = b
 		onTap(b, function()
 			THEME_CHOICE, THEME_TAPPED = choice, os.clock()

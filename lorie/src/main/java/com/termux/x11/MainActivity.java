@@ -94,6 +94,18 @@ public class MainActivity extends AppCompatActivity {
      * with the activity and the root FrameLayout at the end of onCreate and on every new intent.
      */
     public static java.util.function.BiConsumer<MainActivity, FrameLayout> overlayHook;
+    /** Told about every touch on the activity (the app keeps Studio rendering only while someone uses it). */
+    public static Runnable userActivityHook;
+    /** Told when the activity comes to the front (true) or leaves it (false). */
+    public static java.util.function.Consumer<Boolean> foregroundHook;
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        Runnable hook = userActivityHook;
+        if (hook != null && event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN)
+            hook.run();
+        return super.dispatchTouchEvent(event);
+    }
     public static java.util.function.BooleanSupplier cameraPinchMode;
     public static java.util.function.BiConsumer<MainActivity, Float> cameraZoomHook;
     public interface TouchControlsHook {
@@ -847,6 +859,8 @@ public class MainActivity extends AppCompatActivity {
             return;
 
         app.onActivityResumed(this);
+        if (foregroundHook != null)
+            foregroundHook.accept(true);
 
         orientationListener.enable();
         setTerminalToolbarView();
@@ -876,6 +890,8 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        if (foregroundHook != null)
+            foregroundHook.accept(false);
         if (mInputHandler != null)
             mInputHandler.cancelTouchInputs();
 

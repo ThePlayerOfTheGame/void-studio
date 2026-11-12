@@ -147,6 +147,25 @@ public final class MobileOverlay {
     static volatile boolean playReady;
     private static boolean playStarting;
     private static int[] lastViewportCrop;
+    /** Studio's dialog is drawn as a region over the dimmed place (applyCrop); undone on the next crop. */
+    private static boolean dialogRegion;
+
+    /** The part of a dialog Studio draws (studiomenu.dll's "client": no Wine title bar or frame), else the dialog's
+     *  own rectangle, else its crop (which has a margin of the screen around it). */
+    private static int[] dialogClient(String json, int[] crop) {
+        if (json != null) {
+            try {
+                org.json.JSONObject info = new org.json.JSONObject(json);
+                for (String key : new String[] {"client", "rect"}) {   // without Wine's frame, else the window itself
+                    org.json.JSONArray c = info.optJSONArray(key);
+                    if (c != null && c.length() == 4 && c.getInt(2) > 40 && c.getInt(3) > 30)
+                        return new int[] {c.getInt(0), c.getInt(1), c.getInt(2), c.getInt(3)};
+                }
+            } catch (org.json.JSONException ignored) {
+            }
+        }
+        return crop;
+    }
     private static final int EDGE_TRIM = 2;
     private static long layoutSettlingUntil;
 
@@ -287,6 +306,12 @@ public final class MobileOverlay {
         MainActivity.cameraZoomHook = MobileOverlay::sendCameraZoom;
         MainActivity.touchControlsHook = controls;
         MainActivity.overlayHook = MobileOverlay::attach;
+        MainActivity.userActivityHook = StudioIdle::touched;
+        MainActivity.foregroundHook = StudioIdle::foreground;
+        // Never while one of Studio's dialogs is up: resting tells Qt the app is inactive, and the first click on
+        // an inactive app only activates it, so a tap on the dialog did nothing (POCO F1, 2026-11-12).
+        StudioIdle.editing = () -> enabled && !signingIn && uiReady && !playReady && !playStarting
+                && !DialogTaps.active();
     }
 
     /** Set the colours for the current theme and tell the plugin (StudioTheme.record). True when it changed. */
@@ -888,12 +913,14 @@ public final class MobileOverlay {
         handler.post(editorWatch);
     }
 
-    /** The EXPLORER or PROPERTIES tab's window shown, or none (another tab, a script, Play, a plugin panel). The
+    /** The EXPLORER or PROPERTIES tab's window shown, or none (another tab, a script, the Client view of a play
+     * test, a plugin panel). In a test's Server view they are Studio's panels of the server's DataModel. The
      * panels live in a strip of the X screen right of Studio's window (fill.py SIDE), each in a place of its own,
      * so nothing is ever under one: a tab only changes the crop, and the panels stay where they are. */
     private static void syncToolWindow(MainActivity activity) {
         int[] size = toolSize;
-        String want = size == null || playReady || pluginPanel != null || !isPanelTab(chromeTab) ? null
+        String want = size == null || (playReady && chromeClient) || (playStarting && !playReady) || pluginPanel != null
+                || !isPanelTab(chromeTab) ? null
                 : panelName(chromeTab);
         String key = want == null ? null : want + " " + size[0] + " " + size[1] + " " + size[2];
         if (java.util.Objects.equals(key, toolWanted))
@@ -1565,7 +1592,13 @@ public final class MobileOverlay {
             }
         }
         int[] editor = scriptOpen && panelWindow == null ? editorCrop : null;
-        if (panelWindow != null && dialogCrop == null && !playReady) {
+        if (dialogRegion) {   // Studio's dialog was drawn over the dimmed place: back to the one plain picture
+            dialogRegion = false;
+            view.setRegions(null);
+            view.setDim(255);
+            DialogTaps.hide();
+        }
+        if (panelWindow != null && dialogCrop == null && (!playReady || !chromeClient)) {
             // Studio's Explorer or Properties, made the shape of the whole space: as wide as it, below the script
             // tab strip when there is one (which takes the panel's bottom edge, not a smaller panel with bars).
             Rect area = new Rect(view.getAvailableRect());
@@ -1600,13 +1633,29 @@ public final class MobileOverlay {
                 view.setCrop(dialogCrop[0], dialogCrop[1], 1, 1, new Rect(0, 0, 1, 1));
             }
         } else if (dialogCrop != null && dialogCrop[2] > 0 && dialogCrop[3] > 0) {
-            // A dialog is fitted whole (letterboxed, centred), never trimmed like the 3D view: every
-            // button stays on the screen, as large as the space allows. Touches map through the same rect.
+            // Studio's own dialog, drawn over the place it belongs to (dimmed, as a desktop does) instead of on
+            // black bars: only its client area (Wine's title bar and frame left out), as wide as the phone
+            // allows. Its taps are DialogTaps' (through StudioInput), mapped through the same rectangle.
             Rect area = view.getAvailableRect();
-            float k = Math.min(area.width() / (float) dialogCrop[2], area.height() / (float) dialogCrop[3]);
-            int w = Math.round(dialogCrop[2] * k), h = Math.round(dialogCrop[3] * k);
-            int left = area.left + (area.width() - w) / 2, top = area.top + (area.height() - h) / 2;
-            view.setCrop(dialogCrop[0], dialogCrop[1], dialogCrop[2], dialogCrop[3], new Rect(left, top, left + w, top + h));
+            int[] src = dialogClient(dialogInfo, dialogCrop);
+            int m = dp(activity, 12);
+            float k = Math.min((area.width() - 2f * m) / src[2], (area.height() - 2f * m) / src[3]);
+            int w = Math.round(src[2] * k), h = Math.round(src[3] * k);
+            Rect dst = new Rect(area.left + (area.width() - w) / 2, area.top + (area.height() - h) / 2, 0, 0);
+            dst.right = dst.left + w;
+            dst.bottom = dst.top + h;
+            if (lastViewportCrop != null && opening == null) {
+                int[] place = fillCrop(lastViewportCrop, area.width(), area.height());
+                view.setCrop(place[0], place[1], place[2], place[3], area);
+                view.setDim(90);
+            } else {
+                view.setClearColor(NAV & 0xffffff);
+                view.setCrop(src[0], src[1], 1, 1, new Rect(0, 0, 1, 1));
+            }
+            view.setRegions(new int[] {src[0], src[1], src[2], src[3], dst.left, dst.top, w, h});
+            view.setInputMap(src[0], src[1], src[2], src[3], dst);
+            dialogRegion = true;
+            DialogTaps.show();
         } else if (crop != null) {
             Rect area = view.getAvailableRect();
             int[] src = fillCrop(crop, area.width(), area.height());
@@ -1624,7 +1673,7 @@ public final class MobileOverlay {
             // An editor panel tab (Explorer, Properties, Output) is all plugin UI: the app still takes the
             // touches, as one mouse contact. Left to the X view, every tap was a touch that the X server's
             // pointer emulation and Wine both turned into a click (each tap a double-click).
-            boolean panels = base && !camera && !playReady;
+            boolean panels = base && !camera && (!playReady || !chromeClient);
             // The Select tool keeps one-finger camera drags (a tap still selects); the transform tools take the
             // finger for their handles, and two fingers move the camera.
             boolean panelShown = (pluginPanel != null && pluginCrop != null) || (isPanelTab(chromeTab) && toolCrop != null);
@@ -1866,7 +1915,7 @@ public final class MobileOverlay {
         // The picture ends above the bottom stack: the tabs, and the tools above them while shown. Not
         // tied to the tab: a margin that changed with every tab switch resized Studio's whole screen.
         boolean edit = !playReady && !playStarting;
-        boolean bars = edit || (playReady && playBarsShown);
+        boolean bars = edit || playTabs();
         chromeBottom.setVisibility(bars ? View.VISIBLE : View.GONE);
         // The tools' room is reserved inside the picture's view (an inset), not below it: hidden over Explorer,
         // Properties or a script, that picture is drawn over the room (toolsBand), the area stays the same.
@@ -1992,6 +2041,12 @@ public final class MobileOverlay {
 
     private static boolean edit() {
         return !chromeTesting && !playReady;
+    }
+
+    /** In a play test the bottom tabs are shown by the Tools button, and always on the Server view, where
+     * Explorer, Properties and Output are Studio's panels of the running server (as on a desktop). */
+    private static boolean playTabs() {
+        return playReady && (playBarsShown || !chromeClient);
     }
 
     /** The tools' row's height while it is hidden for a panel or script (that much more of it is shown). */
@@ -2261,7 +2316,10 @@ public final class MobileOverlay {
         chromeView = studioButton(activity, "client", "Current: Client", v -> {
             chromeClient = !chromeClient;
             sendCommand(activity, chromeClient ? "client" : "server");
-            refreshChrome(activity);
+            if (chromeClient && isPanelTab(chromeTab) && !playBarsShown)
+                chromeTab = "view";   // the Client view is the game: its tabs are only there with the Tools button
+            updateChrome(activity);   // (the Server view always has its tabs)
+            syncToolWindow(activity);
             applyCrop(activity);   // the touch routing follows the side on screen (no jump on Server)
         });
         chromeView.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 40), dp(activity, 40)));
@@ -2675,7 +2733,7 @@ public final class MobileOverlay {
         boolean shown = test ? playBarsShown : toolsShown;
         chromeToggle.setTextColor(shown ? C_TAB_TEXT_SELECTED : C_TAB_TEXT);
         chromeToggle.setBackground(shown ? tabMarker(C_TAB_SELECTED, activity) : null);
-        boolean bars = !test || playBarsShown;
+        boolean bars = !test || playTabs();
         boolean view = bars && "view".equals(chromeTab);
         // Not over Explorer, Properties or a script: the tools are for the 3D view. Their room stays reserved
         // (the area fill.py fits Studio to does not change, which re-fitted the view and remade the panels):

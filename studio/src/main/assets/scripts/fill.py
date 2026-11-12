@@ -28,7 +28,7 @@ import pluginicons  # noqa: E402
 from studiolog import LOGS, SIGNIN, StudioLog  # noqa: E402
 from studiodialogs import DialogMirror, dialog_crop  # noqa: E402
 from webview2 import reap_webview  # noqa: E402
-from appcommands import request, read_command, take_command, write_command, clear_command, plugin_command  # noqa: E402
+from appcommands import COMMAND, request, read_command, take_command, write_command, clear_command, plugin_command  # noqa: E402
 
 MODE = '/tmp/studio-droid-mode'
 THEME = '/tmp/studio-droid-theme'
@@ -299,7 +299,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False):
            + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
            + ('pluginui %s\n' % (PLUGIN_UI or FLOATER[0]) if (PLUGIN_UI or FLOATER[0]) and not PLAY and not TESTING else '')
            + ('toolsize %d %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'], TOOL_WINDOW['slot']))
-              if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 and not PLAY and not TESTING else '')
+              if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 else '')   # (in a play test too: the Server view's panels)
            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
            + ('dialogread 1\n' if reading and not dialog else '')
            + ('menujob 1\n' if not dialog and time.monotonic() < MENU_WAIT[0] else '')
@@ -1210,6 +1210,16 @@ def handle_command(tree):
         return
     if not cmd or plugin_command(cmd) or cmd.startswith('viewtab '):   # (tab_commands takes the tabs)
         return   # the touch plugin takes its own commands (it reads them over HTTP)
+    if cmd.startswith('dialog click '):
+        # A tap on Studio's own dialog, drawn by the app over the place (MobileOverlay, DialogTaps): a paced XTest
+        # click there, the kind Studio's Qt under Wine takes.
+        try:
+            x, y = (int(v) for v in cmd.split()[2:4])
+            display().click_paced(x, y)
+        except ValueError:
+            pass
+        clear_command()
+        return
     if cmd.startswith('dialog '):
         DIALOG.answer(cmd)
         clear_command()
@@ -1268,6 +1278,10 @@ def main():
                 changed, mode_at = mode_at is not None, at
                 if changed:
                     break
+            # A command from the app (Play, Stop, Client/Server, a dialog's button) is answered now, not on the
+            # next look up to a second later.
+            if os.path.exists(COMMAND):
+                break
         if studio_running():
             seen = time.monotonic()
         elif time.monotonic() - seen > 30:

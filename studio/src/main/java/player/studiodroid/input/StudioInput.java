@@ -160,6 +160,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         return a != null && p[0] >= a[0] && p[0] < a[0] + a[2] && p[1] >= a[1] && p[1] < a[1] + a[3];
     }
 
+    /** The last layout was the whole screen as one panel (a panel tab), not the controls. */
+    private boolean panelLayout;
+
     public void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
                    boolean tool, boolean panelTab, boolean scriptOpen) {
         if (script != scriptOpen) { script = scriptOpen; scriptGesture = NONE; }
@@ -183,6 +186,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             // click, so every tap was a double-click. Here the whole screen is panel: one mouse contact.
             boolean panels = allowed && nextCrop != null && !play && data.optString("mode").equals("edit")
                     && (panelTab || scriptOpen || (!ready && !data.optString("session").isEmpty()));
+            // A play test's Server view with Explorer, Properties or Output on screen: as in editing, all panel.
+            if (allowed && nextCrop != null && play && !client && panelTab) panels = true;
             if (!ready && !panels) {
                 cancel(); nativeTouch.configure(false, ""); nativeToken = "";
                 enabled = false; showVisuals(activity, false); emulatePointer(activity, true); return;
@@ -190,7 +195,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             // The game's controls are only for the Client view. The Server view is Studio's editor camera
             // (no character, Studio's tools work): it takes touches exactly as editing does.
             boolean game = play && client;
-            if (!profile.equals(key) || client != this.client || game != this.play) {
+            if (!profile.equals(key) || client != this.client || game != this.play || panels != panelLayout) {
+                panelLayout = panels;
                 JSONArray screen = data.getJSONArray("screen");
                 // A layout refresh may move an animated control without changing the input space.
                 // Do not release real held fingers merely because that metadata changed.
@@ -314,6 +320,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     }
 
     @Override public boolean onTouch(MainActivity activity, MotionEvent event) {
+        // Studio's own dialog drawn over the place: its taps, and nothing else (as behind a modal dialog).
+        if (player.studiodroid.overlay.DialogTaps.active()) return player.studiodroid.overlay.DialogTaps.onTouch(activity, event);
         if (!enabled || crop == null) return false;
         owner = new WeakReference<>(activity);
         LorieView view = activity.getLorieView();

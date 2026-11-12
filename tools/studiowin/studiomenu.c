@@ -5,15 +5,21 @@
  * Studio drew (so Studio sees an ordinary click on its own menu).
  *
  * One request per connection on 127.0.0.1:8793 (loopback only), a line answered with one JSON line:
- *   read      the open popup menus, topmost first: {"menus":[{"hwnd":N,"rect":[x,y,w,h],"items":[...]}]}
+ *   read      the open popup menus, topmost first: {"menus":[{"hwnd":N,"rect":[x,y,w,h],"items":[...]}],
+ *             "cursor":[x,y]} (cursor: where a context menu opens, QCursor::pos for PluginMenu:ShowAsync)
  *   menubar   the main window's menu bar: {"items":[...]} (File, Edit, View, Plugins, ...)
  *   click HWND X Y         a left click at screen point X,Y of that menu window (mouse messages posted to it,
  *                          so it works wherever the window is)
  *   clickmenubar NAME      a click on that menu bar item (opens its menu)
  *   focus                  the widget with keyboard focus: {"rect":[x,y,w,h],"role":N,"parents":[[x,y,w,h],...]}
  *                          (Studio's script editor when a script is open: the app shows that area)
- *   dialog W H             the Studio dialog of about that size: {"title":..,"rect":..,"text":[..],
+ *   dialog W H [XID]       the Studio dialog of about that size (or the one whose X window is XID):
+ *                          {"title":..,"rect":..,"client":[x,y,w,h],"text":[..],
  *                          "buttons":[{"name","rect","enabled"}],"checks":[..+"on"]}
+ *                          (client: the part Studio draws, without Wine's title bar and frame)
+ *   idle 0|1               1: Qt is told the application is inactive, as when Studio's window loses the focus,
+ *                          which starts Studio's own render throttle (RBX::Studio::RenderThrottler); 0: active
+ *                          again. The app sends 1 when nobody has touched the screen for a while. {"ok":b}
  *   popupat X Y            whether screen point X,Y is on one of Studio's popups other than a menu (the script
  *                          editor's autocomplete): {"popup":true|false}
  *   find TITLE             a plugin's panel, by its title (docked or floating): {"rect":[x,y,w,h],"floating":b}
@@ -48,7 +54,7 @@
  * WH_GETMESSAGE hook on the UI thread, which runs a queued request there, and a WH_CALLWNDPROCRET hook that
  * moves a menu off screen when Studio shows it (mobile mode only).
  *
- * Build: x86_64-w64-mingw32-gcc -O2 -shared -o studiomenu.dll studiomenu.c -lws2_32 -luser32 -static-libgcc -s
+ * Build: tools/studiowin/build.sh
  */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
@@ -67,6 +73,12 @@ typedef void *(*FocusFn)(void);                     /* QApplication::focusWidget
 typedef void *(*ParentFn)(const void *);            /* QWidget::parentWidget() const */
 static FocusFn qt_focus;
 static ParentFn qt_parent;
+/* QGuiApplicationPrivate::setApplicationState(Qt::ApplicationState, bool forcePropagate): what Qt's Windows
+   plugin calls when the application gains or loses the focus. */
+typedef void (*AppStateFn)(int, char);
+static AppStateFn qt_set_app_state;
+#define QT_APP_INACTIVE 2
+#define QT_APP_ACTIVE 4
 static FindFn qt_find;
 static QueryFn qt_query;
 static Utf16Fn qt_utf16;
@@ -1053,7 +1065,9 @@ static void run(const char *cmd)
             emit("]}");
             shown++;
         }
-        emit("]}\n");
+        POINT c = {0};
+        GetCursorPos(&c);
+        emit("],\"cursor\":[%ld,%ld]}\n", c.x, c.y);
     } else if (!strcmp(cmd, "menubar")) {
         void *root = main_window ? iface_of(main_window) : NULL, *bar = root ? find_menubar(root) : NULL;
         emit("{\"items\":[");
@@ -1728,10 +1742,17 @@ static void run(const char *cmd)
         int w = 0, h = 0;
         HWND best = NULL;
         long best_score = -1;
-        if (sscanf(cmd + 7, "%d %d", &w, &h) == 2)
+        unsigned long want_xid = 0;
+        if (sscanf(cmd + 7, "%d %d %lu", &w, &h, &want_xid) >= 2)
             for (int i = 0; i < nwindows; i++) {
                 RECT r;
                 if (windows[i] == main_window || !GetWindowRect(windows[i], &r)) continue;
+                /* By its X window when the caller knows it: by size alone a floating panel of about the
+                   dialog's size was read in its place. */
+                if (want_xid && (unsigned long)(uintptr_t)GetPropA(windows[i], "__wine_x11_whole_window") == want_xid) {
+                    best = windows[i];
+                    break;
+                }
                 long score = labs((r.right - r.left) - w) + labs((r.bottom - r.top) - h);
                 if (best_score < 0 || score < best_score) { best = windows[i]; best_score = score; }
             }
@@ -1747,6 +1768,10 @@ static void run(const char *cmd)
         emit("{\"hwnd\":%llu,\"title\":", (unsigned long long)(uintptr_t)best);
         emit_utf16((const unsigned short *)title);
         emit(",\"rect\":[%ld,%ld,%ld,%ld]", r.left, r.top, r.right - r.left, r.bottom - r.top);
+        RECT c;
+        POINT origin = {0, 0};
+        if (GetClientRect(best, &c) && ClientToScreen(best, &origin) && c.right > 0 && c.bottom > 0)
+            emit(",\"client\":[%ld,%ld,%ld,%ld]", origin.x, origin.y, c.right, c.bottom);
         emit(",\"text\":[");
         dialog_items(iface, ROLE_STATICTEXT, 0);
         emit("],\"buttons\":[");
@@ -1766,6 +1791,9 @@ static void run(const char *cmd)
             }
         }
         emit("{\"popup\":%s}\n", popup ? "true" : "false");
+    } else if (!strncmp(cmd, "idle ", 5)) {
+        if (qt_set_app_state) qt_set_app_state(cmd[5] == '1' ? QT_APP_INACTIVE : QT_APP_ACTIVE, 1);
+        emit("{\"ok\":%s}\n", qt_set_app_state ? "true" : "false");
     } else if (!strncmp(cmd, "hide ", 5)) {
         hide_menus = cmd[5] == '1';
         if (hide_menus)
@@ -1851,6 +1879,7 @@ static int resolve(void)
     qt_utf16 = (Utf16Fn)(void *)GetProcAddress(core, "?utf16@QString@@QEBAPEBGXZ");
     qt_string_dtor = (StringDtorFn)(void *)GetProcAddress(core, "??1QString@@QEAA@XZ");
     qt_focus = (FocusFn)(void *)GetProcAddress(widgets, "?focusWidget@QApplication@@SAPEAVQWidget@@XZ");
+    qt_set_app_state = (AppStateFn)(void *)GetProcAddress(gui, "?setApplicationState@QGuiApplicationPrivate@@SAXW4ApplicationState@Qt@@_N@Z");
     qt_parent = (ParentFn)(void *)GetProcAddress(widgets, "?parentWidget@QWidget@@QEBAPEAV1@XZ");
     qt_action_icon = (ActionIconFn)(void *)GetProcAddress(widgets, "?icon@QAction@@QEBA?AVQIcon@@XZ");
     qt_widget_actions = (ActionsFn)(void *)GetProcAddress(widgets, "?actions@QWidget@@QEBA?AV?$QList@PEAVQAction@@@@XZ");

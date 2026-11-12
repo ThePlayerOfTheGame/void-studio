@@ -730,6 +730,10 @@ void Renderer::setClearColor(int rgb) {
     withStateLock({ clearRgb = rgb; });
 }
 
+void Renderer::setDim(int level) {
+    withStateLock({ cropDim = level < 0 ? 0 : (level > 255 ? 255 : level); });
+}
+
 void Renderer::setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY) {
     withStateLock({
         pinchAnchorSourceX = sourceX;
@@ -1113,11 +1117,24 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     LorieBuffer_bindTexture(buffer);
     if (desc->type == LORIEBUFFER_FD)
         xfactor = (float) desc->width/(float) desc->stride;
+    // A dimmed main picture (the place behind one of Studio's dialogs, which is a region drawn over it):
+    // multiplied by a constant, so no second pass or shader is needed.
+    int dim = cropDim;
+    if (dim < 255) {
+        float d = (float) dim / 255.f;
+        glEnable(GL_BLEND);
+        glBlendColor(d, d, d, 1.f);
+        glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO);
+    }
     drawRegion(0, -1.f, -1.f, 1.f, 1.f,
                sourceLeft / (float) desc->width * xfactor, sourceTop / (float) desc->height,
                (sourceLeft + sourceWidth) / (float) desc->width * xfactor,
                (sourceTop + sourceHeight) / (float) desc->height,
                LorieBuffer_isRgba(buffer));
+    if (dim < 255) {
+        glDisable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
     for (int i = 0; i < regionCount; i++) {
         const int *g = regions[i];
         if (g[2] <= 0 || g[3] <= 0 || g[6] <= 0 || g[7] <= 0 || g[0] < 0 || g[1] < 0 ||

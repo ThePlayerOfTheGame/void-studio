@@ -131,6 +131,12 @@ if mobile:
     flags['FStringDisableOTAForPlugins'] = 'Toolbox,AssetManager,SuperTemplate'
 else:
     flags.pop('FStringDisableOTAForPlugins', None)
+# Studio's render throttle (RBX::Studio::RenderThrottler) starts when it loses the focus, but only after
+# StudioRenderThrottleFocusLossDelaySeconds (120 in 0.746). The app takes the focus away itself after 20 s
+# without a touch (studiomenu.dll "idle 1", StudioIdle.java): throttle at once then. On the emulator an idle
+# Studio went from ~220% to ~120% CPU. Both prefixes: the binary doesn't say which one it is.
+flags['FIntStudioRenderThrottleFocusLossDelaySeconds'] = 1
+flags['DFIntStudioRenderThrottleFocusLossDelaySeconds'] = 1
 # Background work that costs CPU/RAM but does not help this phone's editing session.
 flags['DFFlagDebugEnableRemoteProfiling2'] = False
 flags['FIntOpenTelemetrySampleRateHundredthPercent'] = 0
@@ -534,7 +540,7 @@ audio)
     command -v parec >/dev/null 2>&1 || exit 3
     for _ in $(seq 1 100); do pactl info >/dev/null 2>&1 && break; sleep 0.2; done
     # A short record latency keeps the sound close to the picture; the app drops what piles up.
-    exec parec --raw --format=s16le --rate=48000 --channels=2 --latency-msec=20 -d studio.monitor
+    exec parec --raw --format=s16le --rate=48000 --channels=2 --latency-msec=40 -d studio.monitor
     ;;
 close)
     # Close Studio like its close button (it asks about unsaved changes first). fill.py mirrors the

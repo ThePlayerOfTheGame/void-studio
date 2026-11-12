@@ -306,6 +306,7 @@ struct Renderer {
     int regions[MAX_REGIONS][8] = {};
     volatile int regionCount = 0;
     volatile int clearRgb = 0;   // the surface around the picture, 0xRRGGBB (black by default)
+    volatile int cropDim = 255;  // brightness of the main picture, 0-255 (regions are drawn over it undimmed)
     // Source point a pinch wants kept at a given viewport fraction. Negative sourceX = no pinch.
     volatile float pinchAnchorSourceX = -1.f, pinchAnchorSourceY = -1.f;
     volatile float pinchAnchorFracX = 0.5f, pinchAnchorFracY = 0.5f;
@@ -377,6 +378,7 @@ struct Renderer {
     void setCrop(int x, int y, int w, int h, int dx, int dy, int dw, int dh);
     void setRegions(const int *data, int count);
     void setClearColor(int rgb);
+    void setDim(int level);
     void setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY);
     void clearZoomAnchor();
     void setFollowCursorPan(bool enabled);

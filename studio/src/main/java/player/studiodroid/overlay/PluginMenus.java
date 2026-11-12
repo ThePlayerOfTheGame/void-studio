@@ -106,10 +106,15 @@ public final class PluginMenus {
         }
     }
 
+    /** Studio's cursor (X screen) as of the last read: where a context menu opens. */
+    private static volatile int[] lastCursor;
+
     /** Open popup menus, topmost first (empty if none or the DLL is not up). */
     private static JSONArray menus() {
         JSONObject r = ask("read");
         JSONArray m = r != null ? r.optJSONArray("menus") : null;
+        JSONArray c = r != null ? r.optJSONArray("cursor") : null;
+        lastCursor = c != null && c.length() == 2 ? new int[] {c.optInt(0), c.optInt(1)} : null;
         return m != null ? m : new JSONArray();
     }
 
@@ -641,8 +646,8 @@ public final class PluginMenus {
     // ---- a menu, drawn by the app ------------------------------------------------------------------------
 
     /**
-     * Shows one of Studio's menus as the app's own: below {@code anchor} (a chip), or in the middle of the
-     * screen for a plugin's menu. {@code depth} is how many of Studio's menus are open (closed with Escape
+     * Shows one of Studio's menus as the app's own: below {@code anchor} (a chip), or for a menu Studio opened
+     * by itself (a plugin's ShowAsync, a submenu) where Studio drew it, over the plugin (see {@link #place}). {@code depth} is how many of Studio's menus are open (closed with Escape
      * when this one is dismissed without a choice).
      */
     private static void showMenu(MainActivity activity, View anchor, String title, JSONObject menu, int depth, boolean ours) {
@@ -710,7 +715,15 @@ public final class PluginMenus {
         bg.setStroke(dp(activity, 1), C_LINE);
         scroll.setBackground(bg);
         scroll.setClipToOutline(true);
-        int width = Math.min(dp(activity, 300), activity.getResources().getDisplayMetrics().widthPixels - dp(activity, 24));
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int width = Math.min(dp(activity, 300), screenW - dp(activity, 24));
+        int[] at = anchor == null ? place(activity, menu, depth) : null;
+        if (at != null) {
+            // A small menu over the plugin, as wide as its items (Studio's menus are), not a sheet.
+            scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            width = Math.min(width, Math.max(dp(activity, 160), scroll.getMeasuredWidth()));
+        }
         popup = new PopupWindow(scroll, width, ViewGroup.LayoutParams.WRAP_CONTENT, true);
         popup.setElevation(dp(activity, 12));
         popup.setOutsideTouchable(true);
@@ -726,11 +739,68 @@ public final class PluginMenus {
         int maxHeight = activity.getResources().getDisplayMetrics().heightPixels * 2 / 3;
         scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST));
+        int height = Math.min(scroll.getMeasuredHeight(), maxHeight);
         if (scroll.getMeasuredHeight() >= maxHeight) popup.setHeight(maxHeight);
-        if (anchor != null && anchor.isAttachedToWindow())
+        if (anchor != null && anchor.isAttachedToWindow()) {
             popup.showAsDropDown(anchor, 0, dp(activity, 6));
-        else
+        } else if (at != null) {
+            int[] xy = fit(activity, root, at, width, height);
+            popup.setClippingEnabled(false);   // placed already, fully on the screen
+            popup.showAtLocation(root, Gravity.NO_GRAVITY, xy[0], xy[1]);
+        } else {
             popup.showAtLocation(root, Gravity.CENTER, 0, 0);
+        }
+    }
+
+    /**
+     * Where a menu Studio opened by itself goes, on the phone's screen: {x, y, snapped}, or null when that place
+     * is not on the picture (the menu is then shown in the middle as before). A plugin's ShowAsync is a
+     * QMenu::exec at Studio's cursor, the point the user tapped, so the menu opens there; a submenu (or a menu
+     * not at the cursor) opens where Studio drew it, beside its parent. snapped: opened at the cursor.
+     */
+    private static int[] place(MainActivity activity, JSONObject menu, int depth) {
+        JSONArray rect = menu.optJSONArray("rect");
+        LorieView view = activity.getLorieView();
+        if (rect == null || rect.length() < 4 || view == null) return null;
+        // In mobile mode the DLL keeps the menu off screen, moved left by OFF_SCREEN (studiomenu.c).
+        int x = rect.optInt(0), y = rect.optInt(1);
+        if (x <= -15000) x += 30000;
+        int[] c = lastCursor;
+        boolean snapped = false;
+        if (depth <= 1 && c != null) {
+            // Qt put the menu's corner at the cursor, unless it was pushed back onto Studio's screen: either
+            // way the cursor is where the user tapped.
+            x = c[0];
+            y = c[1];
+            snapped = true;
+        }
+        float[] p = new float[2];
+        if (!view.screenToView(x, y, p)) return null;
+        int[] loc = new int[2];
+        view.getLocationOnScreen(loc);
+        int px = loc[0] + Math.round(p[0]), py = loc[1] + Math.round(p[1]);
+        if (px < loc[0] || py < loc[1] || px > loc[0] + view.getWidth() || py > loc[1] + view.getHeight()) return null;
+        return new int[] {px, py, snapped ? 1 : 0};
+    }
+
+    /**
+     * Qt's own rule for a context menu (QMenuPrivate::popup in Studio's Qt5Widgets.dll, read with REA): the
+     * corner at the point; past the right edge it moves left until it fits, never past the left edge; past
+     * the bottom it opens above the cursor (or moves up when it was not opened at the cursor), never above
+     * the top. Here the edges are the phone's visible screen, so a menu over a panel that is half off the
+     * screen is still shown whole.
+     */
+    private static int[] fit(MainActivity activity, View root, int[] at, int w, int h) {
+        android.graphics.Rect screen = new android.graphics.Rect();
+        root.getWindowVisibleDisplayFrame(screen);
+        int m = dp(activity, 4);
+        int left = screen.left + m, top = screen.top + m, right = screen.right - m, bottom = screen.bottom - m;
+        int x = at[0], y = at[1];
+        if (x + w > right) x = right - w;
+        if (x < left) x = left;
+        if (y + h > bottom) y = at[2] != 0 ? Math.min(at[1] - h, bottom - h) : bottom - h;
+        if (y < top) y = top;
+        return new int[] {x, y};
     }
 
     private static void dismissPopup() {

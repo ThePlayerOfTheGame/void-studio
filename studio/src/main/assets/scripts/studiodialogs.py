@@ -55,7 +55,7 @@ class DialogMirror:
             def work(key=key, name=dlg.name, w=dlg.w, h=dlg.h, window=dlg.id):
                 # Qt's own accessibility first (studiomenu.dll): UI Automation under Wine is slow and
                 # finds nothing in some of Studio's dialogs.
-                info = self.menus.ask('dialog %d %d' % (w, h))
+                info = self.menus.ask('dialog %d %d %d' % (w, h, window))
                 if info and info.get('buttons'):
                     info['via'] = 'qt'
                 else:

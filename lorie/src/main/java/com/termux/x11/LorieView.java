@@ -73,6 +73,7 @@ public class LorieView extends SurfaceView implements InputStub {
     private final Rect availableRect = new Rect();
     private final Rect viewport = new Rect();
     private final Rect inputViewport = new Rect();
+    private boolean inputMapSet;   // setInputMap is in effect until the next setCrop
     private int obscuredBottom = 0;
     private final Matrix inputTransform = new Matrix();
     private float inputSourceLeft = 0.f, inputSourceTop = 0.f;
@@ -445,6 +446,7 @@ public class LorieView extends SurfaceView implements InputStub {
     private void setRendererViewport(int viewportLeft, int viewportTop, int viewportWidth, int viewportHeight,
                                             float sourceLeft, float sourceTop, float sourceWidth, float sourceHeight) {
         MainActivity.handler.post(() -> {
+            if (inputMapSet) return;   // setInputMap's rectangle takes the touches, not the crop the renderer reports
             inputViewport.set(viewportLeft, viewportTop, viewportLeft + viewportWidth, viewportTop + viewportHeight);
             inputSourceLeft = sourceLeft;
             inputSourceTop = sourceTop;
@@ -742,6 +744,7 @@ public class LorieView extends SurfaceView implements InputStub {
     public void setCrop(int x, int y, int width, int height, Rect dst) {
         if (mNativeContext == 0)
             return;
+        inputMapSet = false;
         setRendererCrop(mNativeContext, x, y, width, height, dst.left, dst.top, dst.width(), dst.height());
         // The picture is cropped and drawn into dst, so touch input must be mapped through the same
         // rectangle. Without this the normal (uncropped) viewport is used: touches outside its
@@ -757,6 +760,16 @@ public class LorieView extends SurfaceView implements InputStub {
             updateViewport();
         }
     }
+    /** Where X screen point x,y is drawn in this view (the inverse of the touch mapping, crop included):
+     *  {@code out} gets view pixels. False before the first viewport. */
+    public boolean screenToView(float x, float y, float[] out) {
+        if (inputSourceWidth <= 0 || inputSourceHeight <= 0 || inputViewport.width() <= 0 || inputViewport.height() <= 0)
+            return false;
+        out[0] = inputViewport.left + (x - inputSourceLeft) * inputViewport.width() / inputSourceWidth;
+        out[1] = inputViewport.top + (y - inputSourceTop) * inputViewport.height() / inputSourceHeight;
+        return true;
+    }
+
     @FastNative private native void setRendererRegions(long ptr, int[] data);
     @FastNative private native void setRendererClearColor(long ptr, int rgb);
 
@@ -765,6 +778,31 @@ public class LorieView extends SurfaceView implements InputStub {
     public void setRegions(int[] data) {
         if (mNativeContext != 0)
             setRendererRegions(mNativeContext, data != null ? data : new int[0]);
+    }
+
+    @FastNative private native void setRendererDim(long ptr, int level);
+
+    /** How bright the main picture is drawn, 0-255 (255: as it is). Regions are drawn over it at full brightness. */
+    public void setDim(int level) {
+        if (mNativeContext != 0)
+            setRendererDim(mNativeContext, level);
+    }
+
+    /**
+     * Touches map into this rectangle of the X screen, shown at {@code dst} (view pixels), instead of into the
+     * crop: for a region drawn over the crop that takes the touches (a dialog over the dimmed place). Call
+     * after {@link #setCrop}, which sets the crop's own mapping again.
+     */
+    public void setInputMap(int x, int y, int width, int height, Rect dst) {
+        if (width <= 0 || height <= 0 || dst.width() <= 0 || dst.height() <= 0)
+            return;
+        inputMapSet = true;
+        inputViewport.set(dst);
+        inputSourceLeft = x;
+        inputSourceTop = y;
+        inputSourceWidth = width;
+        inputSourceHeight = height;
+        updateInputTransform();
     }
 
     /** The colour around the picture (0xRRGGBB). */
