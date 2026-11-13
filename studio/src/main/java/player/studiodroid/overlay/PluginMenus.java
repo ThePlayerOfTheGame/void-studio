@@ -1,6 +1,9 @@
 package player.studiodroid.overlay;
 
 import player.studiodroid.runtime.XServerService;
+import player.studiodroid.runtime.Runtime;
+import player.studiodroid.ui.StudioPluginIcons;
+import player.studiodroid.ui.StudioTheme;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -431,7 +434,8 @@ public final class PluginMenus {
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
         b.setEnabled(enabled);
         b.setAlpha(enabled ? 1f : 0.45f);
-        Bitmap bitmap = icon(activity, item.optString("icon", null));
+        Bitmap bitmap = toolbar == null ? themedIcon(activity, name) : null;
+        if (bitmap == null) bitmap = icon(activity, item.optString("icon", null));
         if (bitmap == null && toolbar != null) {   // a plugin's: Studio's menu has no icon for it
             JSONObject icons = pluginIcons(activity).optJSONObject(toolbar);
             if (icons != null) bitmap = icon(activity, icons.optString(name, null));
@@ -525,6 +529,21 @@ public final class PluginMenus {
     /** A button's icon, as studiomenu.dll (KEY: Qt's cache key) or pluginicons.py (a + asset id, or f + a
      *  content path) saved it: tmp/studio-droid-icons/KEY.png. */
     private static final Map<String, Bitmap> icons = new HashMap<>();
+    /** Qt's menu pixmaps can retain light-theme black details. Prefer Studio's actual themed artwork for its
+     * own management actions; plugin-provided icons and the raw-pixmap fallback stay untouched. */
+    private static Bitmap themedIcon(Context ctx, String action) {
+        File versions = new File(Runtime.rootfs(ctx), "root/prefix/drive_c/users/user/AppData/Local/Roblox/Versions");
+        File asset = StudioPluginIcons.find(versions, action, StudioTheme.dark(ctx));
+        if (asset == null) return null;
+        String key = "themed:" + asset.getPath();   // includes the version and theme: no stale icon after a switch
+        Bitmap bitmap = icons.get(key);
+        if (bitmap == null) {
+            bitmap = BitmapFactory.decodeFile(asset.getPath());
+            if (bitmap != null) icons.put(key, bitmap);
+        }
+        return bitmap;
+    }
+
     private static Bitmap icon(Context ctx, String key) {
         if (key == null || !key.matches("[0-9A-Za-z_]{1,64}")) return null;
         Bitmap b = icons.get(key);
