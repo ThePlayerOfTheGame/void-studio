@@ -35,6 +35,19 @@
             <intent-filter tools:node="removeAll" />
         </activity>
 
+        <!-- Credits and licence texts (from third_party/, packed by build.gradle). -->
+        <activity
+            android:name=".home.CreditsActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <!-- Void Linux terminal shell (PRoot into the rootfs). -->
+        <activity
+            android:name=".home.TerminalActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
         <!-- Mobile mode's place picker (instead of Studio's start page). -->
         <activity
             android:name=".places.PlacesActivity"
@@ -81,5 +94,17 @@
         <service
             android:name=".runtime.RuntimeService"
             android:exported="false" />
+
+        <!-- Studio's auto-saves in Android's file picker (File > Open Auto Saves), read only. -->
+        <provider
+            android:name=".places.AutoSavesProvider"
+            android:authorities="player.studiodroid.autosaves"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>

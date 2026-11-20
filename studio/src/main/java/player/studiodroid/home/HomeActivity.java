@@ -90,6 +90,18 @@ public class HomeActivity extends Activity {
     private ImageView mark;
     private boolean leaving;   // the mark is on its way to the Places screen
     private float shownFraction = -1;
+    /** The last fraction asked for, drawn once the track has a width. */
+    private float pendingFraction;
+    private boolean waitingForTrack;
+    private final View.OnLayoutChangeListener trackLaidOut = new View.OnLayoutChangeListener() {
+        @Override
+        public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+            if (r - l == 0) return;
+            v.removeOnLayoutChangeListener(this);
+            waitingForTrack = false;
+            setFraction(pendingFraction);
+        }
+    };
     private boolean showLog, openedForSignIn;
     private String lastActionsKey = "";
 
@@ -177,24 +189,37 @@ public class HomeActivity extends Activity {
         detail.setEllipsize(TextUtils.TruncateAt.END);
         detail.setPadding(0, dp(8), 0, 0);
         statusBlock.addView(detail);
+        // The status sits low, just above the buttons (where the eye already is while setup runs and where a
+        // thumb reaches the buttons), with the space between it and the name growing.
+        box.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(-1, -2);
         statusLp.topMargin = dp(36);
         box.addView(statusBlock, statusLp);
-
-        // The buttons sit at the bottom, where a thumb reaches them; the space above them grows.
-        box.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1));
         actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, -2);
         actionsLp.topMargin = dp(28);
         box.addView(actions, actionsLp);
 
-        // The raw log, folded away.
+        // The raw log, folded away, and the credits, side by side under the buttons.
+        LinearLayout links = new LinearLayout(this);
+        links.setGravity(Gravity.CENTER);
         detailsToggle = text("Show details", 14, DIM, false);
-        detailsToggle.setGravity(Gravity.CENTER);
-        detailsToggle.setPadding(0, dp(10), 0, dp(6));
-        detailsToggle.setOnClickListener(v -> { showLog = !showLog; refresh(); });
-        box.addView(detailsToggle);
+        detailsToggle.setPadding(dp(14), dp(10), dp(14), dp(6));
+        detailsToggle.setOnClickListener(v -> {
+            showLog = !showLog;
+            refresh();
+            slideLog(showLog);
+        });
+        links.addView(detailsToggle);
+        TextView dot = text("·", 14, DIM, false);
+        dot.setPadding(0, dp(10), 0, dp(6));
+        links.addView(dot);
+        TextView credits = text("Credits", 14, DIM, false);
+        credits.setPadding(dp(14), dp(10), dp(14), dp(6));
+        credits.setOnClickListener(v -> startActivity(new Intent(this, CreditsActivity.class)));
+        links.addView(credits);
+        box.addView(links, new LinearLayout.LayoutParams(-1, -2));
         log = text("", 11, LOG, false);
         log.setTypeface(Typeface.MONOSPACE);
         log.setTextIsSelectable(true);
@@ -215,9 +240,10 @@ public class HomeActivity extends Activity {
         logScroll.setBackground(rounded(CARD, dp(14), CARD_EDGE));
         logScroll.addView(log);
         logBox = logScroll;
-        box.addView(logScroll, new LinearLayout.LayoutParams(-1, dp(300)));
+        logScroll.setVisibility(View.GONE);
+        box.addView(logScroll, new LinearLayout.LayoutParams(-1, 0));
 
-        ScrollView page = new ScrollView(this);
+        page = new ScrollView(this);
         page.setBackgroundColor(BG);
         page.setFillViewport(true);
         page.addView(box, new FrameLayout.LayoutParams(-1, -1));
@@ -277,10 +303,40 @@ public class HomeActivity extends Activity {
 
     /** kind: 0 primary (solid green), 1 secondary (tonal green), 2 quiet (text), 3 danger (tonal red). */
     private void action(String label, int kind, View.OnClickListener l) {
+        place(button(label, kind, l), kind);
+    }
+
+    /** A KIND 1 action with a square terminal button on its right: the Void Linux shell (TerminalActivity). */
+    private void actionWithTerminal(String label, View.OnClickListener l) {
+        LinearLayout row = new LinearLayout(this);
+        row.addView(button(label, 1, l), new LinearLayout.LayoutParams(0, -1, 1));
+        ImageView terminal = new ImageView(this);
+        terminal.setImageResource(R.drawable.ic_terminal);
+        terminal.setColorFilter(LIGHT);
+        terminal.setScaleType(ImageView.ScaleType.CENTER);
+        terminal.setBackground(pill(1));
+        terminal.setClickable(true);
+        terminal.setFocusable(true);
+        terminal.setContentDescription("Void Linux terminal");
+        terminal.setOnClickListener(v -> startActivity(new Intent(this, TerminalActivity.class)));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(54), -1);
+        tlp.leftMargin = dp(10);
+        row.addView(terminal, tlp);
+        place(row, 1);
+    }
+
+    private TextView button(String label, int kind, View.OnClickListener l) {
         TextView b = text(label, kind == 2 ? 15 : 17, kind == 0 ? Color.WHITE : kind == 3 ? DANGER : kind == 1 ? LIGHT : DIM, kind != 2);
         b.setGravity(Gravity.CENTER);
         b.setClickable(true);
         b.setFocusable(true);
+        b.setBackground(pill(kind));
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    /** A button's rounded face for KIND (0 primary, 1 tonal, 2 plain, 3 danger), with its ripple. */
+    private RippleDrawable pill(int kind) {
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(kind == 0 ? GREEN : kind == 1 ? TONAL : kind == 3 ? DANGER_TONAL : 0x00000000);
         shape.setCornerRadius(dp(18));
@@ -288,11 +344,13 @@ public class HomeActivity extends Activity {
         mask.setColor(Color.WHITE);
         mask.setCornerRadius(dp(18));
         int ripple = kind == 0 ? 0x40ffffff : (LIGHT & 0x00ffffff) | 0x30000000;
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple), shape, mask));
-        b.setOnClickListener(l);
+        return new RippleDrawable(ColorStateList.valueOf(ripple), shape, mask);
+    }
+
+    private void place(View v, int kind) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(kind == 0 ? 60 : kind == 2 ? 44 : 54));
         lp.topMargin = actions.getChildCount() == 0 ? 0 : dp(kind == 2 ? 4 : 10);
-        actions.addView(b, lp);
+        actions.addView(v, lp);
     }
 
     private void service(String action) {
@@ -424,10 +482,13 @@ public class HomeActivity extends Activity {
             fraction = Math.min(1f, (step + p[1]) / total);
             detail.setText(lastLine(installing ? studioLog : setupLog));
         } else if (failed) {
-            status.setText(network ? "Connection lost" : "Setup stopped");
+            // Killed by Android for memory (exit 137; setup.sh says so): nothing is wrong with the setup itself.
+            boolean memory = !network && (failure.contains("(137)") || setupLog.contains("Android stopped setup to free memory"));
+            status.setText(network ? "Connection lost" : memory ? "Android needed the memory" : "Setup stopped");
             float[] p = progress(setupLog);
             int step = Math.max(0, (int) p[0]);
             stepLine.setText(network ? "Downloads so far are kept. Continue when you're back online."
+                    : memory ? "Close other apps (swipe them away in Recents), then continue. What's done so far is kept."
                     : "Stopped while " + Character.toLowerCase(STEPS[step][1].charAt(0)) + STEPS[step][1].substring(1) + " (step " + (step + 1) + " of " + total + ")");
             fraction = Math.min(1f, (step + p[1]) / total);
             detail.setText(failure.replace("setup failed: ", "").split("\n")[0]);
@@ -460,7 +521,7 @@ public class HomeActivity extends Activity {
                 action("Repair Void Linux runtime", 2, v -> service(RuntimeService.ACTION_SETUP_RUNTIME));
             } else {
                 action("Open Studio", 0, v -> openMobile());
-                action("Desktop mode", 1, v -> openDesktop());
+                actionWithTerminal("Desktop mode", v -> openDesktop());
                 if (running)
                     action("Close Roblox Studio", 3, v -> { service(RuntimeService.ACTION_CLOSE); refresh(); });
                 action("Repair Void Linux runtime", 2, v -> service(RuntimeService.ACTION_SETUP_RUNTIME));
@@ -474,7 +535,6 @@ public class HomeActivity extends Activity {
         }
 
         detailsToggle.setText(showLog ? "Hide details" : "Show details");
-        logBox.setVisibility(showLog ? View.VISIBLE : View.GONE);
         if (showLog)
             showLogText(tail(Runtime.logFile(this, busy || !installed || failed ? "setup" : "studio"), 6000));
         if (ready && installed && !busy)
@@ -495,12 +555,47 @@ public class HomeActivity extends Activity {
             scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
     }
 
+    private ScrollView page;
+    private ValueAnimator logSlide;
+
+    /** The log under "Show details" slides open (and the page follows it down) or closed, instead of popping. */
+    private void slideLog(boolean open) {
+        if (logSlide != null) logSlide.cancel();
+        ViewGroup.LayoutParams lp = logBox.getLayoutParams();
+        int from = logBox.getVisibility() == View.VISIBLE ? lp.height : 0, to = open ? dp(300) : 0;
+        logBox.setVisibility(View.VISIBLE);
+        logSlide = ValueAnimator.ofInt(from, to);
+        logSlide.setDuration(280);
+        logSlide.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));
+        logSlide.addUpdateListener(a -> {
+            lp.height = (int) a.getAnimatedValue();
+            logBox.setLayoutParams(lp);
+            logBox.setAlpha(Math.min(1f, lp.height / (float) dp(120)));
+            if (open) page.post(() -> page.scrollTo(0, box.getHeight()));
+        });
+        logSlide.addListener(new android.animation.AnimatorListenerAdapter() {
+            private boolean cancelled;
+            @Override public void onAnimationCancel(android.animation.Animator a) { cancelled = true; }
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                if (!open && !cancelled) logBox.setVisibility(View.GONE);
+            }
+        });
+        logSlide.start();
+    }
+
     /** Moves the bar's fill to FRACTION, animated. */
     private void setFraction(float fraction) {
+        pendingFraction = fraction;
+        // A hidden bar has no width: drawing it would only re-queue itself forever (a 0 ms loop on
+        // the main thread). Wait for one layout pass instead, and only while the bar is shown.
+        if (bar.getVisibility() != View.VISIBLE) return;
         View track = (View) barFill.getParent();
         int width = track.getWidth();
         if (width == 0) {
-            track.post(() -> setFraction(fraction));
+            if (!waitingForTrack) {
+                waitingForTrack = true;
+                track.addOnLayoutChangeListener(trackLaidOut);
+            }
             return;
         }
         int target = Math.round(width * fraction);
@@ -571,6 +666,8 @@ public class HomeActivity extends Activity {
             recreate();
             return;
         }
+        if (!XServerService.isServerAlive())
+            startForegroundService(new Intent(this, XServerService.class));
         resetSplash();
         handler.post(tick);
     }
@@ -578,6 +675,10 @@ public class HomeActivity extends Activity {
     @Override
     protected void onPause() {
         handler.removeCallbacks(tick);
+        if (waitingForTrack) {
+            waitingForTrack = false;
+            ((View) barFill.getParent()).removeOnLayoutChangeListener(trackLaidOut);
+        }
         super.onPause();
     }
 }

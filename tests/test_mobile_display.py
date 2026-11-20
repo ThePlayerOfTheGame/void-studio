@@ -52,6 +52,50 @@ class MobileDisplayTests(unittest.TestCase):
         self.assertTrue(report[1].startswith('crop '))
         self.assertNotEqual(report[1], 'crop off')
 
+    def test_studio_minimum_height_does_not_start_a_resize_and_grow_loop(self):
+        # POCO F1: while its panels were still docked Studio's window stayed 1393 high whatever the screen. Each
+        # resize asked for ~1050, the window overflowed, the screen grew back, and the strip's width (SIDE, which
+        # follows the screen's height) changed the key, so the attempts never counted past 1.
+        size, changes = (1824, 1468), 0
+        for _ in range(30):
+            side = 864 if size[1] > 1200 else 720
+            main = window(size[0] - side + 8, max(1393, size[1] + 34), x=-4, y=-34,
+                          name='Place - Roblox Studio', depth=1, id=1)
+            view = window(main.w - 308, main.h - 194, x=4, y=134)
+            with patch.object(fill, 'SIDE', side):
+                self.fit.step([main, view], (648, 874), size, main, 'place', True)
+            self.now += 4
+            if self.reports[-1][0] != size:
+                size, changes = self.reports[-1][0], changes + 1
+        self.assertLessEqual(changes, 4)
+        self.assertGreaterEqual(size[1], 1393 - 34 + 12)
+        self.assertTrue(self.reports[-1][1].startswith('crop '))
+
+    def test_back_from_a_play_test_keeps_the_fitted_screen(self):
+        # POCO F1: every return to editing resized four times, to end at the screen it had before Play (Studio's
+        # least window size keeps the view from an exact fit, and the new key started the attempts again).
+        def studio(size):
+            main = window(max(1100, size[0] - 600 + 8), max(1322, size[1] + 34), x=-4, y=-34,
+                          name='Place - Roblox Studio', depth=1, id=1)
+            return main, window(main.w - 308, main.h - 194, x=4, y=134)
+
+        def run(steps, size, playing):
+            for _ in range(steps):
+                main, view = studio(size)
+                with patch.object(fill, 'SIDE', 600), patch.object(fill, 'PLAY', playing), \
+                        patch.object(fill, 'play_view', lambda *a: view):
+                    self.fit.step([main, view], (648, 874), size, main, 'place', True)
+                self.now += 4
+                size = self.reports[-1][0]
+            return size
+
+        fitted = run(25, (1872, 1014), False)
+        self.assertTrue(self.reports[-1][1].startswith('crop '))
+        before = len({r[0] for r in self.reports})
+        self.assertEqual(run(6, fitted, True), fitted)
+        self.assertEqual(run(25, fitted, False), fitted)
+        self.assertEqual(len({r[0] for r in self.reports}), before)   # no size asked for on the way back
+
     def test_pending_resize_not_reissued_while_wine_catches_up(self):
         view = window(623, 1679, x=0, y=249)
         self.step((1080, 2028), view)
@@ -194,7 +238,7 @@ class MobileDisplayTests(unittest.TestCase):
                         self.assertEqual(response.status, 204)
                 clear.assert_not_called()
                 with urlopen(url + '/plugincmd', timeout=2) as response:
-                    self.assertEqual(response.read(), b'tool:move\nzoom 0.250000000\n')
+                    self.assertEqual(response.read(), b'tool:move\nzoom 0.250000000\ntextsize 0\ncommentcursor 0\n')
                 with urlopen(url + '/plugincmd', timeout=2) as response:
                     self.assertIn(b'zoom 0.000000000', response.read())
                 for invalid in (b'nan', b'inf', b'5', b'', b'x' * 65):
@@ -207,19 +251,49 @@ class MobileDisplayTests(unittest.TestCase):
                 server.server_close()
                 thread.join()
 
+    def test_bottom_zoom_returns_from_native_panel_in_one_command(self):
+        command = ['act:zoom']
+        with patch.object(fill, 'PANEL_TAB', [True]), \
+                patch.object(fill, 'TOOL_WINDOW', {'size': (400, 700)}), \
+                patch.object(fill, 'CAMERA_ZOOM', 0.0), \
+                patch.object(fill, 'read_command', lambda: command[0]), \
+                patch.object(fill, 'clear_command') as clear:
+            server = fill.ThreadingHTTPServer(('127.0.0.1', 0), fill.ModeHandler)
+            thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = 'http://127.0.0.1:%d/plugincmd' % server.server_port
+            try:
+                with urlopen(url, timeout=2) as response:
+                    self.assertEqual(response.read(), b'act:zoom\nzoom 0.000000000\ntextsize 0\ncommentcursor 0\n')
+                self.assertFalse(fill.PANEL_TAB[0])
+                clear.assert_called_once()
+                # Native panel navigation still works after the bottom action returned to the place.
+                command[0] = 'tab:explorer'
+                with urlopen(url, timeout=2) as response:
+                    self.assertTrue(response.read().startswith(b'tab:view\n'))
+                self.assertTrue(fill.PANEL_TAB[0])
+                command[0] = 'tab:view'
+                with urlopen(url, timeout=2) as response:
+                    self.assertTrue(response.read().startswith(b'tab:view\n'))
+                self.assertFalse(fill.PANEL_TAB[0])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
 
 if __name__ == '__main__':
     unittest.main()
 
 
 class DialogCropTests(unittest.TestCase):
-    def test_dialog_is_reported_with_a_margin_inside_the_screen(self):
+    def test_dialog_is_reported_as_its_own_window(self):
         dlg = types.SimpleNamespace(x=300, y=700, w=470, h=160)
-        self.assertEqual(studiodialogs.dialog_crop(dlg, (1080, 1577)), 'crop 288 688 494 184 dialog')
+        self.assertEqual(studiodialogs.dialog_crop(dlg, (1080, 1577)), 'crop 300 700 470 160 dialog')
 
     def test_dialog_at_the_edge_stays_on_the_screen(self):
-        dlg = types.SimpleNamespace(x=0, y=1500, w=500, h=77)
-        self.assertEqual(studiodialogs.dialog_crop(dlg, (1080, 1577)), 'crop 0 1488 512 89 dialog')
+        dlg = types.SimpleNamespace(x=-6, y=1500, w=500, h=90)
+        self.assertEqual(studiodialogs.dialog_crop(dlg, (1080, 1577)), 'crop 0 1500 494 77 dialog')
 
     def test_largest_answerable_dialog_wins(self):
         main = window(1080, 1500, depth=1, id=1, name='Roblox Studio')
@@ -257,6 +331,34 @@ class DialogMirrorTests(unittest.TestCase):
         self.assertEqual(helper.call_count, 1)
         self.assertEqual(info['window'], 9)
 
+    def test_assistant_settings_is_kept_as_a_tab_without_buttons_or_rescaling(self):
+        # Drawn by Luau: no Qt buttons. Read as a settings tab it is kept as read, never handed to UI Automation
+        # (seconds under Wine) or given dialogscale (Qt's resize leaves its content cut off).
+        read = {'hwnd': 262270, 'title': 'Assistant Settings', 'rect': [0, 538, 728, 518], 'text': [], 'buttons': [],
+                'checks': [], 'settings': True, 'tab': 'assistant'}
+        mirror = studiodialogs.DialogMirror(fill.MENUS, screen=lambda: (1808, 1650), room=lambda: (700, 1200, 20))
+        dlg = window(728, 518, name='Assistant Settings', depth=1, id=7)
+        with patch.object(mirror, 'helper') as helper, patch.object(fill.MENUS, 'ask', return_value=read) as ask:
+            mirror.read(dlg)
+            mirror.thread.join(5)
+            info = mirror.read(dlg)
+        helper.assert_not_called()
+        self.assertFalse(any(c.args[0].startswith('dialogscale') for c in ask.call_args_list))
+        self.assertEqual((info['tab'], info['window']), ('assistant', 7))
+
+    def test_assistant_settings_tab_is_named_while_it_is_read(self):
+        # Emulator, 2026-11-15: the tab said "Studio Settings" for seconds until the Assistant's window was read.
+        dlg = window(728, 518, name='Assistant Settings', depth=1, id=7)
+        self.assertEqual(fill.settings_kind(dlg), 'assistant')
+        self.assertEqual(fill.settings_kind(window(900, 700, name='Studio Settings', depth=1)), 'studio')
+        with patch.object(fill.DIALOG, 'reading', return_value=True):
+            self.assertTrue(fill.settings_dialog(dlg, None))
+
+    def test_assistant_settings_is_never_rescaled_through_qt(self):
+        # Its page keeps the 720 x 480 its plugin fixed whatever Qt does (emulator, 2026-11-15): never dialogscale.
+        info = {'hwnd': 262270, 'settings': True, 'tab': 'assistant'}
+        self.assertIsNone(studiodialogs.scale_command(info, 728, 518, (2112, 1650), (900, 1400, 20)))
+
     def test_press_without_invoke_clicks_the_button(self):
         mirror = studiodialogs.DialogMirror(display=lambda: clicks)
         mirror.info = dict(self.INFO)
@@ -265,6 +367,161 @@ class DialogMirrorTests(unittest.TestCase):
             mirror.answer('dialog press 1')
         self.assertEqual(clicks.at, [(455, 715)])
         self.assertIsNone(mirror.info)
+
+    def test_dialog_moved_by_x_is_clicked_where_it_is_now(self):
+        # POCO F1: fill.py centred Studio Settings with an X move; Wine kept the old Win32 place, so the app showed the
+        # right half of the screen and Close was clicked 452 px left of the button.
+        moved = window(360, 160, x=752, y=600, depth=1, id=9)
+        clicks = types.SimpleNamespace(click=lambda x, y: clicks.at.append((x, y)), at=[], tree=lambda: [moved],
+                                       window=lambda i, depth=0: moved if i == 9 else None)
+        mirror = studiodialogs.DialogMirror(display=lambda: clicks)
+        mirror.info = dict(self.INFO, via='qt', window=9)
+        mirror.answer('dialog press 1')
+        self.assertEqual(clicks.at, [(455 + 452, 715)])
+        self.assertEqual(studiodialogs.placed(self.INFO, None, moved)['rect'][:2], [752, 600])
+
+
+class AssistantSettingsLayoutTests(unittest.TestCase):
+    def test_permissions_keep_desktop_layout_width_and_tab_aspect(self):
+        # Permissions has fixed-width navigation and action buttons; squeezing its
+        # 720px layout made the remaining label column wrap one letter per line.
+        for phone_w, phone_h in ((1080, 1717), (720, 1280), (1717, 1080)):
+            with self.subTest(size=(phone_w, phone_h)), patch.dict(
+                fill.TOOL_WINDOW, mode=['mobile', '648', '995', str(phone_w),
+                                        '1659', '147', '34', '147', str(phone_h)]
+            ):
+                w, h = fill.assistant_room()
+                self.assertGreaterEqual(w, 720)
+                # The page (less the hidden sidebar) has the shape of the room under the app's header.
+                density = float(fill.os.environ.get('SD_DENSITY') or 440)
+                room_h = phone_h - round(fill.ASSIST_HEADER_DP * density / 160)
+                self.assertLessEqual(abs(h - (w - fill.ASSIST_SIDEBAR) * room_h / phone_w), 0.5)
+
+    def test_selected_section_is_read_from_the_sidebar_pill(self):
+        bg, pill = (25, 26, 31), fill.ASSIST_PILL
+        for selected in range(fill.ASSIST_SECTIONS):
+            col = [[pill if abs(y - (28 + 40 * selected)) < 14 else bg] for y in range(28 + 40 * fill.ASSIST_SECTIONS)]
+            screen = type('S', (), {'pixels': lambda self, *a: col})()
+            with self.subTest(row=selected), patch.object(fill, 'display', lambda: screen):
+                self.assertEqual(fill.assistant_nav({'client': [100, 50, 720, 900]}), selected)
+        none = [[bg]] * (28 + 40 * fill.ASSIST_SECTIONS)
+        with patch.object(fill, 'display', lambda: type('S', (), {'pixels': lambda self, *a: none})()):
+            self.assertIsNone(fill.assistant_nav({'client': [100, 50, 720, 900]}))
+
+    def test_assistant_text_size_restores_when_hidden_or_stale(self):
+        now = 100.0
+        with patch.object(fill.time, 'monotonic', return_value=now), \
+                patch.object(fill, 'TEXT_ASSISTANT', [now]), \
+                patch.object(fill, 'TEXT_BIG', [-10.0]), \
+                patch.object(fill, 'CAMERA_ZOOM', 0.0), \
+                patch.object(fill, 'read_command', lambda: ''), \
+                patch.dict(fill.SETTINGS, away=False):
+            server = fill.ThreadingHTTPServer(('127.0.0.1', 0), fill.ModeHandler)
+            thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for away, assistant_at, dialog_at, expected in (
+                    (False, now, -10.0, 1),
+                    (True, now, -10.0, 0),
+                    (False, now - 10, -10.0, 0),
+                    (False, now, now, fill.DIALOG_TEXT_LEVEL),   # a Lua-drawn prompt: its own, smaller level
+                ):
+                    with self.subTest(away=away, assistant_at=assistant_at, dialog_at=dialog_at):
+                        fill.SETTINGS['away'] = away
+                        fill.TEXT_ASSISTANT[0], fill.TEXT_BIG[0] = assistant_at, dialog_at
+                        with urlopen('http://127.0.0.1:%d/plugincmd' % server.server_port, timeout=2) as response:
+                            lines = response.read().decode().splitlines()
+                        self.assertIn('textsize %d' % expected, lines)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def test_assistant_text_size_stays_while_its_settings_are_open(self):
+        # Flipped off and on with every tab change, Studio laid its Lua UI out again each time (2026-11-17).
+        now = 100.0
+        for opened, away, explorer, expected in (
+            (True, False, False, 1),
+            (True, True, False, 1),    # another tab in front: still Largest, no relayout on the way back
+            (True, True, True, 0),     # Explorer's rows, the Assistant chat's header and footer clip it
+            (False, True, False, 0),   # closed: restored
+        ):
+            with self.subTest(opened=opened, away=away, explorer=explorer), \
+                    patch.dict(fill.SETTINGS, id=7 if opened else None, assistant=opened, away=away), \
+                    patch.object(fill, 'SMALL_TEXT_TAB', [explorer]), \
+                    patch.object(fill, 'TEXT_ASSISTANT', [-10.0]), patch.object(fill, 'TEXT_BIG', [-10.0]):
+                self.assertEqual(fill.text_size_now(now), expected)
+
+    def test_chat_under_assistant_settings_is_small_again_when_settings_goes_away(self):
+        # Settings opened from the chat's "..." menu: the app's last tab is the chat, and tapping it back sends only
+        # "settings away". Settings coming in front must not forget that the chat is under it.
+        with patch.object(fill, 'SMALL_TEXT_TAB', [True]), patch.object(fill, 'MENUS', types.SimpleNamespace(ask=lambda *a: None)), \
+                patch.object(fill, 'settings_front', lambda *a, **k: None), patch.object(fill, 'log_timing', lambda line: None), \
+                patch.object(fill.xlib, 'Display', lambda: types.SimpleNamespace(window=lambda *a: None, tree=lambda: [],
+                                                                               size=lambda: (100, 100), close=lambda: None),
+                             create=True):
+            fill.settings_switch('settings front')
+            self.assertTrue(fill.SMALL_TEXT_TAB[0])
+
+    def test_desktop_settings_are_not_forced_into_a_mobile_layout(self):
+        with patch.dict(fill.TOOL_WINDOW, mode=['desktop', '1920', '1080', '1920', '1080']):
+            self.assertIsNone(fill.assistant_room())
+
+
+class StudioSettingsTabTests(unittest.TestCase):
+    def setUp(self):
+        self.now, self.moves, self.written = 50.0, [], []
+        self.win = window(900, 1400, x=10, y=40, name='RobloxStudio', depth=1, id=9)
+        xd = types.SimpleNamespace(size=lambda: (1728, 1650), move=lambda i, x, y: self.moves.append((i, x, y)),
+                                   tree=lambda: [self.win], window=lambda i, depth=0: self.win if i == 9 else None,
+                                   close=lambda: None)
+        for p in [patch.object(fill.time, 'monotonic', lambda: self.now), patch.object(fill, 'display', lambda: xd),
+                  patch.object(fill, 'log_timing', lambda line: None),
+                  patch.object(fill.xlib, 'Display', lambda: xd, create=True),
+                  patch.object(fill, 'write_command', self.written.append), patch.object(fill, 'clear_command'),
+                  patch.object(fill, 'SIDE', 424),
+                  patch.dict(fill.SETTINGS, id=9, hwnd=None, away=False, asked=0.0, ready=0.0, seen=(None, 0.0))]:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_another_tab_puts_settings_behind_and_its_tab_brings_it_back(self):
+        fill.settings_switch('settings away|tab:view')
+        self.assertEqual(self.moves[-1], (9, fill.SETTINGS_AWAY_X, 40))   # off the screen, still open
+        self.assertEqual(self.written, ['tab:view'])                       # the tapped tab's own command still runs
+        self.assertTrue(fill.SETTINGS['away'])
+        fill.settings_switch('settings front')
+        _, x, y = self.moves[-1]
+        self.assertFalse(fill.SETTINGS['away'])
+        self.assertTrue(0 <= x and x + 900 <= 1728 - 424 and 0 <= y and y + 1400 <= 1650)   # over Studio's window
+
+    def test_settings_brought_back_is_reported_at_once_and_not_hidden_by_a_stale_round(self):
+        reports = []
+        moveto = lambda what, timeout=None: {'ok': True, 'rect': [int(v) for v in what.split()[2:]] + [900, 1400]}
+        for p in [patch.object(fill, 'report', reports.append), patch.object(fill.MENUS, 'ask', moveto),
+                  patch.dict(fill.SETTINGS, hwnd=5, shown=None, at=None, moved=0.0),
+                  patch.object(fill, 'TREE_AT', [0.0])]:
+            p.start()
+            self.addCleanup(p.stop)
+        fill.TREE_AT[0] = self.now
+        info = {'settings': True, 'window': 9, 'rect': [202, 125, 900, 1400], 'buttons': []}
+        fill.report_page((1728, 1650), 'crop 202 125 900 1400', 'place', True, info)   # in front, laid out
+        shown = reports[-1]
+        self.now += 1
+        fill.settings_switch('settings away|tab:view')
+        self.now += 1
+        fill.settings_switch('settings front')
+        self.assertEqual(reports[-1], shown)   # its tab shows it now, not after the main loop's round
+        fill.report_page((1728, 1650), 'crop off dialog', 'place', True, reading='settings')   # tree read before
+        self.assertEqual(reports[-1], shown)                                                    # the move: not written
+
+    def test_settings_shown_only_once_laid_out_at_its_new_size(self):
+        fill.SETTINGS['id'] = None
+        info = {'settings': True, 'rect': [5, 36, 910, 1510]}
+        self.assertFalse(fill.settings_laid_out(self.win, info))           # read for the new size, not there yet
+        grown = window(910, 1510, x=5, y=36, depth=1, id=9)
+        self.assertFalse(fill.settings_laid_out(grown, info))              # there: Qt paints it first
+        self.now += 0.5
+        self.assertTrue(fill.settings_laid_out(grown, info))
 
 
 class RecoveryPromptTests(unittest.TestCase):
@@ -326,6 +583,50 @@ class ScriptWindowTests(unittest.TestCase):
         with patch.dict(fill.SCRIPT_WINDOW, rect=None), patch.dict(fill.TOOL_WINDOW, size=None):
             self.assertTrue(fill.is_dialog(floating, main))
 
+    def test_panel_left_behind_by_the_strip_is_not_the_dialog_even_in_a_play_test(self):
+        # POCO F1: Properties was parked at x 1171, then the strip moved to 1284 and, in the play test that followed,
+        # the panel (larger) won over Auto Recovery, which itself was shown cut off inside the play crop.
+        main = window(1288, 1026, x=-4, y=-34, name='Place - Roblox Studio', depth=1, id=1)
+        panel = window(341, 487, x=1171, y=520, name='RobloxStudio', depth=1, id=6)
+        recovery = window(358, 189, x=392, y=403, name='RobloxStudio', depth=1, id=7)
+        for w in (main, panel, recovery):
+            w.cls = 'steam_proton'
+        reports = []
+        dialogs = types.SimpleNamespace(read=lambda *a: None, reading=lambda: False, tabs={})
+        with patch.object(fill, 'SIDE', 600), patch.object(fill, 'PANEL_IDS', set()), \
+                patch.dict(fill.SCRIPT_WINDOW, rect=None, size=None):
+            with patch.dict(fill.TOOL_WINDOW, size=(341, 487), x=1171, row=516):
+                fill.note_panels([main, panel, recovery])   # in its place in the strip
+                self.assertEqual(fill.PANEL_IDS, {6})
+            with patch.dict(fill.TOOL_WINDOW, size=(282, 497), x=1284, row=505), \
+                    patch.object(fill, 'PLAY', True), patch.object(fill, 'DIALOG', dialogs), \
+                    patch.object(fill, 'dialog_settled', lambda *a: True), \
+                    patch.object(fill, 'report_page', lambda *r: reports.append(r)):
+                self.assertIs(fill.dialog_window([main, panel, recovery], main), recovery)
+                fill.MobileFit().step([main, panel, recovery], (648, 874), (1872, 1014), main, 'place', True)
+        self.assertEqual(reports[-1][1], 'crop 392 403 358 189 dialog')
+
+    def test_new_black_dialog_is_not_zoomed_onto_until_painted(self):
+        # Opening a place, Studio maps short-lived windows that stay black and close again: the app zoomed onto each.
+        main = window(1288, 1026, x=-4, y=-34, name='Place - Roblox Studio', depth=1, id=1)
+        flash = window(358, 189, x=392, y=403, name='RobloxStudio', depth=1, id=7)
+        for w in (main, flash):
+            w.cls = 'steam_proton'
+        clock = [100.0]
+        painted = [False]
+        with patch.object(fill.time, 'monotonic', lambda: clock[0]), \
+                patch.object(fill, 'dialog_painted', lambda w: painted[0]), \
+                patch.dict(fill.SETTINGS, id=None, asked=0.0), patch.object(fill, 'DIALOG_SEEN', [None, 0.0, False]):
+            self.assertFalse(fill.dialog_settled([main, flash], main))
+            clock[0] += 1.0
+            self.assertFalse(fill.dialog_settled([main, flash], main))   # up a second, still black
+            painted[0] = True
+            self.assertTrue(fill.dialog_settled([main, flash], main))    # painted and up long enough
+            painted[0], fill.DIALOG_SEEN[:] = False, [None, 0.0, False]
+            self.assertFalse(fill.dialog_settled([main, flash], main))
+            clock[0] += fill.DIALOG_BLACK_MAX_S
+            self.assertTrue(fill.dialog_settled([main, flash], main))    # black for good: shown anyway
+
     def test_panel_strip_surfaces_are_not_the_3d_view(self):
         view = window(632, 1037, x=18, y=371, name=None, depth=2, id=8)
         view.cls = ''
@@ -371,3 +672,19 @@ class PlayViewTests(unittest.TestCase):
             both = [window(1066, 1545, x=7, y=71, id=9), client]
             self.assertEqual(fill.play_view(both, client=False).id, 9)
             self.assertEqual(fill.play_view(both, client=True).id, 4)
+
+
+class CommentCursorTests(unittest.TestCase):
+    def test_fresh_file_is_on_and_stale_or_missing_is_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'studio-droid-commentcursor')
+            with patch.object(fill, 'COMMENT_CURSOR', path):
+                self.assertEqual(fill.comment_cursor(), 0)
+                Path(path).write_text('1\n')
+                self.assertEqual(fill.comment_cursor(), 1)
+                Path(path).write_text('0\n')
+                self.assertEqual(fill.comment_cursor(), 0)
+                Path(path).write_text('1\n')
+                old = os.stat(path).st_mtime - 60
+                os.utime(path, (old, old))
+                self.assertEqual(fill.comment_cursor(), 0)

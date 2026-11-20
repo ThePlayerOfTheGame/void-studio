@@ -62,7 +62,7 @@ import javax.xml.parsers.DocumentBuilderFactory;
  * a native screen. Studio keeps them in %LOCALAPPDATA%\Roblox\GlobalSettings_*.xml, read when it starts and
  * written when it exits, so this screen edits that file. A running Studio would write its own copy over the
  * changes when it exits: saving closes it first. Which settings exist, their categories and their enums' names
- * come from scripts/settings_api.json (Roblox's API dump, tools/settings-api), as for the touch plugin's panel.
+ * come from scripts/settings_api.json (Roblox's API dump, tools/settings-api).
  * The theme is not in that file: Studio keeps it in the registry (HKCU\Software\Roblox\RobloxStudio\Themes),
  * written through scripts/places.py ("settheme").
  */
@@ -327,6 +327,14 @@ public class StudioSettingsActivity extends Activity {
             saver.cat = "Performance";
             saver.value = String.valueOf(Runtime.memorySaver(this));
             got.get("Studio").add(1, saver);
+            // The app's low-battery frame cap (BatteryFrameCap): live, so its switch saves at once.
+            Setting cap = new Setting();
+            cap.section = "Studio";
+            cap.name = FPS_CAP;
+            cap.tag = "fpscap";
+            cap.cat = "Performance";
+            cap.value = String.valueOf(player.studiodroid.overlay.BatteryFrameCap.enabled(this));
+            got.get("Studio").add(2, cap);
         }
         JSONObject names = api != null && api.optJSONObject("enums") != null ? api.optJSONObject("enums") : new JSONObject();
         String failed = problem;
@@ -343,6 +351,8 @@ public class StudioSettingsActivity extends Activity {
     }
 
     private static final String MEMORY_SAVER = "Memory saver";
+    private static final String FPS_CAP = "Cap at " + player.studiodroid.overlay.BatteryFrameCap.CAP_FPS
+            + " FPS below " + player.studiodroid.overlay.BatteryFrameCap.LOW_PERCENT + "% battery";
 
     /** Studio's theme as the registry has it ("Default" when it was never changed); read from user.reg. */
     private String theme() {
@@ -384,7 +394,7 @@ public class StudioSettingsActivity extends Activity {
                 return true;
             case "token":
                 return s.enumName != null;
-            case "theme": case "memory":
+            case "theme": case "memory": case "fpscap":
                 return true;
             default:
                 return false;   // folders (QDir), fonts (QFont) and binary data stay as Studio has them
@@ -650,6 +660,25 @@ public class StudioSettingsActivity extends Activity {
 
     private View row(Setting s) {
         String v = current(s);
+        if (s.tag.equals("fpscap")) {
+            // Applied at once (BatteryFrameCap switches Studio live): not an edit waiting for Save.
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(0, px(8), 0, px(10));
+            LinearLayout top = new LinearLayout(this);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(text(s.name, 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            Switch sw = new Switch(this);
+            sw.setChecked(player.studiodroid.overlay.BatteryFrameCap.enabled(this));
+            sw.setOnCheckedChangeListener((b, on) -> player.studiodroid.overlay.BatteryFrameCap.setEnabled(this, on));
+            top.addView(sw);
+            row.addView(top);
+            TextView hint = text("Saves battery and CPU while not charging. Takes effect right away.", 12, DIM, false);
+            hint.setPadding(0, px(5), 0, 0);
+            row.addView(hint);
+            row.setOnClickListener(x -> sw.toggle());
+            return row;
+        }
         if (s.tag.equals("bool") || s.tag.equals("memory")) {
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.CENTER_VERTICAL);

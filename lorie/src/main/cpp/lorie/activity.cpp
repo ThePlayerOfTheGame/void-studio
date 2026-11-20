@@ -22,7 +22,102 @@
 #pragma ide diagnostic ignored "ConstantFunctionResult"
 #define log(prio, ...) __android_log_print(ANDROID_LOG_ ## prio, "LorieNative", __VA_ARGS__)
 // `r` must be a LorieViewResources* — the connection fd is per-instance state, not a process global.
-#define sendEvent(r, ...) do { if ((r) && (r)->connFd != -1) { lorieEvent e = { __VA_ARGS__ }; write((r)->connFd, &e, sizeof(e)); } } while (0)
+#define sendEvent(r, ...) do { if ((r) && (r)->connFd != -1) { lorieEvent e = { __VA_ARGS__ }; sendBytes((r)->connFd, &e, sizeof(e)); } } while (0)
+
+// Typed text is paced (the X server drops keys sent back to back), but sleeping between characters on the
+// UI thread froze the app 250 ms per 100 characters. Paced bytes go to this writer thread instead. While any
+// are queued, every other write from the UI thread queues behind them, so events never change order; with
+// nothing queued, writes go straight to the socket as before.
+// (pthreads and a plain list: this library has no C++ standard library.)
+struct PacedWrite {
+    PacedWrite* next;
+    int fd;
+    unsigned generation;
+    useconds_t pauseAfter;
+    size_t len;
+    char bytes[];
+};
+static pthread_mutex_t pacedLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pacedWake = PTHREAD_COND_INITIALIZER;
+static PacedWrite *pacedHead, *pacedTail;
+static unsigned pacedGeneration;   // bumped (queue dropped) whenever a connection fd is closed or replaced
+static bool pacedWriting;          // the writer is in the pause after an entry
+static pthread_once_t pacedStart = PTHREAD_ONCE_INIT;
+
+static void* pacedWriter(void*) {
+    pthread_mutex_lock(&pacedLock);
+    for (;;) {
+        while (!pacedHead)
+            pthread_cond_wait(&pacedWake, &pacedLock);
+        PacedWrite* w = pacedHead;
+        pacedHead = w->next;
+        if (!pacedHead)
+            pacedTail = nullptr;
+        bool current = w->generation == pacedGeneration;
+        // Written under the lock: the fd can't be closed (and reused) under it, see dropPacedWrites().
+        if (current)
+            write(w->fd, w->bytes, w->len);
+        useconds_t pause = current ? w->pauseAfter : 0;
+        free(w);
+        if (pause) {
+            pacedWriting = true;
+            pthread_mutex_unlock(&pacedLock);
+            usleep(pause);
+            pthread_mutex_lock(&pacedLock);
+            pacedWriting = false;
+        }
+    }
+    return nullptr;
+}
+
+// Writes LEN bytes to FD in order with everything sent before; PAUSE_AFTER microseconds pass before the next.
+static void queueBytes(int fd, const void* data, size_t len, useconds_t pauseAfter) {
+    pthread_once(&pacedStart, [] {
+        pthread_t t;
+        pthread_create(&t, nullptr, pacedWriter, nullptr);
+        pthread_detach(t);
+    });
+    auto* w = (PacedWrite*) malloc(sizeof(PacedWrite) + len);
+    if (!w)
+        return;
+    w->next = nullptr;
+    w->fd = fd;
+    w->pauseAfter = pauseAfter;
+    w->len = len;
+    memcpy(w->bytes, data, len);
+    pthread_mutex_lock(&pacedLock);
+    w->generation = pacedGeneration;
+    if (pacedTail)
+        pacedTail->next = w;
+    else
+        pacedHead = w;
+    pacedTail = w;
+    pthread_cond_signal(&pacedWake);
+    pthread_mutex_unlock(&pacedLock);
+}
+
+static void sendBytes(int fd, const void* data, size_t len) {
+    pthread_mutex_lock(&pacedLock);
+    bool idle = !pacedHead && !pacedWriting;
+    if (idle)
+        write(fd, data, len);
+    pthread_mutex_unlock(&pacedLock);
+    if (!idle)
+        queueBytes(fd, data, len, 0);
+}
+
+// Before a connection fd is closed or replaced: its queued writes are dropped, never sent to a reused fd.
+static void dropPacedWrites() {
+    pthread_mutex_lock(&pacedLock);
+    while (pacedHead) {
+        PacedWrite* w = pacedHead;
+        pacedHead = w->next;
+        free(w);
+    }
+    pacedTail = nullptr;
+    pacedGeneration++;
+    pthread_mutex_unlock(&pacedLock);
+}
 
 bool lorieDebugEnabled = false;
 
@@ -177,6 +272,7 @@ LorieViewResources::~LorieViewResources() {
     destroyed = true;
 
     if (connFd != -1) {
+        dropPacedWrites();
         ALooper_removeFd(ALooper_forThread(), connFd);
         close(connFd);
         connFd = -1;
@@ -198,6 +294,7 @@ LorieViewResources::~LorieViewResources() {
 int LorieViewResources::xcallback(int fd, int events) {
     if (events & (ALOOPER_EVENT_ERROR | ALOOPER_EVENT_HANGUP)) {
         ALooper_removeFd(ALooper_forThread(), fd);
+        dropPacedWrites();
         close(connFd);
         connFd = -1;
         renderer.setSharedState(nullptr);
@@ -302,6 +399,7 @@ int LorieViewResources::xcallback(int fd, int events) {
 void LorieViewResources::connect(jint fd) {
     if (connFd != -1) {
         ALooper_removeFd(ALooper_forThread(), connFd);
+        dropPacedWrites();
         close(connFd);
         renderer.setSharedState(nullptr);
         renderer.removeAllBuffers();
@@ -366,17 +464,22 @@ static void sendTextEvent(JNIEnv *env, __unused jobject thiz, jlong ptr, jbyteAr
             if (len == 0)
                 break;
 
+            // Each character is followed by the 2.5 ms pause, on the writer thread (see queueBytes).
+            bool last = p + len - (char*) str >= length || !p[len];
+            useconds_t pause = last ? 0 : 2500;
             if (wc == L'\n') {
-                sendEvent(r, .key = { .t = EVENT_KEY, .key = KEY_ENTER + 8, .state = 1 });
-                sendEvent(r, .key = { .t = EVENT_KEY, .key = KEY_ENTER + 8, .state = 0 });
+                lorieEvent down = { .key = { .t = EVENT_KEY, .key = KEY_ENTER + 8, .state = 1 } };
+                lorieEvent up = { .key = { .t = EVENT_KEY, .key = KEY_ENTER + 8, .state = 0 } };
+                queueBytes(r->connFd, &down, sizeof(down), 0);
+                queueBytes(r->connFd, &up, sizeof(up), pause);
             } else if (wc != L'\r') {
                 log(DEBUG, "Sending unicode event: %lc (U+%X)", wc, wc);
-                sendEvent(r, .unicode = { .t = EVENT_UNICODE, .code = (uint32_t) wc });
+                lorieEvent e = { .unicode = { .t = EVENT_UNICODE, .code = (uint32_t) wc } };
+                queueBytes(r->connFd, &e, sizeof(e), pause);
             }
             p += len;
             if (p - (char*) str >= length)
                 break;
-            usleep(2500);
         }
 
         env->ReleaseByteArrayElements(text, str, JNI_ABORT);
@@ -444,6 +547,11 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                 jint *values = n ? env->GetIntArrayElements(data, nullptr) : nullptr;
                 r->renderer.setRegions((const int *) values, n / 8);
                 if (values) env->ReleaseIntArrayElements(data, values, JNI_ABORT);
+            }},
+            {"setRendererRegionCornerRadius", "(JI)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint px) {
+                auto* r = (LorieViewResources*) ptr;
+                if (!r || r->destroyed) return;
+                r->renderer.setRegionCornerRadius(px);
             }},
             {"setRendererDim", "(JI)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint level) {
                 auto* r = (LorieViewResources*) ptr;
@@ -514,7 +622,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                     jsize length = env->GetArrayLength(text);
                     jbyte* str = env->GetByteArrayElements(text, nullptr);
                     sendEvent(r, .clipboardSend = { .t = EVENT_CLIPBOARD_SEND, .count = (uint32_t) length });
-                    write(r->connFd, str, length);
+                    sendBytes(r->connFd, str, length);
                     env->ReleaseByteArrayElements(text, str, JNI_ABORT);
                 }
             }},
@@ -524,7 +632,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                     const char *name = (!jname || width <= 0 || height <= 0) ? nullptr : env->GetStringUTFChars(jname, JNI_FALSE);
                     sendEvent(r, .screenSize = { .t = EVENT_SCREEN_SIZE, .width = (uint16_t) width, .height = (uint16_t) height, .framerate = (uint16_t) framerate, .name_size = (name ? strlen(name) : 0) });
                     if (name) {
-                        write(r->connFd, name, strlen(name));
+                        sendBytes(r->connFd, name, strlen(name));
                         env->ReleaseStringUTFChars(jname, name);
                     }
                 }

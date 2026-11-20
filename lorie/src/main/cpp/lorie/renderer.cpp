@@ -140,6 +140,29 @@ static const char vertexShaderSrc[] =
 static const char fragmentShaderSrc[] = FRAGMENT_SHADER();
 static const char fragmentShaderBgraSrc[] = FRAGMENT_SHADER(".bgra");
 
+// A region with rounded corners: RECT is the region's window pixels (x0, y0, x1, y1, GL's
+// bottom-up rows), RADIUS its corners' radius. highp where the GPU has it: mediump can't hold
+// window coordinates past 2048 exactly.
+#define ROUNDED_FRAGMENT_SHADER(texture) \
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" \
+    "precision highp float;\n" \
+    "#else\n" \
+    "precision mediump float;\n" \
+    "#endif\n" \
+    "varying vec2 outTexCoords;\n" \
+    "uniform sampler2D texture;\n" \
+    "uniform vec4 rect;\n" \
+    "uniform float radius;\n" \
+    "void main(void) {\n" \
+    "   vec2 p = gl_FragCoord.xy;\n" \
+    "   vec2 c = clamp(p, rect.xy + radius, rect.zw - radius);\n" \
+    "   if (distance(p, c) > radius) discard;\n" \
+    "   gl_FragColor = texture2D(texture, outTexCoords)" texture ";\n" \
+    "}\n"
+
+static const char roundedFragmentShaderSrc[] = ROUNDED_FRAGMENT_SHADER();
+static const char roundedFragmentShaderBgraSrc[] = ROUNDED_FRAGMENT_SHADER(".bgra");
+
 // Notifies activity.cpp's end of the GUI<->X server socket immediately when a GPU copy batch
 // finishes, instead of it waiting for the next vblank-tick poll.
 void Renderer::notifyGpuCopyDone() const {
@@ -316,6 +339,19 @@ void* Renderer::initThread() {
 
     gv_pos_bgra = (GLuint) glGetAttribLocation(g_texture_program_bgra, "position");
     gv_coords_bgra = (GLuint) glGetAttribLocation(g_texture_program_bgra, "texCoords");
+
+    for (int i = 0; i < 2; i++) {
+        GLuint program = createProgram(vertexShaderSrc, i ? roundedFragmentShaderBgraSrc : roundedFragmentShaderSrc);
+        if (!program) {
+            log("Xlorie: GLESv2: no rounded-corner shader, using scissored rows.\n");
+            continue;
+        }
+        roundedProgram[i].program = program;
+        roundedProgram[i].pos = (GLuint) glGetAttribLocation(program, "position");
+        roundedProgram[i].coords = (GLuint) glGetAttribLocation(program, "texCoords");
+        roundedProgram[i].rect = glGetUniformLocation(program, "rect");
+        roundedProgram[i].radius = glGetUniformLocation(program, "radius");
+    }
 
     glActiveTexture(GL_TEXTURE0);
     glGenTextures(1, &cursor.id);
@@ -730,6 +766,10 @@ void Renderer::setClearColor(int rgb) {
     withStateLock({ clearRgb = rgb; });
 }
 
+void Renderer::setRegionCornerRadius(int px) {
+    withStateLock({ regionCornerRadius = px < 0 ? 0 : (px > 200 ? 200 : px); });
+}
+
 void Renderer::setDim(int level) {
     withStateLock({ cropDim = level < 0 ? 0 : (level > 255 ? 255 : level); });
 }
@@ -910,9 +950,10 @@ uint64_t Renderer::applyPendingGpuCopiesLocked() {
                 float v1 = (float) r.y2 / (float) srcDesc->height;
                 // Only swap channels if src/dst storage formats actually differ.
                 uint8_t needsSwizzle = LorieBuffer_isRgba(src) != LorieBuffer_isRgba(dst);
-                log("rendererApplyPendingGpuCopies: rect (%d,%d)-(%d,%d) off=(%d,%d) -> ndc=(%.3f,%.3f)-(%.3f,%.3f) uv=(%.3f,%.3f)-(%.3f,%.3f) srcTex=%u dstTex=%u swizzle=%d\n",
-                    r.x1, r.y1, r.x2, r.y2, entry.xOff, entry.yOff, x0, y0, x1, y1, u0, v0, u1, v1,
-                    LorieBuffer_getGLTextureId(src), LorieBuffer_getGLTextureId(dst), needsSwizzle);
+                if (lorieDebugEnabled)
+                    log("rendererApplyPendingGpuCopies: rect (%d,%d)-(%d,%d) off=(%d,%d) -> ndc=(%.3f,%.3f)-(%.3f,%.3f) uv=(%.3f,%.3f)-(%.3f,%.3f) srcTex=%u dstTex=%u swizzle=%d\n",
+                        r.x1, r.y1, r.x2, r.y2, entry.xOff, entry.yOff, x0, y0, x1, y1, u0, v0, u1, v1,
+                        LorieBuffer_getGLTextureId(src), LorieBuffer_getGLTextureId(dst), needsSwizzle);
                 drawRegion(0, x0, y0, x1, y1, u0, v0, u1, v1, needsSwizzle);
             }
         }
@@ -971,11 +1012,6 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     const LorieBuffer_Desc *desc = nullptr;
     EGLSync fence;
 
-    // Early returns below skip the applyPendingGpuCopiesLocked() call further down, which would
-    // stall copies queued for windows unrelated to root while root itself isn't ready yet.
-    if (state->gpuCopyQueue.readIndex != state->gpuCopyQueue.writeIndex)
-        applyPendingGpuCopies();
-
     // The buffer will not be released until this function ends, but main thread can modify buffer list
     pthread_spin_lock(&bufferLock);
     LorieBuffer *buffer = LorieBufferList_findById(&buffers, state->rootWindowTextureID);
@@ -987,6 +1023,10 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     pthread_spin_unlock(&bufferLock);
     if (!buffer) {
         log("Buffer %llu not found", state->rootWindowTextureID);
+        // This return skips the applyPendingGpuCopiesLocked() call further down, which would stall
+        // copies queued for windows unrelated to root while root itself isn't ready yet. Only the
+        // early returns pay a separate lock+fence; a normal frame shares the draw's.
+        applyPendingGpuCopies();
         return;
     }
 
@@ -1003,6 +1043,7 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
         // retrying this same mismatch instead of waiting for the buffer of the requested size.
         state->drawRequested = FALSE;
         *waitingForBuffers = true;
+        applyPendingGpuCopies();   // see the !buffer return above
         return;
     }
 
@@ -1141,10 +1182,32 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
             g[0] + g[2] > desc->width || g[1] + g[3] > desc->height)
             continue;
         glViewport(g[4], surfaceH - g[5] - g[7], g[6], g[7]);
-        drawRegion(0, -1.f, -1.f, 1.f, 1.f,
-                   (float) g[0] / (float) desc->width * xfactor, (float) g[1] / (float) desc->height,
-                   (float) (g[0] + g[2]) / (float) desc->width * xfactor, (float) (g[1] + g[3]) / (float) desc->height,
-                   LorieBuffer_isRgba(buffer));
+        float u0 = (float) g[0] / (float) desc->width * xfactor, v0 = (float) g[1] / (float) desc->height;
+        float u1 = (float) (g[0] + g[2]) / (float) desc->width * xfactor, v1 = (float) (g[1] + g[3]) / (float) desc->height;
+        // Rounded corners (a Studio dialog, a card over the place): the region without its first and last R rows,
+        // then each of those rows narrowed to the corners' circles, through the scissor test.
+        int radius = regionCornerRadius;
+        if (radius > g[6] / 2) radius = g[6] / 2;
+        if (radius > g[7] / 2) radius = g[7] / 2;
+        if (radius <= 0) {
+            drawRegion(0, -1.f, -1.f, 1.f, 1.f, u0, v0, u1, v1, LorieBuffer_isRgba(buffer));
+            continue;
+        }
+        int bottomGl = surfaceH - g[5] - g[7];   // the region's last row, in GL's bottom-up rows
+        if (drawRoundedRegion(u0, v0, u1, v1, LorieBuffer_isRgba(buffer), g[4], bottomGl, g[6], g[7], radius))
+            continue;
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(g[4], bottomGl + radius, g[6], g[7] - 2 * radius);
+        drawRegion(0, -1.f, -1.f, 1.f, 1.f, u0, v0, u1, v1, LorieBuffer_isRgba(buffer));
+        for (int row = 0; row < radius; row++) {
+            float dy = (float) radius - (float) row - 0.5f;   // from the circles' centre row, outwards
+            int inset = (int) ((float) radius - sqrtf((float) (radius * radius) - dy * dy) + 0.5f);
+            glScissor(g[4] + inset, bottomGl + row, g[6] - 2 * inset, 1);   // the bottom corners
+            drawRegion(0, -1.f, -1.f, 1.f, 1.f, u0, v0, u1, v1, LorieBuffer_isRgba(buffer));
+            glScissor(g[4] + inset, bottomGl + g[7] - 1 - row, g[6] - 2 * inset, 1);   // the top ones
+            drawRegion(0, -1.f, -1.f, 1.f, 1.f, u0, v0, u1, v1, LorieBuffer_isRgba(buffer));
+        }
+        glDisable(GL_SCISSOR_TEST);
     }
     if (regionCount > 0)
         glViewport(renderViewportX, surfaceH - renderViewportY - renderViewportH, renderViewportW, renderViewportH);
@@ -1198,6 +1261,29 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     state->renderedFrames++;
 }
 
+// Whether a frame may start now. The X server clears waitForNextFrame on the Choreographer tick.
+// Draw-on-demand (opt-in, LORIE_DRAW_ON_DEMAND=1) also lets a frame start as soon as the previous
+// swap is 16 ms old, still capped to one per 60 Hz period: waiting for the tick adds up to 16.7 ms
+// to input-to-photon latency, but on the MAILBOX/Adreno path it beat against the panel and cost
+// presented frames, so env.sh and XServerService keep it off by default.
+// shouldWait() and threadLoop() must agree on this, or the thread wakes for a frame it won't draw
+// and spins until the tick.
+bool Renderer::frameDue() {
+    if (!state->waitForNextFrame)
+        return true;
+    static int drawOnDemand = -1;
+    if (drawOnDemand < 0) {
+        const char *value = getenv("LORIE_DRAW_ON_DEMAND");
+        drawOnDemand = value && atoi(value) != 0;
+    }
+    if (!drawOnDemand || lastDraw.tv_sec == 0)
+        return false;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long elapsed = (now.tv_sec - lastDraw.tv_sec) * 1000000000L + (now.tv_nsec - lastDraw.tv_nsec);
+    return elapsed >= 16000000L;
+}
+
 bool Renderer::shouldWait(bool *waitingForBuffers) {
     bool buffersChanged, gpuCopyPending;
     if (viewportChanged) {
@@ -1224,25 +1310,8 @@ bool Renderer::shouldWait(bool *waitingForBuffers) {
         // Even in the case if there are pending changes, we can not draw it without rendering surface
         return true;
 
-    if (state->waitForNextFrame) {
-        // Draw-on-demand: the X server clears waitForNextFrame on the Choreographer tick. Waiting
-        // for that tick adds up to 16.7 ms to input-to-photon latency. Allow a frame to start as
-        // soon as the previous swap is 16 ms old, still capped to one per 60 Hz period.
-        // LORIE_DRAW_ON_DEMAND=0 restores the old tick-only behaviour.
-        static int drawOnDemand = -1;
-        if (drawOnDemand < 0) {
-            const char *value = getenv("LORIE_DRAW_ON_DEMAND");
-            drawOnDemand = !value || atoi(value) != 0;
-        }
-        if (!drawOnDemand)
-            return true;
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long elapsed = lastDraw.tv_sec == 0 ? 0 :
-            (now.tv_sec - lastDraw.tv_sec) * 1000000000L + (now.tv_nsec - lastDraw.tv_nsec);
-        if (lastDraw.tv_sec == 0 || elapsed < 16000000L)
-            return true;
-    }
+    if (!frameDue())
+        return true;
 
     if (state->drawRequested || state->cursor.moved || state->cursor.updated)
         // X server reported drawing or cursor changes, no need to wait.
@@ -1301,7 +1370,7 @@ void Renderer::threadLoop() {
         // Prefer a full redraw over the standalone apply below so a pending GPU copy shares one
         // lock+fence with the root/cursor draw, instead of two GPU round trips per frame.
         bool gpuCopyPending = state && state->gpuCopyQueue.readIndex != state->gpuCopyQueue.writeIndex;
-        if (state && state->surfaceAvailable && !state->waitForNextFrame &&
+        if (state && state->surfaceAvailable && frameDue() &&
             (state->drawRequested || state->cursor.moved || state->cursor.updated || gpuCopyPending))
             redrawLocked(&waitingForBuffers);
         else if (gpuCopyPending)
@@ -1330,6 +1399,9 @@ void Renderer::threadLoop() {
 
     glDeleteProgram(g_texture_program);
     glDeleteProgram(g_texture_program_bgra);
+    for (auto &rounded : roundedProgram)
+        if (rounded.program)
+            glDeleteProgram(rounded.program);
     glDeleteTextures(1, &cursor.id);
     eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (sfc != defaultSfc) // defensive; setWindow(nullptr) already reverts this before onDetachedFromWindow runs
@@ -1419,7 +1491,38 @@ void Renderer::drawRegion(GLuint id, float x0, float y0, float x1, float y1, flo
     glVertexAttribPointer(c, 2, GL_FLOAT, GL_FALSE, 16, &coords[2]);
     glEnableVertexAttribArray(p);
     glEnableVertexAttribArray(c);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); checkGlError();
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    // glGetError() can stall the GL pipeline; this runs for every draw, so only when debugging.
+    if (lorieDebugEnabled)
+        checkGlError();
+}
+
+// The whole viewport's texture, keeping only the rounded rectangle X, Y, W, H (window pixels, GL's
+// bottom-up rows) with corners of RADIUS. False when the shader is missing (caller falls back).
+bool Renderer::drawRoundedRegion(float u0, float v0, float u1, float v1, uint8_t flip, int x, int y, int w, int h, int radius) {
+    auto &rounded = roundedProgram[flip ? 1 : 0];
+    if (!rounded.program)
+        return false;
+    float coords[16] = {
+        -1.f, 1.f, u0, v0,
+        1.f, 1.f, u1, v0,
+        -1.f, -1.f, u0, v1,
+        1.f, -1.f, u1, v1,
+    };
+    glActiveTexture(GL_TEXTURE0);
+    glUseProgram(rounded.program);
+    glUniform4f(rounded.rect, (float) x, (float) y, (float) (x + w), (float) (y + h));
+    glUniform1f(rounded.radius, (float) radius);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filtering);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filtering);
+    glVertexAttribPointer(rounded.pos, 2, GL_FLOAT, GL_FALSE, 16, coords);
+    glVertexAttribPointer(rounded.coords, 2, GL_FLOAT, GL_FALSE, 16, &coords[2]);
+    glEnableVertexAttribArray(rounded.pos);
+    glEnableVertexAttribArray(rounded.coords);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (lorieDebugEnabled)
+        checkGlError();
+    return true;
 }
 
 void Renderer::drawCursor(float displayWidth, float displayHeight, float sourceLeft, float sourceTop, float cursorX, float cursorY) {

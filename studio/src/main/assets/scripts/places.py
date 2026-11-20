@@ -21,10 +21,14 @@ Manager (the prefix's user.reg; Wine encrypts each password with RC4 under a key
 The cookie is only ever sent to roblox.com over HTTPS, the way Studio itself uses it.
 """
 import concurrent.futures
+import http.client
+import io
 import json
 import os
 import re
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -134,6 +138,11 @@ def set_active(user_id):
         return {'ok': False, 'error': 'no credential key'}
     blob = rc4(key, str(int(user_id)).encode('ascii')).hex()
     stamp = (int(time.time() * 10_000_000) + 116444736000000000).to_bytes(8, 'little').hex()
+    # One regedit for the whole key, not a reg.exe (a Wine start under FEX, seconds on a phone) per value.
+    done = import_reg(wine, credential_reg(ACTIVE, stamp, blob))
+    if done is None:
+        return {'ok': True}
+    # (regedit couldn't take it: value by value, the old way, which says what failed.)
     for args in (['/ve', '/t', 'REG_SZ', '/d', ACTIVE], ['/v', 'Type', '/t', 'REG_DWORD', '/d', '1'],
                  ['/v', 'Flags', '/t', 'REG_DWORD', '/d', '0'], ['/v', 'Persist', '/t', 'REG_DWORD', '/d', '2'],
                  ['/v', 'LastWritten', '/t', 'REG_BINARY', '/d', stamp],
@@ -142,6 +151,47 @@ def set_active(user_id):
         if done.returncode:
             return {'ok': False, 'error': (done.stderr or b'').decode(errors='replace')[-200:]}
     return {'ok': True}
+
+
+def credential_reg(target, stamp, blob):
+    """The active-account credential (what set_active's reg.exe calls wrote) as a REGEDIT4 file."""
+    def text(value):
+        return '"%s"' % value.replace('\\', '\\\\').replace('"', '\\"')
+    def binary(hexdigits):
+        return 'hex:' + ','.join(hexdigits[i:i + 2] for i in range(0, len(hexdigits), 2))
+    return '\r\n'.join([
+        'REGEDIT4', '',
+        '[HKEY_CURRENT_USER\\Software\\Wine\\Credential Manager\\Generic: %s]' % target,
+        '@=' + text(target),
+        '"Type"=dword:00000001',
+        '"Flags"=dword:00000000',
+        '"Persist"=dword:00000002',
+        '"LastWritten"=' + binary(stamp),
+        '"Password"=' + binary(blob),
+        '', ''])
+
+
+def import_reg(wine, content):
+    """Imports CONTENT (a .reg file's text) with one `regedit /S`; None when it went in, else the error."""
+    import subprocess
+    import tempfile
+    try:
+        with tempfile.NamedTemporaryFile('w', suffix='.reg', dir='/tmp', delete=False, encoding='ascii') as f:
+            f.write(content)
+            name = f.name
+    except (OSError, UnicodeEncodeError) as error:
+        return str(error)
+    try:
+        done = subprocess.run(wine + ['regedit', '/S', 'Z:' + name.replace('/', '\\')],
+                              capture_output=True, timeout=60)
+        return None if done.returncode == 0 else (done.stderr or b'').decode(errors='replace')[-200:] or 'regedit failed'
+    except (OSError, subprocess.SubprocessError) as error:
+        return str(error)
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
 
 
 def wineserver_running():
@@ -234,10 +284,65 @@ def account():
 USER_ID, COOKIE = None, None
 
 
+# Kept-alive HTTPS connections, one per host per thread: the listing makes ~100 requests to a few hosts, and a new
+# TCP + TLS handshake for each (through PRoot) was most of their time.
+_CONNECTIONS = threading.local()
+_TLS = []
+
+
+def _connection(host):
+    """(connection, reused) for HOST on this thread."""
+    pool = getattr(_CONNECTIONS, 'pool', None)
+    if pool is None:
+        pool = _CONNECTIONS.pool = {}
+    if host in pool:
+        return pool[host], True
+    if not _TLS:
+        _TLS.append(ssl.create_default_context())
+    pool[host] = http.client.HTTPSConnection(host, timeout=12, context=_TLS[0])
+    return pool[host], False
+
+
+def _drop(host):
+    conn = getattr(_CONNECTIONS, 'pool', {}).pop(host, None)
+    if conn is not None:
+        conn.close()
+
+
 def get(url):
     headers = {'Accept': 'application/json', 'User-Agent': 'RobloxStudio/StudioDroid'}
     if COOKIE and urllib.parse.urlparse(url).hostname.endswith('.roblox.com') and url.startswith('https://'):
         headers['Cookie'] = '.ROBLOSECURITY=' + COOKIE
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != 'https' or not parts.hostname:
+        return _get_urllib(url, headers)
+    target = (parts.path or '/') + ('?' + parts.query if parts.query else '')
+    attempt = 0
+    while True:
+        conn, reused = _connection(parts.netloc)
+        try:
+            conn.request('GET', target, headers=headers)
+            response = conn.getresponse()
+            body = response.read()
+        except (http.client.HTTPException, OSError):
+            _drop(parts.netloc)
+            if reused:
+                continue   # a kept connection the server had closed: once more on a new one
+            raise
+        if response.getheader('Connection', '').lower() == 'close':
+            _drop(parts.netloc)
+        if 300 <= response.status < 400:
+            return _get_urllib(url, headers)   # (redirects: urllib follows them)
+        if response.status == 429 and attempt < 3:   # Roblox rate-limits bursts: wait and try again
+            time.sleep(1.0 + attempt)
+            attempt += 1
+            continue
+        if response.status >= 400:
+            raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, io.BytesIO(body))
+        return json.loads(body)
+
+
+def _get_urllib(url, headers):
     for attempt in range(4):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=12) as r:
@@ -274,10 +379,21 @@ def recent_files(text):
     return [v.replace('\\\\', '\\') for k, v in re.findall(r'^"(\d+name)"="(.*)"$', body, re.M)]
 
 
+# Every request of a listing goes through these threads (and their kept connections): the lookups ran in a pool of
+# five, each with its own pool of six (35 threads at once, which drew HTTP 429s from Roblox). Never waited on from
+# inside one of its own tasks.
+_REQUESTS = []
+
+
+def requests_pool():
+    if not _REQUESTS:
+        _REQUESTS.append(concurrent.futures.ThreadPoolExecutor(6, thread_name_prefix='roblox api'))
+    return _REQUESTS[0]
+
+
 def batches(ids, fn):
     ids = list(dict.fromkeys(ids))
-    with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        return list(pool.map(fn, [ids[k:k + 50] for k in range(0, len(ids), 50)]))
+    return list(requests_pool().map(fn, [ids[k:k + 50] for k in range(0, len(ids), 50)]))
 
 
 def games(ids):
@@ -366,8 +482,7 @@ def editable(ids):
         p = safe(lambda: get(f'https://develop.roblox.com/v1/universes/{universe}/permissions'), None)
         return p is None or bool(p.get('canManage') or p.get('canCloudEdit'))
     ids = list(dict.fromkeys(ids))
-    with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        return {u for u, ok in zip(ids, pool.map(one, ids)) if ok}
+    return {u for u, ok in zip(ids, requests_pool().map(one, ids)) if ok}
 
 
 def icons(ids):
@@ -407,8 +522,7 @@ def listing():
             ids = [u['id'] for u in data.get('data', [])]
         return g['group']['name'], ids
 
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        per_group = [(n, ids) for n, ids in pool.map(group_universes, groups[:30]) if ids]
+    per_group = [(n, ids) for n, ids in requests_pool().map(group_universes, groups[:30]) if ids]
     # Group sections hold only what this account can edit, not every experience the group owns.
     allowed = editable([u for _, ids in per_group for u in ids])
     per_group = [(n, [u for u in ids if u in allowed]) for n, ids in per_group]

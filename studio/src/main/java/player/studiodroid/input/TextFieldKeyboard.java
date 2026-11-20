@@ -1,0 +1,77 @@
+package player.studiodroid.input;
+
+import android.content.Context;
+import android.view.inputmethod.InputMethodManager;
+import com.termux.x11.LorieView;
+import com.termux.x11.MainActivity;
+import org.json.JSONObject;
+import player.studiodroid.overlay.PluginMenus;
+
+/** Android's keyboard for Studio's text fields: after a tap, studiomenu.dll's "imfocus" tells whether the focus is
+ * now on something that takes typed text (Qt's focus object answers Qt::ImEnabled: a Luau TextBox such as the
+ * Assistant's chat box, a field in a Lua-drawn dialog). Shown then; hidden again when a later tap leaves the field,
+ * if this is what showed it. Typing reaches Studio as X key events through LorieView, as in the script editor. */
+public final class TextFieldKeyboard {
+    private static final Object lock = new Object();
+    private static int generation;
+    private static boolean shownByUs;
+    private static final long SETTLE_MS = 500, POLL_MS = 60;
+
+    private TextFieldKeyboard() {}
+
+    /** Look DELAY_MS after a tap (Studio takes the click and moves the focus first). The latest tap wins. */
+    public static void checkAfterTap(MainActivity activity, long delayMs) {
+        final int mine;
+        synchronized (lock) {
+            mine = ++generation;
+        }
+        new Thread(() -> {
+            try {
+                Thread.sleep(delayMs);
+            } catch (InterruptedException e) {
+                return;
+            }
+            // Studio moves its focus a little after the click (0.15-0.35 s on the emulator): read once at 150 ms, a
+            // tap back into the field still read "not a field" and closed the keyboard, a tap away read "field". So it
+            // is read until it changes (in or out of a field: acted on at once), or, not changing, until SETTLE_MS
+            // after the tap (the tap left the focus as it was).
+            long start = android.os.SystemClock.uptimeMillis() - delayMs;
+            int enabled, first = -2;
+            while (true) {
+                JSONObject answer = PluginMenus.ask("imfocus");
+                enabled = answer != null ? answer.optInt("enabled", -1) : -1;
+                if (enabled < 0) return;   // an older studiomenu.dll, or not loaded: leave the keyboard alone
+                if (first == -2) first = enabled;
+                if (enabled != first || android.os.SystemClock.uptimeMillis() - start >= SETTLE_MS) break;
+                synchronized (lock) {
+                    if (mine != generation) return;   // another tap came since: its own check decides
+                }
+                try {
+                    Thread.sleep(POLL_MS);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+            android.util.Log.i("StudioDroid", "text field check: enabled " + enabled + " after "
+                    + (android.os.SystemClock.uptimeMillis() - start) + " ms");
+            final int found = enabled;
+            activity.runOnUiThread(() -> {
+                synchronized (lock) {
+                    if (mine != generation) return;   // another tap came since
+                }
+                if (activity.isDestroyed()) return;
+                LorieView view = activity.getLorieView();
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (view == null || imm == null) return;
+                if (found == 1) {
+                    view.requestFocus();
+                    imm.showSoftInput(view, 0);
+                    shownByUs = true;
+                } else if (shownByUs) {
+                    imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+                    shownByUs = false;
+                }
+            });
+        }, "text field keyboard").start();
+    }
+}

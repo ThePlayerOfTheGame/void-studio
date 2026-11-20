@@ -31,10 +31,13 @@ are available only in the separate host-test shared library.
 
 The supported worker is resident until Studio exits. A named mutex prevents a
 second worker in the same process, even if another copy of the DLL is loaded.
-Its bounded nonblocking socket loop polls configuration every 50 ms (plus at
-most a 20 ms select wait under normal scheduling), checks deadlines independently
-of incoming data, and writes status approximately once per second. A failed bind
-is reported and retried once per second without unloading or spinning.
+Its bounded nonblocking socket loop checks the configuration file every 50 ms
+while a client streams (a stat of its write time and size; the file is read when
+those change and at least once a second) and once a second otherwise, re-reading it
+before every handshake. With a client connected it waits at most 20 ms in select;
+listening only, it waits up to 500 ms (a connection wakes it at once). It checks
+deadlines independently of incoming data. A failed bind is reported and retried
+once per second without unloading or spinning.
 
 ## Loader
 
@@ -141,8 +144,10 @@ engine lock to eliminate that engine-owned race.
 ```
 
 `state` is exactly `listening`, `unsupported`, or `error`. State transitions are
-published immediately; contacts/counters/error detail refresh about every second
-without per-coordinate disk logs. `begins`, `moves` and `ends` count calls queued
+published immediately; contacts/counters/error detail refresh at most once a second
+without per-coordinate disk logs, and are not fsync'd. While nothing changes the
+file is not rewritten: its write time is refreshed every 2 s as a heartbeat
+(`nativetouch.py` calls a status older than 5 s stale). `begins`, `moves` and `ends` count calls queued
 to the proven engine function. `watchdogReleases` counts end calls caused by
 full-packet watchdog expiry (contacts, not timeout incidents). Provider-forgotten
 contacts do not increment `ends`. No status field contains a token. If the status

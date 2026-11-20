@@ -29,7 +29,7 @@ else
     echo "no $arm64: studiowin-arm64.exe and studiodialog-arm64.exe not rebuilt" >&2
 fi
 $x64 -O2 -s -shared -o "$work/studiotouch.dll" "$here/studiotouch.c" -luser32
-$x64 -O2 -s -shared -static-libgcc -o "$work/studiomenu.dll" "$here/studiomenu.c" -lws2_32 -luser32
+$x64 -O2 -s -shared -static-libgcc -o "$work/studiomenu.dll" "$here/studiomenu.c" -lws2_32 -luser32 -lgdi32
 
 if [ "$check" = 1 ]; then
     ls -l "$work"

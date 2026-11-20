@@ -8,12 +8,21 @@ import java.util.Comparator;
 public final class StudioPluginIcons {
     private StudioPluginIcons() {}
 
+    /** Whether ACTION has a themed icon at all (no disk access). */
+    public static boolean themed(String action) {
+        return resource(action) != null;
+    }
+
+    private static String resource(String action) {
+        if ("Manage Plugins".equals(action)) return "ManagePlugins";
+        if ("Plugins Folder".equals(action)) return "PluginsFolder";
+        return null;
+    }
+
     /** Null for third-party actions or a Studio installation without the themed assets. */
     public static File find(File versions, String action, boolean dark) {
-        String resource;
-        if ("Manage Plugins".equals(action)) resource = "ManagePlugins";
-        else if ("Plugins Folder".equals(action)) resource = "PluginsFolder";
-        else return null;
+        String resource = resource(action);
+        if (resource == null) return null;
 
         File[] installed = versions.listFiles(f -> f.isDirectory() && f.getName().startsWith("version-"));
         if (installed == null) return null;

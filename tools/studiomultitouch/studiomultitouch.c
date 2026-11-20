@@ -49,7 +49,12 @@ typedef struct Runtime {
     MTConfig config;
     Client client;
     uint64_t begins, moves, ends, watchdog_releases;
-    ULONGLONG last_config, last_status, last_listen_attempt;
+    ULONGLONG last_config, last_config_read, last_status, last_listen_attempt;
+    FILETIME config_time;          /* the config file's write time and size at the last read */
+    DWORD config_size;
+    int config_seen;
+    char status_json[768];         /* the status file's content, as last written */
+    int status_length, status_dirty;
     const char *state;
     char error[128];
 } Runtime;
@@ -272,14 +277,30 @@ static void socket_error(Runtime *r, const char *operation, int code) {
     snprintf(r->error, sizeof(r->error), "%s failed (%d)", operation, code);
 }
 
-static void publish_status(Runtime *r) {
+/* Refreshes the status file's write time without rewriting it; 0 if it is gone. */
+static int touch_status(void) {
+    FILETIME now;
+    HANDLE file = CreateFileA(STATUS_PATH, FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    int ok;
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    GetSystemTimeAsFileTime(&now);
+    ok = SetFileTime(file, NULL, NULL, &now) != 0;
+    CloseHandle(file);
+    return ok;
+}
+
+/* FORCE: a state change, written at once. Otherwise a changed status is written at most once per
+ * MT_STATUS_MIN_MS, and an unchanged one only gets its write time refreshed (a heartbeat). Never
+ * fsync'd: the reader is a local process, and a status lost to a power cut doesn't matter. */
+static void publish_status(Runtime *r, int force) {
     char temporary[256], json[768];
     DWORD written = 0;
     HANDLE file;
     int length;
+    ULONGLONG now = GetTickCount64();
     if (!r->state) return;
-    snprintf(temporary, sizeof(temporary), STATUS_PATH ".%lu.tmp",
-             (unsigned long)GetCurrentProcessId());
     length = snprintf(json, sizeof(json),
         "{\"protocol\":1,\"state\":\"%s\",\"pid\":%lu,\"active\":%u,"
         "\"begins\":%" PRIu64 ",\"moves\":%" PRIu64 ",\"ends\":%" PRIu64 ","
@@ -288,34 +309,67 @@ static void publish_status(Runtime *r) {
         r->begins, r->moves, r->ends, r->watchdog_releases,
         r->layout_found ? "found" : "guessed", (unsigned)r->layout.ring, (unsigned)r->layout.provider,
         (unsigned)r->layout.weak, r->error);
-    r->last_status = GetTickCount64();
     if (length < 0 || length >= (int)sizeof(json)) return;
+    if (length == r->status_length && !memcmp(json, r->status_json, (size_t)length)) {
+        r->status_dirty = 0;
+        if (!force && !mt_timed_out(now, r->last_status, MT_STATUS_HEARTBEAT_MS)) return;
+        if (!force && touch_status()) {
+            r->last_status = now;
+            return;
+        }
+    } else if (!force && !mt_timed_out(now, r->last_status, MT_STATUS_MIN_MS)) {
+        r->status_dirty = 1;   /* written by a later tick */
+        return;
+    }
+    r->last_status = now;
+    snprintf(temporary, sizeof(temporary), STATUS_PATH ".%lu.tmp",
+             (unsigned long)GetCurrentProcessId());
     file = CreateFileA(temporary, GENERIC_WRITE, FILE_SHARE_READ, NULL,
                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return;
-    if (!WriteFile(file, json, (DWORD)length, &written, NULL)
-        || written != (DWORD)length || !FlushFileBuffers(file)) {
+    if (!WriteFile(file, json, (DWORD)length, &written, NULL) || written != (DWORD)length) {
         CloseHandle(file);
         DeleteFileA(temporary);
         return;
     }
     CloseHandle(file);
-    if (!MoveFileExA(temporary, STATUS_PATH,
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!MoveFileExA(temporary, STATUS_PATH, MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileA(temporary);
+        return;
+    }
+    memcpy(r->status_json, json, (size_t)length);
+    r->status_length = length;
+    r->status_dirty = 0;
 }
 
 static void set_state(Runtime *r, const char *state) {
     if (r->state && !strcmp(r->state, state)) return;
     r->state = state;
-    publish_status(r);
+    publish_status(r, 1);
 }
 
-static void read_config(Runtime *r) {
+/* FORCE: read even when the file's write time and size look unchanged. */
+static void read_config(Runtime *r, int force) {
     unsigned char bytes[MT_CONFIG_BYTES + 1];
     DWORD got = 0;
     MTConfig config;
-    HANDLE file = CreateFileA(CONFIG_PATH, GENERIC_READ,
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    HANDLE file;
+    r->last_config = GetTickCount64();
+    /* One stat instead of open+read+close through Wine and PRoot on every poll. */
+    if (GetFileAttributesExA(CONFIG_PATH, GetFileExInfoStandard, &info)) {
+        if (!force && r->config_seen
+            && !CompareFileTime(&info.ftLastWriteTime, &r->config_time)
+            && info.nFileSizeLow == r->config_size) return;
+        r->config_time = info.ftLastWriteTime;
+        r->config_size = info.nFileSizeLow;
+        r->config_seen = 1;
+    } else {
+        if (!force && r->config_seen == -1) return;   /* still missing */
+        r->config_seen = -1;
+    }
+    r->last_config_read = r->last_config;
+    file = CreateFileA(CONFIG_PATH, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     memset(&config, 0, sizeof(config));
@@ -332,7 +386,6 @@ static void read_config(Runtime *r) {
         r->blocked_nonce_valid = 0;
         SecureZeroMemory(r->blocked_nonce, sizeof(r->blocked_nonce));
     }
-    r->last_config = GetTickCount64();
 }
 
 static int emit_touch(void *opaque, int android_id, int state, float x, float y) {
@@ -385,8 +438,11 @@ static void immediate_reply(SOCKET socket, uint32_t value) {
 static void tick(Runtime *r) {
     ULONGLONG now = GetTickCount64();
     Client *c = &r->client;
-    if (mt_timed_out(now, r->last_config, MT_CONFIG_POLL_MS)) {
-        read_config(r);
+    int streaming = c->socket != INVALID_SOCKET && c->authenticated;
+    if (mt_timed_out(now, r->last_config, streaming ? MT_CONFIG_POLL_MS : MT_CONFIG_IDLE_POLL_MS)) {
+        /* Two rewrites inside one file-time tick keep the same time and size (the nonce is
+         * fixed-length): read the file anyway once a second. */
+        read_config(r, mt_timed_out(now, r->last_config_read, MT_CONFIG_IDLE_POLL_MS));
         if (c->socket != INVALID_SOCKET && c->authenticated) {
             if (!provider_unchanged(r)) {
                 c->provider_changed = 1;
@@ -408,7 +464,9 @@ static void tick(Runtime *r) {
             close_client(r, 0, 0, "partial handshake timeout");
         }
     }
-    if (mt_timed_out(now, r->last_status, 1000)) publish_status(r);
+    if (r->status_dirty ? mt_timed_out(now, r->last_status, MT_STATUS_MIN_MS)
+                        : mt_timed_out(now, r->last_status, MT_STATUS_HEARTBEAT_MS))
+        publish_status(r, 0);
 }
 
 static void complete_message(Runtime *r) {
@@ -483,6 +541,8 @@ static void accept_client(Runtime *r) {
     memset(&r->client, 0, sizeof(r->client));
     r->client.socket = socket;
     r->client.accepted_at = GetTickCount64();
+    /* The idle poll is slow: make sure the handshake is checked against the current nonce. */
+    read_config(r, 1);
 }
 
 static void ensure_listener(Runtime *r) {
@@ -535,9 +595,12 @@ static void service_sockets(Runtime *r) {
     Client *c = &r->client;
     int result;
     if (r->listener == INVALID_SOCKET && c->socket == INVALID_SOCKET) {
-        Sleep(20);
+        Sleep(MT_IDLE_WAIT_MS);   /* ensure_listener retries once a second */
         return;
     }
+    /* With a client connected, its deadlines (watchdog, handshake, reply) need the 20 ms wait.
+     * Listening only, a connection wakes select() at once; nothing else is due sooner. */
+    if (c->socket == INVALID_SOCKET) wait.tv_usec = MT_IDLE_WAIT_MS * 1000;
     FD_ZERO(&reads);
     FD_ZERO(&writes);
     FD_ZERO(&exceptions);
@@ -634,7 +697,7 @@ static DWORD WINAPI worker(void *unused) {
         CloseHandle(r.singleton);
         FreeLibraryAndExitThread(self_module, 2);
     }
-    read_config(&r);
+    read_config(&r, 1);
     r.last_listen_attempt = GetTickCount64() - 1000;
     /* Resident until Studio exits; a disabled config does not unload the DLL. */
     for (;;) {

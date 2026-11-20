@@ -24,6 +24,9 @@ from studiomcp import StudioError, StudioMCP
 from nativetouch import NativeTouchBridge
 
 INPUT_STATE = '/tmp/studio-droid-input'
+# How long an idle helper thread sleeps between checks. They are woken (notify_all) by every change
+# they wait for; this is only a safety net, so a finished play test doesn't wake them 14 times a second.
+IDLE_WAIT = 5.0
 # The app re-sends a held stick every 0.2 s, so a stick that goes quiet for MOVE_EXPIRY was let go
 # (a lost release) and stops. While it is held, the editor poll re-answers every MOVE_REFRESH so the
 # plugin can tell a held stick from a stale one.
@@ -297,7 +300,10 @@ return table.concat(out, ";")'''
 
 def panel_call(cmd):
     """Luau for the touch plugin in a play test's DM (StudioDroidTouch _G.__sdPlay)."""
-    if not re.fullmatch(r'(showui|hideui|tab:[a-z]+|tool:[a-z]+)', cmd):
+    # (view FX FY FW FH: the part of the Server view's surface the app shows, fill.py server_visible; act:NAME, parts
+    # and insertobject: the app's Home ribbon, on the side on screen)
+    if not re.fullmatch(r'(showui|hideui|parts|insertobject|tab:[a-z]+|tool:[a-z]+|act:[a-z0-9]+( [a-z]+ [-+a-z]+)?'
+                        r'|view( [0-9]+\.[0-9]+){4})', cmd):
         raise ValueError('invalid panel command')
     return 'return _G.__sdPlay and _G.__sdPlay("%s") or "no plugin"' % cmd
 
@@ -456,7 +462,7 @@ class Controls:
                 item = self.panel_queue.popleft() if self.panel_queue else None
                 session = self.session
                 if item is None:
-                    self.cv.wait(0.25)
+                    self.cv.wait(IDLE_WAIT)   # panel() notifies
                     continue
             if item[0] != session:
                 continue
@@ -523,8 +529,8 @@ class Controls:
                   'stick': numbers(body.get('stick', [0, 0, 0, 0]), 4, 32768),
                   'jump': numbers(body.get('jump', [0, 0, 0, 0]), 4, 32768),
                   'blocks': [numbers(r, 4, 32768) for r in (body.get('blocks') or [])[:128]],
-                  # Other plugins' 3D handles: a finger starting on one is the mouse (the app's tool mode there).
-                  'grips': [numbers(r, 4, 32768) for r in (body.get('grips') or [])[:32]]}
+                  # 3D handles (Studio's transform handles and other plugins'): a finger starting on one is the mouse.
+                  'grips': [numbers(r, 4, 32768) for r in (body.get('grips') or [])[:96]]}
         if body.get('rest'):
             layout['rest'] = numbers(body['rest'], 4, 32768)
         if not math.isfinite(layout['scale']):
@@ -667,7 +673,7 @@ class Controls:
                 active, session = self.mode == 'play' and bool(self.session), self.session
             if not active:
                 with self.cv:
-                    self.cv.wait(0.2)
+                    self.cv.wait(IDLE_WAIT)   # a play test starting notifies
                 continue
             try:
                 started = time.monotonic()
@@ -691,8 +697,14 @@ class Controls:
                 time.sleep(0.5)
             with self.cv:
                 # Quick at first (the game's controls appear as it loads), then rarely: every probe
-                # is a Luau call that the camera's calls wait behind.
-                self.cv.wait(1.0 if probes < 6 else 10.0)
+                # is a Luau call that the camera's calls wait behind. A real deadline: every submit(),
+                # panel() and publish() notifies this condition, and each wake used to probe again.
+                deadline = time.monotonic() + (1.0 if probes < 6 else 10.0)
+                while self.mode == 'play' and self.session == session:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    self.cv.wait(left)
                 if not (self.mode == 'play' and self.session == session):
                     probes = 0
                 # Not while the camera is turning: its calls would wait behind this one (~1 s).
@@ -724,7 +736,7 @@ class Controls:
                     sent_move = [0.0, 0.0]
                     if not stop:
                         flying = ''
-                        self.cv.wait(0.2)
+                        self.cv.wait(IDLE_WAIT)   # set_view() and a play test starting notify
                         continue
                     dx = dy = zoom = 0.0
                     move = [0.0, 0.0]

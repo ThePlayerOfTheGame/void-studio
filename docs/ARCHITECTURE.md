@@ -21,7 +21,7 @@ FEX, Turnip) and why they were chosen is in [NOTES.md](NOTES.md); how to build i
 
 | Package | Role | Start reading at |
 |---|---|---|
-| `home/` | Home screen, setup progress | `HomeActivity` |
+| `home/` | Home screen, setup progress, the Void Linux terminal (the button beside Desktop mode) | `HomeActivity`, `TerminalActivity` |
 | `runtime/` | Downloads and unpacks the userland, starts PRoot processes, the X server, audio | `RuntimeService`, `Runtime` |
 | `places/` | The place picker shown instead of Studio's start page | `PlacesActivity` |
 | `overlay/` | Mobile mode: the layer over Studio's picture (bars, panels, sheets, sign-in, plugin menus) | `MobileOverlay` |
@@ -50,6 +50,26 @@ by that fixed path. The Windows binaries here are build outputs; their sources a
 | Device probes | `cpufeatures.py` | CPU features for FEX on old kernels |
 | Glue | `xdg-open`, `studio-droid.pa`, `pulse-client.conf` | Links to Android's browser; PulseAudio null sink |
 
+`studio.sh` sets `FFlagFoundationPopoverOverlayShadow=false` to retain Foundation's
+image-based popover shadows. Studio 0.746's native UIShadow path produced broad,
+stepped bands below the Assistant menu at mobile scale; the image path was checked
+on the emulator. This does not disable 3D shadows or apply a full-screen filter.
+
+Assistant Settings keeps its native 720-pixel client width so MCP permission labels
+are not squeezed between fixed-width controls. `AssistantSettingsNavigation` hides
+the native sidebar (150 px and its 1 px rule) from the crop and draws, above the
+page, a header in the Assistant's own look (hamburger + the open section's name,
+like its "New chat" header) whose button slides in a drawer drawn as Foundation's
+tab list (same colours, label-hugging pill, rule). Its choices click the existing
+Studio rows (x 40, first centre y 28, spacing 40), so the pages stay native;
+`fill.py` reads the selected row back off the X screen (the pill's colour) and
+reports `assistnav N` for the header title. The mapping was verified against
+Studio 0.746 and must follow upstream sidebar layout changes. `fill.py` sizes the
+remaining content for the room under the 52 dp header. While Settings is visible,
+the touch plugin temporarily selects `PreferredTextSize.Largest`; leaving restores
+the saved preference. Drawer entries scroll on short screens and Android Back
+closes the drawer.
+
 ### Windows helpers (sources in `tools/`, binaries in `assets/scripts/`)
 
 | Binary | Source | Built by | Where it runs |
@@ -57,7 +77,7 @@ by that fixed path. The Windows binaries here are build outputs; their sources a
 | `studiowin.exe`, `studiowin-arm64.exe` | `tools/studiowin/studiowin.c` | `tools/studiowin/build.sh` | Own Wine process: window size, visibility, close |
 | `studiodialog.exe`, `studiodialog-arm64.exe` | `tools/studiowin/studiodialog.c` | `tools/studiowin/build.sh` | Own Wine process: reads and presses Studio's dialogs |
 | `studiomenu.dll` | `tools/studiowin/studiomenu.c` | `tools/studiowin/build.sh` | Inside Studio: Qt menus, panels, popups (port 8793) |
-| `studiotouch.dll` | `tools/studiowin/studiotouch.c` | `tools/studiowin/build.sh` | Inside Studio (desktop-only branch; not loaded by this branch's scripts) |
+| `studiotouch.dll` | `tools/studiowin/studiotouch.c` | `tools/studiowin/build.sh` | Inside Studio: pairs mouse presses with releases (Wine pointer-release shim); loaded by `studiowin.exe visibility-watch` |
 | `studiomultitouch.dll`, `studiomultitouch-load.exe` | `tools/studiomultitouch/` | `tools/studiomultitouch/build.sh` | Inside Studio: real touch contacts in Play (port 8792); the loader injects both DLLs |
 
 The ARM64 programs need llvm-mingw's `aarch64-w64-mingw32-clang`; everything else builds with

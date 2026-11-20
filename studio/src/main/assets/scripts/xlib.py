@@ -155,7 +155,14 @@ class Display:
         return out
 
     def top_level(self):
+        """The root's children only (depth 1), topmost first: one query instead of tree()'s walk of every window."""
         return [w for w in (self.window(k, 1) for k in reversed(self._children(self.root))) if w]
+
+    def viewable(self, win):
+        """Whether window WIN exists and is viewable (mapped, its ancestors too): asked of it alone, where a look
+        through tree() queried every window on the screen (five round trips each) for one known id."""
+        w = self.window(win)
+        return bool(w and w.viewable)
 
     def name(self, win):
         return self._name(win)
@@ -174,13 +181,42 @@ class Display:
         if XT is None:
             return
         import time
+        self.press_at(x, y)
+        time.sleep(0.09)
+        self.release_at(x, y)
+
+    def click_quick(self, x, y):
+        """click_paced without its approach move: one move, press, a short hold, release (Qt under Wine ignored an
+        instant press and release; 40 ms is enough for a plain button or list row)."""
+        if XT is None:
+            return
+        import time
+        XT.XTestFakeMotionEvent(self.d, -1, int(x), int(y), 0)
+        X.XFlush(self.d)
+        time.sleep(0.03)
+        XT.XTestFakeButtonEvent(self.d, 1, 1, 0)
+        X.XFlush(self.d)
+        time.sleep(0.04)
+        XT.XTestFakeButtonEvent(self.d, 1, 0, 0)
+        X.XFlush(self.d)
+
+    def press_at(self, x, y):
+        """The left button pressed at X, Y, after a small move there (the first half of click_paced)."""
+        if XT is None:
+            return
+        import time
         for px in (int(x) - 4, int(x)):
             XT.XTestFakeMotionEvent(self.d, -1, px, int(y), 0)
             X.XFlush(self.d)
             time.sleep(0.06)
         XT.XTestFakeButtonEvent(self.d, 1, 1, 0)
         X.XFlush(self.d)
-        time.sleep(0.09)
+
+    def release_at(self, x, y):
+        """The left button let go at X, Y (moved there first, while held)."""
+        if XT is None:
+            return
+        XT.XTestFakeMotionEvent(self.d, -1, int(x), int(y), 0)
         XT.XTestFakeButtonEvent(self.d, 1, 0, 0)
         X.XFlush(self.d)
 

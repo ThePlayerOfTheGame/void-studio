@@ -29,6 +29,11 @@ public class FilePickerActivity extends Activity {
     public static final String EXTRA_FILE = "file";
     private static final int PICK = 42, SAVE = 43;
     private static final String TAG = "StudioDroid";
+    /** Copies run here, not on the UI thread: a large place or model (or one the provider still downloads)
+     *  took long enough to freeze the screen. One at a time, in order. */
+    private static final java.util.concurrent.ExecutorService copier = java.util.concurrent.Executors.newSingleThreadExecutor();
+    /** File > Import's copies are only needed until Studio has read them. */
+    private static final long IMPORT_KEEP_MS = 24 * 60 * 60_000L;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -50,6 +55,9 @@ public class FilePickerActivity extends Activity {
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("*/*");
+        if ("autosaves".equals(getIntent().getStringExtra(EXTRA_ACTION)))   // File > Open Auto Saves: opens on that folder
+            picker.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
+                    android.provider.DocumentsContract.buildDocumentUri(AutoSavesProvider.AUTHORITY, AutoSavesProvider.ROOT));
         startActivityForResult(picker, PICK);
     }
 
@@ -71,17 +79,18 @@ public class FilePickerActivity extends Activity {
         return "application/octet-stream";
     }
 
-    private void save(Uri uri) {
+    /** Off the UI thread. */
+    private boolean save(Uri uri) {
         File file = exported();
         try (InputStream in = new java.io.FileInputStream(file);
              java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
             if (out == null)
                 throw new IllegalStateException("the chosen file could not be written");
             copy(in, out);
-            android.widget.Toast.makeText(this, "Saved " + displayName(uri), android.widget.Toast.LENGTH_SHORT).show();
+            return true;
         } catch (Exception e) {
             Log.e(TAG, "cannot save the exported file", e);
-            android.widget.Toast.makeText(this, "Couldn't save the file", android.widget.Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 
@@ -104,7 +113,8 @@ public class FilePickerActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
         String action = getIntent().getStringExtra(EXTRA_ACTION);
-        boolean inPlace = "export".equals(action) || "import".equals(action) || "importmodel".equals(action);
+        boolean inPlace = "export".equals(action) || "import".equals(action) || "importmodel".equals(action)
+                || "autosaves".equals(action);   // (cancelled from the open place: back to it)
         if (resultCode != RESULT_OK || result == null || result.getData() == null) {
             if (inPlace)
                 backToStudio();
@@ -113,8 +123,22 @@ public class FilePickerActivity extends Activity {
             return;
         }
         if (requestCode == SAVE) {
-            save(result.getData());
-            backToStudio();
+            Uri saveTo = result.getData();
+            copier.execute(() -> {
+                boolean saved = save(saveTo);
+                String name;
+                try {
+                    name = saved ? displayName(saveTo) : null;
+                } catch (RuntimeException e) {
+                    name = "the file";
+                }
+                String shown = name;
+                runOnUiThread(() -> {
+                    android.widget.Toast.makeText(getApplicationContext(), saved ? "Saved " + shown : "Couldn't save the file",
+                            saved ? android.widget.Toast.LENGTH_SHORT : android.widget.Toast.LENGTH_LONG).show();
+                    if (!isDestroyed()) backToStudio();
+                });
+            });
             return;
         }
         if (requestCode != PICK) {
@@ -123,10 +147,31 @@ public class FilePickerActivity extends Activity {
         }
         Uri uri = result.getData();
         if ("import".equals(action) || "importmodel".equals(action)) {
-            importFile(uri, "import".equals(action) ? "Import" : "Import Roblox Model");
-            backToStudio();
+            String item = "import".equals(action) ? "Import" : "Import Roblox Model";
+            copier.execute(() -> {
+                String path = importFile(uri);
+                runOnUiThread(() -> {
+                    if (path != null)
+                        MobileOverlay.sendCommand(this, "fileimport " + item + "|" + path);
+                    else
+                        android.widget.Toast.makeText(getApplicationContext(), "Couldn't import the file", android.widget.Toast.LENGTH_LONG).show();
+                    if (!isDestroyed()) backToStudio();
+                });
+            });
             return;
         }
+        copier.execute(() -> {
+            String[] opened = openFile(uri);
+            runOnUiThread(() -> {
+                if (opened != null && !isDestroyed())
+                    openPlace(opened[0], opened[1]);
+                finish();
+            });
+        });
+    }
+
+    /** Copies a picked place into /root/imports; {its name, its path in the runtime}, or null. */
+    private String[] openFile(Uri uri) {
         try {
             String name = displayName(uri);
             File root = new File(Runtime.rootfs(this), "root/imports");
@@ -138,12 +183,17 @@ public class FilePickerActivity extends Activity {
                  FileOutputStream out = new FileOutputStream(target)) {
                 if (in == null)
                     throw new IllegalStateException("the selected file could not be opened");
-                byte[] buf = new byte[1 << 16];
-                for (int n; (n = in.read(buf)) >= 0; ) {
-                    if (n > 0)
-                        out.write(buf, 0, n);
-                }
+                copy(in, out);
             }
+            return new String[] {name, "/root/imports/" + target.getName()};
+        } catch (Exception e) {
+            Log.e(TAG, "cannot import selected file", e);
+            return null;
+        }
+    }
+
+    private void openPlace(String name, String path) {
+        try {
             MobileOverlay.enabled = true;
             MobileOverlay.uiReady = false;
             MobileOverlay.beginPlace();
@@ -151,13 +201,12 @@ public class FilePickerActivity extends Activity {
             MobileOverlay.keepAwake(this, 10 * 60_000);
             startForegroundService(new Intent(this, RuntimeService.class)
                     .setAction(RuntimeService.ACTION_OPEN)
-                    .putExtra("target", "/root/imports/" + target.getName()));
+                    .putExtra("target", path));
             startActivity(new Intent(this, com.termux.x11.MainActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
         } catch (Exception e) {
-            Log.e(TAG, "cannot import selected file", e);
+            Log.e(TAG, "cannot open the imported place", e);
         }
-        finish();
     }
 
     private String displayName(Uri uri) {
@@ -173,9 +222,9 @@ public class FilePickerActivity extends Activity {
         return path == null ? "Imported place" : path;
     }
 
-    /** Copies the picked file into /root/imports (its own name and extension) and has fill.py hand it to
-     *  Studio's File > ITEM file dialog, in the open place. */
-    private void importFile(Uri uri, String item) {
+    /** Copies the picked file into /root/imports (its own name and extension), off the UI thread, for fill.py to
+     *  hand to Studio's File > Import dialog; its path in the runtime, or null. */
+    private String importFile(Uri uri) {
         try {
             String name = displayName(uri).replaceAll("[^A-Za-z0-9._-]", "_");
             if (name.isEmpty() || name.startsWith("."))
@@ -183,6 +232,7 @@ public class FilePickerActivity extends Activity {
             File root = new File(Runtime.rootfs(this), "root/imports");
             if (!root.mkdirs() && !root.isDirectory())
                 throw new IllegalStateException("cannot create imports directory");
+            pruneImports(root);
             File target = new File(root, System.currentTimeMillis() + "-" + name);
             try (InputStream in = getContentResolver().openInputStream(uri);
                  FileOutputStream out = new FileOutputStream(target)) {
@@ -190,10 +240,27 @@ public class FilePickerActivity extends Activity {
                     throw new IllegalStateException("the selected file could not be opened");
                 copy(in, out);
             }
-            MobileOverlay.sendCommand(this, "fileimport " + item + "|/root/imports/" + target.getName());
+            return "/root/imports/" + target.getName();
         } catch (Exception e) {
             Log.e(TAG, "cannot import selected file", e);
-            android.widget.Toast.makeText(this, "Couldn't import the file", android.widget.Toast.LENGTH_LONG).show();
+            return null;
+        }
+    }
+
+    /**
+     * Removes File > Import's old copies (models, meshes: Studio has read them long since). Places opened from a
+     * file (.rbxl, .rbxlx) are never removed: Studio saves the user's edits into that very copy.
+     */
+    private static void pruneImports(File root) {
+        File[] files = root.listFiles();
+        if (files == null) return;
+        long cutoff = System.currentTimeMillis() - IMPORT_KEEP_MS;
+        for (File f : files) {
+            String n = f.getName().toLowerCase(Locale.ROOT);
+            if (!f.isFile() || n.endsWith(".rbxl") || n.endsWith(".rbxlx") || n.contains(".rbxl.") || n.contains(".rbxlx."))
+                continue;
+            if (f.lastModified() < cutoff && !f.delete())
+                Log.w(TAG, "cannot remove old import " + f.getName());
         }
     }
 

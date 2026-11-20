@@ -45,8 +45,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Studio's own menus as the app's: the Plugins bar (the top bar turned into the plugins' toolbars, with a back
- * button) and the menus plugins show with PluginMenu:ShowAsync. Studio's Qt menus are read from
+ * Studio's own menus as the app's: the Plugins tab's inline ribbon and the menus plugins show with
+ * PluginMenu:ShowAsync. Studio's Qt menus are read from
  * studiomenu.dll inside Studio (127.0.0.1:8793: items, separators, submenus, checked and disabled states, where
  * Studio drew each one); Studio's menu stays behind the app, and a tap here is a click on the item Studio drew,
  * so Studio (and the plugin waiting on ShowAsync) sees its own menu being used.
@@ -54,6 +54,8 @@ import java.util.concurrent.Executors;
 public final class PluginMenus {
     private static final String TAG = "studio-droid-menus";
     private static final int PORT = 8793;
+    /** The touch plugin's toolbar (StudioDroidTouch.luau CreateToolbar), left out of the Plugins tab. */
+    private static final String TOUCH_TOOLBAR = "Void Studio";
     /** Classic dark or light (MobileOverlay.applyTheme sets them before the bars are built). */
     private static int C_BAR = 0xff353535, C_MENU = 0xff2b2b2b, C_TEXT = 0xffe5e5e5, C_DIM = 0xff7a7a7a,
             C_LINE = 0xff444444, C_CHIP = 0xff404040, C_RIPPLE = 0x33ffffff;
@@ -70,10 +72,12 @@ public final class PluginMenus {
 
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
     private static final java.util.concurrent.atomic.AtomicBoolean hiding = new java.util.concurrent.atomic.AtomicBoolean();
+    /** A menus() poll is queued or running (see startWatching). */
+    private static final java.util.concurrent.atomic.AtomicBoolean polling = new java.util.concurrent.atomic.AtomicBoolean();
     private static final Handler ui = new Handler(Looper.getMainLooper());
 
-    /** The Plugins bar is up (the top bar shows the plugins' toolbars). */
-    static boolean barShown;
+    /** The Plugins tab's content is visible below the shared header. */
+    private static boolean barShown;
     private static LinearLayout chips;
     private static PopupWindow popup;
     /** The Plugins menu's items, as last read (the bar's chips). */
@@ -82,9 +86,7 @@ public final class PluginMenus {
     private static volatile boolean busy;
     private static Runnable watcher;
     private static long lastMenuHwnd;
-    /** The ribbon under the top bar, laid out like Studio's Plugins tab: a group per plugin toolbar, its buttons
-     *  (icon over label) and the toolbar's name under them. */
-    private static PopupWindow ribbon;
+    /** Inline groups, owned by MobileOverlay's ribbon area rather than another bar or window. */
     private static LinearLayout ribbonGroups;
     /** Each toolbar's buttons (its submenu in Studio's Plugins menu), read once per session. */
     private static final Map<String, JSONArray> toolbarItems = new HashMap<>();
@@ -192,44 +194,31 @@ public final class PluginMenus {
         try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
     }
 
-    // ---- the Plugins bar --------------------------------------------------------------------------------
+    // ---- the inline Plugins ribbon ----------------------------------------------------------------------
 
-    /** The Plugins bar, laid over the top bar (gone until the Plugins button is pressed). */
-    static View buildBar(MainActivity activity, Runnable onBack) {
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(C_BAR);
-        bar.setVisibility(View.GONE);
-        bar.setClickable(true);
-        TextView back = text(activity, "‹  PLUGINS", 13, C_TEXT);
-        back.setPadding(dp(activity, 12), 0, dp(activity, 14), 0);
-        back.setLayoutParams(new LinearLayout.LayoutParams(-2, -1));
-        back.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, null));
-        back.setOnClickListener(v -> onBack.run());
-        bar.addView(back);
-        View rule = new View(activity);
-        rule.setBackgroundColor(C_LINE);
-        bar.addView(rule, new LinearLayout.LayoutParams(dp(activity, 1), dp(activity, 24)));
+    /** Shares the Tools ribbon's bounds; switching tabs never covers or replaces the File/title/action row. */
+    static View buildRibbon(MainActivity activity) {
         HorizontalScrollView scroll = new HorizontalScrollView(activity);
         scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setVisibility(View.GONE);
+        scroll.setClickable(true);
+        scroll.setTag("plugins-ribbon");
         chips = new LinearLayout(activity);
         chips.setOrientation(LinearLayout.HORIZONTAL);
         chips.setGravity(Gravity.CENTER_VERTICAL);
-        chips.setPadding(dp(activity, 6), 0, dp(activity, 6), 0);
+        chips.setPadding(dp(activity, 4), 0, dp(activity, 4), 0);
         scroll.addView(chips, new FrameLayout.LayoutParams(-2, -1));
-        bar.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1));
-        bar.setTag("plugins-bar");
-        return bar;
+        ribbonGroups = chips;
+        fillChips(activity, pluginItems);
+        return scroll;
     }
 
-    /** The Plugins button: shows the bar and reads the plugins' toolbars from Studio's Plugins menu. */
-    static void showBar(MainActivity activity, View bar) {
+    /** Select the Plugins tab and read its toolbars once; crop/profile refreshes do not reopen it. */
+    static void showRibbon(MainActivity activity, View ribbon) {
+        ribbon.setVisibility(View.VISIBLE);
+        if (barShown) return;
         barShown = true;
-        bar.setVisibility(View.VISIBLE);
-        bar.bringToFront();
         fillChips(activity, pluginItems);
-        showRibbon(activity, bar);
         busy = true;
         io.execute(() -> {
             // Studio's menus read through their actions (studiomenu.dll pluginsmenu), nothing opened: opened one by
@@ -347,6 +336,7 @@ public final class PluginMenus {
                 // before, the plugin's panel opened while the plugin still hid other plugins' panels.
                 for (int i = 0; i < 30 && MobileOverlay.commandWaiting(activity, "pluginpress"); i++) sleep(50);
                 ask("pluginpress " + path);
+                refreshToggles(activity);
             });
             return;
         }
@@ -375,24 +365,30 @@ public final class PluginMenus {
                 if (moved == null) { closeAndWait(activity, now.length()); return; }
                 click(menu.optLong("hwnd"), moved.optJSONArray("rect"));
                 waitClosed();
+                refreshToggles(activity);
             } finally {
                 busy = false;
             }
         });
     }
 
-    /** The plugins' buttons in the bar itself, over the app's top bar (as a ribbon under it they covered the top
-     * of the picture, where plugins' own buttons are). */
-    private static void showRibbon(MainActivity activity, View bar) {
-        ribbonGroups = chips;
-        fillChips(activity, pluginItems);
-    }
-
-    private static void hideRibbon() {
-        PopupWindow r = ribbon;
-        ribbon = null;
-        ribbonGroups = null;
-        if (r != null && r.isShowing()) r.dismiss();
+    /** Studio's Plugins menu read again for the toggles, after a button press or a plugin's panel opening or closing:
+     *  a plugin turns its button on or off (PluginToolbarButton:SetActive) as it handles the click, a moment later.
+     *  On a thread of its own, as the later reads in {@link #showRibbon}. */
+    static void refreshToggles(MainActivity activity) {
+        String before = pluginItems.toString();
+        new Thread(() -> {
+            for (long wait : new long[] {300, 1000}) {
+                sleep(wait);
+                if (!barShown) return;
+                JSONObject again = ask("pluginsmenu");
+                JSONArray later = again != null ? again.optJSONArray("items") : null;
+                if (later != null && !later.toString().equals(before)) {
+                    takePluginsMenu(activity, later);
+                    return;
+                }
+            }
+        }, "plugin toggles").start();
     }
 
     /** One ribbon group: buttons in a row, the group's name under them, a rule after it. */
@@ -410,7 +406,7 @@ public final class PluginMenus {
             row.addView(ribbonButton(activity, toolbar, item));
         }
         if (row.getChildCount() == 0) return;
-        // (No group names: the bar is the top bar's height. A rule between the plugins' groups.)
+        // Same compact height as Tools, with a rule between plugin groups.
         group.addView(row, new LinearLayout.LayoutParams(-2, -1));
         group.setContentDescription(title);
         ribbonGroups.addView(group, new LinearLayout.LayoutParams(-2, -1));
@@ -434,6 +430,7 @@ public final class PluginMenus {
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
         b.setEnabled(enabled);
         b.setAlpha(enabled ? 1f : 0.45f);
+        b.setContentDescription(name);
         Bitmap bitmap = toolbar == null ? themedIcon(activity, name) : null;
         if (bitmap == null) bitmap = icon(activity, item.optString("icon", null));
         if (bitmap == null && toolbar != null) {   // a plugin's: Studio's menu has no icon for it
@@ -444,14 +441,14 @@ public final class PluginMenus {
             ImageView image = new ImageView(activity);
             image.setImageBitmap(bitmap);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            b.addView(image, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
+            b.addView(image, new LinearLayout.LayoutParams(dp(activity, 26), dp(activity, 26)));
         } else {   // no icon: the name's first letter, as a tile
             TextView tile = text(activity, name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(), 16, C_TEXT);
             GradientDrawable shape = new GradientDrawable();
             shape.setColor(C_CHIP);
             shape.setCornerRadius(dp(activity, 6));
             tile.setBackground(shape);
-            b.addView(tile, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
+            b.addView(tile, new LinearLayout.LayoutParams(dp(activity, 26), dp(activity, 26)));
         }
         TextView label = text(activity, name, 10.5f, C_TEXT);   // two lines, as Studio wraps "Manage / Plugins"
         label.setSingleLine(false);
@@ -460,6 +457,9 @@ public final class PluginMenus {
         label.setGravity(Gravity.CENTER_HORIZONTAL);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        // A toggle on (studiomenu.dll "checked": PluginToolbarButton:SetActive, or Manage Plugins' panel open) looks
+        // as Studio draws one, and as the Home tab's own toggles do (Tools).
+        if (item.optBoolean("checked")) MobileOverlay.cellStyle(b, true, activity);
         if (enabled) b.setOnClickListener(v -> press(activity, toolbar, name));
         return b;
     }
@@ -529,11 +529,30 @@ public final class PluginMenus {
     /** A button's icon, as studiomenu.dll (KEY: Qt's cache key) or pluginicons.py (a + asset id, or f + a
      *  content path) saved it: tmp/studio-droid-icons/KEY.png. */
     private static final Map<String, Bitmap> icons = new HashMap<>();
+    /** themedIcon's file for each action and theme (null: none installed), valid while Versions/ is unchanged. */
+    private static final Map<String, File> themedFiles = new HashMap<>();
+    private static long themedFilesAt = -1;
     /** Qt's menu pixmaps can retain light-theme black details. Prefer Studio's actual themed artwork for its
      * own management actions; plugin-provided icons and the raw-pixmap fallback stay untouched. */
     private static Bitmap themedIcon(Context ctx, String action) {
+        if (!StudioPluginIcons.themed(action)) return null;
         File versions = new File(Runtime.rootfs(ctx), "root/prefix/drive_c/users/user/AppData/Local/Roblox/Versions");
-        File asset = StudioPluginIcons.find(versions, action, StudioTheme.dark(ctx));
+        boolean dark = StudioTheme.dark(ctx);
+        // Where the icon is, remembered until Versions/ changes (an update or a removed version): listing and
+        // statting every version's paths again cost the UI thread each time the ribbon was built.
+        long at = versions.lastModified();
+        if (at != themedFilesAt) {
+            themedFiles.clear();
+            themedFilesAt = at;
+        }
+        String fileKey = action + (dark ? "\0dark" : "\0light");
+        File asset;
+        if (themedFiles.containsKey(fileKey)) {
+            asset = themedFiles.get(fileKey);
+        } else {
+            asset = StudioPluginIcons.find(versions, action, dark);
+            themedFiles.put(fileKey, asset);
+        }
         if (asset == null) return null;
         String key = "themed:" + asset.getPath();   // includes the version and theme: no stale icon after a switch
         Bitmap bitmap = icons.get(key);
@@ -555,12 +574,21 @@ public final class PluginMenus {
         return b;
     }
 
-    static void hideBar(MainActivity activity, View bar) {
+    static void hideRibbon(MainActivity activity, View ribbon) {
+        ribbon.setVisibility(View.GONE);
+        if (!barShown) return;
         barShown = false;
-        bar.setVisibility(View.GONE);
         dismissPopup();
-        hideRibbon();
         closeStudioMenus(activity);
+    }
+
+    /** The activity/theme rebuilt the shared chrome; do not retain its old views or icon watcher. */
+    static void detachRibbon() {
+        barShown = false;
+        chips = ribbonGroups = null;
+        if (iconWatch != null) ui.removeCallbacks(iconWatch);
+        iconWatch = null;
+        dismissPopup();
     }
 
     private static void fillChips(MainActivity activity, JSONArray items) {
@@ -614,6 +642,9 @@ public final class PluginMenus {
             JSONObject item = items.optJSONObject(i);
             if (item == null || !item.optBoolean("submenu")) continue;
             String name = clean(item.optString("name"));
+            // The touch plugin's own (StudioDroidTouch.luau "Void Studio": Touch UI) is not shown: the app keeps its
+            // layout on in mobile mode, and the button did nothing there.
+            if (TOUCH_TOOLBAR.equals(name)) continue;
             JSONArray buttons;
             synchronized (toolbarItems) {
                 buttons = toolbarItems.get(name);
@@ -839,6 +870,9 @@ public final class PluginMenus {
             int ticks;
             @Override public void run() {
                 if (activity.isFinishing() || activity.isDestroyed()) { watcher = null; return; }
+                // Resting: no menu opens without a touch (which wakes Studio first), and each ask woke Studio's
+                // UI thread 2.5 times a second through the paced container.
+                if (StudioIdle.resting()) { ui.postDelayed(this, 400); return; }
                 // The DLL is loaded after Studio starts (and again for a new Studio): keep it told.
                 // Not queued again while the last one waits (Studio answers late in a play test, and the
                 // backlog delayed every other request to the DLL).
@@ -847,17 +881,24 @@ public final class PluginMenus {
                 // fill.py clicking an item of Studio's own File menu (the touch layout's File > Export...) is
                 // not a menu to show: it opens and closes by itself.
                 boolean helperMenu = new java.io.File(XServerService.tmpDir(activity), "studio-droid-menujob").exists();
-                if (!busy && !helperMenu && (popup == null || !popup.isShowing()) && MobileOverlay.watchMenus())
+                // One poll at a time: when an ask stalls (up to its 3.5 s timeout) the 400 ms ticks would
+                // otherwise pile up on the single io thread and delay every plugin tap behind them.
+                if (!busy && !helperMenu && (popup == null || !popup.isShowing()) && MobileOverlay.watchMenus()
+                        && polling.compareAndSet(false, true))
                     io.execute(() -> {
-                        JSONArray open = menus();
-                        if (open.length() == 0) { lastMenuHwnd = 0; return; }
-                        JSONObject top = open.optJSONObject(0);
-                        long hwnd = top.optLong("hwnd");
-                        if (busy || hwnd == lastMenuHwnd) return;
-                        lastMenuHwnd = hwnd;
-                        Log.i(TAG, "Studio opened a menu: " + top.optJSONArray("items").length() + " items");
-                        int depth = open.length();
-                        ui.post(() -> showMenu(activity, null, null, top, depth, false));
+                        try {
+                            JSONArray open = menus();
+                            if (open.length() == 0) { lastMenuHwnd = 0; return; }
+                            JSONObject top = open.optJSONObject(0);
+                            long hwnd = top.optLong("hwnd");
+                            if (busy || hwnd == lastMenuHwnd) return;
+                            lastMenuHwnd = hwnd;
+                            Log.i(TAG, "Studio opened a menu: " + top.optJSONArray("items").length() + " items");
+                            int depth = open.length();
+                            ui.post(() -> showMenu(activity, null, null, top, depth, false));
+                        } finally {
+                            polling.set(false);
+                        }
                     });
                 ui.postDelayed(this, 400);
             }

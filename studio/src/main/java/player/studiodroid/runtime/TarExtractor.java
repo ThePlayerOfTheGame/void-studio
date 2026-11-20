@@ -27,6 +27,9 @@ public final class TarExtractor {
     private final File root;
     private final int stripComponents;
     private final List<String[]> hardLinks = new ArrayList<>();
+    /** One buffer for every entry: a new 64 KB array per entry (directories and links too) came to ~1.6 GB of
+     *  garbage over the Void rootfs's ~25,000 entries. */
+    private final byte[] buf = new byte[1 << 16];
 
     TarExtractor(File root, int stripComponents) {
         this.root = root;
@@ -198,15 +201,14 @@ public final class TarExtractor {
         return true;
     }
 
-    private static byte[] readData(InputStream in, long size) throws IOException {
+    private byte[] readData(InputStream in, long size) throws IOException {
         byte[] data = new byte[(int) size];
         if (!readFully(in, data)) throw new IOException("truncated tar");
         skipPadding(in, size);
         return data;
     }
 
-    private static void copy(InputStream in, FileOutputStream out, long size) throws IOException {
-        byte[] buf = new byte[1 << 16];
+    private void copy(InputStream in, FileOutputStream out, long size) throws IOException {
         long left = size;
         while (left > 0) {
             int n = in.read(buf, 0, (int) Math.min(buf.length, left));
@@ -216,9 +218,8 @@ public final class TarExtractor {
         }
     }
 
-    private static void skip(InputStream in, long size) throws IOException {
-        long total = size + pad(size);
-        byte[] buf = new byte[1 << 16];
+    private void skip(InputStream in, long size) throws IOException {
+        long total = size + pad(size);   // (0 for directories and links: nothing read)
         while (total > 0) {
             int n = in.read(buf, 0, (int) Math.min(buf.length, total));
             if (n < 0) throw new IOException("truncated tar");
@@ -226,9 +227,8 @@ public final class TarExtractor {
         }
     }
 
-    private static void skipPadding(InputStream in, long size) throws IOException {
+    private void skipPadding(InputStream in, long size) throws IOException {
         long p = pad(size);
-        byte[] buf = new byte[512];
         while (p > 0) {
             int n = in.read(buf, 0, (int) p);
             if (n < 0) throw new IOException("truncated tar");

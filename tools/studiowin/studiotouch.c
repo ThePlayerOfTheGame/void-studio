@@ -8,6 +8,8 @@
  * releases. Pairs presses per window, only when consumed (PM_REMOVE).
  * "touch=native" is experimental: it turns Wine pointer messages into WM_TOUCH, but
  * Roblox's game client does not consume them, so Play keeps the mouse path.
+ * "log=on" turns on Z:\tmp\studiotouch.log (off by default: it was written synchronously from
+ * Studio's UI thread on every press and release, and never trimmed).
  */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -20,7 +22,11 @@ static unsigned count;
 
 static int mouse_mode = 1;
 static int flags_mode = 1;
-static DWORD mode_read;
+static int log_mode;
+static DWORD mode_read, mode_loaded;
+static FILETIME mode_time;
+static DWORD mode_size = 0xffffffffu;
+#define LOG_LIMIT (1u << 20)   /* a log past this is started over */
 
 /* Session counters, written to Z:\tmp\studiotouch.log every few seconds. They answer the only
  * question an outside observer cannot: is the shim attached, and what is it suppressing. */
@@ -71,10 +77,14 @@ static void log_line(const char *text, int length)
 static void log_open(void)
 {
     char line[96];
-    if (log_tried) return;
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (log_tried || !log_mode) return;
     log_tried = 1;
+    /* Bounded: a log past LOG_LIMIT is started over instead of growing for ever. */
+    int restart = GetFileAttributesExW(L"Z:\\tmp\\studiotouch.log", GetFileExInfoStandard, &info)
+                  && (info.nFileSizeHigh || info.nFileSizeLow > LOG_LIMIT);
     log_file = CreateFileW(L"Z:\\tmp\\studiotouch.log", FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, restart ? CREATE_ALWAYS : OPEN_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     if (log_file == INVALID_HANDLE_VALUE) {
         log_file = NULL;
@@ -85,20 +95,36 @@ static void log_open(void)
     log_line(line, length);
 }
 
-/* Re-read the mode at most once a second: editing the file changes behaviour without a restart. */
+/* Look at the mode at most once a second: editing the file changes behaviour without a restart.
+ * This runs in Studio's UI thread's message hook, so only a stat each time (one call through Wine and
+ * PRoot); the file is opened when its write time or size changed, and every 30 s anyway. */
 static void refresh_mode(void)
 {
     DWORD now = GetTickCount();
     char text[96];
     DWORD read = 0;
     HANDLE file;
+    WIN32_FILE_ATTRIBUTE_DATA info;
     if (now - mode_read < 1000) return;
     mode_read = now;
+    if (!GetFileAttributesExW(L"Z:\\tmp\\studiotouch.conf", GetFileExInfoStandard, &info)) {
+        mouse_mode = 1;
+        flags_mode = 1;
+        log_mode = 0;
+        mode_size = 0xffffffffu;
+        return;
+    }
+    if (mode_size == info.nFileSizeLow && !CompareFileTime(&mode_time, &info.ftLastWriteTime)
+        && now - mode_loaded < 30000) return;
+    mode_time = info.ftLastWriteTime;
+    mode_size = info.nFileSizeLow;
+    mode_loaded = now;
     file = CreateFileW(L"Z:\\tmp\\studiotouch.conf", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                        NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) {
         mouse_mode = 1;
         flags_mode = 1;
+        log_mode = 0;
         return;
     }
     if (!ReadFile(file, text, sizeof(text) - 1, &read, NULL)) read = 0;
@@ -106,6 +132,7 @@ static void refresh_mode(void)
     CloseHandle(file);
     mouse_mode = studio_touch_mouse_mode(text);
     flags_mode = strstr(text, "flags=off") == NULL;
+    log_mode = strstr(text, "log=on") != NULL;
 }
 
 static void log_summary(void)
@@ -159,7 +186,7 @@ static LRESULT CALLBACK touch_message(int code, WPARAM removed, LPARAM value)
         else if (message == 0x0245) move_count++;   /* WM_POINTERUPDATE */
         if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) mouse_down_count++;
         else if (message == WM_LBUTTONUP) mouse_up_count++;
-        if (message == 0x0246 || message == 0x0247) {
+        if (log_mode && (message == 0x0246 || message == 0x0247)) {
             /* Which window a contact reaches decides whether Studio's view ever sees it. */
             log_open();
             length = wsprintfA(line, "ptr %s id=%u win=%08x flags=%04x%s\r\n",
@@ -180,8 +207,10 @@ static LRESULT CALLBACK touch_message(int code, WPARAM removed, LPARAM value)
             msg->message = 0x0000; /* WM_NULL: the app never sees this one */
         }
 
-        log_open();
-        log_summary();
+        if (log_mode) {
+            log_open();
+            log_summary();
+        }
     }
     return CallNextHookEx(NULL, code, removed, value);
 }

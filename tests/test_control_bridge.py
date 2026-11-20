@@ -54,6 +54,16 @@ class ControlBridgeTests(unittest.TestCase):
         body.update(extra)
         self.controls.publish(body)
 
+    def test_panel_commands_are_whitelisted(self):
+        # The Server view's visible part (fill.py server_visible) is a panel command too; anything else that
+        # could break out of the Luau string is refused.
+        self.assertIn('view 0.2717 0.0000 0.4566 1.0000', bridge.panel_call('view 0.2717 0.0000 0.4566 1.0000'))
+        self.assertIn('tool:move', bridge.panel_call('tool:move'))
+        self.assertIn('tool:box', bridge.panel_call('tool:box'))
+        for bad in ('view 1 2 3 4', 'view 0.1 0.2 0.3', 'view 0.1 0.2 0.3 0.4") os.exit("', 'tool:Move'):
+            with self.assertRaises(ValueError):
+                bridge.panel_call(bad)
+
     def test_stick_directions_match_eight_way_movement(self):
         self.assertEqual(bridge.movement_keys([0, -1], False), {'W'})
         self.assertEqual(bridge.movement_keys([0, 1], False), {'S'})
@@ -285,6 +295,13 @@ class ControlBridgeTests(unittest.TestCase):
         self.controls.set_view('client')
         self.assertTrue(self.controls.submit({'session': session, 'move': [1, 0], 'jump': False}))
         self.assertEqual(self.controls.wanted, {'D'})
+
+    def test_edit_grips_cap_accommodates_rotate_rings(self):
+        self.controls.mode_changed(False)
+        grips = [[i * 4, 20, 16, 16] for i in range(110)]
+        self.controls.publish({'mode': 'edit', 'screen': [1000, 1000], 'camera': True, 'scale': 1,
+                               'stick': [0, 800, 100, 100], 'jump': [0, 0, 0, 0], 'blocks': [], 'grips': grips})
+        self.assertEqual(len(self.controls.layout['grips']), 96)
 
 
 if __name__ == '__main__':

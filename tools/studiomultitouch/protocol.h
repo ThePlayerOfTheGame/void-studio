@@ -15,7 +15,17 @@
 #define MT_NONCE_BYTES 64
 #define MT_HANDSHAKE_TIMEOUT_MS 500
 #define MT_WATCHDOG_MS 500
+/* Config: every 50 ms while a client streams (a rotated nonce or a disable must cut it off at once),
+ * every second otherwise; a new connection re-reads it before its handshake. Only a changed file
+ * (write time or size) is opened and read. */
 #define MT_CONFIG_POLL_MS 50
+#define MT_CONFIG_IDLE_POLL_MS 1000
+/* Status: rewritten (no fsync) when it changes, at most once a second while touches stream; when
+ * nothing changed only its write time is refreshed, every 2 s (nativetouch.py: stale after 5 s). */
+#define MT_STATUS_MIN_MS 1000
+#define MT_STATUS_HEARTBEAT_MS 2000
+/* The worker's wait with no client connected: an incoming connection wakes it at once. */
+#define MT_IDLE_WAIT_MS 500
 
 enum MTHandshakeStatus {
     MT_HANDSHAKE_OK = 0,

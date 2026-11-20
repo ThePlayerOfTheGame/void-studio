@@ -5,6 +5,7 @@ Wine sometimes leaves hidden windows mapped, including tool squares and closed d
 A persistent studiowin helper reports Wine X ids and IsWindowVisible twice per second.
 Only mapped Studio windows confirmed hidden for 1.5 seconds are withdrawn, and slivers (2 px
 thin or less) whatever Win32 says. Otherwise missing or stale helper output leaves windows untouched. Enumerate root children without a WM.
+A withdrawn window Win32 shows again is mapped again: Wine reuses it, still mapped as far as it knows.
 Run --watch [WINE COMMAND...] to monitor, or -n [WINE COMMAND...] to inspect once.
 """
 import ctypes
@@ -23,6 +24,7 @@ X.XInternAtom.restype = ctypes.c_ulong
 X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
 X.XDefaultRootWindow.restype = ctypes.c_ulong
 X.XWithdrawWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+X.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
 X.XFree.argtypes = [ctypes.c_void_p]
 X.XDefaultScreen.argtypes = [ctypes.c_void_p]
 X.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -118,6 +120,15 @@ def read_visibility(process):
             continue
         visibility_snapshot = (time.monotonic(), values)
 
+WS_CAPTION = 0x00C00000
+
+
+def captioned(display, window):
+    """A window with a title bar (a dialog), not a panel's or a popup's."""
+    style = prop(display, window, b'_WINE_HWND_STYLE')
+    return bool(style) and style[0] & WS_CAPTION == WS_CAPTION
+
+
 def scan(display):
     """Return (Studio windows, strays among them); both are lists of X window ids."""
     studio, strays, areas = [], [], {}
@@ -161,6 +172,14 @@ def watch(display):
                                stdout=subprocess.PIPE, stderr=log, text=True)
     threading.Thread(target=read_visibility, args=(process,), daemon=True).start()
     since = {}  # A window being shown is briefly "hidden" too: wait before acting.
+    # Windows withdrawn here. Studio keeps some dialogs and shows the same window again (Studio Settings): Wine took
+    # the window for still mapped, Win32 called it shown, and it never came back on the X screen (the File menu's
+    # Studio Settings did nothing a second time, emulator, 2026-11-14). Mapped again once Win32 shows it.
+    withdrawn = set()
+    # Dialogs (a caption: _WINE_HWND_STYLE's WS_CAPTION) Win32 has shown: one hidden again was closed, and is withdrawn
+    # at once, not after 1.5 s (the app showed the closed Studio Settings, unpainted, for that long). Panels hide and
+    # show again as they are docked and floated: they wait as before.
+    shown = set()
     idle_until = time.monotonic() + 180  # Studio takes a while to open its first window.
     while time.monotonic() < idle_until and process.poll() is None:
         studio, strays = scan(display)
@@ -173,10 +192,22 @@ def watch(display):
             since = {}
             time.sleep(0.5)
             continue
-        since = {window: since.get(window, now) for window in strays}
+        observed, visible = visibility_snapshot
+        fresh = now - observed < 2
+        since = {window: since.get(window, now - 1.5 if window in shown else now) for window in strays}
         for window, first in since.items():
             if now - first >= 1.5:
                 X.XWithdrawWindow(display, window, X.XDefaultScreen(display))
+                shown.discard(window)
+                if fresh and visible.get(window) is False:   # (not a sliver, withdrawn whatever Win32 says)
+                    withdrawn.add(window)
+        if fresh:
+            shown = (shown | {w for w in studio if visible.get(w) is True and captioned(display, w)}) & set(studio)
+        withdrawn &= set(studio)
+        if fresh:
+            for window in [w for w in withdrawn if visible.get(w) is True]:
+                X.XMapWindow(display, window)
+                withdrawn.discard(window)
         X.XSync(display, 0)
         time.sleep(0.5)
     if process.poll() is None:

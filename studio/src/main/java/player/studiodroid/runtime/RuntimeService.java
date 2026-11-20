@@ -33,7 +33,6 @@ public class RuntimeService extends Service {
     public static final String ACTION_SETUP = "setup";        // runtime + Studio install
     public static final String ACTION_SETUP_RUNTIME = "setup_runtime"; // runtime only; no Studio installer
     public static final String ACTION_STUDIO = "studio";      // start Studio (if not running)
-    static final String ACTION_WEBSTUDIO = "webstudio"; // start the touch editor server
     static final String ACTION_LINK = "link";            // pass a roblox-studio(-auth): link to Studio
     public static final String ACTION_OPEN = "open";            // open a place (link or file) from the place picker
     public static final String ACTION_CLOSE = "close";          // close the current Studio session
@@ -48,7 +47,7 @@ public class RuntimeService extends Service {
     private static final String VOID_X86_64_SHA = "3f48e6673ac5907a897d913c97eb96edbfb230162731b4016562c51b3b8f1876";
 
     private static Thread setupThread;
-    private static Process studio, webstudio;
+    private static Process studio;
     /** Prevent the background warm launch from winning a service queue race with a place request. */
     private static volatile boolean placeOpenPending;
 
@@ -60,9 +59,26 @@ public class RuntimeService extends Service {
         return studio != null && studio.isAlive();
     }
 
+    /** Counts Studio launches: a changed count means a new Studio (its DLLs loaded afresh). */
+    private static volatile int studioStarts;
+
+    public static int studioStarts() {
+        return studioStarts;
+    }
+
     public static synchronized boolean placePending() {
         return placeOpenPending;
     }
+
+    /** A Studio launch is queued or unpacking the app's assets (startStudio, off the main thread). */
+    private static volatile boolean studioStarting;
+
+    public static boolean studioStarting() {
+        return studioStarting;
+    }
+
+    /** Runs launches off the main thread: after an app update installAssets unpacks scripts and the ARM extras. */
+    private final java.util.concurrent.ExecutorService starter = java.util.concurrent.Executors.newSingleThreadExecutor();
 
     public static boolean ready(Context ctx) {
         File root = Runtime.rootfs(ctx);
@@ -227,10 +243,17 @@ public class RuntimeService extends Service {
             startSetup(true);
         else if (ACTION_SETUP_RUNTIME.equals(action))
             startSetup(false);
-        else if (ACTION_STUDIO.equals(action) && !placeOpenPending)
-            startStudio(intent.getStringExtra("arg"));
-        else if (ACTION_WEBSTUDIO.equals(action))
-            startWebStudio();
+        else if (ACTION_STUDIO.equals(action) && !placeOpenPending) {
+            String arg = intent.getStringExtra("arg");
+            studioStarting = true;
+            starter.execute(() -> {
+                try {
+                    startStudio(arg);
+                } finally {
+                    studioStarting = false;
+                }
+            });
+        }
         else if (ACTION_LINK.equals(action))
             passLink(intent.getStringExtra("uri"));
         else if (ACTION_CLOSE.equals(action))
@@ -305,6 +328,9 @@ public class RuntimeService extends Service {
             try (InputStream in = new GZIPInputStream(getAssets().open("rootfs-extra-void-aarch64.tgz"))) {
                 new TarExtractor(root, 0).extract(in, null);
             }
+            // Stamped like installAssets does, or the first Studio start after setup unpacked it all again.
+            java.nio.file.Files.write(new File(root, "opt/studio-droid/.extra-version").toPath(),
+                    assetsVersion(this).getBytes());
         }
         run(out, true, "setup.sh", "packages");
         run(out, false, "setup.sh", "components");
@@ -346,12 +372,17 @@ public class RuntimeService extends Service {
         return false;
     }
 
+    /** The installed build: changes exactly when a new APK is installed. */
+    private static String assetsVersion(Context ctx) {
+        return BuildConfig.VERSION_CODE + "-" + new File(ctx.getApplicationInfo().sourceDir).lastModified();
+    }
+
     /** Scripts and the touch editor ship inside the APK; refresh them in the rootfs on every start. */
     public static synchronized void installAssets(Context ctx, File root) throws IOException {
         File scripts = new File(root, "opt/studio-droid/scripts");
         //noinspection ResultOfMethodCallIgnored
         scripts.mkdirs();
-        String version = String.valueOf(BuildConfig.VERSION_CODE) + "-" + new File(ctx.getApplicationInfo().sourceDir).lastModified();
+        String version = assetsVersion(ctx);
         // Rewriting every script on every launch costs 50-100 ms and churns dentries through PRoot.
         // The APK version + source mtime changes exactly when a new build is installed.
         File scriptStamp = new File(scripts, ".studio-droid-scripts-version");
@@ -369,13 +400,14 @@ public class RuntimeService extends Service {
             }
             java.nio.file.Files.write(scriptStamp.toPath(), version.getBytes());
         }
+        // WebStudio's studiotheme.py is used by studio.sh to build the touch plugin's theme tokens.
         File web = new File(root, "opt/webstudio");
-        File stamp = new File(web, ".version");
-        if (!stamp.exists() || !version.equals(new String(java.nio.file.Files.readAllBytes(stamp.toPath())))) {
+        File webStamp = new File(web, ".version");
+        if (!webStamp.exists() || !version.equals(new String(java.nio.file.Files.readAllBytes(webStamp.toPath())))) {
             try (InputStream in = new GZIPInputStream(ctx.getAssets().open("webstudio.tgz"))) {
                 new TarExtractor(web, 0).extract(in, null);
             }
-            java.nio.file.Files.write(stamp.toPath(), version.getBytes());
+            java.nio.file.Files.write(webStamp.toPath(), version.getBytes());
         }
         // The ARM extras (box64, Turnip, FEX) were only unpacked by setup, so an app update never
         // reached an existing install (a patched Turnip, say). Unpack them again whenever the app
@@ -411,23 +443,13 @@ public class RuntimeService extends Service {
             studio = (arg == null ? Runtime.script(this, false, "studio.sh", "run")
                     : Runtime.script(this, false, "studio.sh", "run", arg))
                     .redirectOutput(Runtime.logFile(this, "studio")).start();
+            studioStarts++;
             StudioAudio.start(this);
         } catch (IOException e) {
             Log.e(TAG, "cannot start Studio", e);
         }
     }
 
-    private synchronized void startWebStudio() {
-        if ((webstudio != null && webstudio.isAlive()) || !ready(this))
-            return;
-        try {
-            installAssets(this, Runtime.rootfs(this));
-            webstudio = Runtime.script(this, false, "webstudio.sh")
-                    .redirectOutput(Runtime.logFile(this, "webstudio")).start();
-        } catch (IOException e) {
-            Log.e(TAG, "cannot start WebStudio", e);
-        }
-    }
 
     /**
      * Downloads with resume: the bytes so far stay in TO.part, and each attempt (and a later run of

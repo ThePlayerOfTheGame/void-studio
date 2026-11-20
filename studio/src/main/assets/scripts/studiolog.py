@@ -1,6 +1,7 @@
 """Studio's own log, read as it grows: the touch plugin's "[StudioDroid] ..." requests and the sign-in events."""
 import os
 import re
+import time
 
 LOGS = os.path.expanduser(os.environ.get('WINEPREFIX', '/root/prefix')) + '/drive_c/users/' + os.environ.get('USER', 'user') \
     + '/AppData/Local/Roblox/logs'
@@ -22,12 +23,28 @@ class StudioLog:
     """Requests the touch plugin prints ("[StudioDroid] places"): Studio writes its output to its log."""
     def __init__(self):
         self.path, self.pos = None, 0
+        self.listed, self.listed_at = None, 0.0
+
+    def newest(self):
+        """The newest Studio log. Listing the folder means a stat per log (it holds hundreds after a while, each
+        a syscall through PRoot), so that is done only when the folder changed (a new log) or every 10 s."""
+        try:
+            stamp = os.stat(LOGS).st_mtime_ns
+        except OSError:
+            return None
+        now = time.monotonic()
+        if self.path and stamp == self.listed and now - self.listed_at < 10:
+            return self.path
+        self.listed, self.listed_at = stamp, now
+        try:
+            return max((os.path.join(LOGS, n) for n in os.listdir(LOGS) if n.endswith('_last.log') and '_Studio_' in n),
+                       key=os.path.getmtime)
+        except (OSError, ValueError):
+            return None
 
     def poll(self):
-        try:
-            newest = max((os.path.join(LOGS, n) for n in os.listdir(LOGS) if n.endswith('_last.log') and '_Studio_' in n),
-                         key=os.path.getmtime)
-        except (OSError, ValueError):
+        newest = self.newest()
+        if newest is None:
             return []
         try:
             length = os.path.getsize(newest)

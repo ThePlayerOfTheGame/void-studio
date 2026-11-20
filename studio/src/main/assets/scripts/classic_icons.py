@@ -10,6 +10,7 @@ usage: classic_icons.py RobloxStudioBeta.exe OUTDIR
 """
 import hashlib
 import json
+import mmap
 import os
 import struct
 import sys
@@ -40,17 +41,20 @@ def main(exe, out):
     wanted = {}
     for path, digest in table.items():
         wanted.setdefault(digest, []).append(path)
-    with open(exe, 'rb') as f:
-        data = f.read()
     found = 0
-    for png in pngs(data):
-        for path in wanted.pop(hashlib.sha256(png).hexdigest(), []):
-            target = os.path.join(out, path)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target + '.part', 'wb') as f:
-                f.write(png)
-            os.replace(target + '.part', target)
-            found += 1
+    # Mapped, not read: the ~250 MB exe in Python's memory, right before Studio starts, was a phone's peak. Only
+    # each PNG found is copied out of the mapping.
+    with open(exe, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        for png in pngs(data):
+            if not wanted:
+                break
+            for path in wanted.pop(hashlib.sha256(png).hexdigest(), []):
+                target = os.path.join(out, path)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target + '.part', 'wb') as part:
+                    part.write(png)
+                os.replace(target + '.part', target)
+                found += 1
     print('[studio-droid] classic icons: %d of %d' % (found, len(table)), flush=True)
 
 

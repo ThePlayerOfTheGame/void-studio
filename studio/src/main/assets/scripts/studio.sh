@@ -4,7 +4,9 @@
 #   studio.sh audio       Studio's sound as raw 48 kHz stereo s16le on stdout, which the app plays
 # Both keep running until every Wine process of the prefix has exited: PRoot ends the whole session
 # when this script ends, and the installer exits right after it has launched Studio.
-. /opt/studio-droid/scripts/env.sh
+# Its notes (FEX host features) on stderr: stdout is the PCM in "audio" (one 73-byte line put every sample off by
+# a byte: loud crunchy noise), and the log gets both either way.
+. /opt/studio-droid/scripts/env.sh >&2
 
 INSTALLER_URL=https://setup.rbxcdn.com/RobloxStudioInstaller.exe
 
@@ -123,20 +125,29 @@ else:
 # on every start, so moving the OTA copies is not enough. The Toolbox docked beside the 3D view, which
 # the app never shows, and its Direct3D surface was taken for the 3D view. Studio's log names the flag:
 # "collectOTAPlugins: skipping OTA for plugin '...' (listed in FString::DisableOTAForPlugins)".
+# DeviceSimulatorToolbar: trimmed from the version folder, but its OTA copy still loaded (the second
+# slowest plugin, ~0.4 s). The touch plugin uses StudioDeviceSimulatorService, not this toolbar; Play
+# was checked without it.
 try:
     mobile = open('/tmp/studio-droid-mode').read().startswith('mobile')
 except OSError:
     mobile = False
 if mobile:
-    flags['FStringDisableOTAForPlugins'] = 'Toolbox,AssetManager,SuperTemplate'
+    flags['FStringDisableOTAForPlugins'] = 'Toolbox,AssetManager,SuperTemplate,DeviceSimulatorToolbar'
 else:
     flags.pop('FStringDisableOTAForPlugins', None)
 # Studio's render throttle (RBX::Studio::RenderThrottler) starts when it loses the focus, but only after
 # StudioRenderThrottleFocusLossDelaySeconds (120 in 0.746). The app takes the focus away itself after 20 s
 # without a touch (studiomenu.dll "idle 1", StudioIdle.java): throttle at once then. On the emulator an idle
-# Studio went from ~220% to ~120% CPU. Both prefixes: the binary doesn't say which one it is.
-flags['FIntStudioRenderThrottleFocusLossDelaySeconds'] = 1
+# Studio went from ~220% to ~120% CPU. It is a DFInt (registered with the same stub type as
+# TaskSchedulerTargetFps in 0.747). Writing the FInt spelling as well made Studio keep 120: with the
+# same name under two prefixes the dynamic override was dropped (settings():GetFVariable read 120).
+flags.pop('FIntStudioRenderThrottleFocusLossDelaySeconds', None)
 flags['DFIntStudioRenderThrottleFocusLossDelaySeconds'] = 1
+# Use Foundation's image-based popover shadow. The native UIShadow path in 0.746
+# produces wide stepped bands below Assistant's menu at mobile scale.
+# This preserves popover shadows without filtering text or changing 3D rendering.
+flags['FFlagFoundationPopoverOverlayShadow'] = False
 # Background work that costs CPU/RAM but does not help this phone's editing session.
 flags['DFFlagDebugEnableRemoteProfiling2'] = False
 flags['FIntOpenTelemetrySampleRateHundredthPercent'] = 0
@@ -203,7 +214,7 @@ installed_plugin_dirs() {
 
 trim_mobile_plugins() {
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile=5
+        marker="$1/.studio-droid-mobile-profile" profile=7
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -225,7 +236,8 @@ trim_mobile_plugins() {
             case "$base" in
                 LoginPage.rbxm|SystemMenu.rbxm|Dialog.rbxm|CancellableDialog.rbxm|\
                 SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
-                StudioCameraUI.rbxm|Assistant.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm) continue ;;   # Explorer: the EXPLORER tab; PluginManagement: Plugins > Manage Plugins
+                Toolbox.rbxm|AssetManager.rbxm|PlaceAnnotations.rbxm|\
+                StudioCameraUI.rbxm|Assistant.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm) continue ;;   # Explorer, Toolbox, Asset Manager, PlaceAnnotations (Comments): the app's tabs; PluginManagement: Plugins > Manage Plugins
             esac
             local rel="${f#"$dir"/}"
             local dest="$stash/$rel"
@@ -257,7 +269,8 @@ trim_mobile_plugins() {
 LEAN_KEEP='Ribbon StartPage ExplorerPlugin PropertiesPlugin Footer SystemMenu LoginPage Dialog
 CancellableDialog ModerationDialog Notifications ConnectionIndicator DeviceSimulatorToolbar
 HotModuleReplacement TransformDragger SelectDragger MoveDragger ScaleDragger RotateDragger
-StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant PluginManagement'
+StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant PluginManagement AssetManager
+PlaceAnnotations'
 lean_plugins() {
     local dir="$1" stash="$1/.studio-droid-lean-plugins"
     local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"
@@ -275,17 +288,20 @@ lean_plugins() {
     # No done-marker: a mobile -> desktop switch restores what mobile mode set aside, and those must
     # be set aside again. With nothing left to move this is only two directory listings.
     local moved=0 root f name
+    # Expansions, not a basename and an echo subshell per plugin (~220 forks through PRoot on every launch
+    # even with nothing to move).
+    local keep=" ${LEAN_KEEP//$'\n'/ } "
     for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
         # Set aside before it joined the kept ones (PluginManagement, for Plugins > Manage Plugins): back.
         for f in "$stash/$root"/*.rbxm; do
             [ -e "$f" ] || continue
-            name=$(basename "$f" .rbxm)
-            case " $(echo $LEAN_KEEP) " in *" $name "*) mv "$f" "$dir/$root/" 2>/dev/null || true ;; esac
+            name=${f##*/}; name=${name%.rbxm}
+            case "$keep" in *" $name "*) mv "$f" "$dir/$root/" 2>/dev/null || true ;; esac
         done
         for f in "$dir/$root"/*.rbxm; do
             [ -e "$f" ] || continue
-            name=$(basename "$f" .rbxm)
-            case " $(echo $LEAN_KEEP) " in *" $name "*) continue ;; esac
+            name=${f##*/}; name=${name%.rbxm}
+            case "$keep" in *" $name "*) continue ;; esac
             mkdir -p "$stash/$root"
             mv "$f" "$stash/$root/" 2>/dev/null && moved=$((moved + 1))
         done
@@ -295,8 +311,8 @@ lean_plugins() {
     for root in BuiltInPlugins BuiltInStandalonePlugins; do
         for f in "$ota/$root"/*.rbxm; do
             [ -e "$f" ] || continue
-            name=$(basename "$f" .rbxm); name=${name%_*}
-            case " $(echo $LEAN_KEEP) " in *" $name "*) continue ;; esac
+            name=${f##*/}; name=${name%.rbxm}; name=${name%_*}
+            case "$keep" in *" $name "*) continue ;; esac
             mkdir -p "$stash/OTA/$root"
             mv "$f" "$stash/OTA/$root/" 2>/dev/null && moved=$((moved + 1))
         done
@@ -313,8 +329,8 @@ install_touch() {
     local src=/opt/studio-droid/scripts/StudioDroidTouch.luau
     local stamp="$dir/StudioDroidTouch.stamp"
     local base="$dir/StudioDroidTouch.base" basestamp="$dir/StudioDroidTouch.base-stamp"
-    local scale
-    scale=$(python3 -c "print(round(${SD_DENSITY:-160} / 160 / (${SD_DPI:-96} / 96), 3))")
+    local scale quality=${SD_EDIT_QUALITY:-10}
+    case "$quality" in ''|*[!0-9]*) quality=10 ;; esac
     mkdir -p "$dir"
     # The desktop-only build (native-edit) installs its own play plugin; with the touch layout it would
     # add a second set of camera controls and force Studio's device emulation. It is not this build's.
@@ -335,11 +351,14 @@ install_touch() {
     local theme
     theme=$(cut -d' ' -f1 /tmp/studio-droid-theme 2>/dev/null || true)
     [ "$theme" = light ] || theme=dark
-    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$theme"
+    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$theme|q$quality"
     if [ -f "$dir/StudioDroidTouch.lua" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$key" ]; then
         return
     fi
-    sed -e "s/--\[\[SD_CLASSIC\]\] nil/$classic/" -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
+    # (Only now: a Python start through FEX/PRoot just for this division, on every launch, was most of the
+    # cached path's cost.)
+    scale=$(python3 -c "print(round(${SD_DENSITY:-160} / 160 / (${SD_DPI:-96} / 96), 3))")
+    sed -e "s/--\[\[SD_CLASSIC\]\] nil/$classic/" -e "s/--\[\[SD_EDIT_QUALITY\]\] nil/$quality/" -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
         -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" -e "s/--\[\[SD_THEME\]\] nil/\"$theme\"/" "$base" > "$dir/StudioDroidTouch.lua.part" \
         && mv "$dir/StudioDroidTouch.lua.part" "$dir/StudioDroidTouch.lua"
     printf '%s' "$key" > "$stamp"
@@ -372,13 +391,9 @@ install_classic() {
 # memory (two RobloxStudioBeta at ~2 GB each thrash the phone), so end it before starting.
 cleanup_studio() {
     local found=0
-    for p in /proc/[0-9]*; do
-        [ -r "$p/cmdline" ] || continue
-        if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -Eq '[R]obloxStudioBeta|[R]obloxCrashHandler|[m]sedgewebview2'; then
-            kill -9 "${p#/proc/}" 2>/dev/null
-            found=1
-        fi
-    done
+    # One pkill, not a tr | grep pair per process (up to ~1,400 execs through PRoot). The brackets keep the
+    # pattern from matching a command line that only quotes it.
+    pkill -9 -f '[R]obloxStudioBeta|[R]obloxCrashHandler|[m]sedgewebview2' 2>/dev/null && found=1
     if [ "$found" = 1 ]; then
         $WINESERVER -k 2>/dev/null
         sleep 1
@@ -456,7 +471,28 @@ run)
     # Studio keeps every sound it downloads in Temp/Roblox/sounds and never trims it (8 GB on a phone
     # after a few sessions). Drop what has not been used for a day; Studio downloads again what it needs.
     find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Temp/Roblox/sounds" -type f -mmin +1440 -delete 2>/dev/null || true
+    # FEX's translated-code cache (env.sh, FEX_DISKCACHE) is one file for every Studio version, capped
+    # at 1 GB, and FEX adds nothing once it is full. On a POCO F1 it filled on 2026-11-07 with code of
+    # the builds before; every Studio update since was translated from scratch on each start, and the
+    # 1.1 GB stayed on the phone's storage. Full: start it again, so it holds the Studio in use now.
+    fexcache="$WINEPREFIX/drive_c/users/$USER/AppData/Local/fex-emu/DiskCache"
+    if [ -d "$fexcache" ] && [ "$(du -sm "$fexcache" 2>/dev/null | cut -f1)" -ge 1000 ] 2>/dev/null; then
+        rm -rf "$fexcache"
+        echo "[studio-droid] FEX code cache was full: started again for this Studio"
+    fi
     mark "cache"
+    # Studio's exe, rewritten once per version so Wine maps its code from the file instead of copying
+    # ~200 MB of it into memory only swap can take (perealign.py; POCO F1: ~250 MB less). Nothing to do
+    # when already rewritten. /root/.studio-droid-no-realign turns it off; the rewritten exe then stays
+    # until the next Studio update installs a fresh one.
+    if [ ! -f /root/.studio-droid-no-realign ] && [ -f "$dir/RobloxStudioBeta.exe" ]; then
+        case "$(python3 /opt/studio-droid/scripts/perealign.py --in-place "$dir/RobloxStudioBeta.exe" 2>&1)" in
+            realigned) echo "[studio-droid] Studio's exe rewritten so Wine maps it from the file" ;;
+            unchanged) ;;
+            *) echo "[studio-droid] Studio's exe left as it is (perealign failed)" ;;
+        esac
+    fi
+    mark "realign"
     # Only one Studio startup may touch the reversible plugin stash at a time. Cleanup runs before the
     # lock so a requested place can terminate a stale warm Studio that is still holding the lock.
     exec 9>/tmp/studio-droid-studio.lock
@@ -504,6 +540,10 @@ run)
     [ -n "${TU_DEBUG_FILE:-}" ] && reset_tudebug
     say "starting $(basename "$dir")"
     touch /tmp/studio-droid-studio-start   # fill.py: Studio logs from before this are the previous session's
+    # Studio never prunes its logs folder (180 files / 84 MB after a few weeks); fill.py lists it to find the
+    # newest log, a stat per file through PRoot. Logs older than a week are not needed by anything.
+    find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs" -maxdepth 1 -type f -name '*.log' -mtime +7 \
+        -delete 2>/dev/null || true
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"
     # Studio's helpers (WebView2, StudioMCP) can outlive it and keep the session (and the app's idea that
@@ -539,7 +579,9 @@ open)
 audio)
     command -v parec >/dev/null 2>&1 || exit 3
     for _ in $(seq 1 100); do pactl info >/dev/null 2>&1 && break; sleep 0.2; done
-    # A short record latency keeps the sound close to the picture; the app drops what piles up.
+    # A short record latency keeps the sound close to the picture; the app drops what piles up. Wine's
+    # PULSE_LATENCY_MSEC (env.sh) would override --latency-msec.
+    unset PULSE_LATENCY_MSEC
     exec parec --raw --format=s16le --rate=48000 --channels=2 --latency-msec=40 -d studio.monitor
     ;;
 close)

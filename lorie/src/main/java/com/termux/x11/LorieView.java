@@ -496,6 +496,16 @@ public class LorieView extends SurfaceView implements InputStub {
         updateViewport();
     }
 
+    /** Room reserved at the top the same way: Void Studio's ribbon under its tabs, put away with its tab. */
+    private int extraTopInset;
+
+    public void setExtraTopInset(int top) {
+        if (extraTopInset == top)
+            return;
+        extraTopInset = top;
+        updateViewport();
+    }
+
     public void setContentInsets(int left, int top, int right, int bottom) {
         if (contentInsets.left == left && contentInsets.top == top && contentInsets.right == right && contentInsets.bottom == bottom)
             return;
@@ -510,10 +520,11 @@ public class LorieView extends SurfaceView implements InputStub {
         int surfaceW = getMeasuredWidth(), surfaceH = getMeasuredHeight();
         // Views the insets reserve room for are hidden while the dimensions are frozen.
         Rect insets = dimensionsFrozen ? NO_INSETS : contentInsets;
-        int availableLeft = insets.left, availableTop = insets.top;
+        int extraTop = dimensionsFrozen ? 0 : extraTopInset;
+        int availableLeft = insets.left, availableTop = insets.top + extraTop;
         int availableW = Math.max(0, surfaceW - insets.left - insets.right);
         int extra = dimensionsFrozen ? 0 : extraBottomInset;
-        int availableH = Math.max(0, surfaceH - insets.top - insets.bottom - extra);
+        int availableH = Math.max(0, surfaceH - insets.top - insets.bottom - extra - extraTop);
 
         availableRect.set(availableLeft, availableTop, availableLeft + availableW, availableTop + availableH);
 
@@ -780,6 +791,14 @@ public class LorieView extends SurfaceView implements InputStub {
             setRendererRegions(mNativeContext, data != null ? data : new int[0]);
     }
 
+    @FastNative private native void setRendererRegionCornerRadius(long ptr, int px);
+
+    /** The regions' corners rounded by PX view pixels (0: square), e.g. a Studio dialog drawn as a card. */
+    public void setRegionCornerRadius(int px) {
+        if (mNativeContext != 0)
+            setRendererRegionCornerRadius(mNativeContext, px);
+    }
+
     @FastNative private native void setRendererDim(long ptr, int level);
 
     /** How bright the main picture is drawn, 0-255 (255: as it is). Regions are drawn over it at full brightness. */
@@ -886,9 +905,19 @@ public class LorieView extends SurfaceView implements InputStub {
         return new RectF(inputSourceLeft, inputSourceTop, inputSourceLeft + inputSourceWidth, inputSourceTop + inputSourceHeight);
     }
 
+    /** getInputSourceRect() into OUT, for per-frame callers that shouldn't allocate. */
+    public void getInputSourceRect(RectF out) {
+        out.set(inputSourceLeft, inputSourceTop, inputSourceLeft + inputSourceWidth, inputSourceTop + inputSourceHeight);
+    }
+
     /** The on-screen rect the picture is drawn into; stable across pan/zoom, unlike getInputSourceRect(). */
     public Rect getInputViewport() {
         return new Rect(inputViewport);
+    }
+
+    /** getInputViewport() into OUT, for per-frame callers that shouldn't allocate. */
+    public void getInputViewport(Rect out) {
+        out.set(inputViewport);
     }
 
     public void resetRendererZoom() {

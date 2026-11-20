@@ -41,14 +41,42 @@ class StudioSettingsTests(unittest.TestCase):
     def test_mobile_profile_keeps_the_mcp_integration(self):
         script = (ROOT / 'studio/src/main/assets/scripts/studio.sh').read_text()
         self.assertRegex(script, r'Assistant\.rbxm[|)][^\n]*continue')
-        self.assertIn('profile=5', script)
+        self.assertIn('profile=7', script)
 
     def test_mobile_profile_keeps_the_explorer_plugin(self):
         # The EXPLORER tab is Studio's own Explorer in a window (fill.py tool_window_step).
         script = (ROOT / 'studio/src/main/assets/scripts/studio.sh').read_text()
         self.assertRegex(script, r'ExplorerPlugin\.rbxm[|)]')
 
-    def test_edit_quality_is_inserted_when_the_token_is_absent(self):
+    def test_edit_quality_is_inserted_into_render_settings_when_the_token_is_absent(self):
+        text = (
+            '<roblox>\n'
+            '\t<Item class="UserGameSettings" referent="RBX1">\n'
+            '\t\t<Properties>\n'
+            '\t\t\t<token name="SavedQualityLevel">0</token>\n'
+            '\t\t</Properties>\n'
+            '\t</Item>\n'
+            '\t<Item class="RenderSettings" referent="RBX2">\n'
+            '\t\t<Properties>\n'
+            '\t\t\t<int name="AutoFRMLevel">0</int>\n'
+            '\t\t</Properties>\n'
+            '\t</Item>\n'
+            '</roblox>\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'GlobalSettings_13.xml'
+            path.write_text(text)
+            self.assertEqual(settings.cap_edit_quality(root, 10), [str(path)])
+            updated = path.read_text()
+            render = updated[updated.index('class="RenderSettings"'):]
+            self.assertIn('<token name="EditQualityLevel">10</token>', render)
+            self.assertNotIn('EditQualityLevel', updated[:updated.index('class="RenderSettings"')])
+            self.assertIn('<token name="SavedQualityLevel">0</token>', updated)
+            self.assertEqual(settings.cap_edit_quality(root, 10), [])
+            self.assertEqual(list(root.glob('*.part')), [])
+
+    def test_edit_quality_is_not_inserted_into_user_game_settings(self):
         text = (
             '<roblox>\n'
             '\t<Item class="UserGameSettings" referent="RBX1">\n'
@@ -62,12 +90,28 @@ class StudioSettingsTests(unittest.TestCase):
             root = Path(directory)
             path = root / 'GlobalBasicSettings_13_Studio.xml'
             path.write_text(text)
-            self.assertEqual(settings.cap_edit_quality(root, 10), [str(path)])
-            updated = path.read_text()
-            self.assertIn('<token name="EditQualityLevel">10</token>', updated)
-            self.assertIn('<token name="SavedQualityLevel">0</token>', updated)
             self.assertEqual(settings.cap_edit_quality(root, 10), [])
-            self.assertEqual(list(root.glob('*.part')), [])
+            self.assertEqual(path.read_text(), text)
+
+    def test_automatic_edit_quality_counts_as_above_the_cap(self):
+        text = (
+            '<roblox>\n'
+            '\t<Item class="RenderSettings" referent="RBX1">\n'
+            '\t\t<Properties>\n'
+            '\t\t\t<token name="EditQualityLevel">0</token>\n'
+            '\t\t</Properties>\n'
+            '\t</Item>\n'
+            '</roblox>\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'GlobalSettings_13.xml'
+            path.write_text(text)
+            self.assertEqual(settings.cap_edit_quality(root, 3), [str(path)])
+            self.assertIn('<token name="EditQualityLevel">3</token>', path.read_text())
+            # A lower setting the user chose is kept.
+            self.assertEqual(settings.cap_edit_quality(root, 10), [])
+            self.assertIn('<token name="EditQualityLevel">3</token>', path.read_text())
 
     def test_edit_quality_lowers_an_existing_token(self):
         text = (
@@ -86,3 +130,28 @@ class StudioSettingsTests(unittest.TestCase):
             self.assertEqual(settings.cap_edit_quality(root, 10), [str(path)])
             self.assertIn('<token name="EditQualityLevel">10</token>', path.read_text())
             self.assertNotIn('>21<', path.read_text())
+
+
+class DraggerGridTests(unittest.TestCase):
+    TEXT = ('<roblox>\n\t<Item class="Studio" referent="RBX1">\n\t\t<Properties>\n'
+            '\t\t\t<bool name="DraggerShowHoverRuler">true</bool>\n'
+            '\t\t\t<bool name="DraggerShowTargetSnap">false</bool>\n'
+            '\t\t</Properties>\n\t</Item>\n</roblox>\n')
+
+    def test_mobile_turns_the_grids_off_and_desktop_restores_the_users_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'GlobalSettings_13.xml'
+            path.write_text(self.TEXT)
+            self.assertEqual(settings.set_dragger_grids(root, True), {'DraggerShowHoverRuler': 'false'})
+            self.assertIn('"DraggerShowHoverRuler">false<', path.read_text())
+            # A second mobile launch keeps the remembered value, not the forced one.
+            self.assertEqual(settings.set_dragger_grids(root, True), {})
+            self.assertEqual(settings.set_dragger_grids(root, False), {'DraggerShowHoverRuler': 'true'})
+            self.assertEqual(path.read_text(), self.TEXT)
+            self.assertFalse((root / settings.DRAGGER_GRIDS_SAVED).exists())
+
+    def test_missing_settings_file_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(settings.set_dragger_grids(Path(directory), True), {})
+            self.assertEqual(list(Path(directory).iterdir()), [])

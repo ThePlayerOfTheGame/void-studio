@@ -1,5 +1,7 @@
 package player.studiodroid.overlay;
 
+import player.studiodroid.runtime.RuntimeService;
+
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -18,6 +20,12 @@ import java.util.function.BooleanSupplier;
  * application is inactive, "idle 0" ends it. Sent after IDLE_MS without a touch while editing (never in a play
  * test, where the game runs on its own), and at once when the app leaves the screen.
  *
+ * That throttle still draws one frame in four (RenderThrottleModel, hard-coded), so on lavapipe Studio stayed at
+ * ~110% CPU over a still place. When the app leaves the screen it sends "idle 2", which also reports the monitor
+ * off (a WM_POWERBROADCAST that Studio's Win32HardwareSleepListener turns into a "skip render" state): no frames at
+ * all. Emulator, 2026-11-16: everything the app runs 146% -> 34% of a core. Not while the app is open: the user
+ * wants the view to keep drawing there, so an idle open app only throttles.
+ *
  * On a phone's GPU that throttle saves little (POCO F1, 2026-11-12: only DXVK's submit thread stops). Studio
  * idles at ~190% CPU anyway: its main and HttpClient threads wake ~800 and ~5,700 times a second, each wake a
  * wineserver round trip under FEX. So while it rests the whole container is also paced: Studio's PRoot
@@ -28,6 +36,13 @@ import java.util.function.BooleanSupplier;
 final class StudioIdle {
     private static final String TAG = "StudioDroid";
     private static final long IDLE_MS = 20_000, CHECK_MS = 2_000, STOP_MS = 150, RUN_MS = 50;
+    /** Off the screen ("idle 2", nothing drawn) the container is held longer per cycle: one wake a second
+     *  instead of ten, and a touch or the app's return still lets it go at once. */
+    private static final long DARK_STOP_MS = 950;
+    /** After finding no Studio PRoot, don't scan /proc for it again before this. */
+    private static final long NO_TRACER_MS = 10_000;
+    /** How often the pacer re-checks that its pid is still Studio's PRoot (pids are reused). */
+    private static final long VERIFY_MS = 2_000;
     private static final int SIGCONT = 18, SIGSTOP = 19;
     private static final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -35,12 +50,18 @@ final class StudioIdle {
     static BooleanSupplier editing = () -> false;
 
     private static long lastTouch = SystemClock.uptimeMillis();
-    private static boolean front = true, started;
+    private static boolean front = true, started, wasEditing;
     /** What Studio was last told: null before the first answer. */
     private static Boolean sent;
+    /** Whether Studio was last told the monitor is off too (it then draws nothing): only while the app is away. */
+    private static boolean sentDark;
     private static boolean sending;
     /** The pacing thread while Studio rests, else null. */
     private static volatile Thread pacer;
+    /** The pacer holds the container longer per cycle (the app is off the screen). */
+    private static volatile boolean pacingDark;
+    /** No tracer was found before this (uptime): pace() doesn't look again until then. */
+    private static volatile long noTracerUntil;
 
     private static final Runnable check = new Runnable() {
         @Override public void run() {
@@ -66,6 +87,23 @@ final class StudioIdle {
         update();
     }
 
+    /**
+     * Awake now, before something that needs Studio active (a click on one of its dialogs: on an app Qt thinks
+     * inactive the first click only activates it). Blocking: call off the main thread.
+     */
+    static void wakeNow() {
+        lastTouch = SystemClock.uptimeMillis();
+        unpace();
+        if (Boolean.FALSE.equals(sent)) return;
+        org.json.JSONObject answer = PluginMenus.ask("idle 0");
+        if (answer != null && answer.optBoolean("ok"))
+            handler.post(() -> {
+                sent = false;
+                sentDark = false;
+                Log.i(TAG, "Studio awake (for a click)");
+            });
+    }
+
     private static void start() {
         if (started) return;
         started = true;
@@ -73,58 +111,121 @@ final class StudioIdle {
     }
 
     private static void update() {
+        if (!RuntimeService.studioRunning()) {
+            // Nothing to tell: no TCP thread every 2 s at a closed port, no pacing. A new Studio starts awake.
+            unpace();
+            if (!sending) {
+                sent = null;
+                sentDark = false;
+            }
+            return;
+        }
         boolean edit = editing.getAsBoolean();
+        // The 20 s count starts when editing does (a place just opened, a play test ended, a dialog closed), not at
+        // the last touch before it: a place that took over 20 s to load was put to rest the moment it was shown,
+        // and its first layout only drew at the throttle's rate until the next touch.
+        if (edit && !wasEditing) lastTouch = SystemClock.uptimeMillis();
+        wasEditing = edit;
         boolean idle = !front || (edit && SystemClock.uptimeMillis() - lastTouch > IDLE_MS);
         // Only an editing session is ever put to rest; anything else is woken if it was.
         if (!edit && front && !Boolean.TRUE.equals(sent)) return;
         if (!idle) unpace();
-        if (sending || (sent != null && sent == idle)) {
-            if (idle && Boolean.TRUE.equals(sent)) pace();
+        // Off the screen Studio stops drawing altogether ("idle 2": the monitor reported off). On the screen it only
+        // throttles ("idle 1"): the user asked that the view never freeze while the app is open.
+        boolean dark = idle && !front;
+        if (sending || (sent != null && sent == idle && sentDark == dark)) {
+            if (idle && Boolean.TRUE.equals(sent)) pace(sentDark);
             return;
         }
         sending = true;
         new Thread(() -> {
-            org.json.JSONObject answer = PluginMenus.ask(idle ? "idle 1" : "idle 0");
+            org.json.JSONObject answer = PluginMenus.ask(dark ? "idle 2" : idle ? "idle 1" : "idle 0");
             handler.post(() -> {
                 sending = false;
                 if (answer != null && answer.optBoolean("ok")) {
                     sent = idle;
-                    Log.i(TAG, "Studio " + (idle ? "resting" : "awake"));
-                    if (idle) pace();
+                    sentDark = dark;
+                    Log.i(TAG, "Studio " + (dark ? "resting, not drawing" : idle ? "resting" : "awake"));
+                    if (idle) pace(dark);
                 }
             });
         }, "studio idle").start();
     }
 
-    /** Starts pacing Studio's container, unless it already is. */
-    private static synchronized void pace() {
-        if (pacer != null) return;
-        int pid = studioTracer();
-        if (pid <= 0) return;
-        Thread t = new Thread(() -> {
-            try {
-                while (pacer == Thread.currentThread()) {
-                    android.os.Process.sendSignal(pid, SIGSTOP);
-                    try {
-                        Thread.sleep(STOP_MS);
-                    } finally {
-                        android.os.Process.sendSignal(pid, SIGCONT);
-                    }
-                    Thread.sleep(RUN_MS);
-                }
-            } catch (InterruptedException ignored) {
-            } finally {
-                android.os.Process.sendSignal(pid, SIGCONT);
-            }
-        }, "studio pacer");
-        pacer = t;
+    /**
+     * Starts pacing Studio's container, unless it already is. DARK: the app is off the screen (longer stops).
+     * Main thread; the /proc scan for the tracer runs on the pacing thread itself.
+     */
+    private static void pace(boolean dark) {
+        pacingDark = dark;
+        Thread t;
+        synchronized (StudioIdle.class) {
+            if (pacer != null || SystemClock.uptimeMillis() < noTracerUntil) return;
+            t = new Thread(StudioIdle::paceLoop, "studio pacer");
+            pacer = t;
+        }
         t.start();
     }
 
-    /** Lets Studio's container run freely again, at once. */
-    private static synchronized void unpace() {
-        Thread t = pacer;
-        pacer = null;
+    private static void paceLoop() {
+        Thread self = Thread.currentThread();
+        int pid = studioTracer();
+        if (pid <= 0) {
+            noTracerUntil = SystemClock.uptimeMillis() + NO_TRACER_MS;
+            synchronized (StudioIdle.class) {
+                if (pacer == self) pacer = null;
+            }
+            return;
+        }
+        long verified = SystemClock.uptimeMillis();
+        boolean alive = true;
+        try {
+            while (pacer == self) {
+                if (SystemClock.uptimeMillis() - verified > VERIFY_MS) {
+                    // Gone (Studio closed), and the pid may already be someone else's: stop signalling it.
+                    if (!(alive = isStudioTracer(pid))) break;
+                    verified = SystemClock.uptimeMillis();
+                }
+                if (!(alive = signal(pid, SIGSTOP))) break;
+                try {
+                    Thread.sleep(pacingDark ? DARK_STOP_MS : STOP_MS);
+                } finally {
+                    alive = signal(pid, SIGCONT);
+                }
+                if (!alive) break;
+                Thread.sleep(RUN_MS);
+            }
+        } catch (InterruptedException ignored) {
+        } finally {
+            if (alive) signal(pid, SIGCONT);
+            synchronized (StudioIdle.class) {
+                if (pacer == self) pacer = null;
+            }
+        }
+    }
+
+    /** Sends SIG to PID; false once it no longer exists (ESRCH), so a dead tracer's pid is left alone. */
+    private static boolean signal(int pid, int sig) {
+        try {
+            android.system.Os.kill(pid, sig);
+            return true;
+        } catch (android.system.ErrnoException e) {
+            return e.errno != android.system.OsConstants.ESRCH;
+        }
+    }
+
+    /** Studio is resting (told "idle 1" and paced): nothing on screen changes until the next touch. */
+    static boolean resting() {
+        return pacer != null;
+    }
+
+    /** Lets Studio's container run freely again, at once (the pacer sends SIGCONT as it ends). */
+    private static void unpace() {
+        Thread t;
+        synchronized (StudioIdle.class) {
+            t = pacer;
+            pacer = null;
+        }
         if (t != null) t.interrupt();
     }
 
@@ -136,14 +237,22 @@ final class StudioIdle {
             String name = dir.getName();
             if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
             try {
-                String cmd = new String(Files.readAllBytes(new File(dir, "cmdline").toPath()),
-                        StandardCharsets.UTF_8).replace('\0', ' ');
-                if (cmd.contains("libproot.so") && cmd.contains("studio.sh run")) return Integer.parseInt(name);
-            } catch (Exception ignored) {
-                // gone, or not ours
+                int pid = Integer.parseInt(name);
+                if (isStudioTracer(pid)) return pid;
+            } catch (NumberFormatException ignored) {
             }
         }
         return 0;
+    }
+
+    private static boolean isStudioTracer(int pid) {
+        try {
+            String cmd = new String(Files.readAllBytes(new File("/proc/" + pid + "/cmdline").toPath()),
+                    StandardCharsets.UTF_8).replace('\0', ' ');
+            return cmd.contains("libproot.so") && cmd.contains("studio.sh run");
+        } catch (Exception ignored) {
+            return false;   // gone, or not ours
+        }
     }
 
     private StudioIdle() {

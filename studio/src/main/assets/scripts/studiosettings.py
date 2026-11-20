@@ -21,36 +21,44 @@ EDIT_QUALITY_FILES = (
 
 
 def cap_edit_quality(root, level=EDIT_QUALITY):
+    """Lowers EditQualityLevel (a RenderSettings property: settings().Rendering) to LEVEL in Studio's settings
+    files. 0 is Automatic, which Studio draws at the highest level (21): it counts as above any cap."""
     if level <= 0:
         return []
     patched = []
+    pattern = re.compile(r'(<token name="EditQualityLevel">)(\d+)(</token>)')
     for name in EDIT_QUALITY_FILES:
         path = Path(root) / name
         try:
             text = path.read_text(encoding='utf-8')
         except OSError:
             continue
-        if '<Item class="UserGameSettings"' not in text:
-            continue
-        pattern = re.compile(r'(<token name="EditQualityLevel">)(\d+)(</token>)')
         match = pattern.search(text)
         if match:
-            if int(match.group(2)) <= level:
+            current = int(match.group(2))
+            if 0 < current <= level:
                 continue
             updated = pattern.sub(lambda m: m.group(1) + str(level) + m.group(3), text, count=1)
-            old = match.group(2)
+            old = 'Automatic' if current == 0 else match.group(2)
         else:
-            # Studio omits a token while it sits at its default. Insert it before the item's
-            # </Properties>; the XML reader accepts properties in any order.
-            closing = re.search(r'(?m)^([ \t]*)</Properties>', text)
+            # Studio omits a token while it sits at its default (Automatic). Insert it into RenderSettings,
+            # the item it belongs to, before that item's </Properties> (the reader takes any order). A file
+            # without RenderSettings (UserGameSettings only) is not where Studio would look for it.
+            item = re.search(r'<Item class="RenderSettings"[^>]*>', text)
+            closing = item and re.compile(r'(?m)^([ \t]*)</Properties>').search(text, item.end())
             if not closing:
                 continue
             token = '%s\t<token name="EditQualityLevel">%d</token>\n' % (closing.group(1), level)
             updated = text[:closing.start()] + token + text[closing.start():]
             old = 'default'
         part = path.with_suffix(path.suffix + '.part')
-        part.write_text(updated, encoding='utf-8')
-        os.replace(part, path)
+        try:
+            part.write_text(updated, encoding='utf-8')
+            os.replace(part, path)
+        except OSError as error:
+            part.unlink(missing_ok=True)
+            print('[studio-droid] cannot cap editor quality in %s: %s' % (name, error), file=sys.stderr)
+            continue
         patched.append(str(path))
         print('[studio-droid] editor quality %s -> %d (%s)' % (old, level, name))
     return patched
@@ -87,8 +95,71 @@ def enable_mcp(root):
     return changed
 
 
+# The transform tools' snap grid and ruler (Studio settings "DraggerShowHoverRuler" and "DraggerShowTargetSnap")
+# are thin WireframeHandleAdornment lines laid on the surface under the drag. Studio draws them without
+# anti-aliasing, so at a phone's resolution and grazing camera angles they break into stair-stepped white
+# dashes across the place while a handle is held. The mobile view turns both off; the user's own values are
+# kept beside the settings and put back for the desktop view.
+DRAGGER_GRIDS = ('DraggerShowHoverRuler', 'DraggerShowTargetSnap')
+DRAGGER_GRIDS_SAVED = '.studio-droid-dragger-grids.json'
+
+
+def set_dragger_grids(root, mobile):
+    """Turns the dragger grids off for the mobile view (remembering the user's values) or restores them."""
+    root = Path(root)
+    path = root / 'GlobalSettings_13.xml'
+    saved = root / DRAGGER_GRIDS_SAVED
+    try:
+        text = path.read_text(encoding='utf-8')
+    except OSError:
+        return {}
+    try:
+        kept = json.loads(saved.read_text()) if saved.exists() else {}
+    except (OSError, ValueError):
+        kept = {}
+    if not isinstance(kept, dict):
+        kept = {}
+    changed = {}
+    for name in DRAGGER_GRIDS:
+        pattern = re.compile(r'(<bool name="%s">)(true|false)(</bool>)' % name)
+        match = pattern.search(text)
+        if not match:
+            continue
+        current = match.group(2)
+        if mobile:
+            kept.setdefault(name, current)
+            want = 'false'
+        else:
+            want = kept.pop(name, current)
+            if want not in ('true', 'false'):
+                want = current
+        if want != current:
+            text = pattern.sub(lambda m: m.group(1) + want + m.group(3), text, count=1)
+            changed[name] = want
+    try:
+        if changed:
+            part = path.with_suffix(path.suffix + '.part')
+            part.write_text(text, encoding='utf-8')
+            os.replace(part, path)
+        if kept:
+            saved.write_text(json.dumps(kept))
+        else:
+            saved.unlink(missing_ok=True)
+    except OSError as error:
+        print('[studio-droid] cannot set dragger grids: %s' % error, file=sys.stderr)
+        return {}
+    if changed:
+        print('[studio-droid] dragger grids %s' % ', '.join('%s=%s' % c for c in sorted(changed.items())))
+    return changed
+
+
 if __name__ == '__main__':
     enable_mcp(sys.argv[1])
+    try:
+        mobile = open('/tmp/studio-droid-mode').read().startswith('mobile ')
+    except OSError:
+        mobile = False
+    set_dragger_grids(sys.argv[1], mobile)
     try:
         quality = int(os.environ.get('SD_EDIT_QUALITY', EDIT_QUALITY))
     except ValueError:

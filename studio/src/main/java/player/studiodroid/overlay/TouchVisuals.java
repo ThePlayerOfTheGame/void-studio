@@ -22,7 +22,8 @@ import java.io.File;
  * own. Touches pass through.
  */
 public final class TouchVisuals extends View {
-    public interface Mapper { float[] toView(float x, float y); }
+    /** Game coordinates to this view's pixels, written into OUT ({x, y}). */
+    public interface Mapper { void toView(float x, float y, float[] out); }
 
     private final StudioControls controls;
     private final Mapper mapper;
@@ -31,6 +32,9 @@ public final class TouchVisuals extends View {
     private final Paint shade = new Paint();
     private final RectF dst = new RectF();
     private final android.graphics.Rect src = new android.graphics.Rect();
+    // Reused every frame: mapped points, and one tint filter per grey level (each is a native Skia object).
+    private final float[] pa = new float[2], pb = new float[2], start = new float[2], end = new float[2];
+    private final LightingColorFilter[] tints = new LightingColorFilter[256];
     // Sprites on TouchControlsSheetV2 (x, y, w, h): ring, knob, jump, jump pressed. DynamicThumbstick draws
     // its start, end and middle images all from RING (ImageRectOffset 1,1, ImageRectSize 144,144).
     private static final int[] RING = {1, 1, 144, 144}, KNOB = {146, 2, 120, 120},
@@ -118,7 +122,13 @@ public final class TouchVisuals extends View {
         dst.set(cx - diameter / 2, cy - diameter / 2, cx + diameter / 2, cy + diameter / 2);
         paint.setAlpha(alpha);
         int g = Math.round(Math.max(0, Math.min(1, tint)) * 255);
-        paint.setColorFilter(g == 255 ? null : new LightingColorFilter(0xff000000 | g << 16 | g << 8 | g, 0));
+        LightingColorFilter tintFilter = null;
+        if (g != 255) {
+            tintFilter = tints[g];
+            if (tintFilter == null)
+                tints[g] = tintFilter = new LightingColorFilter(0xff000000 | g << 16 | g << 8 | g, 0);
+        }
+        paint.setColorFilter(tintFilter);
         c.drawBitmap(sheet, src, dst, paint);
         paint.setColorFilter(null);
     }
@@ -127,8 +137,9 @@ public final class TouchVisuals extends View {
 
     /** A game-space length in this view's pixels. */
     private float length(float x, float y, float d) {
-        float[] a = mapper.toView(x, y), b = mapper.toView(x + d, y);
-        return Math.abs(b[0] - a[0]);
+        mapper.toView(x, y, pa);
+        mapper.toView(x + d, y, pb);
+        return Math.abs(pb[0] - pa[0]);
     }
 
     private void fadeFrame(float halfDuration, float balance) {
@@ -243,18 +254,34 @@ public final class TouchVisuals extends View {
             boolean portrait = w < h;
             float fx = -SAFE_AREA_INSET_MAX, fy = portrait ? h * 0.6f : h / 3;
             float fw = (portrait ? w : w * 0.4f) + SAFE_AREA_INSET_MAX, fh = (portrait ? h * 0.4f : h * 2 / 3f) + SAFE_AREA_INSET_MAX;
-            float[] a = mapper.toView(fx, fy), b = mapper.toView(fx + fw, fy + fh);
+            mapper.toView(fx, fy, pa);
+            mapper.toView(fx + fw, fy + fh, pb);
             shade.setAlpha(alpha(frameTransparency));
-            c.drawRect(a[0], a[1], b[0], b[1], shade);
+            c.drawRect(pa[0], pa[1], pb[0], pb[1], shade);
         }
 
         // ZIndex 9: the middle images (white), then ZIndex 10: start (black) and end, in creation order.
         for (int i = 0; i < NUM_MIDDLE_IMAGES; i++) {
+            // Advance hidden dots' tweens too: a tween only stops running when read, and an unread one
+            // kept animating() true, redrawing every display frame forever.
+            int a = alpha(middleT[i].value());
             if (!middleVisible[i]) continue;
-            float[] m = mapper.toView(middleX[i], middleY[i]);
-            sprite(c, RING, m[0], m[1], length(middleX[i], middleY[i], middleSize[i]), alpha(middleT[i].value()));
+            float size = length(middleX[i], middleY[i], middleSize[i]);
+            mapper.toView(middleX[i], middleY[i], pa);
+            sprite(c, RING, pa[0], pa[1], size, a);
         }
-        float[] start = mapper.toView(sx, sy), end = mapper.toView(ex, ey);
+        mapper.toView(sx, sy, start);
+        mapper.toView(ex, ey, end);
+        if (!placed && w > 0 && h > 0) {
+            // At rest, all of the ring inside the picture: Roblox's corner is measured for a taller screen, and on a
+            // phone on its side the low view cut the ring off at the left and bottom.
+            float room = length(sx, sy, startSize.value()) / 2 + 8 * getResources().getDisplayMetrics().density;
+            mapper.toView(0, 0, pa);
+            mapper.toView(w, h, pb);
+            float dx = Math.max(0, pa[0] + room - start[0]), dy = Math.min(0, pb[1] - room - start[1]);
+            start[0] += dx; end[0] += dx;
+            start[1] += dy; end[1] += dy;
+        }
         sprite(c, RING, start[0], start[1], length(sx, sy, startSize.value()), alpha(startT.value()), 0);
         sprite(c, RING, end[0], end[1], length(ex, ey, endSize.value()), alpha(endT.value()), endColor.value());
         if (animating()) postInvalidateOnAnimation();
@@ -270,18 +297,19 @@ public final class TouchVisuals extends View {
             // The classic TouchThumbstick: its ring, and the knob held within half its size.
             float[] touch = controls.stickTouch();
             float[] at = touch != null ? touch : controls.stickRest();
-            float[] centre = mapper.toView(at[0], at[1]);
             float ring = length(at[0], at[1], at[touch != null ? 4 : 2]);
             float knobSize = length(at[0], at[1], at[touch != null ? 5 : 3]);
+            mapper.toView(at[0], at[1], start);
             int idle = touch == null ? 90 : 255;
-            sprite(c, RING, centre[0], centre[1], ring, idle);
-            float[] knob = touch != null ? mapper.toView(touch[2], touch[3]) : centre;
-            sprite(c, KNOB, knob[0], knob[1], knobSize, touch != null ? 255 : idle);
+            sprite(c, RING, start[0], start[1], ring, idle);
+            if (touch != null) mapper.toView(touch[2], touch[3], end);
+            else { end[0] = start[0]; end[1] = start[1]; }
+            sprite(c, KNOB, end[0], end[1], knobSize, touch != null ? 255 : idle);
         }
         if (jump != null && jump.w > 0) {
-            float[] centre = mapper.toView(jump.x + jump.w / 2, jump.y + jump.h / 2);
             float size = length(jump.x, jump.y, jump.w);
-            sprite(c, controls.jumpDown() ? JUMP_DOWN : JUMP, centre[0], centre[1], size, 255);
+            mapper.toView(jump.x + jump.w / 2, jump.y + jump.h / 2, start);
+            sprite(c, controls.jumpDown() ? JUMP_DOWN : JUMP, start[0], start[1], size, 255);
         }
     }
 }

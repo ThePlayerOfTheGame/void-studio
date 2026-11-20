@@ -18,8 +18,10 @@ import java.io.InputStream;
 public final class StudioAudio {
     private static final String TAG = "StudioDroid";
     private static final int RATE = 48000, FRAME = 4;
-    /** More queued than this (the reader fell behind the sink's clock) is dropped to keep up with the picture. */
-    private static final int MAX_BACKLOG = RATE * FRAME / 4;   // 250 ms
+    /** More queued than this (the reader fell behind the sink's clock) is dropped to keep up with the picture, down to
+     * TARGET_BACKLOG in one go. Dropping only the 10 ms slice in hand each time the backlog was over the line kept it
+     * hovering there (~550 ms behind with the track's buffer) and cut a lone slice out of every burst: clicks. */
+    private static final int MAX_BACKLOG = RATE * FRAME / 4, TARGET_BACKLOG = RATE * FRAME / 25;   // 250 ms, 40 ms
     /** The track's buffer, and how much is written before it starts: the sound arrives through a PRoot pipe in
      * uneven bursts, and a short buffer (a low-latency "fast" track drains every few ms) ran dry between them
      * tens of thousands of times a session, which is what made it crunchy on the POCO F1. */
@@ -63,6 +65,8 @@ public final class StudioAudio {
     }
 
     private static void play(Context ctx) {
+        // Audio priority: at the default one, a busy phone (Studio loading, FEX compiling) left the track to run dry.
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
         // Studio may still be starting when this is asked for; give it time to come up.
         for (int i = 0; i < 20 && !RuntimeService.studioRunning(); i++)
             sleep(500);
@@ -70,7 +74,10 @@ public final class StudioAudio {
             Process reader = null;
             AudioTrack track = null;
             try {
-                reader = Runtime.script(ctx, false, "studio.sh", "audio")
+                // stdout is the PCM, nothing else: Runtime.script merges stderr into it, and one stray line (PRoot's
+                // warnings, env.sh's 73-byte FEX note) shifted every sample by a byte, which played as loud crunchy
+                // noise (POCO F1, 2026-11-14).
+                reader = Runtime.script(ctx, false, "studio.sh", "audio").redirectErrorStream(false)
                         .redirectError(Runtime.logFile(ctx, "audio")).start();
                 int min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
                 track = new AudioTrack.Builder()
@@ -90,19 +97,30 @@ public final class StudioAudio {
                 while ((n = in.read(buf, rest, buf.length - rest)) > 0) {
                     int total = rest + n;
                     int whole = total - total % FRAME;
-                    // Discard only complete frames when catching up; keep any trailing bytes even
-                    // during a drop, or the next read can permanently misalign the PCM stream.
-                    if (in.available() <= MAX_BACKLOG) {
-                        for (int offset = 0; offset < whole;) {
-                            int wrote = track.write(buf, offset, whole - offset);
-                            if (wrote <= 0) throw new IOException("AudioTrack write failed: " + wrote);
-                            offset += wrote;
+                    int backlog = in.available();
+                    if (backlog > MAX_BACKLOG) {
+                        // Behind: this read and the queue down to TARGET_BACKLOG go, at once. The trailing partial frame
+                        // goes too, with the bytes that complete it, so what is left starts on a frame: a misaligned
+                        // stream plays as loud noise.
+                        long drop = backlog - TARGET_BACKLOG;
+                        drop -= (total - whole + drop) % FRAME;
+                        while (drop > 0) {
+                            int got = in.read(buf, 0, (int) Math.min(buf.length, drop));
+                            if (got < 0) throw new IOException("Studio audio ended");
+                            drop -= got;
                         }
-                        written += whole;
-                        if (!playing && written >= PREFILL) {
-                            track.play();   // with some sound queued, so the first bursts' gaps don't starve it
-                            playing = true;
-                        }
+                        rest = 0;
+                        continue;
+                    }
+                    for (int offset = 0; offset < whole;) {
+                        int wrote = track.write(buf, offset, whole - offset);
+                        if (wrote <= 0) throw new IOException("AudioTrack write failed: " + wrote);
+                        offset += wrote;
+                    }
+                    written += whole;
+                    if (!playing && written >= PREFILL) {
+                        track.play();   // with some sound queued, so the first bursts' gaps don't starve it
+                        playing = true;
                     }
                     rest = total - whole;
                     System.arraycopy(buf, whole, buf, 0, rest);

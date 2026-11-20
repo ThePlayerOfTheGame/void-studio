@@ -19,6 +19,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import time
+from urllib.parse import unquote, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xlib  # noqa: E402
@@ -26,12 +27,13 @@ from controlbridge import Controls  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
 import pluginicons  # noqa: E402
 from studiolog import LOGS, SIGNIN, StudioLog  # noqa: E402
-from studiodialogs import DialogMirror, dialog_crop  # noqa: E402
-from webview2 import reap_webview  # noqa: E402
+from studiodialogs import LARGE_DIALOG, DialogMirror, dialog_crop, placed  # noqa: E402
+from webview2 import start_reaper  # noqa: E402
 from appcommands import COMMAND, request, read_command, take_command, write_command, clear_command, plugin_command  # noqa: E402
 
 MODE = '/tmp/studio-droid-mode'
 THEME = '/tmp/studio-droid-theme'
+FILE_MENU = '/tmp/studio-droid-filemenu.json'       # the place's File menu rows, from the touch plugin, for the app
 SCRIPT_DOC = '/tmp/studio-droid-script.json'        # the open script, from the touch plugin, for the app's editor
 SCRIPT_EDIT = '/tmp/studio-droid-script-edit.json'  # the app editor's latest edit, for the touch plugin
 CROP = '/tmp/studio-droid-crop'
@@ -47,6 +49,20 @@ TESTING = False
 SIGNIN_CARD = ''
 MENUS = StudioMenus()
 MENUS_CHECK = [0.0, None]   # next check time, the running check
+MENUS_CHECK_OK = [False]    # the last check reached the DLL (reset for a new Studio)
+MENUS_CHECK_EVERY = (5, 30)  # seconds between checks: until the DLL answers, then
+
+
+def menus_check():
+    """studiomenu.dll loaded (the first ask loads it), and Wine's window frames in Studio's look: dark, flat, the
+    caption in Builder Sans ("frame": system colours and caption metrics; nothing when they already are).
+    Once that has worked for this Studio the check is rare (MENUS_CHECK_OK): every check was two asks on the DLL's
+    single socket, every 5 s, in a play test too, where the app's own asks then waited behind them."""
+    if MENUS.ask('menubar') is not None:
+        MENUS.ask('frame')
+        MENUS_CHECK_OK[0] = True
+    else:
+        MENUS_CHECK_OK[0] = False
 SCRIPT = False      # a script is open in Studio's editor (the touch plugin's "script"/"noscript")
 # A "noscript" counts once it has lasted NOSCRIPT_SETTLE seconds: as a script's window is floated or a panel's tab
 # changes, Studio's active script is gone for a moment ("script", "noscript", "script"), and with the two lines
@@ -87,7 +103,9 @@ def main_window(tree):
     """Studio's main window: the largest viewable top-level window named "... Roblox Studio"."""
     best = None
     for w in tree:
-        if w.depth == 1 and w.viewable and w.name and 'Roblox Studio' in w.name and (not best or w.w * w.h > best.w * best.h):
+        # (By the title's end: "About Roblox Studio", as a tab on a phone on its side, is larger than Studio's window.)
+        if w.depth == 1 and w.viewable and w.name and (w.name == 'Roblox Studio' or w.name.endswith(' - Roblox Studio')) \
+                and (not best or w.w * w.h > best.w * best.h):
             best = w
     return best
 
@@ -151,8 +169,11 @@ def recover():
 def view_window(tree):
     """Studio's 3D view: the largest viewable Direct3D surface."""
     best = None
-    for w in surfaces(tree):
-        if w.viewable and w.w * w.h >= 10000 and (not best or w.w * w.h > best.w * best.h):
+    # (Below Studio's ribbon: with the phone turned the 3D view is low and wide, smaller than a panel's surface at
+    # the top of the screen, which was taken for it.)
+    found = [w for w in surfaces(tree) if w.viewable and w.w * w.h >= 10000]
+    for w in [w for w in found if w.y >= 60] or found:
+        if not best or w.w * w.h > best.w * best.h:
             best = w
     return best
 
@@ -186,6 +207,32 @@ def play_view(tree, client_screen=None, client=True):
     return min(sized, key=lambda w: (round(abs(w.w / w.h - want), 2), -w.w * w.h))
 
 
+SERVER_VISIBLE = [None]   # the last "view" sent to the server's touch plugin
+
+
+def server_visible(rect, area):
+    """The Server view's surface fills Studio's window and the app shows the middle of it, the shape of its area
+    (MobileOverlay.fillCrop). The server's touch plugin lays its strips out in that part only ("view FX FY FW FH",
+    fractions of the surface): over the whole surface they came out too large and cut off at the screen's sides."""
+    w, h = rect[2], rect[3]
+    if w < 1 or h < 1 or area[0] < 1 or area[1] < 1:
+        return
+    aspect = area[0] / area[1]
+    if w / h > aspect:
+        fw = h * aspect / w
+        part = ((1 - fw) / 2, 0.0, fw, 1.0)
+    else:
+        fh = w / aspect / h
+        part = (0.0, (1 - fh) / 2, 1.0, fh)
+    cmd = 'view %.4f %.4f %.4f %.4f' % part
+    if cmd != SERVER_VISIBLE[0]:
+        SERVER_VISIBLE[0] = cmd
+        try:
+            CONTROLS.panel(cmd)
+        except ValueError:
+            pass   # (an older controlbridge.py: the strips stay laid out over the whole surface)
+
+
 def picture_rect(view, main):
     """The 3D view's picture on the X screen. Its X window's reported position leaves out Studio's window
     origin: with the frame and title bar above and left of the screen, the picture is drawn that far up and
@@ -201,16 +248,267 @@ def is_dialog(w, main):
     is; tooltips)."""
     return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
             and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000 and not floating_panel(w, main)
-            and not script_window(w) and not strip_window(w, main))
+            and not script_window(w) and not strip_window(w, main) and not (SETTINGS['away'] and w.id == SETTINGS['id']))
+
+
+# Studio Settings, a tab of the app's own (MobileOverlay): its X window once read (the dialog's info "settings"), and
+# whether another tab is in front ("away": the window moved right of the screen, as studiomenu.dll's AWAY_X, where Qt
+# keeps painting it; studiomenu.dll made it modeless, so Studio takes input meanwhile). "asked": when the app's File
+# menu opened it, so the app shows the tab empty, not Studio's dialog, until it is laid out for the phone.
+# "at": where its last move (settings_front) put it; "shown": the last report with it in front and laid out, and where
+# it was then.
+SETTINGS = {'id': None, 'hwnd': None, 'away': False, 'asked': 0.0, 'ready': 0.0, 'seen': (None, 0.0), 'wanted': False,
+            'moved': 0.0, 'at': None, 'shown': None, 'assistant': False, 'kind': None, 'asked_kind': 'studio',
+            'before': frozenset(), 'fit': None, 'fit_seen': (None, 0.0), 'raised': 0.0}
+SETTINGS_AWAY_X = 5600
+# The app's commands tab_commands takes at once, not the main loop.
+TAB_COMMANDS = ('scripttab ', 'viewtab ', 'settings front', 'settings away', 'dialog click ', 'dialog nav ')
+# When the main loop last read the X tree, and the lock its reports and settings_switch's take: a report made from a
+# tree read before Studio Settings last moved is not written (it showed the tab empty again, or the other tab, just
+# after settings_switch had reported Settings in front).
+TREE_AT = [0.0]
+REPORT_LOCK = threading.RLock()
+
+
+def settings_window(tree):
+    """Studio Settings' window while it is open (closed, Qt only hides it: the X window stays, unmapped)."""
+    return next((w for w in tree if SETTINGS['id'] and w.id == SETTINGS['id'] and w.depth == 1 and w.viewable), None)
+
+
+def settings_dialog(win, info):
+    """WIN is Studio Settings: read so (studiomenu.dll's "settings"); or being read, and found so (DialogMirror) or a
+    large dialog just after the app's File menu asked for it (before the first read). One that cannot be read is
+    shown as it is."""
+    if info:
+        return bool(info.get('settings'))
+    if not DIALOG.reading():
+        return False   # (one that cannot be read, a File menu window too, is shown as a dialog)
+    if win.id in DIALOG.tabs:
+        return True
+    if win.name == ASSISTANT_SETTINGS:
+        return True   # known by its title (Wine's X window name) before the read: its tab at once, named
+    return DIALOG.settings == win.id or time.monotonic() - SETTINGS['asked'] < 10 and win.w * win.h >= LARGE_DIALOG
+
+
+# The Assistant's own Settings window (its "..." menu): a settings tab like Studio Settings, under its own name.
+ASSISTANT_SETTINGS = 'Assistant Settings'
+
+
+def settings_kind(win, info=None):
+    """"assistant" for the Assistant's Settings, "studio" for Studio Settings: the app names the tab by it while the
+    window is still being read (it said "Studio Settings" for seconds before the Assistant's was read)."""
+    if (info or {}).get('tab') == 'assistant' or (win and win.name == ASSISTANT_SETTINGS):
+        return 'assistant'
+    if win and win.id in DIALOG.tabs:
+        return DIALOG.tabs[win.id]   # a window from the File menu: the tab goes by the menu item's name
+    return 'studio'
+
+
+def file_window_asked(item, tree):
+    """File > ITEM, a window of Studio's, shown as the app's tab. There is one such tab: ITEM's own, open behind
+    another tab, comes to the front; a different one is closed for it."""
+    label = {'studio': 'Studio Settings', 'assistant': ASSISTANT_SETTINGS}.get(SETTINGS['kind'], SETTINGS['kind'])
+    if SETTINGS['id'] and label == item:
+        SETTINGS['wanted'] = True
+        return
+    if SETTINGS['id'] and SETTINGS['hwnd']:
+        MENUS.ask('closewin %d' % SETTINGS['hwnd'], 3)
+    SETTINGS.update(asked=time.monotonic(), asked_kind='studio' if item == 'Studio Settings' else item,
+                    before=frozenset(w.id for w in tree if w.viewable))   # (a prompt already up is not that window)
+    start_menu_job(item)
+
+
+def file_window_opened(win):
+    """WIN came up just after the File menu asked for a window: it is that window, and becomes its tab."""
+    if SETTINGS['asked_kind'] != 'studio' and time.monotonic() - SETTINGS['asked'] < 10 and win.id != SETTINGS['id'] \
+            and win.id not in DIALOG.tabs and win.id not in SETTINGS['before'] and dialog_room():
+        DIALOG.tabs[win.id] = SETTINGS['asked_kind']
+        SETTINGS['asked'] = 0.0
+
+
+def settings_laid_out(win, info):
+    """WIN, Studio Settings, read after its phone layout (INFO: read again once the X window has its new size, a new
+    DialogMirror key) and at that size for a moment (Qt paints it the next frames); or shown as it is after 6 s.
+    Remembered as the app's tab's window (SETTINGS)."""
+    now = time.monotonic()
+    if SETTINGS['seen'][0] != win.id:
+        SETTINGS['seen'] = (win.id, now)
+    if not info or not info.get('settings'):
+        return False
+    late = now - SETTINGS['seen'][1] > 6
+    if not late and (abs(info['rect'][2] - win.w) > 4 or abs(info['rect'][3] - win.h) > 4):
+        return False
+    if SETTINGS['id'] != win.id:
+        SETTINGS.update(id=win.id, hwnd=info.get('hwnd'), away=False, ready=now + (0 if late else 0.3), asked=0.0,
+                        assistant=settings_kind(win, info) == 'assistant', kind=settings_kind(win, info))
+    return now >= SETTINGS['ready']
+
+
+def settings_step(tree):
+    """Forgets Studio Settings once its window is gone (closed in Studio, or with the tab's x); brings it in front
+    when the File menu asks for it again while it is away."""
+    DIALOG.forget_gone(tree)
+    if SETTINGS['id'] and not settings_window(tree):
+        SETTINGS.update(id=None, hwnd=None, away=False, ready=0.0, seen=(None, 0.0), at=None, shown=None,
+                        assistant=False, kind=None, fit=None, fit_seen=(None, 0.0))
+    if SETTINGS['wanted']:
+        SETTINGS['wanted'] = False
+        settings_front(tree, display().size(), True)
+    tab_fit_step()
+
+
+def tab_fit_step():
+    """The window in the app's tab laid out again when the room for it changes shape (the phone turned): made for the
+    old shape it was drawn as a thin column. Once the new shape has held for a moment, and while the tab is in front
+    (behind another tab the app's bars are different, and it is done on coming back)."""
+    if not SETTINGS['id'] or not SETTINGS['hwnd'] or SETTINGS['away'] or SETTINGS['assistant']:
+        return
+    room = dialog_room()
+    if not room:
+        return
+    if room[0] > room[1] and time.monotonic() >= SETTINGS['raised']:
+        # On its side the X screen is too narrow for the tab and the panels' strip: the tab stays over them.
+        SETTINGS['raised'] = time.monotonic() + 2
+        display().raise_(SETTINGS['id'])
+    fit = SETTINGS['fit']
+    if not fit:
+        SETTINGS['fit'] = room
+        return
+    was, now = fit[0] / fit[1], room[0] / room[1]
+    if abs(now - was) <= 0.1 * was:
+        SETTINGS['fit_seen'] = (None, 0.0)
+        return
+    if SETTINGS['fit_seen'][0] != room:
+        SETTINGS['fit_seen'] = (room, time.monotonic())
+        return
+    if time.monotonic() - SETTINGS['fit_seen'][1] < 0.6:
+        return
+    if (MENUS.ask('tabfit %d %d %d %d' % (SETTINGS['hwnd'], room[2], room[0], room[1]), 3) or {}).get('ok'):
+        # (Its new size is a new read of the window, DIALOG.read; the report kept for coming back is of the old one.)
+        SETTINGS.update(fit=room, fit_seen=(None, 0.0), shown=None, at=None, seen=(SETTINGS['id'], time.monotonic()),
+                        ready=time.monotonic() + 0.3)
+
+
+def settings_coming():
+    """The File menu asked for Studio Settings a moment ago and it is not up yet: the app shows its tab, empty, at
+    once (the dialog opened over the place for a moment, as Studio drew it)."""
+    return not SETTINGS['id'] and time.monotonic() - SETTINGS['asked'] < 5
+
+
+def settings_front(tree, size, front, xd=None):
+    """Studio Settings' window back on the screen (FRONT: centred over Studio's window, as fill.py places any
+    dialog) or away right of it while another tab is in front. XD: the X connection TREE came from."""
+    win = settings_window(tree)
+    if not win:
+        return None
+    SETTINGS['away'] = not front
+    if front and SETTINGS['shown']:
+        # Back where it was last shown (and reported): settings_switch can then send that report again at once. Placed
+        # anew (centred), it missed that report by a few pixels and the tab stayed empty for the main loop's next
+        # rounds (0.6-1.1 s on the emulator).
+        x, y = SETTINGS['shown'][1]
+    elif front:
+        room = size[0] - SIDE if win.w <= size[0] - SIDE else size[0]
+        x, y = max(0, (room - win.w) // 2), max(0, (size[1] - win.h) // 2)
+    else:
+        x, y = SETTINGS_AWAY_X, win.y
+    # Through Win32 (studiomenu.dll "moveto"): moved on the X screen alone, Wine put it back and Studio took the move
+    # some 1.5 s later, the tab empty meanwhile. The X move only when that cannot be done.
+    done = MENUS.ask('moveto %d %d %d' % (SETTINGS['hwnd'], x, y), 2) if SETTINGS['hwnd'] else None
+    ok = (done or {}).get('ok')
+    if not ok:
+        (xd or display()).move(win.id, x, y)
+    SETTINGS['at'] = tuple(done['rect'][:2]) if ok else None
+    # (After the move: the main loop looks again at once, and reports it where it is now, not where it was.)
+    SETTINGS['moved'] = time.monotonic()
+    return win
+
+
+def settings_command(cmd, tree):
+    """"settings close" (its tab's x: Studio's own Close button, on the screen again first), from the main loop."""
+    win = settings_front(tree, display().size(), True)
+    buttons = (DIALOG.info or {}).get('buttons') or []
+    close = next((i for i, b in enumerate(buttons) if b.get('name') == 'Close'), None)
+    if win and close is not None and (DIALOG.info or {}).get('window') == win.id:
+        time.sleep(0.4)   # Qt and Wine take the move first: the click is where the button is now (placed)
+        DIALOG.answer('dialog press %d' % close)
+    elif win and SETTINGS['hwnd']:
+        MENUS.ask('closewin %d' % SETTINGS['hwnd'], 3)   # no Close button (Assistant Settings): its title bar's x
+    clear_command()
+
+
+def log_timing(line):
+    """A line in /tmp/studio-droid-timing.log (kept short): how long the app's tab switches took here."""
+    try:
+        path = '/tmp/studio-droid-timing.log'
+        if os.path.exists(path) and os.path.getsize(path) > 65536:
+            os.replace(path, path + '.old')
+        with open(path, 'a') as f:
+            f.write('%s %s\n' % (time.strftime('%H:%M:%S'), line))
+    except OSError:
+        pass
+
+
+def settings_switch(cmd):
+    """"settings away|CMD" (another tab tapped: CMD is its own command, left for whoever takes it) and "settings
+    front" (its tab tapped), taken by tab_commands at once: in the main loop they waited for its round (half a second
+    or more), the tab empty meanwhile. A connection of its own (X isn't shared between threads)."""
+    word, _, rest = cmd[9:].partition('|')
+    t0 = time.monotonic()
+    xd = xlib.Display()
+    hit = None
+    try:
+        with REPORT_LOCK:
+            # Only its own window, not the whole tree (a walk of every window, round trips through PRoot).
+            one = xd.window(SETTINGS['id'], 1) if SETTINGS['id'] else None
+            settings_front([one] if one else xd.tree(), xd.size(), word == 'front', xd)
+            # Back where it was last shown: that report again, now, not after the main loop's next round (a third of
+            # a second on the emulator, its MENUS asks waiting for Studio's UI thread). The main loop's own follows.
+            shown, at = SETTINGS['shown'], SETTINGS['at']
+            if word == 'front' and shown:
+                hit = bool(at) and abs(at[0] - shown[1][0]) <= 2 and abs(at[1] - shown[1][1]) <= 2
+                if hit:
+                    report(shown[0])
+    finally:
+        xd.close()
+    log_timing('settings %s: %.0f ms, cached report %s' % (word, (time.monotonic() - t0) * 1000,
+                                                          'n/a' if hit is None else 'used' if hit else 'missed'))
+    if rest and not os.path.exists(COMMAND):   # (a newer command the app wrote meanwhile is not overwritten)
+        write_command(rest)
+
+
+# X windows seen parked in the panel strip (tool_window): Explorer, Properties and Output keep theirs while floating.
+# Once the strip moves (a new screen size; in a play test the panels are not parked again) they are left where it
+# was, and Wine marks them dialogs like any other: the largest, one of them won over Auto Recovery, and the app
+# showed an empty panel as the dialog (POCO F1, 2026-11-14).
+PANEL_IDS = set()
+
+
+def note_panels(tree):
+    """Remembers the panel windows in their places in the strip now (PANEL_IDS)."""
+    if TOOL_WINDOW['size']:
+        PANEL_IDS.update(w.id for w in tree if w.depth == 1 and tool_window(w))
 
 
 def strip_window(w, main):
     """Explorer's, Properties' or the script's window (not a dialog): any of Studio's beside its main window (the
-    panel strip, or off the screen), or one of their size anywhere: Qtitan shows a new one somewhere else for a
-    moment before it is moved into the strip, and that was taken for a dialog (an empty one)."""
-    if w.name != 'RobloxStudio' or not SIDE:
+    panel strip, or off the screen), one parked there before (PANEL_IDS), or one of their size anywhere: Qtitan shows
+    a new one somewhere else for a moment before it is moved into the strip, and that was taken for a dialog (an
+    empty one)."""
+    if not SIDE:
         return False
+    # Right of Studio's window, whatever its name: a plain Qt dock floated into the strip (Team Create's chat) is
+    # named by its caption, not "RobloxStudio" (fill.py centres real dialogs over Studio's window).
     if w.x >= main.x + main.w - 8:
+        return True
+    if w.name != 'RobloxStudio':
+        return False
+    if w.id in PANEL_IDS:
+        return True
+    # Where the strip puts them (strip_place), whatever their size: at the first screen size a row can be shorter
+    # than a panel's least height (Explorer would not go under 615 px in a 510 px row), and Studio's window had not
+    # made room for the strip yet; taken for a dialog, the screen was never fitted and the view stayed black.
+    if TOOL_WINDOW['size'] and abs(w.x - TOOL_WINDOW['x']) <= 16:
         return True
     sizes = [s for s in (TOOL_WINDOW['size'], SCRIPT_WINDOW.get('size')) if s]
     return any(abs(w.w - s[0]) <= 16 and abs(w.h - s[1]) <= 64 for s in sizes)
@@ -226,13 +524,155 @@ def dialog_open(tree, main):
     return any(is_dialog(w, main) for w in tree)
 
 
+# The dialog last seen coming up: (X window id, when, painted yet).
+DIALOG_SEEN = [None, 0.0, False]
+DIALOG_SETTLE_S = 0.5     # up this long before the app zooms onto it
+DIALOG_BLACK_MAX_S = 4.0  # still black after this: shown anyway (it may really be black)
+
+
+def dialog_painted(w):
+    """Whether Qt has drawn anything in W's client area yet: a line across its middle and one down it, not all black
+    (Studio's darkest dialog background is #2e2e2e)."""
+    top = DIALOG_TITLE if w.h > DIALOG_TITLE + 20 else 0
+    try:
+        d = display()
+        size = d.size()
+        x0, y0 = max(0, w.x + 4), max(0, w.y + top + 4)
+        x1, y1 = min(size[0], w.x + w.w - 4), min(size[1], w.y + w.h - 4)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            return True   # (off the screen: nothing to tell from)
+        rows = (d.pixels(x0, (y0 + y1) // 2, x1 - x0, 1) or []) + [[p[0]] for p in (d.pixels((x0 + x1) // 2, y0, 1, y1 - y0) or [])]
+    except Exception:
+        return True
+    if not rows:
+        return True
+    return any(max(px) > 20 for row in rows for px in row)
+
+
+def dialog_settled(tree, main):
+    """The dialog to show has been up DIALOG_SETTLE_S and is painted (or has stayed black DIALOG_BLACK_MAX_S). Studio
+    Settings and the Assistant's Settings, which the app asked for and masks itself, count at once."""
+    w = dialog_window(tree, main)
+    if w is None:
+        DIALOG_SEEN[:] = [None, 0.0, False]
+        return False
+    if (SETTINGS['id'] and w.id == SETTINGS['id']) or time.monotonic() - SETTINGS['asked'] < 10:
+        return True
+    now = time.monotonic()
+    if DIALOG_SEEN[0] != w.id:
+        DIALOG_SEEN[:] = [w.id, now, False]
+    if not DIALOG_SEEN[2]:
+        DIALOG_SEEN[2] = dialog_painted(w)
+    up = now - DIALOG_SEEN[1]
+    return up >= DIALOG_BLACK_MAX_S or (up >= DIALOG_SETTLE_S and DIALOG_SEEN[2])
+
+
 def dialog_window(tree, main):
     """The dialog someone has to answer (Auto Recovery, save prompts...): the largest one open."""
     found = [w for w in tree if is_dialog(w, main)]
     return max(found, key=lambda w: w.w * w.h, default=None)
 
 
-DIALOG = DialogMirror(MENUS, lambda: display())
+STRIP_DP = 34       # the app's document tab strip (MobileOverlay.STRIP_DP)
+DIALOG_TITLE = 38   # Wine's title bar and frame above a dialog's client area, in X pixels (the app leaves them out)
+
+
+def dialog_room():
+    """(W, H, PX) for a large dialog (Studio Settings, studiodialogs.LARGE_DIALOG): the app shows it as a tab of its
+    own, as wide as the phone, in the room Explorer and Properties have (under the document tabs, the tools' row
+    hidden). Its client area gets that room's shape, about as wide as Studio's window (the screen less the panel
+    strip), and a font the app draws at about 13 sp (11 read small on the emulator's 1080-wide screen). None outside
+    mobile mode."""
+    m, size = TOOL_WINDOW.get('mode'), display().size()
+    try:
+        phone_w = int(m[3])
+        density = float(os.environ.get('SD_DENSITY') or 440)
+        # The tab's room: the app's own figure when it sends one (the mode's ninth field: the area with the tools'
+        # row, which a tab hides, and less the tab strip). Worked out here from the 3D view's height alone, the tools'
+        # row was left out, and the window came out that much shorter than the tab: black under it (Beta Features).
+        phone_h = int(m[8]) if len(m) >= 9 else int(m[4]) - round(STRIP_DP * density / 160)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if m[0] != 'mobile' or phone_w <= 0 or phone_h <= 0:
+        return None
+    # Turned, the room is wide and low: as many pixels as the phone shows, so the app does not enlarge it (blurred),
+    # and a little smaller text, so more of the window fits.
+    wide = phone_w > phone_h
+    w = min(phone_w, int(size[0] * 0.96)) if wide else int((size[0] - SIDE) * 0.94)
+    h = round(w * phone_h / phone_w)
+    if h + DIALOG_TITLE > size[1] * 0.96:
+        h = int(size[1] * 0.96) - DIALOG_TITLE
+        w = round(h * phone_w / phone_h)
+    return w, h + DIALOG_TITLE, max(12, min(48, round((10.5 if wide else 13) * density / 160 * w / phone_w)))
+
+
+def assistant_room():
+    """Assistant Settings client size with native-width content and mobile navigation.
+
+    Keep Studio's 720-pixel width for MCP permission rows. Android presents its
+    fixed 150-pixel sidebar as a drawer, so fit the remaining content to the tab.
+    Keep this width paired with AssistantSettingsNavigation.SIDEBAR_WIDTH.
+    """
+    m = TOOL_WINDOW.get('mode')
+    try:
+        phone_w, phone_h = int(m[3]), int(m[8]) if len(m) >= 9 else int(m[4])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not m or m[0] != 'mobile' or phone_w <= 0 or phone_h <= 0:
+        return None
+    w = 720
+    # Less the app's own header above the page (AssistantSettingsNavigation.HEADER_DP), so the page keeps the
+    # shape of the room left under it: it was drawn narrower, with dark bars at its sides.
+    density = float(os.environ.get('SD_DENSITY') or 440)
+    phone_h -= round(ASSIST_HEADER_DP * density / 160)
+    h = round((w - ASSIST_SIDEBAR) * phone_h / phone_w)
+    return (w, h)
+
+
+# The Assistant Settings' own left sidebar, in its client pixels (Foundation's tab list: 150 wide and a 1 px rule,
+# 40 px rows, the first centred at y 28) and the header the app draws in its place (AssistantSettingsNavigation).
+ASSIST_SIDEBAR = 151
+ASSIST_HEADER_DP = 52
+ASSIST_SECTIONS = 5
+ASSIST_PILL = (46, 49, 57)     # the selected row's pill (dark theme)
+ASSIST_PILL_LIGHT = (227, 227, 231)
+ASSIST_NAV = [None]            # which row is selected, for the app's header title and drawer ("assistnav N")
+
+
+def assistant_nav(info):
+    """The selected row of the Assistant Settings' sidebar (hidden by the app), read off the X screen: its pill."""
+    c = (info or {}).get('client')
+    if not c or len(c) != 4 or c[2] <= ASSIST_SIDEBAR:
+        return None
+    col = display().pixels(c[0] + 16, c[1], 1, 28 + 40 * ASSIST_SECTIONS)
+    if not col:
+        return None
+    bg = col[2][0]
+    found = []
+    for i in range(ASSIST_SECTIONS):
+        y = 28 + 40 * i
+        p = col[y][0] if y < len(col) else bg
+        if p != bg and min(sum(abs(a - b) for a, b in zip(p, pill)) for pill in (ASSIST_PILL, ASSIST_PILL_LIGHT)) < 40:
+            found.append(i)
+    return found[0] if len(found) == 1 else None
+
+
+# The last (W, H) sent to studiomenu.dll for the Assistant's Settings, so it is sent only when it changes.
+ASSIST_SENT = [None]
+
+
+def assistant_size_step():
+    """Tell studiomenu.dll the size to give the Assistant's Settings dialog (once per size). The hook is installed on
+    the first call with a size; it rewrites only the dialog's own fixed 720 x 480, so it can be set before the dialog
+    is opened."""
+    room = assistant_room()
+    if room != ASSIST_SENT[0]:
+        answer = MENUS.ask('assistsize %d %d' % room if room else 'assistsize 0 0', 2)
+        if answer is not None:   # only once the DLL has it (it loads lazily; a failed ask is retried next round)
+            ASSIST_SENT[0] = room
+
+
+DIALOG = DialogMirror(MENUS, lambda: display(), lambda: display().size(), dialog_room)
 
 
 def plugin_init_dialog(tree, main):
@@ -287,23 +727,43 @@ def signin_card(tree, win):
     return 'signin %d %d %d %d\n' % (x + (w - cw) // 2, y + strip + (h - strip - ch) // 2, cw, ch)
 
 
-def report_page(screen, crop, page, ui, dialog=None, reading=False):
+def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None):
     """The app's crop report. "ui" is the touch layout being on screen: until then, while a place is
     opening, the app keeps its loading cover instead of showing Studio's desktop UI. "play" lets the
     cover stay up until the play client has actually loaded the game."""
-    report('screen %d %d\n%s\npage %s\nui %d\nplay %d\ntesting %d\n' % (screen[0], screen[1], crop, page,
-                                                              1 if ui else 0, 1 if PLAY else 0,
-                                                              1 if TESTING else 0)
-           + SIGNIN_CARD
-           + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
-           + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
-           + ('pluginui %s\n' % (PLUGIN_UI or FLOATER[0]) if (PLUGIN_UI or FLOATER[0]) and not PLAY and not TESTING else '')
-           + ('toolsize %d %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'], TOOL_WINDOW['slot']))
-              if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 else '')   # (in a play test too: the Server view's panels)
-           + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
-           + ('dialogread 1\n' if reading and not dialog else '')
-           + ('menujob 1\n' if not dialog and time.monotonic() < MENU_WAIT[0] else '')
-           + ''.join('popup %d %d %d %d\n' % tuple(p) for p in POPUPS[0][:4] if len(p) == 4))
+    text = ('screen %d %d\n%s\npage %s\nui %d\nplay %d\ntesting %d\n' % (screen[0], screen[1], crop, page,
+                                                                       1 if ui else 0, 1 if PLAY else 0,
+                                                                       1 if TESTING else 0)
+            + SIGNIN_CARD
+            + ('settings away %s\n' % (SETTINGS['kind'] or 'studio') if SETTINGS['away'] and SETTINGS['id'] else '')
+            + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
+            + ('sel %s\n' % PLUGIN_STATE['sel'] if PLUGIN_STATE['sel'] and not PLAY and not TESTING else '')
+            + ('snap %s\n' % PLUGIN_STATE['snap'] if PLUGIN_STATE['snap'] and not PLAY and not TESTING else '')
+            + ('people %s\n' % PLUGIN_STATE['people'] if PLUGIN_STATE['people'] and not PLAY and not TESTING else '')
+            + ('published\n' if PLUGIN_STATE['published'] and not PLAY and not TESTING else '')
+            + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
+            + ('pluginui %s\n' % (PLUGIN_UI or FLOATER[0]) if (PLUGIN_UI or FLOATER[0]) and not PLAY and not TESTING else '')
+            # toolsize W H X SLOT ROW ROWS: the panels' size and the strip's grid (strip_place). In a play test too:
+            # the Server view's panels.
+            + ('toolsize %d %d %d %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'], TOOL_WINDOW['slot'],
+                                                                    TOOL_WINDOW['row'], STRIP_ROWS))
+               if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 else '')
+            + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
+            + ('dialogread %s\n' % (reading if str(reading).startswith('settings') else
+                                     'settings ' + SETTINGS['asked_kind'] if settings_coming() else '1')
+               if (reading or settings_coming()) and not dialog else '')
+            + ('assistnav %d\n' % ASSIST_NAV[0] if dialog and ASSIST_NAV[0] is not None else '')
+            + ('behind %d %d %d %d\n' % tuple(behind) if behind else '')
+            + ''.join('popup %d %d %d %d\n' % tuple(p) for p in POPUPS[0][:4] if len(p) == 4))
+    with REPORT_LOCK:
+        if max(SETTINGS['moved'], DIALOG_GONE[0]) > TREE_AT[0]:
+            return   # Studio Settings moved, or a dialog went, since the tree was read: the main loop looks again
+        if dialog and dialog.get('settings') and not SETTINGS['away'] and len(dialog.get('rect') or ()) == 4:
+            SETTINGS['shown'] = (text, tuple(dialog['rect'][:2]))   # settings_switch's, back in front
+        if page == 'place' and ui and not dialog and not reading and crop.startswith('crop ') \
+                and not crop.endswith('dialog') and crop != 'crop off':
+            LAST_VIEW[0] = text   # the place's own view: dialog_click's, once the dialog over it is gone
+        report(text)
 
 
 class MobileFit:
@@ -323,6 +783,17 @@ class MobileFit:
         self.view_asked = None
         self.view_seen = (None, 0)
         self.size_asked = None
+        # When a quick refit began (the app's area changed under a fitted view), until the view has settled.
+        self.settle = None
+        # The least screen Studio's window has been seen to need (W, H; 0: none): grown for it once, no resize asks
+        # for less again. While its panels are still docked Studio's window stays ~1390 high: asked for 1111 or
+        # 1014, it overflowed, the screen grew back, and the next resize asked for the small size again. Kept for
+        # the window's life (a play test changes nothing about it).
+        self.floor = (0, 0)
+        # The screen each layout (Studio window, target, page) was last fitted at. Back from a play test the key is
+        # new and the attempts start again; Studio's least sizes keep the view from an exact fit, so every return
+        # to editing resized up to three times more, to end where it had been. That screen is kept instead.
+        self.done = {}
 
     def busy(self):
         """A refit is under way: the main loop looks more often (the new screen size and Studio's new layout are
@@ -337,22 +808,24 @@ class MobileFit:
         key = (main.id, target, page, PLAY, SIDE)
         if key != self.key:
             self.quick = bool(self.fitted and self.key and self.key[0] == main.id and self.key[2:] == key[2:])
-            self.key, self.attempts, self.pending, self.fitted = key, 0, None, False
+            # The strip's width alone (SIDE follows the screen's height, tool_window_step) is no new layout: the
+            # attempts stay. Reset with it, every resize changed SIDE and counted as "1/3", and the resize and grow
+            # above went on for minutes (POCO F1, 2026-11-14).
+            if not self.key or self.key[:4] != key[:4]:
+                self.attempts = 0
+            if not self.key or self.key[0] != main.id:
+                self.floor, self.done = (0, 0), {}
+            self.key, self.pending, self.fitted = key, None, False
             self.changed = now - (2 if self.quick else 0)
+            self.settle = now if self.quick else None
         if page == 'home':
             report_page(size, 'crop off', page, False)
             return
-        # The simulator fits the phone inside this surface. Resizing the entire desktop
-        # from its letterboxed device image feeds those bars back into chrome_h and can
-        # grow several generations of GPU buffers during the heaviest part of startup.
-        # The app supplies Play's correct phone aspect explicitly in the play command.
-        if PLAY or TESTING:
-            client = CONTROLS.view == 'Client' and CONTROLS.layout.get('screen')
-            view = play_view(tree, client or None, CONTROLS.view == 'Client')
-            if view:
-                report_page(size, 'crop %d %d %d %d' % picture_rect(view, main), page, ui)
-                return
-        if dialog_open(tree, main):
+        # Before a play test's view too: Auto Recovery can come up after Play was pressed, and shown inside the play
+        # crop it was cut off at its edge and every tap went to the game (POCO F1, 2026-11-14).
+        # (Not a window that has only just come up, still black: opening a place, Studio maps short-lived windows
+        # that close again before they are ever painted, and the app zoomed onto each, black, and back.)
+        if dialog_open(tree, main) and (plugin_init_dialog(tree, main) or dialog_settled(tree, main)):
             # Cloud plugins can leave this modal open forever. The touch plugin is already mounted
             # (ui), so dismiss it and let the auto-hide loop remove the loading ScreenGui. Loading
             # dialogs are not for the user: the app keeps its cover instead of showing Studio's desktop.
@@ -369,12 +842,58 @@ class MobileFit:
                 # were cut off. Fully on screen, centred, before the app zooms onto it.
                 if other and (other.x < 0 or other.y < 0 or other.x + other.w > size[0] or other.y + other.h > size[1]) \
                         and other.w <= size[0] and other.h <= size[1]:
-                    display().move(other.id, (size[0] - other.w) // 2, (size[1] - other.h) // 2)
-                # Read through UI Automation, it becomes the app's own sheet (Studio's stays behind it).
+                    # (Over Studio's window when it fits there, not over the panel strip beside it.)
+                    room = size[0] - SIDE if other.w <= size[0] - SIDE else size[0]
+                    display().move(other.id, (room - other.w) // 2, (size[1] - other.h) // 2)
+                # Read through UI Automation, it becomes the app's own sheet (Studio's stays behind it). Its rectangles
+                # where the dialog is on the X screen (placed: Wine keeps the Win32 place an X move leaves behind).
+                if other:
+                    file_window_opened(other)
                 info = DIALOG.read(other, main.name) if other else None
+                info = placed(info, None, other) if info else None
+                reading = bool(other) and DIALOG.reading()
+                if other and settings_kind(other, info) == 'assistant':
+                    # The Assistant's Settings: Luau draws its page to the dialog's fixed size, which studiomenu.dll
+                    # rewrites from 720 x 480 to the tab's portrait shape (assistant_size_step), so the page lays
+                    # itself out and fills the tab.
+                    TEXT_ASSISTANT[0] = time.monotonic()
+                    nav = assistant_nav(info)
+                    if nav is not None:
+                        ASSIST_NAV[0] = nav
+                else:
+                    ASSIST_NAV[0] = None
+                if other and settings_dialog(other, info):
+                    # Studio Settings: the app's tab stays empty ("dialogread settings") until the window is laid out
+                    # for the phone, in its new size, and Qt has painted it: the user saw Studio's desktop dialog,
+                    # then it changing, as it was read and laid out (2026-11-14).
+                    # Also until it is back on the screen from behind another tab (settings_front): Studio takes the
+                    # move a second or so later, and the app drew the whole screen, small, from where it still was.
+                    on_screen = other.x >= 0 and other.y >= 0 and other.x + other.w <= size[0] \
+                        and other.y + other.h <= size[1]
+                    if not on_screen or not settings_laid_out(other, info):
+                        info, reading = None, 'settings ' + settings_kind(other, info)
+                elif other:
+                    TEXT_BIG[0] = time.monotonic()   # the touch plugin makes its text larger (TEXT_BIG)
+                # The place's 3D view too ("behind"): the app shows it dimmed under the dialog. A dialog that
+                # comes up as the place opens (Auto Recovery) had nothing behind it but black.
+                view = view_window(tree)
+                behind = picture_rect(view, main) if view else None
                 report_page(size, dialog_crop(other, size) if other else 'crop off dialog', page, ui, info,
-                            bool(other) and DIALOG.reading())
+                            reading, behind)
             return
+        # The simulator fits the phone inside this surface. Resizing the entire desktop
+        # from its letterboxed device image feeds those bars back into chrome_h and can
+        # grow several generations of GPU buffers during the heaviest part of startup.
+        # The app supplies Play's correct phone aspect explicitly in the play command.
+        if PLAY or TESTING:
+            client = CONTROLS.view == 'Client' and CONTROLS.layout.get('screen')
+            view = play_view(tree, client or None, CONTROLS.view == 'Client')
+            if view:
+                rect = picture_rect(view, main)
+                if CONTROLS.view == 'Server':
+                    server_visible(rect, target)
+                report_page(size, 'crop %d %d %d %d' % rect, page, ui)
+                return
         view = view_window(tree)
         if not view:
             report_page(size, 'crop off', page, ui)
@@ -385,6 +904,29 @@ class MobileFit:
             # the screen keeps the size it had for the 3D view.
             report_page(size, 'crop %d %d %d %d' % picture_rect(view, main), page, ui)
             return
+        if self.settle is not None:
+            # The app's area changed (the tools row shown or hidden): the touch plugin gives its simulated phone
+            # the new shape, which Studio fits inside the view it has. Wait for that (a second and a half at
+            # most) and show it: no new screen size, which took Wine and the renderer 2.5 s to follow, against
+            # well under a second for the phone alone. Measured before the plugin had answered, the old shape
+            # asked for a resize every time. The old picture stays up meanwhile (nothing is reported). Looked
+            # for here every 30 ms, not once per turn of the main loop (a quarter second and more each), and
+            # shown as soon as it has the shape: it still moves a pixel or two after, reported as it does.
+            end = self.settle + 1.5
+            while True:
+                rect = picture_rect(view, main)
+                shaped = rect[2] > 0 and rect[3] > 0 and target[0] > 0 and target[1] > 0 \
+                    and abs(rect[2] / rect[3] - target[0] / target[1]) <= 0.015 * target[0] / target[1]
+                if shaped or time.monotonic() >= end:
+                    break
+                if os.path.exists(COMMAND):
+                    return   # a command from the app first; the wait goes on at the next look
+                time.sleep(0.03)
+                TREE_AT[0] = time.monotonic()
+                tree = display().tree()
+                main, view = main_window(tree) or main, view_window(tree) or view
+            self.settle = None
+            now = time.monotonic()
         # Let Wine, Qt and DXVK finish the previous resize before measuring again. Reissuing a
         # different size every poll can allocate several generations of swapchains simultaneously.
         if self.pending:
@@ -403,6 +945,10 @@ class MobileFit:
                 laid_out = abs(rect[2] - self.view_asked[2]) <= 24 and abs(rect[3] - expected) <= 24
                 if not (laid_out and now - self.view_seen[1] >= 0.15) and now - self.changed < 2.5:
                     return
+                if laid_out:
+                    # Studio's view is in place: shown now, not after the two seconds a first fit waits below
+                    # (opening or closing the tools row took 2.4 s, most of it this wait).
+                    self.changed = now - 2
             elif now - self.changed < 3:
                 return
             self.pending = None
@@ -417,6 +963,12 @@ class MobileFit:
         # Estimate desktop chrome from the current layout. Shrink the requested viewport until the
         # entire X screen fits the pixel budget, including the panels outside the visible crop.
         chrome_w, chrome_h = max(0, sw - vw), max(0, sh - vh)
+        # The phone turned: a wide, low view. Most of the height around it is letterbox, not Studio's chrome, and
+        # the panel strip's two rows need the screen's height. A view much narrower than the area is enlarged by the
+        # app (blurred), though its shape is right.
+        wide = W > H * 1.5
+        if wide:
+            chrome_h = min(chrome_h, 460)
         # A landscape screen for an upright phone. In edit mode the view is the simulated phone, letterboxed
         # inside a much wider viewport, so the "chrome" measured around it was mostly letterbox and the
         # screen never shrank back (a Toolbox mistaken for the view had made it 1912x540; scripts opened
@@ -430,9 +982,14 @@ class MobileFit:
         mx, my, mw, mh = main.geometry()
         far_w, far_h = max(mx + mw, vx + vw), max(my + mh, vy + vh)
         if far_w > sw + 12 or far_h > sh + 12:
-            gw = (max(sw, far_w + 12) + 7) // 8 * 8 + SIDE
-            gh = max(sh, far_h + 12)
-            if gw <= 4096 and gh <= 4096 and (gw - SIDE) * gh <= budget and (gw, gh) != size:
+            self.floor = (max(self.floor[0], far_w + 12 if far_w > sw + 12 else 0),
+                          max(self.floor[1], far_h + 12 if far_h > sh + 12 else 0))
+            # Only the side that overflows: Studio's window is as high as the screen and more (its title bar above
+            # it), so a width-only grow made the screen 12 px taller too, and that took one more resize.
+            gh = far_h + 12 if far_h > sh + 12 else sh
+            side = side_for(gh)   # the strip that height brings
+            gw = ((far_w + 12 if far_w > sw + 12 else sw) + 7) // 8 * 8 + side
+            if gw <= 4096 and gh <= 4096 and (gw - side) * gh <= budget and (gw, gh) != size:
                 self.pending, self.changed, self.view_asked, self.size_asked = (gw, gh), now, (vx, vy, vw, vh), size
                 print('mobile grow %s -> %s' % (size, (gw, gh)), flush=True)
                 report_page((gw, gh), 'crop off', page, ui)
@@ -440,14 +997,15 @@ class MobileFit:
         scale = min(1.0, math.sqrt(budget / max(1, (W + chrome_w) * (H + chrome_h))))
         want = None
         for _ in range(60):
-            ww = max(960, int(W * scale) + chrome_w + 12)
+            ww = max(960, int(W * scale) + chrome_w + 12, self.floor[0])
             ww = (ww + 7) // 8 * 8
             # Studio's minimum width can make the viewport wider than requested. Match its
             # height to that actual width so fitting it on the phone does not create black bars.
             viewport_w = max(1, ww - chrome_w)
-            wh = max(540, round(viewport_w * H / max(1, W)) + chrome_h)
-            if ww + SIDE <= 4096 and wh <= 4096 and ww * wh <= budget:
-                want = (ww + SIDE, wh)
+            wh = max(1300 if wide else 540, round(viewport_w * H / max(1, W)) + chrome_h, self.floor[1])
+            side = side_for(wh)
+            if ww + side <= 4096 and wh <= 4096 and ww * wh <= budget:
+                want = (ww + side, wh)
                 break
             scale *= 0.95
         fits = abs(vw - W) <= 24 and abs(vh - H) <= 24 and not landscape
@@ -455,9 +1013,11 @@ class MobileFit:
         # viewport and this view is the device itself. Its aspect is the target's (the plugin
         # resizes the device with the app's area); the letterbox is not chrome, so growing the
         # screen to remove it only chases the bars (the screen grew 107 px per step).
-        if not fits and not landscape and vw > 0 and vh > 0 and W > 0 and H > 0 and abs(vw / vh - W / H) <= 0.015 * W / H:
+        if not fits and not landscape and vw > 0 and vh > 0 and W > 0 and H > 0 and abs(vw / vh - W / H) <= 0.015 * W / H \
+                and not (wide and vw < W * 0.75):
             fits = True
-        if not fits and want and want != size and self.attempts < 3:
+        layout = (main.id, target, page)
+        if not fits and want and want != size and self.attempts < 3 and self.done.get(layout) != size:
             self.attempts += 1
             self.pending, self.changed, self.view_asked, self.size_asked = want, now, (vx, vy, vw, vh), size
             print('mobile resize %s -> %s (%d/3)' % (size, want, self.attempts), flush=True)
@@ -469,11 +1029,60 @@ class MobileFit:
             uncover(tree, view)
             report_page(size, 'crop %d %d %d %d' % (vx, vy, vw, vh), page, ui)
             self.fitted = True
+            self.done[layout] = size
         else:
             report_page(size, 'crop off', page, ui)
 
 
 CAMERA_ZOOM = 0.0
+# The touch plugin's selection name and snap settings ("1 1 1 45": move on, step, rotate on, step), for the app's
+# name bar and Snap button; a change wakes the main loop so the report follows at once.
+PLUGIN_STATE = {'sel': '', 'snap': '', 'people': '', 'published': False}
+STATE_EVENT = threading.Event()
+# Lua-drawn dialogs and Assistant Settings use Studio's Largest text preference.
+# Restore it outside these surfaces; Explorer has fixed-height rows that clip it.
+# Timestamps keep the preference stable between window scans.
+TEXT_BIG = [-10.0]
+TEXT_ASSISTANT = [-10.0]
+# The touch plugin's text levels ("textsize N"): 1 Largest (Assistant Settings), 2 Larger, 3 Large, 0 Studio's own.
+# A Lua-drawn prompt (Auto Recovery, Save changes?) gets Large: the app zooms its small window to the phone's width
+# already, and at Largest its fixed-height buttons were filled edge to edge by "Review" and "Ignore" (2026-11-17).
+DIALOG_TEXT_LEVEL = 3
+# The tab under a settings tab can't take Largest text: Explorer (fixed-height rows clip it) or the Assistant's chat (its
+# header and footer don't wrap: cut off and overlapping). The app's last "tab:..."; a script or the place ends it. Not
+# a settings tab coming in front: it stays the tab under it, the one shown when it goes away. (The Assistant's Settings
+# opens from the chat's "..." menu, so the chat is under it; tapped back, the app sends no "tab:assistant" again, only
+# "settings away": the chat stayed at Largest, 2026-11-17.)
+SMALL_TEXT_TABS = ('tab:explorer', 'tab:assistant')
+SMALL_TEXT_TAB = [False]
+
+
+def text_size_now(now):
+    """The touch plugin's text level: DIALOG_TEXT_LEVEL for a Lua-drawn dialog a moment ago; 1 (Largest) for as
+    long as the Assistant's Settings is open, also while another tab is in front: switched off and on with every
+    tab change, Studio laid all its Lua UI out again each time and the page was seen growing back (2026-11-17). Not
+    while Explorer or the Assistant's chat is the tab on screen, though (SMALL_TEXT_TABS)."""
+    if now - TEXT_BIG[0] < 2.0:
+        return DIALOG_TEXT_LEVEL
+    if SETTINGS['away']:
+        return int(bool(SETTINGS['id'] and SETTINGS['assistant']) and not SMALL_TEXT_TAB[0])
+    return int(now - TEXT_ASSISTANT[0] < 2.0 or bool(SETTINGS['id'] and SETTINGS['assistant']))
+COMMENT_CURSOR = '/tmp/studio-droid-commentcursor'
+
+
+def comment_cursor():
+    """1 while Studio's comment cursor is on (the app's Comments tab: "Add comment" waits for a tap in the place, which
+    the touch plugin's camera surface must let through). The app rewrites the file twice a second while the Comments
+    panel is open; one older than a few seconds (the app gone, or the panel closed without a last write) is off."""
+    try:
+        if time.time() - os.stat(COMMENT_CURSOR).st_mtime > 5:
+            return 0
+        with open(COMMENT_CURSOR) as f:
+            return 1 if f.read(2).startswith('1') else 0
+    except (OSError, ValueError):
+        return 0
+
+
 CAMERA_ZOOM_LOCK = threading.Lock()  # requests are served in parallel (the editor poll waits)
 CONTROLS = Controls()
 
@@ -484,21 +1093,28 @@ class ModeHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/plugincmd':
             cmd = read_command()
-            # (A script tab is fill.py's own: handle_command, show_script.)
-            if cmd and plugin_command(cmd) and not cmd.startswith('scripttab '):
+            # (A script tab is fill.py's own: handle_command, show_script. In a play test, the bars' and the
+            # ribbon's commands are the side on screen's: handle_command, not the edit DataModel's plugin.)
+            if cmd and plugin_command(cmd) and not cmd.startswith('scripttab ') and not (TESTING and play_side(cmd)):
                 clear_command()
                 if cmd.startswith('tab:'):
-                    PANEL_TAB[0] = cmd in ('tab:explorer', 'tab:properties', 'tab:output')
-                if cmd in ('tab:explorer', 'tab:properties', 'tab:output') and TOOL_WINDOW['size']:
+                    PANEL_TAB[0] = cmd in PANEL_TABS
+                    SMALL_TEXT_TAB[0] = cmd in SMALL_TEXT_TABS
+                elif cmd == 'act:zoom':
+                    PANEL_TAB[0] = False
+                if cmd in PANEL_TABS:
                     # Studio's own panel is the tab (the app shows its window): the touch plugin stays on its 3D
-                    # view under it instead of drawing its own copy.
+                    # view under it. (It has no copy of its own any more: before the panel's size was known, its old
+                    # Explorer showed for a moment, then Studio's.)
                     cmd = 'tab:view'
             else:
                 cmd = ''
             global CAMERA_ZOOM
             with CAMERA_ZOOM_LOCK:
                 zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
-            body = (cmd + '\nzoom %.9f\n' % zoom).encode()
+            now = time.monotonic()
+            text_size = text_size_now(now)
+            body = (cmd + '\nzoom %.9f\ntextsize %d\ncommentcursor %d\n' % (zoom, text_size, comment_cursor())).encode()
         elif self.path == '/scriptedit':
             # The app editor's latest edit, once (long poll: answered when there is one, else after a second).
             body = b''
@@ -513,22 +1129,42 @@ class ModeHandler(BaseHTTPRequestHandler):
                     pass
                 if time.monotonic() >= end:
                     break
-                time.sleep(0.03)
-        elif self.path == '/mode':
+                time.sleep(0.25)   # (each look is a traced syscall; the app's own editor is off)
+        elif self.path.startswith('/state?'):
+            q = parse_qs(self.path[7:], keep_blank_values=True)
+            PLUGIN_STATE['sel'] = ' '.join(q.get('sel', [''])[0].split())[:120]
+            snap = q.get('snap', [''])[0]
+            if re.fullmatch(r'[01] [0-9.]+ [01] [0-9.]+', snap):
+                PLUGIN_STATE['snap'] = snap
+            # Team Create's people ("id name;id name"), for the app's collaborator list; a published place gets the
+            # app's Comments button (Studio's Comments need a place on Roblox).
+            PLUGIN_STATE['published'] = q.get('published', [''])[0] == '1'
+            people = [p for p in q.get('people', [''])[0].split(';') if re.fullmatch(r'\d+ [^\n]{1,60}', p)]
+            PLUGIN_STATE['people'] = ';'.join(people[:50])
+            STATE_EVENT.set()
+            body = b'ok\n'
+        elif self.path == '/mode' or self.path.startswith('/mode?'):
             # The second line is the app's light/dark theme, which the touch layout follows live.
-            body = (mode() + '\ntheme ' + theme() + '\n').encode()
+            # "/mode?<what the plugin has>" waits (a second at most) for something else: the plugin resizes its
+            # simulated phone as the app's area changes, not up to a second later (its poll was once a second).
+            have = unquote(self.path[6:]) if self.path.startswith('/mode?') else None
+            # Woken by the main loop the moment it sees MODE change (it already stats it every 50 ms); the
+            # files are read again every half second for the theme. (Reading both at 20 Hz kept PRoot busy.)
+            end = time.monotonic() + 1.0
+            while True:
+                seen = MODE_CHANGED[0]
+                text = mode() + '\ntheme ' + theme() + '\n'
+                if text != have or time.monotonic() >= end:
+                    break
+                with MODE_COND:
+                    if MODE_CHANGED[0] == seen:
+                        MODE_COND.wait(min(0.5, max(0.0, end - time.monotonic())))
+            body = text.encode()
         elif self.path in ('/theme/auto', '/theme/light', '/theme/dark'):
             # The touch layout's File > Theme: the app stores the choice and writes the new theme.
             request('theme ' + self.path.rsplit('/', 1)[1])
             body = b'ok\n'
 
-        elif self.path == '/settings/api':
-            # The settings() sections' properties (tools/settings-api): ReflectionService hides them.
-            try:
-                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'settings_api.json'), 'rb') as f:
-                    body = f.read()
-            except OSError:
-                body = b'{}\n'
         elif self.path in ('/keyboard/show', '/keyboard/hide'):
             # A text box in the touch layout gained or lost focus: the app shows or hides Android's
             # keyboard (Studio can't, it only sees the X display).
@@ -560,17 +1196,18 @@ class ModeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global CAMERA_ZOOM
-        if self.path == '/scriptdoc':
-            # The open script ({} when none) for the app's editor.
+        if self.path in ('/scriptdoc', '/filemenu'):
+            # The open script ({} when none) for the app's editor; the File menu's rows for the app's own menu.
+            target = SCRIPT_DOC if self.path == '/scriptdoc' else FILE_MENU
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if not 0 < length <= 16 << 20:
                     raise ValueError('invalid length')
                 body = self.rfile.read(length)
                 json.loads(body)
-                with open(SCRIPT_DOC + '.part', 'wb') as f:
+                with open(target + '.part', 'wb') as f:
                     f.write(body)
-                os.replace(SCRIPT_DOC + '.part', SCRIPT_DOC)
+                os.replace(target + '.part', target)
             except (OSError, ValueError):
                 self.send_error(400)
                 return
@@ -698,7 +1335,24 @@ def studio_key(name):
 # textures) go as one zip.
 EXPORT_DIR = '/tmp/studio-droid-export'
 STUDIO_MENU = {'Save to Roblox with Notes', 'Open Configs', 'Beta Features', 'Customize Shortcuts',
-               'Open Auto Saves', 'About Roblox Studio'}
+               'About Roblox Studio', 'Studio Settings'}
+# Studio's own actions the touch plugin's File menu presses by objectName (studiomenu.dll "qaction"): publishing that
+# has no File menu item in this layout (with notes; the selection's, from Explorer's right-click menu on a desktop).
+STUDIO_ACTIONS = {'publishToRobloxWithNotesAction', 'publishSelectionToRobloxAction', 'publishPackageAction',
+                  'publishAsPluginAction', 'selectionSaveAsPluginAction'}
+
+
+def studio_action(name):
+    """Studio's action NAME pressed (not in a play test); a toast when Studio has it disabled now."""
+    if TESTING or PLAY:
+        return
+
+    def run():
+        if not (MENUS.ask('qaction ' + name, 4) or {}).get('ok'):
+            request('toast Not available now')
+    threading.Thread(target=run, daemon=True).start()
+
+
 STUDIO_EXPORTS = {'Export as .obj': 'obj', 'Export as glTF': 'glb', 'Download a Copy': 'rbxl'}
 FILE_JOB = [None]   # the running menu job: one at a time
 
@@ -708,12 +1362,13 @@ def windows_path(path):
 
 
 MENU_JOB_FLAG = '/tmp/studio-droid-menujob'   # the app does not show this menu as one Studio opened
-# Until when the app covers the way from a File item to its dialog ("menujob 1": a sheet that says it is opening):
-# Studio's own menu, put out of sight, and its dialog before the app has read it were seen first.
+# Until when the main loop looks more often: a File item is on its way to its dialog (Studio's own menu, put out of
+# sight, then the dialog).
 MENU_WAIT = [0.0]
 # A panel's tab (Explorer, Properties, Output) is what the app shows; and the popups up beside it, which it shows
 # too (Explorer's Insert Object list opens to the left of its "+", out of the panel's window).
 PANEL_TAB = [False]
+PANEL_TABS = ('tab:explorer', 'tab:properties', 'tab:output', 'tab:assistant', 'tab:comments', 'tab:toolbox', 'tab:assets')
 POPUPS = [[]]
 # Taps in a popup that put the focus in a text field (the Insert Object list's "Search object"), as the DLL counts
 # them: each brings up Android's keyboard, which goes again with the popup. [count seen, keyboard shown]
@@ -900,10 +1555,15 @@ def arrange_script_window(target, phone_w, screen, active):
         info = MENUS.ask('scriptwindow', timeout=6) or {}
         if 'rect' not in info:
             return   # an older studiomenu.dll: scripts stay in the main window
-        W, H = script_area(target, phone_w, panel_scale())
+        stacked = bool(SIDE and TOOL_WINDOW['x'] > 6 and TOOL_WINDOW['row'])
+        W, H = script_area(target, phone_w, TOOL_WINDOW['k'] if stacked and TOOL_WINDOW['k'] else panel_scale())
         W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
-        # Its place in the panel strip, right of Studio's window (the 3D view is never under it).
-        sx = TOOL_WINDOW['x'] + len(TOOL_PANELS) * TOOL_WINDOW['slot'] if SIDE and TOOL_WINDOW['x'] > 6 else 6
+        # Its place in the panel strip, right of Studio's window (the 3D view is never under it), after the panels.
+        sx, sy = strip_place(len(TOOL_PANELS)) if stacked else (6, 4)
+        if stacked and H + SCRIPT_CHROME[1] > TOOL_WINDOW['row'] - 8:
+            # As tall as one row of the strip at most: smaller, the same shape (the app shows it as large).
+            f = (TOOL_WINDOW['row'] - 8 - SCRIPT_CHROME[1]) / max(1, H)
+            W, H = max(1, round(W * f)), max(1, round(H * f))
         if info.get('rect') is not None and active:
             shown = (MENUS.ask('scripteditor', timeout=6) or {}).get('caption')
             # Only a script still in Studio's window is moved: which of the script windows is in front is the
@@ -913,7 +1573,7 @@ def arrange_script_window(target, phone_w, screen, active):
                     and (MENUS.ask('docfloat ' + active, timeout=6) or {}).get('floating') is False:
                 # In Studio's window (opened since): a window of its own in the same place, over the others.
                 ww, wh = SCRIPT_WINDOW.get('size') or (W + SCRIPT_CHROME[0], H + SCRIPT_CHROME[1])
-                MENUS.ask('floatscript %d 4 %d %d %s' % (sx, ww, wh, active), timeout=6)
+                MENUS.ask('floatscript %d %d %d %d %s' % (sx, sy, ww, wh, active), timeout=6)
                 time.sleep(0.5)
                 reactivate()
         if info.get('rect') is None:
@@ -927,7 +1587,7 @@ def arrange_script_window(target, phone_w, screen, active):
                 # (y 4: Wine does not follow a move of a window without a frame to negative coordinates.)
                 # By name: Qtitan's focus can still be the place's while Studio already shows the script.
                 SCRIPT_WINDOW['size'] = (ww, wh)
-                if not (MENUS.ask(('floatscript %d 4 %d %d %s' % (sx, ww, wh, active or '')).strip(), timeout=6)
+                if not (MENUS.ask(('floatscript %d %d %d %d %s' % (sx, sy, ww, wh, active or '')).strip(), timeout=6)
                         or {}).get('ok'):
                     return
                 time.sleep(0.8)
@@ -992,18 +1652,43 @@ def script_window(w):
     return tool_window(w)
 
 
-TOOL_PANELS = ('Explorer', 'Properties', 'Output')   # the app's EXPLORER, PROPERTIES and OUTPUT: Studio's own
-TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'busy': False, 'park_at': 0.0,
-               'native': os.environ.get('SD_NATIVE_PANELS', '1') != '0'}
+# The app's panel tabs: Studio's own dock panels, by caption (Comments: Studio's notes pinned in a published place).
+TOOL_PANELS = ('Explorer', 'Properties', 'Output', 'Assistant', 'Comments', 'Toolbox', 'Asset Manager')
+TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'row': 0, 'k': None, 'busy': False, 'park_at': 0.0}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
+TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measured), title bar included
+# The panel strip's windows (each panel, then the scripts) in columns of STRIP_ROWS, filled top to bottom: the
+# second window goes under the first, the third starts a column right of them. In one row the strip was four
+# windows wide (emulator: a 2912 x 1299 X screen for a 1408-wide Studio); stacked it is two (2160 x 1299,
+# a quarter fewer pixels for the X server, Wine and DXVK to hold).
+STRIP_ROWS = 2
+PANEL_MAX_W = 760   # the widest a panel's window is made (X pixels): three columns of them still fit the X screen
+
+
+def strip_place(i):
+    """The top left corner of the panel strip's I-th window (TOOL_PANELS, then the script window)."""
+    col, row = divmod(i, STRIP_ROWS)
+    return TOOL_WINDOW['x'] + col * TOOL_WINDOW['slot'], 4 + row * TOOL_WINDOW['row']
 
 
 def content_target(m):
     """The area Explorer, Properties and the script window fill, in X pixels: the 3D view's (mode W H) and the
     tools' row under it (the mode's sixth field, in phone pixels), which the app hides over them."""
     W, H = int(m[1]), int(m[2])
+    if len(m) >= 9:
+        # The app's own figure (ninth field, phone pixels): the room the panels are shown in with the ribbon open,
+        # the tools' row added and the tab strip over the top taken off; whichever way the ribbon is now.
+        try:
+            return W, round(int(m[8]) * W / max(1, int(m[3])))
+        except ValueError:
+            pass
     try:
         band = int(m[5]) * W / max(1, int(m[3])) if len(m) >= 6 else 0
+        # The ribbon's room at the top (the mode's eighth field) too, shown or folded: the panels keep one size
+        # whichever it is. Left out, each fold made them (and the strip beside Studio) another size, and the screen
+        # was resized for it in steps, black between, instead of the simulated phone being reshaped.
+        if len(m) >= 8:
+            band += int(m[7]) * W / max(1, int(m[3]))
     except ValueError:
         band = 0
     return W, H + round(band)
@@ -1017,23 +1702,48 @@ def panel_scale():
         return 1.8
 
 
+def panel_zoom():
+    """How much larger Explorer and Properties are drawn than the room's own scale gives (1.15: 15% larger)."""
+    try:
+        return min(3.0, max(1.0, float(os.environ.get('SD_PANEL_ZOOM') or 1.15)))
+    except ValueError:
+        return 1.15
+
+
+PANEL_FONT_PX = 13   # Studio's own text size in Properties (Qt, 96 DPI)
+
+
+def panel_window_size(name, size):
+    """The window NAME is made at. Explorer (a Luau plugin, drawn at fixed pixel sizes) in a window panel_zoom()
+    times smaller: the app shows it the room's size, so that much larger. Properties (Qt, and never shorter than
+    TOOL_MIN_H) keeps the window and has its font made larger instead (park_tool_windows)."""
+    z = panel_zoom()
+    if name != 'Explorer' or z <= 1.0:
+        return size
+    return (round((size[0] - TOOL_CHROME[0]) / z) + TOOL_CHROME[0], round((size[1] - TOOL_CHROME[1]) / z) + TOOL_CHROME[1])
+
+
 def tool_window(w):
-    """Explorer's or Properties' own window (not a dialog): in its place in the panel strip, at the panels' size."""
+    """Explorer's or Properties' own window (not a dialog): in its place in the panel strip, at a panel's size."""
     size = TOOL_WINDOW['size']
     if not size or w.name != 'RobloxStudio':
         return False
     if w.x >= 4100:   # off the screen (studiomenu.dll AWAY_X): never something to answer
         return True
-    return w.x >= TOOL_WINDOW['x'] - 16 and abs(w.y - 4) <= 16 and abs(w.w - size[0]) <= 16 \
-        and abs(w.h - size[1]) <= 16
+    return w.x >= TOOL_WINDOW['x'] - 16 and any(abs(w.y - (4 + r * TOOL_WINDOW['row'])) <= 16 for r in range(STRIP_ROWS)) \
+        and any(abs(w.w - s[0]) <= 16 and abs(w.h - s[1]) <= 16 for s in {panel_window_size(n, size) for n in TOOL_PANELS})
 
 
-def park_tool_windows(x, slot, size):
+def park_tool_windows(size):
     """Explorer and Properties each in a window of its own, in its own place in the panel strip (Studio docks them
     beside the 3D view as it starts). They stay there: the app's tabs only choose which one it shows."""
     try:
         for i, name in enumerate(TOOL_PANELS):
-            MENUS.ask('tool park %d 4 %d %d %s' % (x + i * slot, size[0], size[1], name), timeout=6)
+            x, y = strip_place(i)
+            w, h = panel_window_size(name, size)
+            MENUS.ask('tool park %d %d %d %d %s' % (x, y, w, h, name), timeout=6)
+            if name == 'Properties':   # (the same size again is nothing to the DLL)
+                MENUS.ask('tool font %d %s' % (round(PANEL_FONT_PX * panel_zoom()), name), timeout=6)
     finally:
         TOOL_WINDOW['busy'] = False
 
@@ -1053,37 +1763,74 @@ def check_floaters():
         FLOATER[2] = False
 
 
+def strip_layout(m, height):
+    """The panel strip for mode M on a screen HEIGHT high: (SIDE, slot, row, k, W, H), None when there is none.
+    Only the height matters, so MobileFit can ask for a screen size knowing the strip that will come with it
+    (side_for): asked for with the strip of the old height, each new height brought another strip width, which took
+    another resize or two (back from a play test, 2026-11-14)."""
+    if not (m and m[0] == 'mobile' and len(m) >= 5):
+        return None
+    try:
+        target = content_target(m)
+    except ValueError:
+        return None
+    # The app's whole area (with script tabs open their strip covers the panel's bottom edge): a size that never
+    # changes while editing, so the panels are never made again. In Studio's pixels it is smaller by
+    # SD_PANEL_SCALE (1.8): the app shows it as large as its area, so the panels' text and rows come out that much
+    # bigger (Studio's desktop sizes were small on a phone).
+    # Stacked STRIP_ROWS high, each window gets that share of the screen's height: where the panel would be taller,
+    # it is drawn smaller still (the app shows it larger by as much, its shape unchanged).
+    row = (height - 4) // STRIP_ROWS
+    k = max(panel_scale(), target[1] / max(1, row - 8 - TOOL_CHROME[1]))
+    # Never shorter than Properties can be: Qt keeps its window at least TOOL_MIN_H tall (Studio 0.747, POCO F1,
+    # 2026-11-14: asked for 530, it stayed 615). Made shorter, Explorer took the size but Properties kept its old
+    # height, so it had another shape than the room and was shown narrower, black down the right. Drawn larger
+    # instead, it keeps the room's shape (its text a little smaller), as long as the strip's rows have the height.
+    k = max(target[1] / max(1, row - 8 - TOOL_CHROME[1]), min(k, target[1] / (TOOL_MIN_H - TOOL_CHROME[1])))
+    # Turned, the room is wide and low: kept that tall the panels came out 2950 wide, the strip 8900 on a screen of
+    # 2100, and Studio's window had no room left (no 3D view at all). Their width is what is kept to then.
+    k = max(k, target[0] / PANEL_MAX_W)
+    W, H = round(target[0] / k), round(target[1] / k)
+    slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
+    # Each panel, then the scripts: a tab moves nothing (moved in: black).
+    return -(-(len(TOOL_PANELS) + 1) // STRIP_ROWS) * slot, slot, row, k, W, H
+
+
+def side_for(height):
+    """The strip's width (SIDE) once the screen is HEIGHT high, for the mode last seen."""
+    layout = strip_layout(TOOL_WINDOW.get('mode'), height)
+    return layout[0] if layout else SIDE
+
+
 def tool_window_step(m, size):
     """The panel strip (SIDE), the tool windows' size and place there ("toolsize", for the app) and, every 10 s,
     both parked. The strip is a part of the X screen of its own, right of Studio's window: a panel shown there
     covers none of the 3D view, so the view never waits for Studio to draw what a panel had covered (black)."""
     global SIDE
-    if not TOOL_WINDOW['native'] or not (m and m[0] == 'mobile' and len(m) >= 5):
+    TOOL_WINDOW['mode'] = m
+    if not (m and m[0] == 'mobile' and len(m) >= 5):
         TOOL_WINDOW['size'] = None
         SIDE = 0
+        assistant_size_step()   # off in desktop mode
         return
-    try:
-        target, phone_w = content_target(m), int(m[3])
-    except ValueError:
+    assistant_size_step()   # the Assistant's Settings fits the tab (studiomenu.dll), the hook up before it is opened
+    layout = strip_layout(m, size[1])
+    if not layout:
         return
-    # The app's whole area (with script tabs open their strip covers the panel's bottom edge): a size that never
-    # changes while editing, so the panels are never made again. In Studio's pixels it is smaller by
-    # SD_PANEL_SCALE (1.8): the app shows it as large as its area, so the panels' text and rows come out that much
-    # bigger (Studio's desktop sizes were small on a phone).
-    k = panel_scale()
-    W, H = round(target[0] / k), round(target[1] / k)
-    slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
-    SIDE = (len(TOOL_PANELS) + 1) * slot   # each panel, then the scripts: a tab moves nothing (moved in: black)
-    TOOL_WINDOW['x'], TOOL_WINDOW['slot'] = max(6, size[0] - SIDE + 4), slot
-    want = (W + TOOL_CHROME[0], min(size[1] - 16, H + TOOL_CHROME[1]))
+    SIDE, slot, row, k, W, H = layout
+    place = (TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row'])
+    TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row'], TOOL_WINDOW['k'] = max(6, size[0] - SIDE + 4), slot, row, k
+    want = (W + TOOL_CHROME[0], min(row - 8, H + TOOL_CHROME[1]))
     old = TOOL_WINDOW['size']
     if old and abs(want[0] - old[0]) <= 4 and abs(want[1] - old[1]) <= 4:
         # The same area to a pixel or two (the tools' band rounds differently shown and hidden): made again for
         # that, each panel's window was remade on every tools toggle, and a window it left for a moment was taken
         # for a dialog that held the refit up for seconds.
         want = old
-    if want != TOOL_WINDOW['size']:
-        TOOL_WINDOW['park_at'] = 0.0   # (the phone turned): made again at once
+    # (The phone turned, or the strip moved with a new screen size: panels left where it was were taken for a
+    # dialog, and the app showed an empty one until the next park, up to 10 s later.) Made again at once.
+    if want != TOOL_WINDOW['size'] or place != (TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row']):
+        TOOL_WINDOW['park_at'] = 0.0
     TOOL_WINDOW['size'] = want
     if not FLOATER[2] and not PLAY and not TESTING and time.monotonic() - FLOATER[1] > 1.5:
         FLOATER[1], FLOATER[2] = time.monotonic(), True
@@ -1093,7 +1840,7 @@ def tool_window_step(m, size):
     room = size[0] - SIDE >= 480
     if room and not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
         TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + 10, True
-        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['x'], slot, TOOL_WINDOW['size']),
+        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['size'],),
                          name='tool windows', daemon=True).start()
 
 
@@ -1138,16 +1885,25 @@ def raise_x(xid):
 
 
 PLACE_CAPTION = ['']   # the place's document caption, from Studio's window title (the main loop keeps it)
+MODE_COND = threading.Condition()   # notified by the main loop when MODE changes (the /mode long poll)
+MODE_CHANGED = [0]
+COMMAND_SEEN = threading.Event()   # tab_commands saw a command that is not its own: the main loop answers now
 
 
 def tab_commands():
     """The app's document tabs, taken at once (the main loop reads commands once a second): a script's tab makes
     it the active document and raises its window (show_script); the place's tab, the place's (show_place; X, Y:
     the editor's top left, for the fallback)."""
-    checks = 0
+    checks, seen = 0, ''
     while True:
         time.sleep(0.05)
-        if not read_command().startswith(('scripttab ', 'viewtab ')):
+        cmd = read_command()
+        if not cmd.startswith(TAB_COMMANDS):
+            # Once per command: one the touch plugin takes (plugin_command) stays in the file until its next poll,
+            # and setting this every 50 ms meanwhile made the main loop walk the whole X tree 20 times a second.
+            if cmd and cmd != seen:
+                COMMAND_SEEN.set()
+            seen = cmd
             # Taps over: the script last tapped is the one Studio reports in front (1.5 s on, its report having
             # caught up), else it is made so again, twice at most (tapped quickly, an earlier one now and then
             # ended up in front).
@@ -1166,6 +1922,8 @@ def tab_commands():
             continue
         checks = 0
         cmd = take_command()
+        if cmd.startswith(('scripttab ', 'viewtab ')):
+            SMALL_TEXT_TAB[0] = False
         if cmd.startswith('scripttab '):
             tab_id = cmd[10:].strip()
             try:
@@ -1177,6 +1935,12 @@ def tab_commands():
                 write_command('openscript ' + tab_id)   # not one of the tabs yet: the touch plugin's OpenScript
                 continue
             show_script(name, tab_id)   # here, in order: tabs tapped quickly, a later raise could land first
+        elif cmd.startswith('dialog click '):
+            dialog_click(cmd)
+        elif cmd.startswith('dialog nav '):
+            dialog_nav(cmd)
+        elif cmd.startswith(('settings front', 'settings away')):
+            settings_switch(cmd)
         elif cmd.startswith('viewtab '):
             try:
                 x, y = (int(v) for v in cmd.split()[1:3])
@@ -1196,29 +1960,141 @@ def click_place_tab(x, y):
         xd.close()
 
 
+DIALOG_HELD = [None]   # (when, x, y): the button held on a dialog's dropdown, its list open
+
+
+def popups_shown(xd=None):
+    """Studio's popup windows (override-redirect: a dropdown's list) shown on the screen now, by id."""
+    return {w.id for w in (xd or display()).top_level() if w.popup and w.viewable and w.w > 8 and w.h > 8}
+
+
+def dialog_nav(cmd):
+    """"dialog nav X Y": a row of the Assistant Settings' sidebar (AssistantSettingsNavigation's menu). No dropdown
+    opens there, so not dialog_tap's third of a second held down for one: the page asked for came that much later."""
+    try:
+        x, y = (int(v) for v in cmd.split()[2:4])
+    except ValueError:
+        return
+    DIALOG_HELD[0] = None
+    xd = xlib.Display()
+    try:
+        xd.click_quick(x, y)
+    finally:
+        xd.close()
+
+
+def dialog_tap(x, y, xd=None):
+    """A tap on Studio's dialog. A dropdown (Studio Settings' choices) opens its list on the press and Qt closed it
+    again on the release, which came outside the list, at once: the list was never seen. So when a press brings a
+    list up, the button stays down, and the next tap lets go there: on one of the list's rows, that row is chosen;
+    anywhere else, the list closes, as on a desktop. XD: the X connection to use (dialog_click's own). True: the
+    button was let go on (it may close the dialog)."""
+    d = xd or display()
+    if DIALOG_HELD[0]:
+        DIALOG_HELD[0] = None
+        d.release_at(x, y)
+        return False
+    before = popups_shown(d)
+    d.press_at(x, y)
+    time.sleep(0.35)
+    if popups_shown(d) - before:
+        DIALOG_HELD[0] = (time.monotonic(), x, y)
+        return False
+    d.release_at(x, y)
+    return True
+
+
+# When the dialog last tapped went away (dialog_click), and the last report of the place's own view (report_page):
+# written again at once then, the app leaves its zoom onto the dialog as soon as it is gone. The main loop's round
+# (its asks to Studio's UI thread) took over a second, and the app showed the empty spot, zoomed, meanwhile
+# (emulator, 2026-11-15). Its reports from a tree read before then are not written (report_page).
+DIALOG_GONE = [0.0]
+LAST_VIEW = [None]
+
+
+def view_report():
+    """The report of the place's own view, for when the dialog over it has gone: the dialog's report with the 3D view
+    under it ("behind") as its crop, else the place's last report (LAST_VIEW: a dialog as the place opened has none)."""
+    try:
+        with open(CROP) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    behind = next((l.split()[1:] for l in lines if l.startswith('behind ')), None)
+    if behind and len(behind) == 4:
+        out = ['crop ' + ' '.join(behind) if l.startswith('crop ') else l for l in lines
+               if not l.startswith(('dialog ', 'dialogread ', 'behind ', 'assistnav '))]
+        return '\n'.join(out) + '\n'
+    return LAST_VIEW[0]
+
+
+def dialog_click(cmd):
+    """"dialog click X Y" (a tap on Studio's dialog, drawn by the app over the place: MobileOverlay, DialogTaps), taken
+    by tab_commands at once: in the main loop it waited for the round under way. A paced XTest click there, the kind
+    Studio's Qt under Wine takes; then, for 2.5 s, the dialog watched for closing (not Studio Settings: a tab)."""
+    try:
+        x, y = (int(v) for v in cmd.split()[2:4])
+    except ValueError:
+        return
+    window = DIALOG.key[0] if DIALOG.key else None
+    xd = xlib.Display()
+    try:
+        if not window or window in (SETTINGS['id'], DIALOG.settings):
+            dialog_tap(x, y, xd)   # (its dropdowns: held open, dialog_tap)
+            return
+        # Other dialogs have no dropdowns to hold open (Auto Recovery, save prompts): clicked at once, not after
+        # dialog_tap's third of a second.
+        DIALOG_HELD[0] = None
+        xd.click_paced(x, y)
+        end = time.monotonic() + 2.5
+        while time.monotonic() < end:
+            if not xd.viewable(window):
+                with REPORT_LOCK:
+                    DIALOG_GONE[0] = time.monotonic()
+                    text = view_report()
+                    if text:
+                        report(text)
+                return
+            time.sleep(0.03)
+    finally:
+        xd.close()
+
+
+def dialog_let_go(tree):
+    """The held button let go where it was pressed, once its dialog is gone or after 30 s with no second tap."""
+    held = DIALOG_HELD[0]
+    main = main_window(tree)
+    if held and (time.monotonic() - held[0] > 30 or not (main and dialog_open(tree, main))):
+        DIALOG_HELD[0] = None
+        display().release_at(held[1], held[2])
+
+
+def play_side(cmd):
+    """A command for the touch plugin of the play test's side on screen (handle_command)."""
+    return cmd in ('showui', 'hideui', 'parts', 'insertobject') or cmd.startswith(('tab:', 'tool:', 'act:'))
+
+
 def handle_command(tree):
     """Studio-level controls from the app's top bar. F5 plays or pauses, Shift+F5 stops (Studio's own
     shortcuts); Client and Server are the play test's tabs, above the 3D view."""
     cmd = read_command()
-    if cmd and TESTING and (cmd in ('showui', 'hideui') or cmd.startswith(('tab:', 'tool:'))):
-        # In a play test the bars act on the side on screen; its plugin is reached over MCP.
+    dialog_let_go(tree)
+    if cmd and TESTING and play_side(cmd):
+        # In a play test the bars and the Home ribbon act on the side on screen; its plugin is reached over MCP. A
+        # panel tab is Studio's own window there too (the app shows it), so that side's plugin stays on its view.
         try:
-            CONTROLS.panel(cmd)
+            CONTROLS.panel('tab:view' if cmd in PANEL_TABS else cmd)
         except ValueError:
             pass
         clear_command()
         return
     if not cmd or plugin_command(cmd) or cmd.startswith('viewtab '):   # (tab_commands takes the tabs)
         return   # the touch plugin takes its own commands (it reads them over HTTP)
-    if cmd.startswith('dialog click '):
-        # A tap on Studio's own dialog, drawn by the app over the place (MobileOverlay, DialogTaps): a paced XTest
-        # click there, the kind Studio's Qt under Wine takes.
-        try:
-            x, y = (int(v) for v in cmd.split()[2:4])
-            display().click_paced(x, y)
-        except ValueError:
-            pass
-        clear_command()
+    if cmd.startswith(('dialog click ', 'dialog nav ')):
+        return   # (tab_commands takes it: dialog_click, dialog_nav)
+    if cmd.startswith('settings '):
+        if cmd == 'settings close':   # (front and away: tab_commands, settings_switch)
+            settings_command(cmd, tree)
         return
     if cmd.startswith('dialog '):
         DIALOG.answer(cmd)
@@ -1241,6 +2117,11 @@ def handle_command(tree):
         studio_key(cmd)
     elif cmd in ('client', 'server'):
         CONTROLS.set_view(cmd)
+        # The Server view is Studio's editor on the server: it opens with the app's tools and tabs (the app shows
+        # them for that side), so the server's touch plugin builds its strips and takes the tools. Sent from here:
+        # the app has one command file, and a second command right after "server" would have replaced it.
+        CONTROLS.panel('showui' if cmd == 'server' else 'hideui')
+        SERVER_VISIBLE[0] = None   # (each play test's server is a new plugin instance: told again)
         # Studio's own switch, Test > Toggle Client View (the ribbon's "Current: Client/Server"); the app's
         # button alternates with it. (Clicking the Client/Server document tabs by position stopped working
         # when Studio drew the device bar above the view without an X window of its own to find them by.)
@@ -1259,6 +2140,7 @@ def main():
     threading.Thread(target=tab_commands, name='tab commands', daemon=True).start()
     start_mode_server()
     # The Plugins bar's icons, from the plugins' own files (Studio's menu has none for them).
+    start_reaper()   # WebView2 helpers left without their browser (webview2.py), off this loop
     threading.Thread(target=pluginicons.watch, args=(os.path.dirname(LOGS),), name='plugin icons',
                      daemon=True).start()
     mode_at = None
@@ -1266,7 +2148,11 @@ def main():
         # A second between looks, cut short when the app writes a new mode (the tools row toggled: the screen
         # is refitted now, not up to a second later). A tenth while a popup is up (a tap in its search field
         # brings up the keyboard at once).
-        for _ in range(2 if fit.busy() or time.monotonic() < MENU_WAIT[0] or POPUPS[0] else 20):
+        # (Quickly too just after Studio Settings was moved back in front: its tab is shown as soon as it is there, not
+        # up to a second later.)
+        waited = TREE_AT[0]   # (a move during the last round too: its report was not written)
+        for _ in range(2 if fit.busy() or time.monotonic() < MENU_WAIT[0] or POPUPS[0]
+                       or time.monotonic() < SETTINGS['moved'] + 3 else 20):
             time.sleep(0.05)
             if time.monotonic() < MENU_WAIT[0] - 5:   # a File item just tapped: the app covers it at once
                 break
@@ -1276,11 +2162,25 @@ def main():
                 at = None
             if at != mode_at:
                 changed, mode_at = mode_at is not None, at
+                with MODE_COND:
+                    MODE_CHANGED[0] += 1
+                    MODE_COND.notify_all()
                 if changed:
                     break
             # A command from the app (Play, Stop, Client/Server, a dialog's button) is answered now, not on the
             # next look up to a second later.
-            if os.path.exists(COMMAND):
+            # (Not the tab commands tab_commands takes: Studio's UI thread answered the main loop's asks then, and
+            # Studio Settings' move waited behind them.)
+            # (tab_commands is the one that looks at the file, every 50 ms; it sets COMMAND_SEEN.)
+            if COMMAND_SEEN.is_set():
+                COMMAND_SEEN.clear()
+                break
+            if SETTINGS['moved'] > waited:   # Studio Settings just moved (settings_switch): reported where it is now
+                break
+            if STATE_EVENT.is_set():   # the selection or snap changed: the app's bars follow now
+                STATE_EVENT.clear()
+                break
+            if DIALOG_GONE[0] > waited:   # the dialog just tapped went away (dialog_click): looked at again now
                 break
         if studio_running():
             seen = time.monotonic()
@@ -1292,6 +2192,7 @@ def main():
         m = mode().split()
         if not m or m[0] not in ('desktop', 'mobile'):
             continue
+        TREE_AT[0] = time.monotonic()
         tree = display().tree()
         size, win = screen(), main_window(tree)
         if win and win.name:
@@ -1301,6 +2202,8 @@ def main():
         events = log.poll()
         if log.path != log_path:
             log_path, ui = log.path, False
+            PANEL_TAB[0] = False   # a new Studio: no panel tab of the last one's (its popups were asked every second)
+            MENUS_CHECK_OK[0], MENUS_CHECK[0] = False, 0.0   # its DLL is loaded afresh
             PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
             NOSCRIPT_AT[0] = None
         if NOSCRIPT_AT[0] is not None and time.monotonic() - NOSCRIPT_AT[0] >= NOSCRIPT_SETTLE \
@@ -1308,7 +2211,7 @@ def main():
             SCRIPT, NOSCRIPT_AT[0] = False, None
             SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
         for what in events:
-            if what in (b'places', b'closeplace', b'openfile', b'import', b'importmodel', b'desktop') \
+            if what in (b'places', b'closeplace', b'openfile', b'autosaves', b'import', b'importmodel', b'desktop') \
                     or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
                 PLAY = False
                 request(what.decode())
@@ -1331,10 +2234,12 @@ def main():
                 SIGNED_OUT = True
             elif what == b'signinready':
                 SIGNIN_READY_AT = time.monotonic() + 2.0
-            elif what in (b'newplace', b'recentplaces'):
+            elif what in (b'newplace', b'recentplaces', b'inserted', b'inserting'):
                 request(what.decode())
+            elif what.startswith(b'qaction ') and what[8:].decode(errors='replace') in STUDIO_ACTIONS:
+                studio_action(what[8:].decode())
             elif what.startswith(b'menu ') and what[5:].decode(errors='replace') in STUDIO_MENU:
-                start_menu_job(what[5:].decode())
+                file_window_asked(what[5:].decode(), tree)
             elif what.startswith(b'export ') and what[7:].decode(errors='replace') in STUDIO_EXPORTS:
                 item = what[7:].decode()
                 start_menu_job(item, export_ext=STUDIO_EXPORTS[item])
@@ -1344,6 +2249,9 @@ def main():
                 PLAY, TESTING = True, True
             elif what == b'playstarting':
                 PLAY, TESTING = False, True
+                # The settings tab is hidden in a play test: a Settings dialog in front had no tab to leave it by.
+                if SETTINGS['id'] and not SETTINGS['away']:
+                    settings_front(tree, size, False)
                 CLIENT_SURFACE[0] = None
             elif what == b'playend':
                 PLAY, TESTING = False, False
@@ -1357,16 +2265,17 @@ def main():
         # The app reads Studio's menus straight from studiomenu.dll (127.0.0.1:8793); load it into this Studio.
         if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0] \
                 and not (MENUS_CHECK[1] is not None and MENUS_CHECK[1].is_alive()):
-            MENUS_CHECK[0] = time.monotonic() + 5
+            MENUS_CHECK[0] = time.monotonic() + MENUS_CHECK_EVERY[1 if MENUS_CHECK_OK[0] else 0]
             # Loading takes a Wine process (seconds): never in this loop. One check at a time: in a play test
             # Studio answers late, and checks started every 5 s queued up in the DLL ahead of real requests
             # (Client/Server took a minute).
-            MENUS_CHECK[1] = threading.Thread(target=MENUS.ask, args=('menubar',), daemon=True)
+            MENUS_CHECK[1] = threading.Thread(target=menus_check, daemon=True)
             MENUS_CHECK[1].start()
         CONTROLS.mode_changed(TESTING or PLAY)
-        reap_webview()
         script_window_step(m, size)
         tool_window_step(m, size)
+        note_panels(tree)
+        settings_step(tree)
         if PANEL_TAB[0] and TOOL_WINDOW['size'] and not PLAY and not TESTING:
             answer = MENUS.ask('popups', 2) or {}
             POPUPS[0] = answer.get('popups') or []
@@ -1381,7 +2290,11 @@ def main():
         if POPUP_TEXT[1] and not POPUPS[0]:
             request('keyboard hide')
             POPUP_TEXT[1] = False
+        moved = SETTINGS['moved']
         handle_command(tree)
+        if SETTINGS['moved'] != moved:
+            TREE_AT[0] = time.monotonic()
+            tree = display().tree()   # Studio Settings moved just now: reported where it is, not where it was
         try:
             target = tuple(map(int, m[1:3]))
         except ValueError:

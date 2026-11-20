@@ -1,3 +1,4 @@
 <resources>
     <bool name="lorie_show_controls_notification">false</bool>
+    <bool name="lorie_close_when_disconnected">true</bool>
 </resources>

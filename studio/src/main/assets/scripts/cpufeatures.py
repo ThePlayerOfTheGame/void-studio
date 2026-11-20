@@ -36,6 +36,41 @@ def cpu_flags():
     return common or set()
 
 
+def clear_cache_fn():
+    """libgcc's __clear_cache(begin, end), or None. AArch64's instruction cache doesn't see stores: code written
+    to memory must be cleaned out of the data cache and the instruction cache invalidated before it runs, or the
+    core can execute what was there before (zeros: SIGILL), which read as "this CPU lacks the feature"."""
+    for name in ('libgcc_s.so.1', None):
+        try:
+            fn = ctypes.CDLL(name)['__clear_cache']
+        except (OSError, AttributeError):
+            continue
+        fn.argtypes, fn.restype = [ctypes.c_void_p, ctypes.c_void_p], None
+        return fn
+    return None
+
+
+def executable(code):
+    """CODE in executable memory, coherent with the instruction cache: (buffer, address). Anonymous memory flushed
+    with __clear_cache; without it, a file mapped executable, which the kernel makes coherent as it does for
+    every library it maps."""
+    flush = clear_cache_fn()
+    if flush is not None:
+        buf = mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+        buf.write(code)
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        flush(addr, addr + len(code))
+        return buf, addr
+    import tempfile
+    with tempfile.TemporaryFile() as f:
+        f.write(code.ljust(mmap.PAGESIZE, b'\0'))
+        f.flush()
+        # Private and writable only so ctypes can take its address: never written, it stays the file's page.
+        buf = mmap.mmap(f.fileno(), mmap.PAGESIZE, flags=mmap.MAP_PRIVATE,
+                        prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+    return buf, ctypes.addressof(ctypes.c_char.from_buffer(buf))
+
+
 def runs_on_all_cores(word):
     """True when the instruction runs (no SIGILL) on every core this process may use."""
     code = struct.pack('<II', word, RET)
@@ -50,9 +85,7 @@ def runs_on_all_cores(word):
                 try:
                     if cpu is not None:
                         os.sched_setaffinity(0, {cpu})
-                    buf = mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
-                    buf.write(code)
-                    addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+                    buf, addr = executable(code)
                     fn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(addr)
                     data = ctypes.create_string_buffer(64)
                     fn(ctypes.addressof(data))

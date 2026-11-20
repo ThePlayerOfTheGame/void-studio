@@ -186,12 +186,45 @@ PY
     fi
     # Registry files contain Wine's engine-specific builtin mappings. Recreate them when switching
     # translators, while retaining drive_c so the installed Studio and local settings survive.
+    # Also remove .update-timestamp and .studio-droid-dpi: if .update-timestamp survives, wineboot -i
+    # thinks wine.inf already ran and leaves a 204-line skeleton system.reg without crypto providers.
     if [ "$engine_changed" = 1 ]; then
-        rm -f "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg"
+        rm -f "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg" \
+              "$WINEPREFIX/.update-timestamp" "$WINEPREFIX/.studio-droid-dpi"
+    fi
+    # Android may kill wineboot part-way when memory runs short (a 3 GB Galaxy A20 with other apps open,
+    # 2026-11-12: exit 137). By then system.reg exists, so a check for it alone took the half-made prefix
+    # for a finished one. The pending marker lives only while wineboot runs: left behind, it means start
+    # the registry again. Also check that wine.inf actually populated system.reg (an earlier retry where
+    # .update-timestamp survived left a skeleton system.reg missing CryptoAPI Provider Types, causing
+    # Studio's libcurl to fail every HTTPS request with HttpError: Unknown/-1).
+    pending="$WINEPREFIX/.studio-droid-prefix-pending"
+    if [ -f "$pending" ]; then
+        rm -f "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg" \
+              "$WINEPREFIX/.update-timestamp" "$WINEPREFIX/.studio-droid-dpi"
+    elif [ -f "$WINEPREFIX/system.reg" ] \
+            && ! grep -Fq '[Software\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001]' "$WINEPREFIX/system.reg"; then
+        say "repairing incomplete Wine registry"
+        rm -f "$WINEPREFIX/system.reg" "$WINEPREFIX/.update-timestamp" "$WINEPREFIX/.studio-droid-dpi"
     fi
     if [ ! -f "$WINEPREFIX/system.reg" ]; then
         say "creating the Wine prefix (this takes a minute or two)"
-        $WINE wineboot -i
+        mkdir -p "$WINEPREFIX"
+        : > "$pending"
+        # No Gecko (mshtml) installer either: Studio doesn't use it, and it is one more program at the
+        # moment memory is tightest.
+        status=0
+        WINEDLLOVERRIDES="$WINEDLLOVERRIDES;mshtml=" $WINE wineboot -i || status=$?
+        if [ "$status" != 0 ]; then
+            [ "$status" = 137 ] && say "Android stopped setup to free memory (close other apps, then continue)"
+            exit "$status"
+        fi
+        $WINESERVER -w 2>/dev/null || true
+        if ! grep -Fq '[Software\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001]' "$WINEPREFIX/system.reg" 2>/dev/null; then
+            say "Wine prefix registry is incomplete (Android may have stopped wineboot to free memory)"
+            exit 1
+        fi
+        rm -f "$pending"
     fi
     # A prefix made while 32-bit programs could not run (PRoot without its 32-bit loader) has an
     # empty syswow64; rebuild its Windows files in place, keeping the registry and the sign-in.

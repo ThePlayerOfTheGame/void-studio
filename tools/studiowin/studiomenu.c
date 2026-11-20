@@ -17,9 +17,12 @@
  *                          {"title":..,"rect":..,"client":[x,y,w,h],"text":[..],
  *                          "buttons":[{"name","rect","enabled"}],"checks":[..+"on"]}
  *                          (client: the part Studio draws, without Wine's title bar and frame)
- *   idle 0|1               1: Qt is told the application is inactive, as when Studio's window loses the focus,
+ *   idle 0|1|2             1: Qt is told the application is inactive, as when Studio's window loses the focus,
  *                          which starts Studio's own render throttle (RBX::Studio::RenderThrottler); 0: active
- *                          again. The app sends 1 when nobody has touched the screen for a while. {"ok":b}
+ *                          again. The app sends 1 when nobody has touched the screen for a while. 2: as 1, and
+ *                          the monitor is also reported off (Studio then skips every frame; the app sends it only
+ *                          while it is off the screen); 0 or 1 report it on again.
+ *                          {"ok":b,"monitor":b}
  *   popupat X Y            whether screen point X,Y is on one of Studio's popups other than a menu (the script
  *                          editor's autocomplete): {"popup":true|false}
  *   find TITLE             a plugin's panel, by its title (docked or floating): {"rect":[x,y,w,h],"floating":b}
@@ -39,6 +42,16 @@
  *   popups                 Studio's popups up other than menus: {"popups":[[x,y,w,h],...],"texttaps":N}
  *                          (texttaps: clicks in a popup that left the focus in a text field, so far)
  *   menupress MENU|NAME    that menu bar item pressed without its menu opening (alternatives: NAME|NAME2)
+ *   qactions TEXT          Qt objects under Studio's windows whose name or action text contains TEXT (any case)
+ *   qaction NAME           the action with that exact objectName or text pressed, as menupress does (the AI tab
+ *                          presses toggleAssistantDockAction: Studio's Assistant is in no menu of the mobile layout)
+ *   pluginactions | pluginaction SUFFIX    plugins' own actions (PluginQAction): listed, or one pressed
+ *   winfo HWND             debugging: the window's Qt class, size limits and Win32 children
+ *   assistsize W H        the Assistant's Settings dialog made W x H instead of its fixed 720 x 480 (0: off):
+ *                          StudioWidget::setFixedSize is detoured and that one 720 x 480 call rewritten, so the
+ *                          Luau page lays itself out to fit the phone (720 x 480 setFixedSize rewritten) {"ok":b}
+ *   closewin HWND          that window of Studio's asked to close (WM_CLOSE, as its title bar's x): the app's tab x
+ *                          for a settings window without a Close button (Assistant Settings) {"ok":b}
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
  * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true][,"icon":KEY]} or
@@ -62,7 +75,10 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
+#include <wchar.h>
 
 /* Qt's exports (MSVC names). */
 typedef void *(*FindFn)(uintptr_t);                 /* QWidget::find(WId) */
@@ -137,7 +153,18 @@ typedef void *(*AddDockWindowFn)(void *, void *, const int *); /* DockPanelManag
 typedef void (*ScriptGroupFn)(void *, void *, char);          /* DockPanelManager::setScriptDockGroupFromPanel */
 typedef void (*InsertDocumentFn)(void *, void *);             /* DockPanelManager::insertDocumentPanel(panel) */
 typedef void (*FindChildrenFn)(const void *, const void *, const void *, void *, int); /* qt_qFindChildren_helper */
-static PanelWidgetFn qtn_widget;
+static PanelWidgetFn qtn_widget_of;
+/* A dock panel's widget: Qtitan's widget(), or the panel itself when it has none set (Team Create's chat panel is
+   a DockWidgetPanel whose content is its own child, not a widget() of it). */
+static void *qtn_widget(void *panel)
+{
+    void *w = panel && qtn_widget_of ? qtn_widget_of(panel) : NULL;
+    if (!w && panel) {
+        void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)panel)[1]);
+        if (cast(panel, "QWidget")) w = panel;
+    }
+    return w;
+}
 static PanelCaptionFn qtn_caption;
 static PanelActiveFn qtn_active;
 static PanelManagerFn qtn_manager;
@@ -170,7 +197,18 @@ static void (*qtn_set_allow_docking)(void *, char);   /* DockPanelManager::setAl
 static void (*qtn_set_full_drag)(void *, char);       /* DockPanelManager::setDockPanelFullContentsWhileDraggingShown */
 static AreasFn qtn_allowed_areas;
 static SetAreasFn qtn_set_allowed_areas;
-static SetIntFn qt_set_min_height, qt_font_set_pixels;
+static SetIntFn qt_set_min_height, qt_font_set_pixels, qt_set_max_height;
+static int (*qt_min_w)(const void *), (*qt_min_h)(const void *), (*qt_max_w)(const void *), (*qt_max_h)(const void *);
+static SetIntFn qt_splitter_orient;                      /* QSplitter::setOrientation(Qt::Orientation) */
+static void *(*qt_table_vheader)(const void *);          /* QTableView::verticalHeader() const */
+static int (*qt_table_rows)(const void *);               /* QTableWidget::rowCount() const */
+static SetIntFn qt_default_section;                      /* QHeaderView::setDefaultSectionSize(int) */
+static void *(*qt_tree_header)(const void *);            /* QTreeView::header() const */
+static void (*qt_section_mode)(void *, int, int);        /* QHeaderView::setSectionResizeMode(int, ResizeMode) */
+static void (*qt_set_column_width)(void *, int, int);   /* QTreeView::setColumnWidth(int column, int width) */
+static SetIntFn qt_set_modality;                         /* QWidget::setWindowModality(Qt::WindowModality) */
+static void *(*qt_window_handle)(const void *);          /* QWidget::windowHandle() const */
+static void (*qt_hide_modal)(void *);                    /* QGuiApplicationPrivate::hideModalWindow(QWindow *) */
 static FontOfFn qt_font_of;
 static FontCopyFn qt_font_copy;
 static FontPointsFn qt_font_points;
@@ -181,6 +219,14 @@ static void (*qt_font_dtor)(void *);
 static void *(*qt_widget_layout)(const void *);   /* QWidget::layout() const */
 static void (*qt_add_strut)(void *, int);          /* QBoxLayout::addStrut(int) */
 static char (*qt_layout_activate)(void *);         /* QLayout::activate() */
+static const void *qt_widget_meta;                 /* QWidget::staticMetaObject */
+/* Pixel scrolling of a dialog's list under a finger ("scrollby"). */
+static void *(*qt_vscrollbar)(const void *);       /* QAbstractScrollArea::verticalScrollBar() const */
+static int (*qt_slider_value)(const void *);       /* QAbstractSlider::value() const */
+static int (*qt_slider_min)(const void *);
+static int (*qt_slider_max)(const void *);
+static void (*qt_slider_set)(void *, int);         /* QAbstractSlider::setValue(int) */
+static void (*qt_set_vscroll_mode)(void *, int);   /* QAbstractItemView::setVerticalScrollMode(ScrollMode) */
 static const void *qt_button_meta;                 /* QAbstractButton::staticMetaObject */
 static void (*qt_set_fixed_size)(void *, int, int); /* QWidget::setFixedSize(int, int) */
 static void (*qt_set_icon_size)(void *, const int *); /* QAbstractButton::setIconSize(const QSize &) */
@@ -196,6 +242,12 @@ static PanelVoidFn qtn_activate;
 static WinIdFn qt_win_id;
 typedef void *(*WindowOfFn)(const void *);                    /* QWidget::window() const */
 static WindowOfFn qt_window_of;
+/* A dialog made readable on a phone ("dialogscale"): its own style sheet given a larger font, then sized to fit. */
+static void (*qt_set_style_sheet)(void *, const void *);       /* QWidget::setStyleSheet(const QString &) */
+static void *(*qt_style_sheet)(const void *, void *);          /* QWidget::styleSheet() const -> QString */
+static WidgetVoidFn qt_adjust_size;                           /* QWidget::adjustSize() */
+static void (*qt_widget_resize)(void *, const int *);          /* QWidget::resize(const QSize &) */
+static HWND scaled_dialogs[16];
 /* Experiments (qd OP NAME ...): the docking calls Studio's exports offer, one panel by caption. */
 typedef void (*SetFloatFn)(void *, char);                     /* DockWidgetPanel::setFloat(bool) */
 typedef void (*ManagerVoidFn)(void *);                        /* DockPanelManager::reacquireScriptDockGroup() */
@@ -297,6 +349,19 @@ static void emit_action_icon(void *action)
 }
 
 typedef struct { int ref, alloc, begin, end; void *array[1]; } ListData;   /* QListData::Data (Qt 5) */
+static void (*qt_list_dispose)(void *);   /* static QListData::dispose(Data *) */
+
+/* What ~QList<T *> does: a list Qt returned by value (actions(), the panel lists, findChildren's) is ours to let go of.
+   Its storage came from Qt's allocator, so Qt frees it. Never left: every request leaked one per call inside Studio.
+   ref -1 is the static shared_null (never freed), 0 an unsharable list (freed), else a share count. */
+static void list_release(void *data)
+{
+    ListData *list = (ListData *)data;
+    if (!list || list == (const ListData *)qt_list_null || !qt_list_dispose) return;
+    LONG ref = *(volatile LONG *)&list->ref;
+    if (ref == -1) return;
+    if (ref == 0 || InterlockedDecrement((volatile LONG *)&list->ref) == 0) qt_list_dispose(list);
+}
 static void *iface_of(HWND hwnd);
 static void *find_menubar(void *root);
 static HWND main_window;
@@ -307,6 +372,7 @@ static int list_actions(const void *widget, void **out, int max)
     qt_widget_actions(widget, &list);   /* returned by value: through a hidden pointer after this */
     int n = 0;
     for (int k = list->begin; k < list->end && n < max; k++) out[n++] = list->array[k];
+    list_release(list);
     return n;
 }
 
@@ -317,11 +383,63 @@ static void *action_at(const void *menu, int index)
     return index >= 0 && index < n ? actions[index] : NULL;
 }
 
-/* MENU's actions as JSON items; PARENT the index of MENU's own action in the Plugins menu (-1: it is that). */
-static void emit_actions(const void *menu, int parent)
+/* A plugin toolbar button's own action (PluginQAction, a child of Studio's main window, named
+   "<plugin>_<toolbar>_<button>"): PluginToolbarButton:SetActive checks it. The Plugins menu's item for the button is
+   another action, never checkable: the app's Plugins tab showed every button as a plain one (a toggle such as the touch
+   plugin's Touch UI looked off while on). */
+static void *(*qt_object_name)(const void *, void *);   /* QObject::objectName() const (QString by value) */
+static const void *qt_null_string;                      /* QArrayData::shared_null: a null QString */
+static void *plugin_actions[512];
+static int nplugin_actions;
+
+static void collect_plugin_actions(void)
+{
+    nplugin_actions = 0;
+    void *root = main_window && qt_find ? qt_find((uintptr_t)main_window) : NULL;
+    if (!root || !qt_find_children || !qt_object_meta || !qt_object_name || !qt_null_string) return;
+    /* A null name matches every object (an empty one only those without an objectName). */
+    const void *name = qt_null_string;
+    ListData *list = (ListData *)qt_list_null;
+    qt_find_children(root, &name, qt_object_meta, &list, 1 /* Qt::FindChildrenRecursively */);
+    for (int k = list->begin; k < list->end && nplugin_actions < 512; k++) {
+        void *o = list->array[k];
+        void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)o)[1]);   /* qt_metacast */
+        if (cast(o, "PluginQAction")) plugin_actions[nplugin_actions++] = o;
+    }
+    list_release(list);
+}
+
+/* The button BUTTON of the toolbar TOOLBAR (UTF-16): -1 when it is not a toggle, else whether it is on. */
+static int plugin_active(const unsigned short *toolbar, const unsigned short *button)
+{
+    unsigned short tail[256];
+    int n = 0;
+    tail[n++] = '_';
+    for (const unsigned short *c = toolbar; c && *c && n < 250; c++) tail[n++] = *c;
+    tail[n++] = '_';
+    for (const unsigned short *c = button; c && *c && n < 255; c++) tail[n++] = *c;
+    for (int i = 0; i < nplugin_actions; i++) {
+        void *name = NULL;
+        qt_object_name(plugin_actions[i], &name);
+        const unsigned short *s = qt_utf16(&name);
+        int len = 0;
+        while (s && s[len]) len++;
+        int match = len >= n && !memcmp(s + len - n, tail, n * sizeof *tail);
+        qt_string_dtor(&name);
+        if (match)
+            return qt_action_checkable && qt_action_checked && qt_action_checkable(plugin_actions[i])
+                ? qt_action_checked(plugin_actions[i]) != 0 : -1;
+    }
+    return -1;
+}
+
+/* MENU's actions as JSON items; PARENT the index of MENU's own action in the Plugins menu (-1: it is that), TOOLBAR its
+   text (UTF-16; a plugin's toolbar). */
+static void emit_actions(const void *menu, int parent, const unsigned short *toolbar)
 {
     void *actions[256];
     int n = list_actions(menu, actions, 256), shown = 0;
+    if (parent < 0) collect_plugin_actions();
     for (int i = 0; i < n; i++) {
         void *a = actions[i];
         if (qt_action_separator && qt_action_separator(a)) continue;
@@ -330,11 +448,14 @@ static void emit_actions(const void *menu, int parent)
         qt_action_text(a, &text);
         emit("%s{\"name\":", shown++ ? "," : "");
         emit_utf16(qt_utf16(&text));
-        qt_string_dtor(&text);
+        int active = parent >= 0 && !(qt_action_checkable && qt_action_checkable(a))
+            ? plugin_active(toolbar, qt_utf16(&text)) : -1;
         if (parent < 0) emit(",\"path\":\"%d\"", i); else emit(",\"path\":\"%d/%d\"", parent, i);
         emit(",\"enabled\":%s", qt_action_enabled && !qt_action_enabled(a) ? "false" : "true");
         if (qt_action_checkable && qt_action_checkable(a))
             emit(",\"checked\":%s", qt_action_checked && qt_action_checked(a) ? "true" : "false");
+        else if (active >= 0)
+            emit(",\"checked\":%s", active ? "true" : "false");
         emit_action_icon(a);
         void *sub = qt_action_menu(a);
         if (sub && parent < 0) {
@@ -342,10 +463,11 @@ static void emit_actions(const void *menu, int parent)
             if (qt_menu_popup && qt_hide) qt_menu_popup(sub, away, NULL);
             else if (qt_menu_about_to_show) qt_menu_about_to_show(sub);
             emit(",\"submenu\":true,\"items\":[");
-            emit_actions(sub, i);
+            emit_actions(sub, i, qt_utf16(&text));
             emit("]");
             if (qt_menu_popup && qt_hide) qt_hide(sub);
         }
+        qt_string_dtor(&text);
         emit("}");
     }
 }
@@ -514,6 +636,7 @@ static int dialog_items(void *iface, int want, int depth)
 static HWND windows[64];
 static int nwindows;
 static long main_area;
+static int main_named;   /* main_window was found by its title */
 
 static BOOL CALLBACK collect(HWND hwnd, LPARAM unused)
 {
@@ -522,7 +645,12 @@ static BOOL CALLBACK collect(HWND hwnd, LPARAM unused)
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &r)) return TRUE;
     long area = (long)(r.right - r.left) * (r.bottom - r.top);
-    if (area > main_area) { main_area = area; main_window = hwnd; }
+    /* Studio's own window by its title first: with the phone on its side a window shown as a tab (Beta Features) is
+       larger than Studio's, and taken for it nothing could read or fit that window any more. */
+    WCHAR title[260] = {0};
+    GetWindowTextW(hwnd, title, 260);
+    int named = wcsstr(title, L" - Roblox Studio") != NULL || !wcscmp(title, L"Roblox Studio");
+    if (named > main_named || (named == main_named && area > main_area)) { main_area = area; main_named = named; main_window = hwnd; }
     if (nwindows < 64) windows[nwindows++] = hwnd;
     return TRUE;
 }
@@ -538,8 +666,9 @@ static void *panel_manager(void)
     ListData *list = (ListData *)qt_list_null;
     qt_find_children(root, &name, qtn_manager_meta, &list, 1 /* Qt::FindChildrenRecursively */);
     qt_string_dtor(&name);
-    /* The list's storage is left to Qt's allocator (a pointer per request). */
-    return list->end > list->begin ? list->array[list->begin] : NULL;
+    void *manager = list->end > list->begin ? list->array[list->begin] : NULL;
+    list_release(list);
+    return manager;
 }
 
 /* Studio's document panels (the place and each open script), from the manager. The panels are not QObject
@@ -551,11 +680,12 @@ static ClosePanelFn qtn_close_panel;   /* DockPanelManager::widgetPanelList() co
 static int panel_list(PanelListFn fn, void **found, int max)
 {
     void *manager = panel_manager();
-    if (!manager || !fn || !qtn_widget) return 0;
+    if (!manager || !fn || !qtn_widget_of) return 0;
     ListData *list = (ListData *)qt_list_null;
     fn(manager, &list);   /* returned by value: through a hidden pointer after this */
     int n = 0;
     for (int k = list->begin; k < list->end && n < max; k++) found[n++] = list->array[k];
+    list_release(list);
     return n;
 }
 
@@ -611,6 +741,18 @@ static int app_shown(void *panel)
     return 0;
 }
 
+/* Its window is not the W x H it was made for (more than Wine's frame apart): a window Studio restored from its
+   saved layout keeps that layout's size when floated into, so a panel the app showed before the first park came
+   out at an old size (Properties 364 x 615 for 424 x 616) and park, going by the size asked for, left it so. */
+static int window_off_size(HWND hwnd, int w, int h)
+{
+    RECT at;
+    if (!hwnd || w <= 100 || h <= 100 || !GetWindowRect(hwnd, &at) || at.left >= AWAY_X - 100) return 0;
+    /* (The width only: Qt may hold the height above what was asked, Properties' minimum, and a remake would not
+       change that but repeat at every park.) */
+    return abs((at.right - at.left) - w) > 12;
+}
+
 /* Whether PANEL's caption is NAME or starts with NAME and a space (ASCII names). */
 static int caption_starts(void *panel, const char *name)
 {
@@ -620,6 +762,76 @@ static int caption_starts(void *panel, const char *name)
     for (; text && name[k]; k++)
         if (text[k] != (unsigned char)name[k]) return 0;
     return text && k && (text[k] == 0 || text[k] == ' ');
+}
+
+/* The first QObject under Studio's windows whose objectName is exactly ASCII NAME, or NULL. */
+static void *object_named(const char *want)
+{
+    size_t wn = strlen(want);
+    void *found = NULL;
+    for (int w = 0; w < nwindows && !found && wn && qt_find && qt_find_children && qt_object_meta && qt_object_name
+            && qt_null_string; w++) {
+        void *root = qt_find((uintptr_t)windows[w]);
+        if (!root) continue;
+        const void *any = qt_null_string;
+        ListData *objs = (ListData *)qt_list_null;
+        qt_find_children(root, &any, qt_object_meta, &objs, 1 /* Qt::FindChildrenRecursively */);
+        for (int k = objs->begin; k < objs->end && !found; k++) {
+            void *name = NULL;
+            qt_object_name(objs->array[k], &name);
+            const unsigned short *s = qt_utf16(&name);
+            size_t i = 0;
+            while (s && i < wn && s[i] == (unsigned char)want[i]) i++;
+            if (s && i == wn && s[wn] == 0) found = objs->array[k];
+            qt_string_dtor(&name);
+        }
+        list_release(objs);
+    }
+    return found;
+}
+
+/* Whether OBJ (a QObject) is the dock panel PANEL or a widget inside its widget. */
+static int panel_holds(void *panel, void *obj)
+{
+    if (!panel || !obj) return 0;
+    if (panel == obj) return 1;
+    void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)obj)[1]);   /* qt_metacast */
+    void *pw = qtn_widget_of ? qtn_widget(panel) : NULL;
+    if (!pw || !qt_parent || !cast(obj, "QWidget")) return 0;
+    for (void *w = obj; w; w = qt_parent(w))
+        if (w == pw) return 1;
+    return 0;
+}
+
+/* "tool" on a plain QDockWidget DOCK (OP show|park|float: floated at X, Y, W x H; hide: moved off the screen, still
+   floating and painted; anything else: nothing). Answers as "tool" does: {"ok":b,"rect":[x,y,w,h]}. */
+static void tool_dock_widget(void *dock, const char *op, int x, int y, int w, int h)
+{
+    static void (*set_floating)(void *, int);
+    if (!set_floating)
+        set_floating = (void (*)(void *, int))(void *)GetProcAddress(GetModuleHandleW(L"Qt5Widgets.dll"),
+                                                                      "?setFloating@QDockWidget@@QEAAX_N@Z");
+    int ok = 0;
+    if ((!strcmp(op, "show") || !strcmp(op, "park")) && w > 100 && h > 100 && set_floating && qt_set_geometry) {
+        set_floating(dock, 1);
+        int rect[4] = {x, y, x + w - 1, y + h - 1};
+        qt_set_geometry(dock, rect);
+        HWND hwnd = qt_win_id ? (HWND)qt_win_id(dock) : NULL;
+        if (hwnd) SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ok = 1;
+    } else if (!strcmp(op, "hide")) {
+        HWND hwnd = qt_win_id ? (HWND)qt_win_id(dock) : NULL;
+        RECT at;
+        if (hwnd && hwnd != main_window && GetWindowRect(hwnd, &at)) {
+            SetWindowPos(hwnd, NULL, AWAY_X + 1400, at.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            RedrawWindow(main_window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+        ok = 1;
+    }
+    void *wi = qt_query ? qt_query(dock) : NULL;
+    int r[4] = {0, 0, -1, -1};
+    if (wi) VCALL(wi, V_RECT, RectFn)(wi, r);
+    emit("{\"ok\":%s,\"dock\":true,\"rect\":[%d,%d,%d,%d]}\n", ok ? "true" : "false", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1);
 }
 
 /* The caption of PANEL, compared with UTF-8 NAME. */
@@ -632,7 +844,7 @@ static int panel_named(void *panel, const char *name)
 /* A panel's widget rectangle on screen (Qt's accessibility), and whether it is shown at all. */
 static int panel_rect(void *panel, int r[4])
 {
-    void *w = qtn_widget ? qtn_widget(panel) : NULL;
+    void *w = qtn_widget_of ? qtn_widget(panel) : NULL;
     void *wi = w ? qt_query(w) : NULL;
     r[0] = r[1] = r[2] = r[3] = 0;
     if (!wi) return 0;
@@ -828,11 +1040,27 @@ static void hide_if_menu(HWND hwnd)
     SetWindowPos(hwnd, NULL, OFF_SCREEN + r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+/* The focus-loss throttle alone still draws one frame in four (RenderThrottleModel, hard-coded), which kept
+   lavapipe's threads at ~100% CPU on a still place. Studio's Win32HardwareSleepListener (a Qt native event filter)
+   takes a "skip render" blocker on a monitor-off power broadcast and drops it on monitor-on: no frames at all while
+   resting. It checks only the message, wParam and the GUID_MONITOR_POWER_ON setting (Studio 0.747), not the window. */
+static int monitor_sent, monitor_off;
+static void monitor_power(int on)
+{
+    struct { GUID setting; DWORD length; DWORD data; } p = {
+        {0x02731015, 0x4510, 0x4526, {0x99, 0xE6, 0xE5, 0xA1, 0x7E, 0xBD, 0x1A, 0xEA}}, 4, (DWORD)on };
+    DWORD_PTR r = 0;
+    monitor_sent = main_window && IsWindow(main_window)
+        && SendMessageTimeoutW(main_window, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, (LPARAM)&p,
+                               SMTO_ABORTIFHUNG, 2000, &r);
+    if (monitor_sent) monitor_off = !on;
+}
+
 static void hide_all_menus(void)
 {
     nwindows = 0;
     main_window = NULL;
-    main_area = 0;
+    main_area = 0; main_named = 0;
     EnumWindows(collect, 0);
     for (int i = 0; i < nwindows; i++)
         if (windows[i] != main_window) hide_if_menu(windows[i]);
@@ -889,6 +1117,60 @@ static void write_code(unsigned char *at, const unsigned char *bytes, int n)
     memcpy(at, bytes, n);
     VirtualProtect(at, n, old, &old);
     FlushInstructionCache(GetCurrentProcess(), at, n);
+}
+
+/* The Assistant's Settings dialog (its "..." menu) is a QWidgetPluginGui the Assistant plugin pins to 720 x 480. Its
+ * page is Luau, laid out to the widget's size, so enlarging the Qt window afterwards did not reflow it. Redirecting
+ * Studio's import of Qt's QWidget::setFixedSize(QSize) instead rewrites that 720 x 480 to the portrait size the app
+ * asks for ("assistsize") at the moment the dialog is sized, so the page lays itself out to fit the phone's tab.
+ * Only exact 720 x 480 setFixedSize calls are touched; other widgets (and other sizes) pass through. REA traced the
+ * sizing to this path (StudioWidget::SetFixedSize, the Luau API, is a different, unused route here). */
+static volatile LONG g_assist_w, g_assist_h;   /* the size a 720 x 480 setFixedSize is rewritten to (0: no rewrite) */
+static unsigned char *g_assist_target;         /* the patched import slot, once hooked */
+static volatile LONG g_assist_calls, g_assist_hits;   /* setFixedSize calls seen, and 720 x 480 ones rewritten */
+
+/* The Assistant pins its Settings dialog to 720 x 480 through Qt's QWidget::setFixedSize (QSize overload: sz points at
+   two int32s {width, height}). That one import is redirected so the 720 x 480 becomes the portrait size the app asks
+   for; the Luau page, laid out to the widget's size, reflows to fit the phone's tab. setFixedSize is used almost only
+   for fixed-size dialogs, so no other widget is disturbed (setMinimumSize/setMaximumSize, which many widgets call, are
+   left alone). Every other size is passed through. */
+typedef void (*QSizeSetter)(void *, const int *);
+static QSizeSetter orig_fixed;
+
+static void studio_set_fixed_qsize(void *widget, const int *sz)
+{
+    InterlockedIncrement(&g_assist_calls);
+    if (g_assist_w > 0 && g_assist_h > 0 && sz && sz[0] == 720 && sz[1] == 480) {
+        int rep[2] = {g_assist_w, g_assist_h};   /* a local QSize, so the caller's temporary is untouched */
+        InterlockedIncrement(&g_assist_hits);
+        orig_fixed(widget, rep);
+        return;
+    }
+    orig_fixed(widget, sz);
+}
+
+/* Redirect Studio's import of Qt5Widgets' QWidget::setFixedSize(QSize) (like the QWidget::move hook). An import hook,
+   so a Studio update that moves code leaves it working; an absent import simply leaves the setter alone. */
+static void install_assist_hook(void)
+{
+    static int tried;
+    if (tried || g_assist_target) return;
+    tried = 1;
+    HMODULE widgets = GetModuleHandleW(L"Qt5Widgets.dll");
+    orig_fixed = widgets ? (QSizeSetter)(void *)GetProcAddress(widgets, "?setFixedSize@QWidget@@QEAAXAEBVQSize@@@Z") : NULL;
+    if (!orig_fixed) return;
+    unsigned char *base = (unsigned char *)GetModuleHandleW(NULL);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress); dir->Size && d->Name; d++) {
+        if (_stricmp((const char *)base + d->Name, "Qt5Widgets.dll")) continue;
+        for (void **slot = (void **)(base + d->FirstThunk); *slot; slot++)
+            if (*slot == (void *)orig_fixed) {
+                void *mine = (void *)studio_set_fixed_qsize;
+                write_code((unsigned char *)slot, (const unsigned char *)&mine, sizeof mine);
+                g_assist_target = (unsigned char *)slot;
+            }
+    }
 }
 
 /* Where a popup at P goes: inside the strip panel nearest across. False when there is none. */
@@ -1041,14 +1323,321 @@ static int is_popup(HWND h)
     return !iface || VCALL(iface, V_ROLE, RoleFn)(iface) != ROLE_POPUPMENU;
 }
 
+/* A widget given its font at PX pixels (item views draw their rows in it: a style sheet's font-size does not reach
+   them). */
+static void set_font_pixels(void *widget, int px)
+{
+    if (!qt_font_of || !qt_font_copy || !qt_font_set_pixels || !qt_set_font || !qt_font_dtor) return;
+    void *font[4] = {0};   /* QFont: a pointer and the resolve mask */
+    qt_font_copy(font, qt_font_of(widget));
+    qt_font_set_pixels(font, px);
+    qt_set_font(widget, font);
+    qt_font_dtor(font);
+}
+
+/* Studio Settings' parts under DIALOG (SettingsDialog): its settings tree, the categories' table, the search field and
+   the splitter between them. tree is NULL in any other window. */
+typedef struct { void *tree, *table, *filter, *splitter; } SettingsParts;
+
+static SettingsParts settings_parts(void *dialog)
+{
+    SettingsParts p = {0};
+    if (!dialog || !qt_find_children || !qt_object_meta || !qt_class_name || !qt_from_utf8) return p;
+    void *name = NULL;
+    qt_from_utf8(&name, "", 0);
+    struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
+    qt_find_children(dialog, &name, qt_object_meta, &list, 1);
+    qt_string_dtor(&name);
+    for (int k = list->begin; k < list->end; k++) {
+        void *o = list->array[k];
+        const void *meta = ((const void *(*)(const void *))((*(void ***)o)[0]))(o);
+        const char *c = meta ? qt_class_name(meta) : "";
+        if (!strcmp(c, "SettingsDialog::SettingsTreeWidget")) p.tree = o;
+        else if (!strcmp(c, "QTableWidget")) p.table = o;
+        else if (!strcmp(c, "SettingsDialog::RobloxSettingsFilter")) p.filter = o;
+        else if (!strcmp(c, "QSplitter")) p.splitter = o;
+    }
+    list_release(list);
+    return p;
+}
+
+#define SHEET_MARK "\n/*sd*/"   /* where the app's rules begin in a style sheet */
+
+/* DIALOG's own style sheet with its text and buttons sized for PX pixels. */
+/* SHEET (a style sheet, edited in place, at most CAP bytes) with every font size in it made PX pixels: "font-size: 11px"
+   and the size in a "font:" shorthand ("font: bold 11pt ..."). A rule of the sheet's own with a type or name selector
+   (QPushButton#save { font: 11px }) is more specific than the "* { font-size }" added after it, which then never
+   reached that widget: Beta Features' Save and Cancel kept tiny text. */
+static void sheet_font_sizes(char *sheet, size_t cap, int px)
+{
+    char out[8192];
+    size_t o = 0;
+    const char *at = sheet;
+    while (*at && o + 32 < sizeof out) {
+        int is_font = !strncmp(at, "font-size", 9) || (!strncmp(at, "font", 4) && (at[4] == ':' || at[4] == ' '));
+        if (!is_font) { out[o++] = *at++; continue; }
+        const char *colon = strchr(at, ':'), *end = colon ? strpbrk(colon, ";}") : NULL;
+        if (!colon || !end) { out[o++] = *at++; continue; }
+        /* The declaration's name and colon as they are, then its value with each NUMBER(px|pt) replaced. */
+        while (at <= colon && o + 32 < sizeof out) out[o++] = *at++;
+        while (at < end && o + 32 < sizeof out) {
+            if ((*at >= '0' && *at <= '9') || (*at == '.' && at[1] >= '0' && at[1] <= '9')) {
+                const char *num = at;
+                while (at < end && ((*at >= '0' && *at <= '9') || *at == '.')) at++;
+                if (at + 1 < end + 1 && (!strncmp(at, "px", 2) || !strncmp(at, "pt", 2))) {
+                    o += snprintf(out + o, sizeof out - o, "%dpx", px);
+                    at += 2;
+                } else {
+                    while (num < at) out[o++] = *num++;
+                }
+            } else {
+                out[o++] = *at++;
+            }
+        }
+    }
+    out[o] = 0;
+    if (o < cap) memcpy(sheet, out, o + 1);
+}
+
+static void dialog_sheet(void *widget, int px)
+{
+    char css[8192], old[6144] = "";
+    if (qt_style_sheet) {
+        void *str = NULL;
+        qt_style_sheet(widget, &str);
+        const unsigned short *u = qt_utf16(&str);
+        if (u && *u) WideCharToMultiByte(CP_UTF8, 0, (const WCHAR *)u, -1, old, sizeof old, NULL, NULL);
+        qt_string_dtor(&str);
+    }
+    char *mine = strstr(old, SHEET_MARK);
+    if (mine) *mine = 0;
+    sheet_font_sizes(old, sizeof old, px);
+    snprintf(css, sizeof css, "%s" SHEET_MARK "\n* { font-size: %dpx; }\n"
+             "QPushButton { min-height: %dpx; padding: %dpx %dpx; }\n"
+             "QCheckBox::indicator, QRadioButton::indicator { width: %dpx; height: %dpx; }\n",
+             old, px, px * 2, px / 4, px, px, px);
+    void *str = NULL;
+    qt_from_utf8(&str, css, -1);
+    qt_set_style_sheet(widget, &str);
+    qt_string_dtor(&str);
+}
+
+/* Every widget under DIALOG with its text at PX pixels, for a window the app shows as a tab: the dialog's own style
+   sheet does not reach a widget with a font or a font-size of its own (Beta Features had three sizes of text). */
+static void fonts_everywhere(void *dialog, int px)
+{
+    if (!dialog || !qt_find_children || !qt_widget_meta || !qt_from_utf8) return;
+    void *name = NULL;
+    qt_from_utf8(&name, "", 0);
+    struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
+    qt_find_children(dialog, &name, qt_widget_meta, &list, 1);
+    qt_string_dtor(&name);
+    for (int k = list->begin; k < list->end; k++) {
+        void *o = list->array[k];
+        set_font_pixels(o, px);
+        if (!qt_style_sheet || !qt_set_style_sheet || !qt_utf16) continue;
+        char old[3072] = "", css[4096];
+        void *str = NULL;
+        qt_style_sheet(o, &str);
+        const unsigned short *u = qt_utf16(&str);
+        int len = u && *u ? WideCharToMultiByte(CP_UTF8, 0, (const WCHAR *)u, -1, old, sizeof old, NULL, NULL) : 0;
+        qt_string_dtor(&str);
+        if (len <= 1) continue;
+        char *mine = strstr(old, SHEET_MARK);   /* the size from an earlier fit is replaced, not piled up */
+        if (mine) *mine = 0;
+        sheet_font_sizes(old, sizeof old, px);
+        snprintf(css, sizeof css, strchr(old, '{') ? "%s" SHEET_MARK "\n* { font-size: %dpx; }\n"
+                                                   : "* { %s }" SHEET_MARK "\n* { font-size: %dpx; }\n", old, px);
+        void *sheet = NULL;
+        qt_from_utf8(&sheet, css, -1);
+        qt_set_style_sheet(o, &sheet);
+        qt_string_dtor(&sheet);
+    }
+    list_release(list);
+}
+
+/* Studio Settings, W pixels wide, laid out for a phone with its text at PX pixels (tuned on the emulator, 2026-11-14;
+   the app shows it as a tab of its own, as wide as the screen). On a desktop it is the categories in a column left of
+   the settings: on the phone's width that left the settings' values off the right edge, behind a scroll bar. So the
+   categories go above the settings (the splitter turned), as tall as their seven rows and no taller; the settings take
+   the whole width, names in the left half, values in the right; the rows and the search field grow with the text.
+   On a landscape screen (W wider than H) the categories stay in their column: above the settings they took the little
+   height there is. Any other dialog: nothing. */
+static void settings_layout(void *dialog, int px, int w, int h)
+{
+    SettingsParts p = settings_parts(dialog);
+    void *tree = p.tree, *table = p.table, *filter = p.filter, *splitter = p.splitter;
+    if (!tree) return;
+    int row = px * 17 / 10;
+    int wide = w > h;
+    if (splitter && qt_splitter_orient) qt_splitter_orient(splitter, wide ? 1 /* Qt::Horizontal */ : 2 /* Qt::Vertical */);
+    if (table) {
+        set_font_pixels(table, px);
+        void *vh = qt_table_vheader ? qt_table_vheader(table) : NULL;
+        if (vh && qt_default_section) qt_default_section(vh, row);
+        int rows = qt_table_rows ? qt_table_rows(table) : 7;
+        if (rows < 1 || rows > 20) rows = 7;
+        if (qt_set_min_height && qt_set_max_height) {
+            qt_set_min_height(table, row * 3);
+            qt_set_max_height(table, wide ? 16777215 /* QWIDGETSIZE_MAX */ : row * rows + 8);
+        }
+    }
+    if (filter) {
+        set_font_pixels(filter, px);
+        if (qt_set_min_height && qt_set_max_height) qt_set_min_height(filter, px * 2), qt_set_max_height(filter, px * 2);
+    }
+    set_font_pixels(tree, px);
+    /* The names' column is sized to its contents by Studio: made interactive first, or the width is not taken. */
+    void *header = qt_tree_header ? qt_tree_header(tree) : NULL;
+    if (header && qt_section_mode) qt_section_mode(header, 0, 0 /* QHeaderView::Interactive */);
+    if (qt_set_column_width) qt_set_column_width(tree, 0, wide ? w * 3 / 8 : w / 2);
+}
+
 /* Runs on Studio's UI thread. */
+/* ---- Frame cap ("framecap N"): Void Studio's low-battery cap (the app's Settings).
+   Studio draws through DXVK's DXGI swap chain. Its Present and Present1 are hooked in the vtables of DXVK's
+   swap chain classes (DxgiSwapChain and the DxgiSwapChainDispatcher wrapped around it), found through their
+   Itanium RTTI in dxgi.dll: the class name string, the typeinfo pointing at it, the vtable pointing at that
+   (no second D3D device made to read a vtable from: on a phone that is a second Vulkan device's memory).
+   With a cap on, a present comes at least 1/N s after the last one: Studio's render thread waits there, so
+   it renders no more often, and DXVK and the GPU driver have that much less to do. A present inside another
+   (the dispatcher calling the swap chain) is passed straight on. "framecap 0" turns it off; the hooks stay. */
+typedef long (__stdcall *PresentFn)(void *, unsigned, unsigned);
+typedef long (__stdcall *Present1Fn)(void *, unsigned, unsigned, const void *);
+static PresentFn cap_present[2];
+static Present1Fn cap_present1[2];
+static volatile LONG cap_interval_us;   /* 0: no cap */
+static volatile LONG cap_presents;      /* presents since the last "framecap" ask (Studio's frame count) */
+static LONGLONG cap_last, cap_freq;
+static DWORD cap_depth_tls = TLS_OUT_OF_INDEXES;
+static int cap_hooked;
+
+static void cap_pace(void)
+{
+    LONG interval = cap_interval_us;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (interval > 0 && cap_freq) {
+        LONGLONG step = cap_freq * interval / 1000000, due = cap_last + step;
+        if (now.QuadPart < due) {
+            DWORD ms = (DWORD)((due - now.QuadPart) * 1000 / cap_freq);
+            if (ms > 0) Sleep(ms > 1000 ? 1000 : ms);
+            QueryPerformanceCounter(&now);
+        }
+        /* The next one is due a step after this one was, unless this came late: then a step after now. */
+        cap_last = now.QuadPart > due + step ? now.QuadPart : (due > now.QuadPart ? now.QuadPart : due);
+    } else {
+        cap_last = now.QuadPart;
+    }
+}
+
+static int cap_enter(void)
+{
+    uintptr_t depth = (uintptr_t)TlsGetValue(cap_depth_tls);
+    TlsSetValue(cap_depth_tls, (void *)(depth + 1));
+    return depth == 0;
+}
+
+static void cap_leave(void)
+{
+    TlsSetValue(cap_depth_tls, (void *)((uintptr_t)TlsGetValue(cap_depth_tls) - 1));
+}
+
+#define CAP_HOOKS(i) \
+static long __stdcall cap_present_##i(void *self, unsigned sync, unsigned flags) \
+{ \
+    if (cap_enter() && !(flags & 1 /* DXGI_PRESENT_TEST */)) { InterlockedIncrement(&cap_presents); cap_pace(); } \
+    long hr = cap_present[i](self, sync, flags); \
+    cap_leave(); \
+    return hr; \
+} \
+static long __stdcall cap_present1_##i(void *self, unsigned sync, unsigned flags, const void *params) \
+{ \
+    if (cap_enter() && !(flags & 1)) { InterlockedIncrement(&cap_presents); cap_pace(); } \
+    long hr = cap_present1[i](self, sync, flags, params); \
+    cap_leave(); \
+    return hr; \
+}
+CAP_HOOKS(0)
+CAP_HOOKS(1)
+
+/* The vtable (its first function slot) of the dxgi.dll class whose Itanium typeinfo name is NAME, or NULL. */
+static void **cap_find_vtable(HMODULE dll, const char *name)
+{
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)dll;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)((char *)dll + dos->e_lfanew);
+    unsigned char *base = (unsigned char *)dll;
+    size_t size = nt->OptionalHeader.SizeOfImage, len = strlen(name) + 1;
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    uintptr_t str = 0;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections && !str; i++) {
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) continue;
+        unsigned char *p = base + sec[i].VirtualAddress, *end = p + sec[i].Misc.VirtualSize;
+        for (; p + len <= end; p++)
+            if (*p == (unsigned char)name[0] && !memcmp(p, name, len) && (p == base || p[-1] == 0)) { str = (uintptr_t)p; break; }
+    }
+    if (!str) return NULL;
+    /* typeinfo: {vptr, name, ...}; vtable: {offset to top = 0, &typeinfo, functions...}. */
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) continue;
+        uintptr_t *p = (uintptr_t *)(base + sec[i].VirtualAddress), *end = (uintptr_t *)(base + sec[i].VirtualAddress + sec[i].Misc.VirtualSize);
+        for (uintptr_t *q = p + 1; q < end; q++) {
+            if (*q != str) continue;
+            uintptr_t typeinfo = (uintptr_t)(q - 1);
+            for (int j = 0; j < nt->FileHeader.NumberOfSections; j++) {
+                if (sec[j].Characteristics & IMAGE_SCN_MEM_EXECUTE) continue;
+                uintptr_t *r = (uintptr_t *)(base + sec[j].VirtualAddress), *rend = (uintptr_t *)(base + sec[j].VirtualAddress + sec[j].Misc.VirtualSize);
+                for (uintptr_t *v = r + 1; v + 1 < rend; v++)
+                    if (*v == typeinfo && v[-1] == 0 && v[1] >= (uintptr_t)base && v[1] < (uintptr_t)base + size)
+                        return (void **)(v + 1);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void *cap_patch(void **slot, void *hook)
+{
+    DWORD old;
+    void *orig = *slot;
+    if (orig == hook || !VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) return orig;
+    *slot = hook;
+    VirtualProtect(slot, sizeof *slot, old, &old);
+    return orig;
+}
+
+static int cap_install(void)
+{
+    if (cap_hooked) return cap_hooked;
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!dxgi) return 0;
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    cap_freq = f.QuadPart;
+    if (cap_depth_tls == TLS_OUT_OF_INDEXES) cap_depth_tls = TlsAlloc();
+    const char *names[2] = {"N4dxvk23DxgiSwapChainDispatcherE", "N4dxvk13DxgiSwapChainE"};
+    PresentFn hooks[2] = {cap_present_0, cap_present_1};
+    Present1Fn hooks1[2] = {cap_present1_0, cap_present1_1};
+    int found = 0;
+    for (int i = 0; i < 2; i++) {
+        void **vt = cap_find_vtable(dxgi, names[i]);
+        if (!vt) continue;
+        /* IUnknown 3, IDXGIObject 4, IDXGIDeviceSubObject 1: Present is slot 8; Present1 slot 22 (IDXGISwapChain1). */
+        cap_present[i] = (PresentFn)cap_patch(&vt[8], (void *)hooks[i]);
+        cap_present1[i] = (Present1Fn)cap_patch(&vt[22], (void *)hooks1[i]);
+        found |= 1 << i;
+    }
+    cap_hooked = found;
+    return found;
+}
+
 static void run(const char *cmd)
 {
     outlen = 0;
     out[0] = 0;
     nwindows = 0;
     main_window = NULL;
-    main_area = 0;
+    main_area = 0; main_named = 0;
     EnumWindows(collect, 0);
     if (!strcmp(cmd, "read")) {
         int shown = 0;
@@ -1179,8 +1768,105 @@ static void run(const char *cmd)
                     if (strncmp(cls, "Qtitan", 6) && !strstr(cls, "Dock") && !strstr(cls, "Script")) continue;
                     emit("%s\"%s\"", shown++ ? "," : "", cls);
                 }
+                list_release(list);
             }
             emit("]}");
+        }
+        emit("]}\n");
+    } else if (!strncmp(cmd, "framecap ", 9)) {
+        /* framecap N: Studio's frame rate capped at N (1-240), 0 = no cap; "?" only asks. Answers whether the hooks
+           are in (bit 1 the dispatcher, bit 2 the swap chain) and the presents counted since the last "?". */
+        int fps = -1;
+        if (cmd[9] != '?') fps = atoi(cmd + 9);
+        int hooked = cap_install();
+        if (fps >= 0) InterlockedExchange(&cap_interval_us, fps >= 1 && fps <= 240 ? 1000000 / fps : 0);
+        /* (Only "?" takes the count: the app's own resends of the cap must not reset it under a measurement.) */
+        emit("{\"ok\":%s,\"hooked\":%d,\"cap\":%ld,\"presents\":%ld}\n", hooked ? "true" : "false", hooked,
+             cap_interval_us ? 1000000 / cap_interval_us : 0,
+             fps < 0 ? InterlockedExchange(&cap_presents, 0) : cap_presents);
+    } else if (!strcmp(cmd, "imfocus")) {
+        /* imfocus: whether the focus is on something that takes typed text (a Luau TextBox in a plugin window, the
+           Assistant's chat box...): Qt's focus object asked for Qt::ImEnabled, as Qt's own Windows input context
+           asks before it lets an IME type there. The app shows Android's keyboard for it. */
+        HMODULE core = GetModuleHandleW(L"Qt5Core.dll"), gui = GetModuleHandleW(L"Qt5Gui.dll");
+        typedef void *(*FocusObjectFn)(void);
+        typedef void (*QueryCtorFn)(void *, int);
+        typedef void *(*QueryValueFn)(const void *, void *, int);
+        typedef char (*SendEventFn)(void *, void *);
+        typedef char (*VariantBoolFn)(const void *);
+        typedef void (*VariantDtorFn)(void *);
+        typedef void (*QueryDtorFn)(void *);
+        FocusObjectFn focus_object = gui ? (FocusObjectFn)(void *)GetProcAddress(gui, "?focusObject@QGuiApplication@@SAPEAVQObject@@XZ") : NULL;
+        QueryCtorFn query_ctor = gui ? (QueryCtorFn)(void *)GetProcAddress(gui,
+            "??0QInputMethodQueryEvent@@QEAA@V?$QFlags@W4InputMethodQuery@Qt@@@@@Z") : NULL;
+        QueryValueFn query_value = gui ? (QueryValueFn)(void *)GetProcAddress(gui,
+            "?value@QInputMethodQueryEvent@@QEBA?AVQVariant@@W4InputMethodQuery@Qt@@@Z") : NULL;
+        QueryDtorFn query_dtor = gui ? (QueryDtorFn)(void *)GetProcAddress(gui, "??1QInputMethodQueryEvent@@UEAA@XZ") : NULL;
+        SendEventFn send_event = core ? (SendEventFn)(void *)GetProcAddress(core,
+            "?sendEvent@QCoreApplication@@SA_NPEAVQObject@@PEAVQEvent@@@Z") : NULL;
+        VariantBoolFn variant_bool = core ? (VariantBoolFn)(void *)GetProcAddress(core, "?toBool@QVariant@@QEBA_NXZ") : NULL;
+        VariantDtorFn variant_dtor = core ? (VariantDtorFn)(void *)GetProcAddress(core, "??1QVariant@@QEAA@XZ") : NULL;
+        HWND f = GetFocus();
+        char cls[128] = "";
+        if (f) GetClassNameA(f, cls, sizeof cls);
+        void *obj = focus_object ? focus_object() : NULL;
+        const void *meta = obj ? ((const void *(*)(const void *))((*(void ***)obj)[0]))(obj) : NULL;
+        int enabled = -1;
+        if (obj && query_ctor && query_value && query_dtor && send_event && variant_bool && variant_dtor) {
+            /* QInputMethodQueryEvent is 40 bytes in Qt 5.15 (QEvent 24, queries 4, a QVector); room to spare. */
+            unsigned char ev[128] __attribute__((aligned(16))) = {0};
+            unsigned char var[32] __attribute__((aligned(16))) = {0};
+            query_ctor(ev, 0x1);   /* Qt::ImEnabled */
+            send_event(obj, ev);
+            query_value(ev, var, 0x1);
+            enabled = variant_bool(var) ? 1 : 0;
+            variant_dtor(var);
+            query_dtor(ev);
+        }
+        emit("{\"hwnd\":%llu,\"wclass\":\"%s\",\"qclass\":\"%s\",\"enabled\":%d}\n", (unsigned long long)(uintptr_t)f, cls,
+             meta && qt_class_name ? qt_class_name(meta) : "", enabled);
+    } else if (!strncmp(cmd, "winfo ", 6)) {
+        /* Debugging: winfo HWND: the window's Qt class, its size limits and its Win32 children. */
+        unsigned long long id = 0;
+        HWND h = sscanf(cmd + 6, "%llu", &id) == 1 ? (HWND)(uintptr_t)id : NULL;
+        void *w = h && IsWindow(h) && qt_find ? qt_find((uintptr_t)h) : NULL;
+        const void *meta = w ? ((const void *(*)(const void *))((*(void ***)w)[0]))(w) : NULL;
+        emit("{\"class\":\"%s\"", meta && qt_class_name ? qt_class_name(meta) : "");
+        if (w && qt_min_w && qt_min_h && qt_max_w && qt_max_h)
+            emit(",\"min\":[%d,%d],\"max\":[%d,%d]", qt_min_w(w), qt_min_h(w), qt_max_w(w), qt_max_h(w));
+        emit(",\"children\":[");
+        int n = 0;
+        for (HWND c = h ? GetWindow(h, GW_CHILD) : NULL; c && n < 32; c = GetWindow(c, GW_HWNDNEXT), n++) {
+            char cls[128] = "";
+            RECT r = {0};
+            GetClassNameA(c, cls, sizeof cls);
+            GetWindowRect(c, &r);
+            emit("%s[\"%s\",%ld,%ld,%ld,%ld]", n ? "," : "", cls, r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
+        emit("]}\n");
+    } else if (!strncmp(cmd, "widgets ", 8)) {
+        /* Debugging: widgets HWND: every object under that window, its class and (widgets) its rectangle on screen,
+           for working out a dialog's layout ("dialogscale" restyles it). */
+        unsigned long long id = 0;
+        void *root = sscanf(cmd + 8, "%llu", &id) == 1 && qt_find ? qt_find((uintptr_t)id) : NULL;
+        emit("{\"objects\":[");
+        if (root && qt_find_children && qt_object_meta && qt_class_name) {
+            void *name = NULL;
+            qt_from_utf8(&name, "", 0);
+            struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
+            qt_find_children(root, &name, qt_object_meta, &list, 1);
+            qt_string_dtor(&name);
+            int shown = 0;
+            for (int k = list->begin; k < list->end && shown < 400; k++) {
+                void *o = list->array[k];
+                const void *meta = ((const void *(*)(const void *))((*(void ***)o)[0]))(o);
+                const char *cls = meta ? qt_class_name(meta) : "?";
+                void *iface = qt_query ? qt_query(o) : NULL;
+                int r[4] = {0};
+                if (iface) VCALL(iface, V_RECT, RectFn)(iface, r);
+                emit("%s[\"%s\",%d,%d,%d,%d]", shown++ ? "," : "", cls, r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1);
+            }
+            list_release(list);
         }
         emit("]}\n");
     } else if (!strcmp(cmd, "docpanels") || !strcmp(cmd, "widgetpanels")) {
@@ -1237,7 +1923,7 @@ static void run(const char *cmd)
         if (window && qtn_activate) qtn_activate(panel);
         /* The keyboard focus in it too (Studio's active script follows it): left in Studio's window, Studio went
            back to the place. */
-        void *pw = window && qtn_widget ? qtn_widget(panel) : NULL;
+        void *pw = window && qtn_widget_of ? qtn_widget(panel) : NULL;
         if (top && qt_activate_window) qt_activate_window(top);
         if (pw && qt_set_focus) qt_set_focus(pw);
         emit("{\"ok\":%s}\n", window ? "true" : "false");
@@ -1305,6 +1991,9 @@ static void run(const char *cmd)
         } else if (!strncmp(cmd + 5, "bar ", 4)) {
             n = sscanf(cmd + 9, "%d %127[^\n]", &h, name) == 2;
             strcpy(op, "bar");
+        } else if (!strncmp(cmd + 5, "font ", 5)) {
+            n = sscanf(cmd + 10, "%d %127[^\n]", &h, name) == 2;
+            strcpy(op, "font");
         } else if (!strncmp(cmd + 5, "move ", 5)) {
             n = sscanf(cmd + 10, "%d %d %127[^\n]", &x, &y, name) == 3;
             strcpy(op, "move");
@@ -1318,6 +2007,27 @@ static void run(const char *cmd)
         int count = n ? panel_list(qtn_widget_list, panels, 64) : 0;
         for (int i = 0; i < count && !panel; i++)
             if (caption_starts(panels[i], name)) panel = panels[i];
+        /* Or NAME is the objectName of the panel or of a widget inside it (Team Create's chat:
+           "teamCreateChatPanel", whatever its caption says in the user's language). */
+        void *named = NULL;
+        if (!panel && n && !strchr(name, ' ')) {
+            named = object_named(name);
+            for (int i = 0; named && i < count && !panel; i++)
+                if (panel_holds(panels[i], named)) panel = panels[i];
+        }
+        /* Not a Qtitan panel but a plain QDockWidget (Team Create's chat): floated with Qt's own setFloating. */
+        if (!panel && named) {
+            void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)named)[1]);
+            void *dock = NULL;
+            for (void *w = cast(named, "QWidget") && qt_parent ? named : NULL; w && !dock; w = qt_parent(w)) {
+                void *(*wcast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)w)[1]);
+                if (wcast(w, "QDockWidget")) dock = w;
+            }
+            if (dock) {
+                tool_dock_widget(dock, op, x, y, w, h);
+                return;
+            }
+        }
         void *manager = panel ? panel_manager() : NULL;
         void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
         void *widget = panel ? qtn_widget(panel) : NULL;
@@ -1402,6 +2112,29 @@ static void run(const char *cmd)
                     qt_set_fixed_size(list->array[k], side, side);
                     if (qt_set_icon_size) qt_set_icon_size(list->array[k], icon);
                 }
+                list_release(list);
+            }
+        } else if (!strcmp(op, "font")) {
+            /* tool font PX NAME: the panel's text drawn at PX pixels (its own style sheet "* { font-size }"; Qt lays
+               its rows out again for it). The same size again does nothing: fill.py repeats it at every park, and
+               each new style sheet re-polishes the whole panel. */
+            ok = h >= 8 && h <= 96 && qt_set_style_sheet && qt_from_utf8;
+            char css[512];
+            snprintf(css, sizeof css, "* { font-size: %dpx; }\n", h);
+            if (ok && qt_style_sheet) {
+                char old[512] = "";
+                void *str = NULL;
+                qt_style_sheet(widget, &str);
+                const unsigned short *u = qt_utf16(&str);
+                if (u && *u) WideCharToMultiByte(CP_UTF8, 0, (const WCHAR *)u, -1, old, sizeof old, NULL, NULL);
+                qt_string_dtor(&str);
+                if (!strcmp(old, css)) ok = 2;
+            }
+            if (ok == 1) {
+                void *str = NULL;
+                qt_from_utf8(&str, css, -1);
+                qt_set_style_sheet(widget, &str);
+                qt_string_dtor(&str);
             }
         } else if (!strcmp(op, "dock")) {
             if (qtn_set_allow_docking) qtn_set_allow_docking(manager, 1);
@@ -1477,9 +2210,19 @@ static void run(const char *cmd)
             HWND shown_hwnd = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
             if (shown_hwnd) RedrawWindow(shown_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         } else if (!strcmp(op, "park") && app_shown(panel) && !(hwnd && w > 100 && h > 100 && panel_slot(panel) >= 0
-                   && (made_size[panel_slot(panel)][0] != w || made_size[panel_slot(panel)][1] != h))) {
-            /* Made already: left alone, unless it was made for another size (the phone turned). */
+                   && (made_size[panel_slot(panel)][0] != w || made_size[panel_slot(panel)][1] != h))
+                   && !window_off_size(hwnd, w, h)) {
+            /* Made already: left alone, unless it was made for another size (the phone turned). Still moved (not
+               remade) to X, Y when it is elsewhere on the screen: the strip moves when the X screen is re-fitted
+               (the tools row shown or hidden), and a panel the app had shown stayed in the old place, its edge
+               inside Studio's window, where the app's crop of the 3D view showed it (a dark bar on the right). */
             (void)wnd_away;
+            int slot = panel_slot(panel);
+            RECT at;
+            if (hwnd && slot >= 0 && frame_off[slot].x > -10000 && GetWindowRect(hwnd, &at) && at.left < AWAY_X - 100
+                    && (at.left != x + frame_off[slot].x || at.top != y + frame_off[slot].y))
+                SetWindowPos(hwnd, NULL, x + frame_off[slot].x, y + frame_off[slot].y, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         } else if (!strcmp(op, "park") && w > 100 && h > 100) {
             /* Its window made now at X, Y: its own place in the panel strip right of Studio's window, where it stays
                (each tab only changes the app's crop, nothing to paint). Places of their own: floated onto one
@@ -1562,7 +2305,7 @@ static void run(const char *cmd)
             return;
         }
         emit("{\"items\":[");
-        emit_actions(plugins, -1);
+        emit_actions(plugins, -1, NULL);
         emit("]}\n");
     } else if (!strncmp(cmd, "menupress ", 10)) {
         /* menupress MENU|NAME[|NAME...]: that menu bar item's action pressed, as a click on it would, without the menu
@@ -1580,6 +2323,113 @@ static void run(const char *cmd)
             PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_PRESS);
         }
         emit("{\"ok\":%s,\"enabled\":%s}\n", enabled && qt_action_trigger ? "true" : "false", enabled ? "true" : "false");
+    } else if (!strcmp(cmd, "pluginactions") || !strncmp(cmd, "pluginaction ", 13)) {
+        /* pluginactions: every plugin action (PluginQAction, built-in plugins' too), whether or not a menu or toolbar
+           shows it: {"actions":[{"name":objectName,"text":..,"checked":b|null}]}.
+           pluginaction SUFFIX: the one whose objectName ends with SUFFIX pressed, as menupress does (Studio's
+           Assistant: its own action opens and closes its panel; no menu of the mobile layout has it): {"ok":b}. */
+        collect_plugin_actions();
+        int list = cmd[12] == 's';
+        const char *want = list ? "" : cmd + 13;
+        size_t wn = strlen(want);
+        void *found = NULL;
+        if (list) emit("{\"actions\":[");
+        for (int i = 0, shown = 0; i < nplugin_actions && !found; i++) {
+            void *name = NULL;
+            qt_object_name(plugin_actions[i], &name);
+            const unsigned short *s = qt_utf16(&name);
+            size_t len = 0;
+            while (s && s[len]) len++;
+            if (list) {
+                emit("%s{\"name\":", shown++ ? "," : "");
+                emit_utf16(s);
+                void *text = NULL;
+                if (qt_action_text) qt_action_text(plugin_actions[i], &text);
+                emit(",\"text\":");
+                emit_utf16(qt_action_text ? qt_utf16(&text) : NULL);
+                if (qt_action_text) qt_string_dtor(&text);
+                int checkable = qt_action_checkable && qt_action_checked && qt_action_checkable(plugin_actions[i]);
+                emit(",\"checked\":%s}", checkable ? (qt_action_checked(plugin_actions[i]) ? "true" : "false") : "null");
+            } else if (wn && len >= wn) {
+                size_t k = 0;
+                while (k < wn && s[len - wn + k] == (unsigned char)want[k]) k++;
+                if (k == wn) found = plugin_actions[i];
+            }
+            qt_string_dtor(&name);
+        }
+        if (list) {
+            emit("]}\n");
+        } else {
+            int ok = found && qt_action_trigger && main_window && (!qt_action_enabled || qt_action_enabled(found));
+            if (ok) {
+                deferred_action = found;
+                PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_PRESS);
+            }
+            emit("{\"ok\":%s}\n", ok ? "true" : "false");
+        }
+    } else if (!strncmp(cmd, "qactions ", 9) || !strncmp(cmd, "qaction ", 8)) {
+        /* qactions TEXT: every object under Studio's windows whose objectName, or action text, contains TEXT (ASCII,
+           any case): {"found":[{"name":..,"text":..|null,"action":b,"checked":b|null}]} (at most 64).
+           qaction NAME: the QAction whose objectName or text is NAME pressed, as menupress does: {"ok":b}. */
+        int list = cmd[7] == 's';
+        const char *want = cmd + (list ? 9 : 8);
+        size_t wn = strlen(want);
+        void *found = NULL;
+        int shown = 0;
+        if (list) emit("{\"found\":[");
+        for (int w = 0; w < nwindows && !found && wn && qt_find && qt_find_children && qt_object_meta && qt_object_name
+                && qt_null_string; w++) {
+            void *root = qt_find((uintptr_t)windows[w]);
+            if (!root) continue;
+            const void *any = qt_null_string;
+            ListData *objs = (ListData *)qt_list_null;
+            qt_find_children(root, &any, qt_object_meta, &objs, 1 /* Qt::FindChildrenRecursively */);
+            for (int k = objs->begin; k < objs->end && !found && shown < 64; k++) {
+                void *o = objs->array[k];
+                void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)o)[1]);
+                int is_action = cast(o, "QAction") != NULL;
+                void *name = NULL, *text = NULL;
+                qt_object_name(o, &name);
+                if (is_action && qt_action_text) qt_action_text(o, &text);
+                const unsigned short *fields[2] = {qt_utf16(&name), is_action && qt_action_text ? qt_utf16(&text) : NULL};
+                int match = 0;
+                for (int f = 0; f < 2 && !match; f++) {
+                    const unsigned short *s = fields[f];
+                    size_t len = 0;
+                    while (s && s[len]) len++;
+                    for (size_t at = 0; !match && s && at + wn <= len; at++) {
+                        if (!list && at) break;   /* qaction: the whole name only */
+                        size_t i = 0;
+                        while (i < wn && s[at + i] < 0x80 && tolower(s[at + i]) == tolower((unsigned char)want[i])) i++;
+                        match = i == wn && (list || len == wn);
+                    }
+                }
+                if (match && list) {
+                    emit("%s{\"name\":", shown++ ? "," : "");
+                    emit_utf16(fields[0]);
+                    emit(",\"text\":");
+                    if (fields[1]) emit_utf16(fields[1]); else emit("null");
+                    int checkable = is_action && qt_action_checkable && qt_action_checked && qt_action_checkable(o);
+                    emit(",\"action\":%s,\"checked\":%s}", is_action ? "true" : "false",
+                         checkable ? (qt_action_checked(o) ? "true" : "false") : "null");
+                } else if (match && is_action) {
+                    found = o;
+                }
+                qt_string_dtor(&name);
+                if (is_action && qt_action_text) qt_string_dtor(&text);
+            }
+            list_release(objs);
+        }
+        if (list) {
+            emit("]}\n");
+        } else {
+            int ok = found && qt_action_trigger && main_window && (!qt_action_enabled || qt_action_enabled(found));
+            if (ok) {
+                deferred_action = found;
+                PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_PRESS);
+            }
+            emit("{\"ok\":%s}\n", ok ? "true" : "false");
+        }
     } else if (!strcmp(cmd, "popups")) {
         /* Studio's popups up now other than menus (Explorer's Insert Object list, from its "+"; put in its panel,
            studio_widget_move): {"popups":[[x,y,w,h]]}. The app shows them with the panel. */
@@ -1605,7 +2455,9 @@ static void run(const char *cmd)
             void *w = qtn_widget(panels[i]);
             if (!w || qt_window_of(w) == main_widget || !panel_rect(panels[i], r)) continue;
             if (caption_starts(panels[i], "Explorer") || caption_starts(panels[i], "Properties")
-                    || caption_starts(panels[i], "Output")) continue;
+                    || caption_starts(panels[i], "Output") || caption_starts(panels[i], "Assistant")
+                    || caption_starts(panels[i], "Toolbox") || caption_starts(panels[i], "Asset Manager")
+                    || caption_starts(panels[i], "Comments")) continue;
             const void *caption = qtn_caption ? qtn_caption(panels[i]) : NULL;
             if (!caption) continue;
             emit(shown++ ? "," : "");
@@ -1702,7 +2554,7 @@ static void run(const char *cmd)
         if (place && qtn_activate) qtn_activate(place);
         /* The keyboard focus there too: Studio's active script follows it, and with the script window left in the
            panel strip (not hidden) the focus stayed in it, so the place's tab still showed the script. */
-        void *pw = place && qtn_widget ? qtn_widget(place) : NULL;
+        void *pw = place && qtn_widget_of ? qtn_widget(place) : NULL;
         void *pwin = pw && qt_window_of ? qt_window_of(pw) : NULL;
         /* A script's own window, stacked with the others' in the script place: on top (Qt's raise left the X
            stacking as it was). */
@@ -1738,6 +2590,64 @@ static void run(const char *cmd)
             emit("%s[%d,%d,%d,%d,%d]", k ? "," : "", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1, VCALL(pi, V_ROLE, RoleFn)(pi));
         }
         emit("]}\n");
+    } else if (!strcmp(cmd, "frame")) {
+        /* frame: Wine's window frames (title bars, borders, the caption X) dark and flat, in Studio's colours, the
+           caption in Builder Sans. Wine 11 draws frames the classic way, from system colours and the non-client
+           metrics, not from the theme's pictures, so this is what restyles them. Applied for the whole prefix (and
+           saved in its registry, SPIF_UPDATEINIFILE), live: Wine redraws every frame. Wine's own dialogs follow
+           the same colours (light text on dark). Run once a Studio start; repeating it changes nothing. */
+        static const int elements[] = {
+            COLOR_SCROLLBAR, COLOR_BACKGROUND, COLOR_ACTIVECAPTION, COLOR_INACTIVECAPTION, COLOR_MENU, COLOR_WINDOW,
+            COLOR_WINDOWFRAME, COLOR_MENUTEXT, COLOR_WINDOWTEXT, COLOR_CAPTIONTEXT, COLOR_ACTIVEBORDER,
+            COLOR_INACTIVEBORDER, COLOR_APPWORKSPACE, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_BTNFACE,
+            COLOR_BTNSHADOW, COLOR_GRAYTEXT, COLOR_BTNTEXT, COLOR_INACTIVECAPTIONTEXT, COLOR_BTNHIGHLIGHT,
+            COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_INFOTEXT, COLOR_INFOBK, COLOR_HOTLIGHT,
+            COLOR_GRADIENTACTIVECAPTION, COLOR_GRADIENTINACTIVECAPTION, COLOR_MENUHILIGHT, COLOR_MENUBAR};
+        const COLORREF bar = RGB(43, 45, 51), deep = RGB(31, 32, 37), text = RGB(230, 230, 232),
+                       white = RGB(255, 255, 255), blue = RGB(51, 95, 255);
+        /* (The 3D edge colours are the bar's own: the caption's X box and other classic edges draw flat.) */
+        const COLORREF colors[] = {
+            bar, deep, bar, bar, bar, deep,
+            RGB(70, 72, 80), text, text, white, bar,
+            bar, deep, blue, white, bar,
+            bar, RGB(140, 142, 150), white, RGB(170, 172, 180), bar,
+            bar, bar, text, bar, blue,
+            bar, bar, blue, bar};
+        int n = (int)(sizeof elements / sizeof elements[0]), changed = 0;
+        for (int i = 0; i < n; i++)
+            if (GetSysColor(elements[i]) != colors[i]) changed = 1;
+        if (changed) SetSysColors(n, elements, colors);
+        /* Builder Sans from the installed Studio (this process's folder), for the captions. */
+        static int fonts;   /* (added once a Studio process: each add is another reference to it) */
+        WCHAR font[MAX_PATH + 64] = {0};
+        if (!fonts && GetModuleFileNameW(NULL, font, MAX_PATH)) {
+            WCHAR *slash = wcsrchr(font, L'\\');
+            if (slash) {
+                wcscpy(slash + 1, L"content\\fonts\\BuilderSans-Medium.otf");
+                fonts = AddFontResourceExW(font, 0, NULL);
+            }
+        }
+        NONCLIENTMETRICSW ncm;
+        memset(&ncm, 0, sizeof ncm);
+        ncm.cbSize = sizeof ncm;
+        int metrics = 0;
+        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0)) {
+            int before = ncm.iCaptionHeight;
+            /* A little taller than the theme's bar (a finger's), the text kept at its size, not bold. */
+            int want = (int)(abs(ncm.lfCaptionFont.lfHeight) * 2.2 + 0.5);
+            if (want > ncm.iCaptionHeight) ncm.iCaptionHeight = want;
+            if (fonts && (wcscmp(ncm.lfCaptionFont.lfFaceName, L"Builder Sans Medium") || ncm.lfCaptionFont.lfWeight != FW_NORMAL
+                          || ncm.iCaptionHeight != before)) {
+                wcscpy(ncm.lfCaptionFont.lfFaceName, L"Builder Sans Medium");
+                ncm.lfCaptionFont.lfWeight = FW_NORMAL;
+                wcscpy(ncm.lfSmCaptionFont.lfFaceName, L"Builder Sans Medium");
+                ncm.lfSmCaptionFont.lfWeight = FW_NORMAL;
+                metrics = SystemParametersInfoW(SPI_SETNONCLIENTMETRICS, sizeof ncm, &ncm,
+                                                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) ? 1 : -1;
+            }
+        }
+        emit("{\"ok\":true,\"colors\":%s,\"font\":%d,\"metrics\":%d,\"caption\":%d}\n", changed ? "true" : "false",
+             fonts, metrics, ncm.iCaptionHeight);
     } else if (!strncmp(cmd, "dialog ", 7)) {
         int w = 0, h = 0;
         HWND best = NULL;
@@ -1756,6 +2666,11 @@ static void run(const char *cmd)
                 long score = labs((r.right - r.left) - w) + labs((r.bottom - r.top) - h);
                 if (best_score < 0 || score < best_score) { best = windows[i]; best_score = score; }
             }
+        /* That X window is no shown Win32 window (a dialog closed, which Wine leaves on the X screen for a moment): not
+           some other window far from its size instead (a panel, read as Studio Settings when it was shown again). */
+        if (want_xid && best_score > 24 && best
+                && (unsigned long)(uintptr_t)GetPropA(best, "__wine_x11_whole_window") != want_xid)
+            best = NULL;
         void *iface = best ? iface_of(best) : NULL;
         if (!iface) {
             emit("{}\n");
@@ -1772,6 +2687,10 @@ static void run(const char *cmd)
         POINT origin = {0, 0};
         if (GetClientRect(best, &c) && ClientToScreen(best, &origin) && c.right > 0 && c.bottom > 0)
             emit(",\"client\":[%ld,%ld,%ld,%ld]", origin.x, origin.y, c.right, c.bottom);
+        /* Studio Settings, and the Assistant's own settings (its "..." menu, Settings: API keys, MCP servers, skills):
+           the app shows each as a tab of its own, not as a dialog over the place. "tab" names which. */
+        if (qt_find && settings_parts(qt_find((uintptr_t)best)).tree) emit(",\"settings\":true,\"tab\":\"studio\"");
+        else if (!wcscmp(title, L"Assistant Settings")) emit(",\"settings\":true,\"tab\":\"assistant\"");
         emit(",\"text\":[");
         dialog_items(iface, ROLE_STATICTEXT, 0);
         emit("],\"buttons\":[");
@@ -1779,6 +2698,177 @@ static void run(const char *cmd)
         emit("],\"checks\":[");
         dialog_items(iface, ROLE_CHECKBOX, 0);
         emit("]}\n");
+    } else if (!strncmp(cmd, "dialogscale ", 12)) {
+        /* dialogscale HWND PX MAXW MAXH [W H]: the dialog's text and buttons drawn at PX pixels (Qt lays the dialog out
+           again for it), the dialog no wider or taller than MAXW x MAXH (or made W x H: a large one, Studio Settings,
+           in the shape of the app's area, laid out for a phone: settings_layout), then centred where it was. Once a
+           dialog. */
+        unsigned long long id = 0;
+        int px = 0, maxw = 0, maxh = 0, want_w = 0, want_h = 0, ok = 0, seen = 0, free_slot = -1;
+        HWND h = NULL;
+        if (sscanf(cmd + 12, "%llu %d %d %d %d %d", &id, &px, &maxw, &maxh, &want_w, &want_h) >= 2)
+            h = (HWND)(uintptr_t)id;
+        for (int i = 0; i < 16; i++) {
+            if (scaled_dialogs[i] && !IsWindow(scaled_dialogs[i])) scaled_dialogs[i] = NULL;
+            if (h && scaled_dialogs[i] == h) seen = 1;
+            if (!scaled_dialogs[i] && free_slot < 0) free_slot = i;
+        }
+        void *widget = h && IsWindow(h) && qt_find ? qt_find((uintptr_t)h) : NULL;
+        /* Never a dock panel's window (Explorer, Properties, Output, a plugin's): one fill.py took for a dialog for a
+           moment as Studio started got the dialog's style sheet, its title bar in a 30-pixel font for good. */
+        if (widget && qtn_widget_list && qtn_top_window && qt_win_id) {
+            void *panels[64];
+            int n = panel_list(qtn_widget_list, panels, 64);
+            for (int i = 0; i < n && widget; i++) {
+                void *own = qtn_top_window(panels[i]);
+                if (own && (HWND)qt_win_id(own) == h) widget = NULL;
+            }
+        }
+        RECT before;
+        if (widget && !seen && px >= 8 && px <= 96 && qt_set_style_sheet && qt_from_utf8 && qt_adjust_size
+                && GetWindowRect(h, &before)) {
+            dialog_sheet(widget, px);
+            qt_adjust_size(widget);
+            RECT after;
+            if (want_w > 100 && want_h > 100 && qt_widget_resize) {
+                int size[2] = {want_w, want_h};
+                qt_widget_resize(widget, size);
+                settings_layout(widget, px, want_w, want_h);
+                if (!settings_parts(widget).tree) fonts_everywhere(widget, px);
+            } else if (GetWindowRect(h, &after) && qt_widget_resize && maxw > 0 && maxh > 0
+                    && (after.right - after.left > maxw || after.bottom - after.top > maxh)) {
+                int size[2] = {after.right - after.left > maxw ? maxw : after.right - after.left,
+                               after.bottom - after.top > maxh ? maxh : after.bottom - after.top};
+                qt_widget_resize(widget, size);
+            }
+            if (qt_widget_move && GetWindowRect(h, &after)) {
+                int at[2] = {(before.left + before.right) / 2 - (after.right - after.left) / 2,
+                             (before.top + before.bottom) / 2 - (after.bottom - after.top) / 2};
+                if (at[0] < 0) at[0] = 0;
+                if (at[1] < 0) at[1] = 0;
+                qt_widget_move(widget, at);
+            }
+            if (free_slot >= 0) scaled_dialogs[free_slot] = h;
+            ok = 1;
+        }
+        /* Studio Settings no longer modal: the app keeps it as a tab of its own, and the user goes to Explorer,
+           Properties or the place and back with it still open (fill.py moves it off the screen meanwhile). Its exec()
+           loop runs on; Qt's modal state is only its list of modal windows, which blocked input to every other window,
+           and the widget's modality (set while shown, Qt only applies it on the next show: hideModalWindow takes it off
+           that list now). Each time it is shown: Studio keeps the dialog, hidden, and exec() makes it modal again. */
+        if (widget && want_w > 100 && settings_parts(widget).tree && qt_set_modality && qt_window_handle && qt_hide_modal) {
+            void *window = qt_window_handle(widget);
+            qt_set_modality(widget, 0 /* Qt::NonModal */);
+            if (window) qt_hide_modal(window);
+            EnableWindow(main_window, TRUE);
+        }
+        RECT r = {0};
+        if (h && IsWindow(h)) GetWindowRect(h, &r);
+        emit("{\"ok\":%s,\"seen\":%s,\"rect\":[%ld,%ld,%ld,%ld]}\n", ok ? "true" : "false", seen ? "true" : "false",
+             r.left, r.top, r.right - r.left, r.bottom - r.top);
+    } else if (!strncmp(cmd, "objinfo ", 8)) {
+        /* objinfo NAME (debugging): the object with that objectName, its class and its widget parents' classes,
+           and which of the dock panels (if any) holds it: {"class":..,"parents":[..],"panel":N|-1}. */
+        void *obj = object_named(cmd + 8);
+        const char *(*class_name)(const void *) = (const char *(*)(const void *))(void *)GetProcAddress(
+            GetModuleHandleW(L"Qt5Core.dll"), "?className@QMetaObject@@QEBAPEBDXZ");
+        emit("{\"found\":%s", obj ? "true" : "false");
+        if (obj && class_name) {
+            const void *(*meta)(const void *) = (const void *(*)(const void *))((*(void ***)obj)[0]);
+            emit(",\"class\":\"%s\",\"parents\":[", class_name(meta(obj)));
+            void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)obj)[1]);
+            int k = 0;
+            for (void *w = cast(obj, "QWidget") && qt_parent ? qt_parent(obj) : NULL; w && k < 12; w = qt_parent(w), k++) {
+                const void *(*m)(const void *) = (const void *(*)(const void *))((*(void ***)w)[0]);
+                emit("%s\"%s\"", k ? "," : "", class_name(m(w)));
+            }
+            void *panels[64];
+            int n = panel_list(qtn_widget_list, panels, 64), at = -1;
+            for (int i = 0; i < n && at < 0; i++) if (panel_holds(panels[i], obj)) at = i;
+            emit("],\"panels\":%d,\"panel\":%d", n, at);
+        }
+        emit("}\n");
+    } else if (!strncmp(cmd, "scrollby ", 9)) {
+        /* scrollby X Y DY: the scroll area under screen point X,Y (a dialog's list: Beta Features, Studio Settings)
+           scrolled by DY pixels, as a finger dragging its content DY down. A wheel notch moved it a whole line at a
+           time (a jerk per 18 px of finger); this follows the finger. An item view is made to scroll by pixel first
+           (Qt's default is by item). {"ok":b,"moved":N}: ok false when there is no such area (the app uses the
+           wheel then). */
+        POINT pt = {0, 0};
+        int dy = 0, moved = 0, ok = 0;
+        if (sscanf(cmd + 9, "%ld %ld %d", &pt.x, &pt.y, &dy) == 3 && qt_find && qt_find_children && qt_widget_meta
+                && qt_vscrollbar && qt_slider_value && qt_slider_set && qt_slider_min && qt_slider_max && qt_query
+                && qt_from_utf8) {
+            HWND at = WindowFromPoint(pt), root = at ? GetAncestor(at, GA_ROOT) : NULL;
+            void *top = root ? qt_find((uintptr_t)root) : NULL;
+            void *best = NULL;
+            long best_area = 0;
+            if (top) {
+                void *none = NULL;
+                qt_from_utf8(&none, "", 0);
+                ListData *list = (ListData *)qt_list_null;
+                qt_find_children(top, &none, qt_widget_meta, (void *)&list, 1);
+                qt_string_dtor(&none);
+                for (int k = list->begin; k < list->end; k++) {
+                    void *w = list->array[k];
+                    void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)w)[1]);
+                    if (!cast(w, "QAbstractScrollArea")) continue;
+                    void *bar = qt_vscrollbar(w);
+                    if (!bar || qt_slider_max(bar) <= qt_slider_min(bar)) continue;
+                    void *wi = qt_query(w);
+                    if (!wi) continue;
+                    int r[4];
+                    VCALL(wi, V_RECT, RectFn)(wi, r);
+                    long area = (long)(r[2] - r[0] + 1) * (r[3] - r[1] + 1);
+                    if (pt.x < r[0] || pt.x > r[2] || pt.y < r[1] || pt.y > r[3] || area <= 0) continue;
+                    if (!best || area < best_area) { best = w; best_area = area; }
+                }
+                list_release(list);
+            }
+            if (best) {
+                void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)best)[1]);
+                if (qt_set_vscroll_mode && cast(best, "QAbstractItemView"))
+                    qt_set_vscroll_mode(best, 1 /* QAbstractItemView::ScrollPerPixel */);
+                void *bar = qt_vscrollbar(best);
+                int was = qt_slider_value(bar);
+                qt_slider_set(bar, was - dy);   /* (clamped by Qt) */
+                moved = qt_slider_value(bar) - was;
+                ok = 1;
+            }
+        }
+        emit("{\"ok\":%s,\"moved\":%d}\n", ok ? "true" : "false", moved);
+    } else if (!strncmp(cmd, "tabfit ", 7)) {
+        /* tabfit HWND PX W H: a window shown as a tab laid out again for a new shape of the app's area (the phone
+           turned). dialogscale does a dialog once; this is every time after. */
+        unsigned long long id = 0;
+        int px = 0, w = 0, h = 0, ok = 0;
+        HWND win = sscanf(cmd + 7, "%llu %d %d %d", &id, &px, &w, &h) == 4 ? (HWND)(uintptr_t)id : NULL;
+        void *widget = win && win != main_window && IsWindow(win) && qt_find ? qt_find((uintptr_t)win) : NULL;
+        if (widget && px >= 8 && px <= 96 && w > 100 && h > 100 && qt_set_style_sheet && qt_from_utf8 && qt_widget_resize) {
+            int size[2] = {w, h};
+            dialog_sheet(widget, px);
+            qt_widget_resize(widget, size);
+            settings_layout(widget, px, w, h);
+            if (!settings_parts(widget).tree) fonts_everywhere(widget, px);
+            ok = 1;
+        }
+        RECT r = {0};
+        if (win && IsWindow(win)) GetWindowRect(win, &r);
+        emit("{\"ok\":%s,\"rect\":[%ld,%ld,%ld,%ld]}\n", ok ? "true" : "false", r.left, r.top, r.right - r.left, r.bottom - r.top);
+    } else if (!strncmp(cmd, "modeless ", 9)) {
+        /* modeless HWND: a window the File menu opened, kept as a tab of the app's (fill.py): no longer modal, as Studio
+           Settings above, so the user can go to the place or a panel and back with it open. Each time it is shown. */
+        unsigned long long id = 0;
+        HWND h = sscanf(cmd + 9, "%llu", &id) == 1 ? (HWND)(uintptr_t)id : NULL;
+        void *widget = h && h != main_window && IsWindow(h) && qt_find ? qt_find((uintptr_t)h) : NULL;
+        int ok = widget && qt_set_modality && qt_window_handle && qt_hide_modal;
+        if (ok) {
+            void *window = qt_window_handle(widget);
+            qt_set_modality(widget, 0 /* Qt::NonModal */);
+            if (window) qt_hide_modal(window);
+            EnableWindow(main_window, TRUE);
+        }
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
     } else if (!strncmp(cmd, "popupat ", 8)) {
         POINT pt = {0, 0};
         int popup = 0;
@@ -1792,14 +2882,48 @@ static void run(const char *cmd)
         }
         emit("{\"popup\":%s}\n", popup ? "true" : "false");
     } else if (!strncmp(cmd, "idle ", 5)) {
-        if (qt_set_app_state) qt_set_app_state(cmd[5] == '1' ? QT_APP_INACTIVE : QT_APP_ACTIVE, 1);
-        emit("{\"ok\":%s}\n", qt_set_app_state ? "true" : "false");
+        int rest = cmd[5] == '1' || cmd[5] == '2', dark = cmd[5] == '2';
+        /* The monitor comes back on before the focus; it goes off after it. */
+        if (!dark && monitor_off) monitor_power(1);
+        if (qt_set_app_state) qt_set_app_state(rest ? QT_APP_INACTIVE : QT_APP_ACTIVE, 1);
+        if (dark && !monitor_off) monitor_power(0);
+        emit("{\"ok\":%s,\"monitor\":%s}\n", qt_set_app_state ? "true" : "false", monitor_sent ? "true" : "false");
     } else if (!strncmp(cmd, "hide ", 5)) {
         hide_menus = cmd[5] == '1';
         if (hide_menus)
             for (int i = 0; i < nwindows; i++)
                 if (windows[i] != main_window) hide_if_menu(windows[i]);
         emit("{\"ok\":true}\n");
+    } else if (!strncmp(cmd, "assistsize ", 11)) {
+        /* The Assistant's Settings dialog made W x H instead of its fixed 720 x 480 (0: off). The hook is installed
+           on the first call with W > 0. {"ok":b}: whether the function was found and hooked. */
+        int w = 0, h = 0;
+        sscanf(cmd + 11, "%d %d", &w, &h);
+        g_assist_w = w > 0 && h > 0 ? w : 0;
+        g_assist_h = w > 0 && h > 0 ? h : 0;
+        if (g_assist_w) install_assist_hook();
+        /* ok: the setFixedSize import was found and hooked. calls/hits: setFixedSize calls seen and 720 x 480 ones
+           rewritten (for checking, after a Studio update, that the hook still fires). */
+        emit("{\"ok\":%s,\"calls\":%ld,\"hits\":%ld}\n", g_assist_target ? "true" : "false",
+             (long)g_assist_calls, (long)g_assist_hits);
+    } else if (!strncmp(cmd, "closewin ", 9)) {
+        unsigned long long id = 0;
+        HWND w = sscanf(cmd + 9, "%llu", &id) == 1 ? (HWND)(uintptr_t)id : NULL;
+        DWORD pid = 0;
+        if (w && IsWindow(w)) GetWindowThreadProcessId(w, &pid);
+        int ok = pid == GetCurrentProcessId() && w != main_window && PostMessageW(w, WM_CLOSE, 0, 0);
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
+    } else if (!strncmp(cmd, "moveto ", 7)) {
+        /* moveto HWND X Y: a window moved through Win32 (Studio Settings behind another tab and back, fill.py). Moved
+           on the X screen alone, Wine put it back where Win32 had it, and Studio took the move only some 1.5 s later. */
+        unsigned long long id = 0;
+        int x = 0, y = 0, ok = 0;
+        RECT r = {0};
+        HWND h = sscanf(cmd + 7, "%llu %d %d", &id, &x, &y) == 3 ? (HWND)(uintptr_t)id : NULL;
+        if (h && IsWindow(h))
+            ok = SetWindowPos(h, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) && GetWindowRect(h, &r);
+        emit("{\"ok\":%s,\"rect\":[%ld,%ld,%ld,%ld]}\n", ok ? "true" : "false", r.left, r.top, r.right - r.left,
+             r.bottom - r.top);
     } else {
         emit("{}\n");
     }
@@ -1851,7 +2975,7 @@ static int request(const char *cmd)
 {
     nwindows = 0;
     main_window = NULL;
-    main_area = 0;
+    main_area = 0; main_named = 0;
     EnumWindows(collect, 0);
     if (!main_window) return 0;
     DWORD ui = GetWindowThreadProcessId(main_window, NULL);
@@ -1881,6 +3005,14 @@ static int resolve(void)
     qt_focus = (FocusFn)(void *)GetProcAddress(widgets, "?focusWidget@QApplication@@SAPEAVQWidget@@XZ");
     qt_set_app_state = (AppStateFn)(void *)GetProcAddress(gui, "?setApplicationState@QGuiApplicationPrivate@@SAXW4ApplicationState@Qt@@_N@Z");
     qt_parent = (ParentFn)(void *)GetProcAddress(widgets, "?parentWidget@QWidget@@QEBAPEAV1@XZ");
+    qt_vscrollbar = (void *(*)(const void *))(void *)GetProcAddress(widgets,
+        "?verticalScrollBar@QAbstractScrollArea@@QEBAPEAVQScrollBar@@XZ");
+    qt_slider_value = (int (*)(const void *))(void *)GetProcAddress(widgets, "?value@QAbstractSlider@@QEBAHXZ");
+    qt_slider_min = (int (*)(const void *))(void *)GetProcAddress(widgets, "?minimum@QAbstractSlider@@QEBAHXZ");
+    qt_slider_max = (int (*)(const void *))(void *)GetProcAddress(widgets, "?maximum@QAbstractSlider@@QEBAHXZ");
+    qt_slider_set = (void (*)(void *, int))(void *)GetProcAddress(widgets, "?setValue@QAbstractSlider@@QEAAXH@Z");
+    qt_set_vscroll_mode = (void (*)(void *, int))(void *)GetProcAddress(widgets,
+        "?setVerticalScrollMode@QAbstractItemView@@QEAAXW4ScrollMode@1@@Z");
     qt_action_icon = (ActionIconFn)(void *)GetProcAddress(widgets, "?icon@QAction@@QEBA?AVQIcon@@XZ");
     qt_widget_actions = (ActionsFn)(void *)GetProcAddress(widgets, "?actions@QWidget@@QEBA?AV?$QList@PEAVQAction@@@@XZ");
     qt_action_text = (ActionTextFn)(void *)GetProcAddress(widgets, "?text@QAction@@QEBA?AVQString@@XZ");
@@ -1902,7 +3034,7 @@ static int resolve(void)
     qt_pixmap_dtor = (DtorFn)(void *)GetProcAddress(gui, "??1QPixmap@@UEAA@XZ");
     HMODULE docking = GetModuleHandleW(L"QtitanDocking.dll");
     if (docking) {
-        qtn_widget = (PanelWidgetFn)(void *)GetProcAddress(docking, "?widget@DockWidgetPanel@Qtitan@@QEBAPEAVQWidget@@XZ");
+        qtn_widget_of = (PanelWidgetFn)(void *)GetProcAddress(docking, "?widget@DockWidgetPanel@Qtitan@@QEBAPEAVQWidget@@XZ");
         qtn_caption = (PanelCaptionFn)(void *)GetProcAddress(docking, "?caption@DockWidgetPanel@Qtitan@@QEBAAEBVQString@@XZ");
         qtn_active = (PanelActiveFn)(void *)GetProcAddress(docking, "?isActive@DockWidgetPanel@Qtitan@@QEBA_NXZ");
         qtn_manager = (PanelManagerFn)(void *)GetProcAddress(docking, "?dockManager@DockPanelBase@Qtitan@@QEBAPEAVDockPanelManager@2@XZ");
@@ -1942,10 +3074,27 @@ static int resolve(void)
     qt_frame_geometry = (int *(*)(const void *, int *))(void *)GetProcAddress(widgets,
             "?frameGeometry@QWidget@@QEBA?AVQRect@@XZ");
     qt_set_min_height = (SetIntFn)(void *)GetProcAddress(widgets, "?setMinimumHeight@QWidget@@QEAAXH@Z");
+    qt_set_max_height = (SetIntFn)(void *)GetProcAddress(widgets, "?setMaximumHeight@QWidget@@QEAAXH@Z");
+    qt_min_w = (int (*)(const void *))(void *)GetProcAddress(widgets, "?minimumWidth@QWidget@@QEBAHXZ");
+    qt_min_h = (int (*)(const void *))(void *)GetProcAddress(widgets, "?minimumHeight@QWidget@@QEBAHXZ");
+    qt_max_w = (int (*)(const void *))(void *)GetProcAddress(widgets, "?maximumWidth@QWidget@@QEBAHXZ");
+    qt_max_h = (int (*)(const void *))(void *)GetProcAddress(widgets, "?maximumHeight@QWidget@@QEBAHXZ");
+    qt_splitter_orient = (SetIntFn)(void *)GetProcAddress(widgets, "?setOrientation@QSplitter@@QEAAXW4Orientation@Qt@@@Z");
+    qt_table_vheader = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?verticalHeader@QTableView@@QEBAPEAVQHeaderView@@XZ");
+    qt_table_rows = (int (*)(const void *))(void *)GetProcAddress(widgets, "?rowCount@QTableWidget@@QEBAHXZ");
+    qt_default_section = (SetIntFn)(void *)GetProcAddress(widgets, "?setDefaultSectionSize@QHeaderView@@QEAAXH@Z");
+    qt_tree_header = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?header@QTreeView@@QEBAPEAVQHeaderView@@XZ");
+    qt_section_mode = (void (*)(void *, int, int))(void *)GetProcAddress(widgets,
+            "?setSectionResizeMode@QHeaderView@@QEAAXHW4ResizeMode@1@@Z");
+    qt_set_column_width = (void (*)(void *, int, int))(void *)GetProcAddress(widgets, "?setColumnWidth@QTreeView@@QEAAXHH@Z");
+    qt_set_modality = (SetIntFn)(void *)GetProcAddress(widgets, "?setWindowModality@QWidget@@QEAAXW4WindowModality@Qt@@@Z");
+    qt_window_handle = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?windowHandle@QWidget@@QEBAPEAVQWindow@@XZ");
+    qt_hide_modal = (void (*)(void *))(void *)GetProcAddress(gui, "?hideModalWindow@QGuiApplicationPrivate@@SAXPEAVQWindow@@@Z");
     qt_widget_layout = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?layout@QWidget@@QEBAPEAVQLayout@@XZ");
     qt_add_strut = (void (*)(void *, int))(void *)GetProcAddress(widgets, "?addStrut@QBoxLayout@@QEAAXH@Z");
     qt_layout_activate = (char (*)(void *))(void *)GetProcAddress(widgets, "?activate@QLayout@@QEAA_NXZ");
     qt_button_meta = (const void *)GetProcAddress(widgets, "?staticMetaObject@QAbstractButton@@2UQMetaObject@@B");
+    qt_widget_meta = (const void *)GetProcAddress(widgets, "?staticMetaObject@QWidget@@2UQMetaObject@@B");
     qt_set_fixed_size = (void (*)(void *, int, int))(void *)GetProcAddress(widgets, "?setFixedSize@QWidget@@QEAAXHH@Z");
     qt_set_icon_size = (void (*)(void *, const int *))(void *)GetProcAddress(widgets, "?setIconSize@QAbstractButton@@QEAAXAEBVQSize@@@Z");
     qt_font_of = (FontOfFn)(void *)GetProcAddress(widgets, "?font@QWidget@@QEBAAEBVQFont@@XZ");
@@ -1963,10 +3112,17 @@ static int resolve(void)
     qt_set_focus = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?setFocus@QWidget@@QEAAXXZ");
     qt_win_id = (WinIdFn)(void *)GetProcAddress(widgets, "?winId@QWidget@@QEBA_KXZ");
     qt_window_of = (WindowOfFn)(void *)GetProcAddress(widgets, "?window@QWidget@@QEBAPEAV1@XZ");
+    qt_set_style_sheet = (void (*)(void *, const void *))(void *)GetProcAddress(widgets, "?setStyleSheet@QWidget@@QEAAXAEBVQString@@@Z");
+    qt_style_sheet = (void *(*)(const void *, void *))(void *)GetProcAddress(widgets, "?styleSheet@QWidget@@QEBA?AVQString@@XZ");
+    qt_adjust_size = (WidgetVoidFn)(void *)GetProcAddress(widgets, "?adjustSize@QWidget@@QEAAXXZ");
+    qt_widget_resize = (void (*)(void *, const int *))(void *)GetProcAddress(widgets, "?resize@QWidget@@QEAAXAEBVQSize@@@Z");
     qt_find_children = (FindChildrenFn)(void *)GetProcAddress(core,
         "?qt_qFindChildren_helper@@YAXPEBVQObject@@AEBVQString@@AEBUQMetaObject@@PEAV?$QList@PEAX@@V?$QFlags@W4FindChildOption@Qt@@@@@Z");
     qt_list_null = (const void *)GetProcAddress(core, "?shared_null@QListData@@2UData@1@B");
+    qt_list_dispose = (void (*)(void *))(void *)GetProcAddress(core, "?dispose@QListData@@SAXPEAUData@1@@Z");
     qt_object_meta = (const void *)GetProcAddress(core, "?staticMetaObject@QObject@@2UQMetaObject@@B");
+    qt_object_name = (void *(*)(const void *, void *))(void *)GetProcAddress(core, "?objectName@QObject@@QEBA?AVQString@@XZ");
+    qt_null_string = (const void *)GetProcAddress(core, "?shared_null@QArrayData@@2QBU1@B");
     qt_class_name = (ClassNameFn)(void *)GetProcAddress(core, "?className@QMetaObject@@QEBAPEBDXZ");
     if (qt_class_name) hook_widget_move();
     return qt_find && qt_query && qt_utf16 && qt_string_dtor && qt_focus && qt_parent;

@@ -81,7 +81,7 @@ to work hard. What the app does to keep it usable:
 
 | | |
 |---|---|
-| **Rest when idle** | After 20 s without a touch, and whenever the app leaves the screen, Studio is told it lost the focus, which starts its own render throttle. An idle Studio otherwise kept a POCO F1's big cores busy until they overheated and dropped to half speed. |
+| **Rest when idle** | After 20 s without a touch, and whenever the app leaves the screen, Studio is told it lost the focus, which starts its own render throttle. When the app leaves the screen Studio is also told the monitor went off, so it stops drawing until you come back (on software rendering, about 1.5 cores down to a third of one). An idle Studio otherwise kept a POCO F1's big cores busy until they overheated and dropped to half speed. |
 | **GPU path** | Turnip draws straight to memory (no tile flicker), frames are presented with MAILBOX so none tears, and the X server's copy reads cached buffers. About 55 frames/s while turning the camera on a Snapdragon 845. |
 | **Memory tiers** | Under 6 GB, or with *Memory saver* on: fewer DXVK and software-rendering threads, a small video-memory budget, single-process WebView2, a plainer edit view and a lean built-in plugin set. |
 | **Less to load** | Mobile mode sets aside Studio's built-in plugins it never shows, and Studio's crash uploader is stopped once Studio is up (about 100 MB). |

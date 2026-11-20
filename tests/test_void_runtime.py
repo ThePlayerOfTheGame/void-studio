@@ -113,3 +113,14 @@ class VoidRuntimeTests(unittest.TestCase):
         self.assertIn("'__pycache__'", gradle)
         self.assertIn('rootfs-extra-void-aarch64.tgz', service)
         self.assertNotIn('open("rootfs-extra-aarch64.tgz")', service)
+
+    def test_prefix_recovery_clears_update_timestamp_and_repairs_skeleton_registry(self):
+        setup = (SCRIPTS / 'setup.sh').read_text()
+        syntax = subprocess.run(['bash', '-n', str(SCRIPTS / 'setup.sh')], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        # Both reset paths (engine switch and interrupted wineboot) must remove .update-timestamp and
+        # .studio-droid-dpi so wineboot -i runs wine.inf and studio.sh re-applies DPI/X11 settings.
+        self.assertGreaterEqual(setup.count('"$WINEPREFIX/.update-timestamp" "$WINEPREFIX/.studio-droid-dpi"'), 2)
+        # Existing skeleton registries missing CryptoAPI Provider Types must be detected and verified after wineboot.
+        marker = r'[Software\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001]'
+        self.assertGreaterEqual(setup.count(marker), 2)

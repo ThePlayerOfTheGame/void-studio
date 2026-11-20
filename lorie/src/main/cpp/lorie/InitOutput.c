@@ -821,7 +821,15 @@ static void lorieWorkingQueueCallback(int fd, int __unused ready, void __unused 
 }
 
 void lorieChoreographerFrameCallback(__unused long t, AChoreographer* d) {
-    AChoreographer_postFrameCallback(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d);
+    // Backgrounded (no surface) with no Present vblank waiting: nothing needs the display's 60-120 Hz
+    // tick, so slow it to 10 Hz instead of waking the server every frame. Each slow tick still runs
+    // lorieRedraw (msc keeps counting) and goes back to every frame as soon as the surface returns
+    // or a vblank is queued. Racy read of the list from this thread is fine: a stale answer only
+    // costs one 100 ms tick.
+    if (pScreenPtr && pvfb->state && !pvfb->state->surfaceAvailable && xorg_list_is_empty(&pvfb->vblank_queue))
+        AChoreographer_postFrameCallbackDelayed(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d, 100);
+    else
+        AChoreographer_postFrameCallback(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d);
     if (pScreenPtr) {
         QueueWorkProc(lorieRedraw, NULL, NULL);
         lorieWakeServer();

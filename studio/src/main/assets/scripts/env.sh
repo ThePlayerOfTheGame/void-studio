@@ -7,6 +7,11 @@ export DISPLAY=:0
 # Wine (winepulse) and the app's audio reader use the PulseAudio server studio.sh starts (studio-droid.pa).
 export PULSE_SERVER=unix:/tmp/pulse/native PULSE_RUNTIME_PATH=/tmp/pulse
 export PULSE_CLIENTCONFIG=/opt/studio-droid/scripts/pulse-client.conf
+# Wine's stream asks for ~10 ms periods, a ~13 ms buffer. Under FEX and PRoot Studio's audio thread misses that
+# several times a second (POCO F1 play test, 2026-11-14: ~6 underruns/s), and every miss is a gap in the sound:
+# the crackle. libpulse reads PULSE_LATENCY_MSEC for each stream it opens, so winepulse gets a bigger buffer
+# (Proton's usual crackle fix). studio.sh audio clears it: parec sets its own latency.
+export PULSE_LATENCY_MSEC=60
 export WINEPREFIX=/root/prefix WINEARCH=win64 WINEDEBUG=${WINEDEBUG:--all}
 # No .NET: Studio imports no mscoree, and wine-mono cost 330 MB of the prefix (plus a slow install
 # in wineboot) on every phone. Disabling mscoree is also what stops wineboot from installing it.
@@ -56,7 +61,15 @@ elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # WINE_CPU_TOPOLOGY + BOX64_MAXCPU, BOX64_DYNAREC_PURGE, dxvk.maxChunkSize=16. Studio still
     # reached 2.1 GB: ~900 MB native heap under box64, ~600 MB Studio's own heap, ~320 MB
     # translated code, 240 MB copies of its unaligned PE sections.)
-    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=256;dxgi.maxSharedMemory=256"
+    # (Tried on the emulator 2026-11-12, all within ~20 MB of noise: Fast Flags LuauGcGoal 110,
+    # DebugTextureManagerSkipMips 1, RenderAllocateShadowMapResourcesOnDemand, DebugForceMSAASamples 1;
+    # MALLOC_MMAP_THRESHOLD_/MALLOC_TRIM_THRESHOLD_ 64K + MALLOC_TOP_PAD_ 0.)
+    # No graphics pipeline libraries: with them DXVK compiles every shader once as a library and again
+    # as the linked pipeline, and lavapipe keeps the compiled code of both in its (glibc) heap.
+    # Emulator, lavapipe, test place open, 2026-11-12: Studio 1,854 -> 1,587 MB in edit mode (that
+    # heap 415 -> 95 MB), Play ~2,160 -> ~2,125 MB. Pipelines are then built when first drawn, which
+    # can hitch once per new material. Untested on Turnip.
+    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=256;dxgi.maxSharedMemory=256;dxvk.enableGraphicsPipelineLibrary=False"
     WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d"
     export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
 fi

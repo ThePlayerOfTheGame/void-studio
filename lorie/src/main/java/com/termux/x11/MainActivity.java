@@ -96,6 +96,9 @@ public class MainActivity extends AppCompatActivity {
     public static java.util.function.BiConsumer<MainActivity, FrameLayout> overlayHook;
     /** Told about every touch on the activity (the app keeps Studio rendering only while someone uses it). */
     public static Runnable userActivityHook;
+    /** Called (on the UI thread) when the soft keyboard's height changes, 0 when it goes away: Void Studio fits its
+     * picture of a Studio panel above it, so a text field being typed in stays in sight. */
+    public static java.util.function.IntConsumer imeHeightHook;
     /** Told when the activity comes to the front (true) or leaves it (false). */
     public static java.util.function.Consumer<Boolean> foregroundHook;
 
@@ -135,7 +138,14 @@ public class MainActivity extends AppCompatActivity {
     private String screenIdleTimeoutArmedMode = null; // numeric screenIdleTimeout mode the pending idle check reflects, or null if none pending
     private final Runnable screenIdleTimeoutCheck = this::checkScreenIdleTimeout;
     private static final long SERVER_WATCHDOG_INTERVAL_MS = 200, SERVER_HEARTBEAT_TIMEOUT_MS = 3000;
+    private static final long CONNECT_TIMEOUT_MS = 8000;
     private final Runnable serverWatchdog = this::checkServerHeartbeat;
+    private boolean closeWhenDisconnected, everConnected, closingDisconnected, connectTimeoutArmed;
+    private final Runnable connectTimeout = () -> {
+        connectTimeoutArmed = false;
+        if (!isFinishing() && !isDestroyed() && closeWhenDisconnected && !getLorieView().connected())
+            closeDisconnected();
+    };
     @Keep private long lastServerHeartbeat;
     private long lastServerWatchdogRun;
     /** Aspect ratios outside of the range the device is configured with are rejected by the system. */
@@ -195,7 +205,8 @@ public class MainActivity extends AppCompatActivity {
     /** The window registered under the given "-tag" argument, or the default window for "". */
     public static MainActivity getInstance(String tag) {
         WeakReference<MainActivity> ref = instances.get(tag == null ? "" : tag);
-        return ref != null ? ref.get() : null;
+        MainActivity a = ref != null ? ref.get() : null;
+        return a != null && !a.isFinishing() && !a.isDestroyed() ? a : null;
     }
 
     /** Whichever window currently has input focus, or null if none does. */
@@ -341,8 +352,11 @@ public class MainActivity extends AppCompatActivity {
         oldFullscreen = prefs.fullscreen.get();
         oldHideCutout = prefs.hideCutout.get();
 
+        closeWhenDisconnected = getResources().getBoolean(R.bool.lorie_close_when_disconnected);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         setContentView(R.layout.main_activity);
+        if (closeWhenDisconnected)
+            findViewById(R.id.stub).setVisibility(View.GONE);
         applyWindowSettings();
 
         frm = findViewById(R.id.frame);
@@ -413,9 +427,25 @@ public class MainActivity extends AppCompatActivity {
             connectToService(pendingConnection);
 
         if (tryConnect()) {
+            if (closeWhenDisconnected && overlayHook == null) {
+                redirected = true;
+                closeDisconnected();
+                return;
+            }
             final View content = findViewById(android.R.id.content);
             content.getViewTreeObserver().addOnPreDrawListener(mOnPredrawListener);
             handler.postDelayed(this::finishStartupDraw, 500);
+            if (closeWhenDisconnected)
+                armConnectTimeout();
+        } else if (getLorieView().connected()) {
+            everConnected = true;
+        } else if (closeWhenDisconnected) {
+            if (overlayHook == null) {
+                redirected = true;
+                closeDisconnected();
+                return;
+            }
+            armConnectTimeout();
         }
         onPreferencesChanged("");
 
@@ -451,6 +481,8 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        handler.removeCallbacks(connectRetry);
+        handler.removeCallbacks(connectTimeout);
         handler.removeCallbacks(screenIdleTimeoutCheck);
         handler.removeCallbacks(serverWatchdog);
         if (mInputHandler != null)
@@ -781,6 +813,8 @@ public class MainActivity extends AppCompatActivity {
             if (fd != null) {
                 Log.v("MainActivity", "Extracting X connection socket.");
                 getLorieView().connect(fd.detachFd());
+                everConnected = true;
+                disarmConnectTimeout();
                 finishStartupDraw();
                 getLorieView().triggerCallback();
                 clientConnectedStateChanged();
@@ -859,6 +893,13 @@ public class MainActivity extends AppCompatActivity {
             return;
 
         app.onActivityResumed(this);
+        if (closeWhenDisconnected && !getLorieView().connected()) {
+            if (everConnected || overlayHook == null) {
+                closeDisconnected();
+                return;
+            }
+            armConnectTimeout();
+        }
         if (foregroundHook != null)
             foregroundHook.accept(true);
 
@@ -878,8 +919,12 @@ public class MainActivity extends AppCompatActivity {
         lastServerWatchdogRun = now;
 
         boolean silent = getLorieView().connected() && now - lastServerHeartbeat > SERVER_HEARTBEAT_TIMEOUT_MS;
-        positionNoServerSignal();
-        findViewById(R.id.no_server_signal).setVisibility(silent ? View.VISIBLE : View.GONE);
+        View banner = findViewById(R.id.no_server_signal);
+        // 5 times a second: only place the banner when it is (or is about to be) shown.
+        if (silent)
+            positionNoServerSignal();
+        if (banner.getVisibility() != (silent ? View.VISIBLE : View.GONE))
+            banner.setVisibility(silent ? View.VISIBLE : View.GONE);
         handler.postDelayed(serverWatchdog, SERVER_WATCHDOG_INTERVAL_MS);
     }
 
@@ -1036,6 +1081,10 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    public int getImeHeight() {
+        return imeHeight;
+    }
+
     public void setImeHeight(int height) {
         // Reported on every insets dispatch, but relaying out the bar for it must not become a loop.
         if (imeHeight == height)
@@ -1043,6 +1092,8 @@ public class MainActivity extends AppCompatActivity {
 
         imeHeight = height;
         setTerminalToolbarViewLayout();
+        java.util.function.IntConsumer hook = imeHeightHook;
+        if (hook != null) hook.accept(height);
     }
 
     public void toggleExtraKeys(boolean visible, boolean saveState) {
@@ -1312,13 +1363,41 @@ public class MainActivity extends AppCompatActivity {
             view.setKeyboardVisible(false);
     }
 
+    private void armConnectTimeout() {
+        if (connectTimeoutArmed || closingDisconnected)
+            return;
+        connectTimeoutArmed = true;
+        handler.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS);
+    }
+
+    private void disarmConnectTimeout() {
+        connectTimeoutArmed = false;
+        handler.removeCallbacks(connectTimeout);
+    }
+
+    private void closeDisconnected() {
+        if (closingDisconnected)
+            return;
+        closingDisconnected = true;
+        disarmConnectTimeout();
+        handler.removeCallbacks(connectRetry);
+        handler.removeCallbacks(serverWatchdog);
+        instances.values().removeIf(ref -> ref.get() == this);
+        finishAndRemoveTask();
+        overridePendingTransition(0, 0);
+    }
+
     @SuppressWarnings("SameParameterValue")
     void clientConnectedStateChanged() {
         runOnUiThread(()-> {
             boolean connected = getLorieView().connected();
             lastServerHeartbeat = SystemClock.uptimeMillis();
-            if (!connected)
+            if (connected) {
+                everConnected = true;
+                disarmConnectTimeout();
+            } else {
                 setCapturingEnabled(false);
+            }
 
             // A picture-in-picture window has nothing to show without a client, and there is no way
             // back to the normal size from it, so the window is closed.
@@ -1327,9 +1406,18 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
 
+            if (!connected && closeWhenDisconnected) {
+                findViewById(R.id.stub).setVisibility(View.GONE);
+                if (everConnected || overlayHook == null) {
+                    closeDisconnected();
+                    return;
+                }
+                armConnectTimeout();
+            }
+
             setTerminalToolbarView();
             findViewById(R.id.mouse_buttons).setVisibility(prefs.showMouseHelper.get() && "1".equals(prefs.touchMode.get()) && connected ? View.VISIBLE : View.GONE);
-            findViewById(R.id.stub).setVisibility(connected?View.INVISIBLE:View.VISIBLE);
+            findViewById(R.id.stub).setVisibility(connected ? View.INVISIBLE : closeWhenDisconnected ? View.GONE : View.VISIBLE);
             findViewById(R.id.no_server_signal).setVisibility(View.GONE);
             getLorieView().setVisibility(connected?View.VISIBLE:View.INVISIBLE);
 

@@ -22,6 +22,14 @@ PORT = 8792
 DROP_ENV = ('WINESERVERSOCKET', 'WINELOADERNOEXEC', 'WINEPRELOADRESERVE', 'LD_PRELOAD', 'WINE_LD_PRELOAD')
 
 
+def process_start(pid):
+    """The process's start time (clock ticks since boot): with the pid, identifies it across pid reuse."""
+    try:
+        return (Path('/proc') / str(pid) / 'stat').read_bytes().rsplit(b')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
 def find_target(prefix):
     """Bind to the running executable, not the newer version an updater may have staged."""
     prefix = Path(prefix)
@@ -84,6 +92,7 @@ class NativeTouchBridge:
         self.error = ''
         self.thread = None
         self.loaded_pid = None
+        self.loaded_start = None
         self.unsupported_pid = None
         self.attempted_pid = None
         self.retry_at = 0.0
@@ -185,7 +194,7 @@ class NativeTouchBridge:
                                 errors='replace', timeout=20)
         if result.returncode:
             raise OSError('native touch loader failed: ' + (result.stdout + result.stderr)[-400:].strip())
-        self.loaded_pid = pid
+        self.loaded_pid, self.loaded_start = pid, process_start(pid)
         status = self._status()
         if not status:
             raise OSError('native touch did not report a state after loading')
@@ -212,7 +221,11 @@ class NativeTouchBridge:
             try:
                 if os.environ.get('SD_NATIVE_TOUCH') == '0':
                     raise ValueError('disabled by SD_NATIVE_TOUCH; using single-touch input')
-                pid, env, exe = find_target(self.prefix)
+                pid = self.loaded_pid
+                # The Studio the DLL is in is still running: skip the /proc scan (every process's
+                # cmdline and environ, and Studio's multi-MB maps) that finding it again costs.
+                if pid is None or self.loaded_start is None or process_start(pid) != self.loaded_start:
+                    pid, env, exe = find_target(self.prefix)
                 # The DLL is resident across play tests. Do not keep adding LoadLibrary references.
                 if self.loaded_pid != pid:
                     if self.attempted_pid == pid and time.monotonic() < self.retry_at:

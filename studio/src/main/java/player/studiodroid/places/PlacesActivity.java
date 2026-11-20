@@ -8,6 +8,7 @@ import player.studiodroid.runtime.Runtime;
 import player.studiodroid.runtime.RuntimeService;
 import player.studiodroid.settings.StudioSettingsActivity;
 import player.studiodroid.ui.StudioLook;
+import player.studiodroid.ui.StudioMenu;
 import player.studiodroid.ui.StudioTheme;
 
 import android.app.Activity;
@@ -81,6 +82,15 @@ public class PlacesActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ExecutorService pool;
+    /** Icon downloads and decodes, apart from pool: a page of icons queued there delayed opening a place. */
+    private ExecutorService iconPool;
+    /** Decoded icons by URL, for the app's life: each search keystroke redraws every card, and decoded them all
+     *  again. Small (at most 384 px, RGB 565). */
+    private static final android.util.LruCache<String, Bitmap> iconCache = new android.util.LruCache<String, Bitmap>(8 << 20) {
+        @Override protected int sizeOf(String key, Bitmap b) { return b.getByteCount(); }
+    };
+    /** The search box redraws the page once typing pauses, not on every keystroke. */
+    private final Runnable searchDraw = this::draw;
     /** A load or icon fetch can finish after this screen was left; it must not touch the views or the
      *  shut-down pool then (a rejected task would kill the whole app). */
     private volatile boolean dead;
@@ -144,6 +154,7 @@ public class PlacesActivity extends Activity {
         dp = getResources().getDisplayMetrics().density;
         // Avoid four simultaneous downloads and full-size icon decodes while Studio is starting.
         pool = Executors.newFixedThreadPool(Runtime.lowMemoryDevice(this) ? 1 : 2);
+        iconPool = Executors.newSingleThreadExecutor();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -196,7 +207,10 @@ public class PlacesActivity extends Activity {
         search.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) {}
-            public void afterTextChanged(Editable s) { draw(); }
+            public void afterTextChanged(Editable s) {
+                handler.removeCallbacks(searchDraw);
+                handler.postDelayed(searchDraw, 150);
+            }
         });
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
         slp.setMargins(px(12), px(2), px(12), px(4));
@@ -233,19 +247,33 @@ public class PlacesActivity extends Activity {
         state.setPadding(px(12), px(16), px(12), px(16));
         File cache = cacheFile();
         // Sign-in can change the account while an older account's picker cache still exists.
-        if (!getIntent().getBooleanExtra("refreshAccount", false) && cache.exists()) {
-            try {
-                data = new JSONObject(new String(Files.readAllBytes(cache.toPath())));
-            } catch (IOException | JSONException ignored) {
-            }
-        }
-        // This is often the first result saved before Studio completed login. Do not show a stale
-        // sign-out message while the live credential check is still running. If there is no credential
-        // at all, the signed-in cache belongs to a previous account and is not worth showing.
-        if (data != null && (!data.optBoolean("signedIn") || !MobileOverlay.credentialsPresent(this)))
-            data = null;
-        fresh = data != null;
+        boolean useCache = !getIntent().getBooleanExtra("refreshAccount", false);
+        fresh = false;
         draw();
+        // The last list and Studio's registry (user.reg, often megabytes) are read off the UI thread; the list
+        // is shown when they are in, unless the live one came first.
+        pool.execute(() -> {
+            JSONObject cached = null;
+            if (useCache && cache.exists()) {
+                try {
+                    cached = new JSONObject(new String(Files.readAllBytes(cache.toPath())));
+                } catch (IOException | JSONException ignored) {
+                }
+            }
+            // This is often the first result saved before Studio completed login. Do not show a stale
+            // sign-out message while the live credential check is still running. If there is no credential
+            // at all, the signed-in cache belongs to a previous account and is not worth showing.
+            if (cached != null && (!cached.optBoolean("signedIn") || !MobileOverlay.credentialsPresent(this)))
+                cached = null;
+            JSONObject shown = cached;
+            if (shown != null)
+                handler.post(() -> {
+                    if (dead || data != null) return;
+                    data = shown;
+                    fresh = true;
+                    draw();
+                });
+        });
         load();
         refreshAccounts();
         String start = getIntent().getStringExtra(EXTRA_START);
@@ -283,6 +311,7 @@ public class PlacesActivity extends Activity {
         dead = true;
         handler.removeCallbacksAndMessages(null);
         pool.shutdownNow();
+        iconPool.shutdownNow();
         super.onDestroy();
     }
 
@@ -304,6 +333,14 @@ public class PlacesActivity extends Activity {
                 }
             }
             String json = run("list");
+            // (Off the UI thread: only asked when the list says signed out.)
+            boolean signedIn;
+            try {
+                signedIn = new JSONObject(json).optBoolean("signedIn");
+            } catch (JSONException | RuntimeException e) {
+                signedIn = false;
+            }
+            boolean credentials = !signedIn && attempt < 4 && MobileOverlay.credentialsPresent(this);
             handler.post(() -> {
                 if (dead || generation != loadGeneration)
                     return;
@@ -316,8 +353,15 @@ public class PlacesActivity extends Activity {
                     data = fresh;
                     if (fresh.optBoolean("signedIn")) {
                         this.fresh = true;
-                        Files.write(cacheFile().toPath(), json.getBytes());
-                    } else if (attempt < 4 && MobileOverlay.credentialsPresent(this)) {
+                        File cache = cacheFile();
+                        pool.execute(() -> {
+                            try {
+                                Files.write(cache.toPath(), json.getBytes());
+                            } catch (IOException e) {
+                                Log.w(TAG, "cannot save the place list", e);
+                            }
+                        });
+                    } else if (credentials) {
                         // Studio may finish login between two reads of user.reg. Retry only while a
                         // credential exists; a genuinely signed-out account should see the sign-in
                         // button on the first result instead of waiting through four retries.
@@ -326,7 +370,7 @@ public class PlacesActivity extends Activity {
                     } else {
                         this.fresh = true;
                     }
-                } catch (JSONException | IOException e) {
+                } catch (JSONException e) {
                     if (attempt < 4) {
                         handler.postDelayed(() -> load(attempt + 1, generation), 2500);
                         return;
@@ -1192,61 +1236,52 @@ public class PlacesActivity extends Activity {
         return row;
     }
 
-    /** Places has no document to save/publish; expose only the applicable File actions. */
+    /**
+     * File, as the touch layout's File menu inside Studio draws it (ui/StudioMenu), with the items that apply
+     * before a place is open: no document to save or publish yet.
+     */
     private void showFileMenu(View anchor) {
-        PopupMenu menu = new PopupMenu(this, anchor);
-        menu.getMenu().add(0, 1, 0, "New");
-        menu.getMenu().add(0, 2, 1, "Open from File");
-        menu.getMenu().add(0, 3, 2, "Open from Roblox");
-        menu.getMenu().add(0, 4, 3, "On this phone");
-        menu.getMenu().add(0, 5, 4, "Refresh places");
-        menu.getMenu().add(0, 8, 5, "Studio Settings");
-        android.view.SubMenu theme = menu.getMenu().addSubMenu(0, 9, 6, "Theme");
-        String chosen = StudioTheme.choice(this);
+        StudioMenu.Colors c = new StudioMenu.Colors();
+        c.panel = PANEL;
+        c.edge = LINE;
+        c.text = TEXT;
+        c.dim = DIM;
+        c.press = WASH;
+        // The theme switch: a sunken track with the pick raised out of it (white on grey in the light theme).
+        c.track = StudioTheme.pick(this, FIELD, BADGE);
+        c.picked = StudioTheme.pick(this, RAISE, PANEL);
         String[] choices = {StudioTheme.AUTO, StudioTheme.LIGHT, StudioTheme.DARK};
-        String[] names = {"Automatic (phone)", "Light", "Dark"};
-        for (int i = 0; i < choices.length; i++)
-            theme.add(1, 20 + i, i, names[i]).setChecked(choices[i].equals(chosen));
-        theme.setGroupCheckable(1, true, true);
-        menu.getMenu().add(0, 6, 7, "Desktop mode");
-        menu.getMenu().add(0, 7, 8, "Home");
-        menu.setOnMenuItemClickListener(item -> {
-            int id = item.getItemId();
-            if (id >= 20 && id < 20 + choices.length) {
-                StudioTheme.choose(this, choices[id - 20]);
-                if (builtDark != StudioTheme.dark(this))
-                    recreate();
-                return true;
-            }
-            switch (id) {
-                case 1: createPlace(null); break;
-                case 2:
-                    startActivity(new Intent(this, FilePickerActivity.class)
-                            .putExtra(FilePickerActivity.EXTRA_ACTION, "openfile"));
-                    break;
-                case 3: goTo("mine"); break;
-                case 4: goTo("files"); break;
-                case 5: load(); break;
-                case 6:
+        int chosen = java.util.Arrays.asList(choices).indexOf(StudioTheme.choice(this));
+        new StudioMenu(this, c)
+                .item("Desktop mode", null, () -> {
                     MobileOverlay.useDesktopMode(this);
                     startForegroundService(new Intent(this, RuntimeService.class)
                             .setAction(RuntimeService.ACTION_STUDIO));
                     startActivity(new Intent(this, com.termux.x11.MainActivity.class)
                             .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
                     finish();
-                    break;
-                case 8:
-                    startActivity(new Intent(this, StudioSettingsActivity.class));
-                    break;
-                case 7:
+                })
+                .separator()
+                .item("New", "Ctrl+N", () -> createPlace(null))
+                .item("Open from File", "Ctrl+O", () -> startActivity(new Intent(this, FilePickerActivity.class)
+                        .putExtra(FilePickerActivity.EXTRA_ACTION, "openfile")))
+                .item("Open from Roblox", null, () -> goTo("mine"))
+                .item("On this phone", null, () -> goTo("files"))
+                .separator()
+                .item("Refresh places", null, this::load)
+                .separator()
+                .item("Studio Settings", "Alt+S", () -> startActivity(new Intent(this, StudioSettingsActivity.class)))
+                .choice("Theme", new String[] {"Auto", "Light", "Dark"}, Math.max(0, chosen), i -> {
+                    StudioTheme.choose(this, choices[i]);
+                    if (builtDark != StudioTheme.dark(this))
+                        recreate();
+                })
+                .separator()
+                .item("Home", null, () -> {
                     startActivity(new Intent(this, HomeActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
                     finish();
-                    break;
-                default: return false;
-            }
-            return true;
-        });
-        menu.show();
+                })
+                .show(anchor);
     }
 
     private void createPlace(View trigger) {
@@ -1426,10 +1461,22 @@ public class PlacesActivity extends Activity {
     private void loadIcon(ImageView view, String url) {
         if (url == null || !url.startsWith("https://") || dead)
             return;
+        Bitmap known = iconCache.get(url);
+        if (known != null) {
+            view.setImageBitmap(known);
+            return;
+        }
         File cached = new File(getCacheDir(), "icon-" + Integer.toHexString(url.hashCode()));
         try {
-            pool.execute(() -> {
+            iconPool.execute(() -> {
                 try {
+                    Bitmap again = iconCache.get(url);   // (another card with the same icon got it meanwhile)
+                    if (again != null) {
+                        handler.post(() -> {
+                            if (!dead) view.setImageBitmap(again);
+                        });
+                        return;
+                    }
                     if (!cached.exists()) {
                         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
                         c.setConnectTimeout(10000);
@@ -1456,6 +1503,7 @@ public class PlacesActivity extends Activity {
                         opts.inSampleSize <<= 1;
                     opts.inPreferredConfig = Bitmap.Config.RGB_565;
                     Bitmap b = BitmapFactory.decodeFile(cached.getPath(), opts);
+                    if (b != null) iconCache.put(url, b);
                     if (b != null)
                         handler.post(() -> {
                             if (!dead)

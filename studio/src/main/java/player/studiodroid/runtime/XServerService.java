@@ -21,7 +21,51 @@ public class XServerService extends Service {
     private static final String TAG = "StudioDroid";
     static final String DISPLAY = ":0";
 
-    private Process server;
+    private volatile Process server;
+    private static volatile Process liveServer;
+    private volatile boolean destroyed;
+
+    public static boolean isServerAlive() {
+        Process p = liveServer;
+        return p != null && p.isAlive();
+    }
+    /** Starts the server off the main thread: the stale-server /proc scan and the xkb unpack are disk work. */
+    private final java.util.concurrent.ExecutorService starter = java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    /**
+     * Lorie's tuning knobs. env.sh exports the same LORIE_* names, but only inside PRoot, which
+     * neither this app's renderer nor the app_process X server inherits. Same defaults and the same
+     * experiment files (/root/.studio-droid-*) as env.sh, read here for the Android processes.
+     */
+    static Map<String, String> lorieTuning(android.content.Context ctx) {
+        Map<String, String> env = new java.util.LinkedHashMap<>();
+        File root = new File(Runtime.rootfs(ctx), "root");
+        env.put("LORIE_DRAW_ON_DEMAND", knob(root, ".studio-droid-draw-on-demand", "0"));
+        env.put("LORIE_POST_SWAP_CLEAR", knob(root, ".studio-droid-post-swap-clear", "1"));
+        String relock = knob(root, ".studio-droid-frame-relock", null);
+        if (relock != null)
+            env.put("LORIE_FRAME_AHB_RELOCK", relock);
+        return env;
+    }
+
+    private static String knob(File root, String name, String fallback) {
+        try {
+            String v = new String(java.nio.file.Files.readAllBytes(new File(root, name).toPath())).trim();
+            return v.matches("-?\\d+") ? v : fallback;
+        } catch (IOException | RuntimeException e) {
+            return fallback;
+        }
+    }
+
+    /** The renderer (this process) reads the knobs once, at its first frame. */
+    private static void applyTuning(Map<String, String> env) {
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            try {
+                android.system.Os.setenv(e.getKey(), e.getValue(), true);
+            } catch (android.system.ErrnoException ignored) {
+            }
+        }
+    }
 
     /** Directory used as the server's TMPDIR: the socket is $TMPDIR/.X11-unix/X0. */
     public static File tmpDir(android.content.Context ctx) {
@@ -39,8 +83,10 @@ public class XServerService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startServer();
-        return START_STICKY;
+        starter.execute(this::startServer);
+        // Not sticky: a revived service would start an idle ~150 MB X server with no app to show it.
+        // HomeActivity starts it again whenever the display is needed.
+        return START_NOT_STICKY;
     }
 
     /** Keyboard layouts for the server (xkeyboard-config), unpacked from assets once per version. */
@@ -68,7 +114,7 @@ public class XServerService extends Service {
     }
 
     private synchronized void startServer() {
-        if (server != null && server.isAlive())
+        if (destroyed || (server != null && server.isAlive()))
             return;
         // A server from an earlier app process (killed by the system) still holds the display socket
         // and ~150 MB. This process starts its own, so any other one is stale.
@@ -96,6 +142,9 @@ public class XServerService extends Service {
             command.add(command.size() - 2, "-legacy-drawing");
         ProcessBuilder pb = new ProcessBuilder(command);
         Map<String, String> env = pb.environment();
+        Map<String, String> tuning = lorieTuning(this);
+        applyTuning(tuning);
+        env.putAll(tuning);
         env.put("TMPDIR", tmp.getAbsolutePath());
         env.put("XKB_CONFIG_ROOT", xkb.getAbsolutePath());
         env.put("CLASSPATH", apk);
@@ -103,6 +152,12 @@ public class XServerService extends Service {
         pb.redirectOutput(new File(getFilesDir(), "xserver.log"));
         try {
             server = pb.start();
+            liveServer = server;
+            if (destroyed) {
+                server.destroy();
+                liveServer = null;
+                return;
+            }
             Log.i(TAG, "X server started, TMPDIR=" + tmp);
         } catch (IOException e) {
             Log.e(TAG, "Failed to start the X server", e);
@@ -141,8 +196,13 @@ public class XServerService extends Service {
 
     @Override
     public void onDestroy() {
-        if (server != null)
-            server.destroy();
+        destroyed = true;
+        starter.shutdownNow();
+        Process p = server;
+        if (p != null)
+            p.destroy();
+        if (liveServer == p)
+            liveServer = null;
         super.onDestroy();
     }
 

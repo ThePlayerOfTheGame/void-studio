@@ -18,6 +18,9 @@ public final class StudioControls {
         void doubleTap(float x, float y);
         /** A single tap on the camera area, just before its click (the editor unselects a tapped selection). */
         default void tap(float x, float y) {}
+        /** A camera-area finger held still for {@link #HOLD_MS} (the editor adds the part under it to the selection,
+         *  as a shift-click). Its lift is then no tap and no click. */
+        default void hold(float x, float y) {}
         /** The pointer to where a tool's or grip's finger landed, no button (a handle lights up under it first). */
         default void hover(float x, float y) {}
     }
@@ -34,19 +37,26 @@ public final class StudioControls {
     private static final class Finger {
         int role;
         float startX, startY, x, y;
-        boolean moved;
+        boolean moved, held;
         long downAt, beganAt;
     }
     /** A transform tool is active: one finger works the tool (raw), two fingers move the camera. */
     private boolean toolMode;
     /** How long a lone finger waits for a second one before it goes to the tool. */
     private static final long PENDING_MS = 90;
+    /** In a play test Studio runs the client and the server at ~15 frames/s (emulator, 2026-11-12): 60 ms of
+     *  hover was less than a frame, so the press came before Studio saw the pointer over the handle, missed it
+     *  and unselected the part. There both waits are about three frames (slowStudio). */
+    private static final long SLOW_PENDING_MS = 240, SLOW_HOVER_MS = 200;
+    private long pendingMs = PENDING_MS, hoverMs = HOVER_MS;
     /** At least this long between the pointer arriving and the press: some handles (ArcHandles) only take a press
      *  on a handle the pointer is already over, which Studio learns on its next frame. */
     private static final long HOVER_MS = 60;
     /** After a tool press, how long its moves wait: Studio must see the press before the drag (a
      *  press and a jump in the same instant grabbed a handle late, or missed it). */
     private static final long PRESS_SETTLE_MS = 40;
+    /** How long a lone camera finger stays still to be a hold rather than a tap. */
+    private static final long HOLD_MS = 450;
     private final android.os.Handler timer = new android.os.Handler(android.os.Looper.getMainLooper());
     private final Finger[] fingers = new Finger[32];
     private final Sink sink;
@@ -71,9 +81,10 @@ public final class StudioControls {
 
     public StudioControls(Sink sink) { this.sink = sink; }
 
-    /** {@code dynamic}: the stick rectangle is a region, and the stick centres where the finger lands. */
+    /** {@code dynamic}: the stick rectangle is a region, and the stick centres where the finger lands.
+     *  Refresh hit regions for new fingers without dropping held ones. The owner cancels when the input
+     *  space or session changes; a tooltip moving during a tool drag is not a new gesture. */
     public void layout(Rect stick, Rect jump, Rect[] blocks, float scale, boolean dynamic) {
-        cancel();
         this.stick = stick;
         this.jump = jump;
         this.blocks = blocks;
@@ -102,13 +113,19 @@ public final class StudioControls {
     }
 
     /** Pass stick touches through as the real contact instead of keys (unused: it costs the one finger). */
+    /** Studio is slow to see the pointer (a play test): a tool's press waits longer after the pointer arrives. */
+    public void slowStudio(boolean slow) {
+        pendingMs = slow ? SLOW_PENDING_MS : PENDING_MS;
+        hoverMs = slow ? SLOW_HOVER_MS : HOVER_MS;
+    }
+
     public void toolMode(boolean on) {
         if (on != toolMode) cancel();
         toolMode = on;
     }
 
     public void nativeStick(boolean raw) {
-        cancel();
+        if (raw != rawStick) cancel();
         rawStick = raw;
     }
 
@@ -152,11 +169,21 @@ public final class StudioControls {
                     final Finger held = finger;
                     timer.postDelayed(() -> {
                         if (valid(id) && fingers[id] == held && held.role == PENDING) toTool(id, held);
-                    }, PENDING_MS);
+                    }, pendingMs);
                 }
             }
         }
         fingers[id] = finger;
+        if (finger.role == LOOK && !finger.moved && lookFingers() == 1 && rawId < 0) {
+            final Finger still = finger;
+            timer.postDelayed(() -> {
+                if (valid(id) && fingers[id] == still && still.role == LOOK && !still.moved
+                        && lookFingers() == 1 && rawId < 0) {
+                    still.held = true;
+                    sink.hold(still.x, still.y);
+                }
+            }, HOLD_MS);
+        }
         if (finger.role == RAW) {
             rawId = id;
             sink.raw(TouchContactState.BEGIN, id, x, y);
@@ -173,8 +200,8 @@ public final class StudioControls {
         Finger f = fingers[id];
         float dx = x - f.x, dy = y - f.y;
         long held = android.os.SystemClock.uptimeMillis() - f.downAt;
-        if (f.role == PENDING && held >= HOVER_MS
-                && (Math.hypot(x - f.startX, y - f.startY) / scale > 6 || held > PENDING_MS))
+        if (f.role == PENDING && held >= hoverMs
+                && (Math.hypot(x - f.startX, y - f.startY) / scale > 6 || held > pendingMs))
             toTool(id, f);
         f.x = x; f.y = y;
         if (Math.hypot(x - f.startX, y - f.startY) / scale > 4) f.moved = true;
@@ -228,7 +255,7 @@ public final class StudioControls {
         Finger f = fingers[id];
         if (f.role == PENDING) {
             if (cancelled) { fingers[id] = null; return; }
-            long wait = HOVER_MS - (android.os.SystemClock.uptimeMillis() - f.downAt);
+            long wait = hoverMs - (android.os.SystemClock.uptimeMillis() - f.downAt);
             if (wait > 0) {
                 // A quick tap: its click once the pointer has been over it long enough (a handle under it).
                 fingers[id] = null;
@@ -250,7 +277,7 @@ public final class StudioControls {
             sink.raw(TouchContactState.END, id, x, y);
             rawId = -1;
             toolRaw = false;
-        } else if (f.role == LOOK && !f.moved && !cancelled && rawId < 0 && !active2(id)) {
+        } else if (f.role == LOOK && !f.moved && !f.held && !cancelled && rawId < 0 && !active2(id)) {
             long now = android.os.SystemClock.uptimeMillis();
             if (now - lastTapAt < 350 && Math.hypot(x - lastTapX, y - lastTapY) / scale < 30) {
                 lastTapAt = 0;
@@ -261,8 +288,15 @@ public final class StudioControls {
                 lastTapX = x;
                 lastTapY = y;
                 sink.tap(x, y);
-                sink.raw(TouchContactState.BEGIN, id, x, y);
-                sink.raw(TouchContactState.END, id, x, y);
+                // The pointer first, the click a moment later (as a tool's quick tap): a plugin that reads the mouse's
+                // Hit on its click (Studio's Comments pinning a comment) saw where the pointer was before, so a tap
+                // anywhere new did nothing and only a second tap on the same spot worked.
+                sink.hover(x, y);
+                timer.postDelayed(() -> {
+                    if (rawId >= 0) return;
+                    sink.raw(TouchContactState.BEGIN, id, x, y);
+                    sink.raw(TouchContactState.END, id, x, y);
+                }, hoverMs);
             }
         }
         fingers[id] = null;

@@ -66,6 +66,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             rawUpAt = now;
             rawUpX = x;
             rawUpY = y;
+            // A text field tapped (the Assistant's chat box, a Luau TextBox in a panel): Android's keyboard.
+            TextFieldKeyboard.checkAfterTap(activity, 150);
         }
     });
     private boolean enabled, play, sendingStates, sendingCamera;
@@ -164,8 +166,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private boolean panelLayout;
 
     public void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
-                   boolean tool, boolean panelTab, boolean scriptOpen) {
-        if (script != scriptOpen) { script = scriptOpen; scriptGesture = NONE; }
+                   boolean tool, boolean boxSelect, boolean panelTab, boolean scriptOpen) {
+        if (script != scriptOpen) { cancel(); script = scriptOpen; scriptGesture = NONE; }
         owner = new WeakReference<>(activity);
         try {
             // The Server view reuses the Client's layout: the hidden client's GUI isn't laid out for
@@ -186,24 +188,25 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             // click, so every tap was a double-click. Here the whole screen is panel: one mouse contact.
             boolean panels = allowed && nextCrop != null && !play && data.optString("mode").equals("edit")
                     && (panelTab || scriptOpen || (!ready && !data.optString("session").isEmpty()));
-            // A play test's Server view with Explorer, Properties or Output on screen: as in editing, all panel.
-            if (allowed && nextCrop != null && play && !client && panelTab) panels = true;
+            // A play test with Explorer, Properties or Output on screen (either side): as in editing, all panel.
+            if (allowed && nextCrop != null && play && panelTab) panels = true;
             if (!ready && !panels) {
                 cancel(); nativeTouch.configure(false, ""); nativeToken = "";
                 enabled = false; showVisuals(activity, false); emulatePointer(activity, true); return;
             }
-            // The game's controls are only for the Client view. The Server view is Studio's editor camera
-            // (no character, Studio's tools work): it takes touches exactly as editing does.
-            boolean game = play && client;
+            // The game's controls are only for the Client view without a transform tool. The Server view is Studio's
+            // editor camera (no character, Studio's tools work): it takes touches exactly as editing does, and so
+            // does the Client view while Move, Scale or Rotate is picked (their handles need the mouse).
+            boolean game = play && client && !tool && !panels;
             if (!profile.equals(key) || client != this.client || game != this.play || panels != panelLayout) {
-                panelLayout = panels;
                 JSONArray screen = data.getJSONArray("screen");
-                // A layout refresh may move an animated control without changing the input space.
-                // Do not release real held fingers merely because that metadata changed.
-                if (!game || game != this.play || client != this.client
+                // Hit regions (including a handle's tooltip) can change during an edit drag too.
+                // Keep its finger until UP unless its coordinate space or input route really changes.
+                if (game != this.play || client != this.client || panels != panelLayout
                         || !session.equals(data.getString("session"))
                         || width != (float) screen.getDouble(0) || height != (float) screen.getDouble(1))
                     cancel();
+                panelLayout = panels;
                 this.client = client;
                 session = data.getString("session");
                 width = (float) screen.getDouble(0); height = (float) screen.getDouble(1);
@@ -211,8 +214,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 StudioControls.Rect[] blocks = new StudioControls.Rect[list == null ? 0 : list.length()];
                 for (int i = 0; i < blocks.length; i++) blocks[i] = rect(list.getJSONArray(i));
                 if (panels) blocks = new StudioControls.Rect[] {new StudioControls.Rect(0, 0, width, height)};
-                // The Server view shows none of the game's buttons (the layout is the client's): nothing to tap.
-                else if (play && !client) blocks = new StudioControls.Rect[0];
+                // The Server view shows none of the game's buttons (the layout is the client's), nor does the Client
+                // view while a tool is picked: nothing to tap.
+                else if (play && !game) blocks = new StudioControls.Rect[0];
                 StudioControls.Rect stick = rect(data.getJSONArray("stick"));
                 stickRect = stick;
                 if (!game && !panels && stick.w > 0 && stick.h > 0) {
@@ -230,7 +234,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 // so the single finger Wine passes on stays free for the game's GUI buttons.
                 // Without the game's thumbstick the stick rectangle is a region (Roblox's dynamic stick).
                 // Server view: the stick flies the camera and there is nothing to jump.
-                controls.layout(stick, client || !play ? rect(data.getJSONArray("jump")) : null, blocks,
+                controls.layout(stick, game || !play ? rect(data.getJSONArray("jump")) : null, blocks,
                         (float) data.optDouble("scale", 1), dynamic);
                 controls.protectStickBlocks(!game);
                 controls.screen(width, height);
@@ -246,11 +250,16 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             if (crop != null && !java.util.Arrays.equals(crop, nextCrop)) cancel();
             crop = nextCrop.clone();
             this.play = game;
-            // A transform tool on: one finger is the tool's, two fingers turn and zoom the camera.
-            controls.toolMode(tool && !panels);
+            // Box Select takes whole-viewport one-finger drags (two fingers turn and zoom the camera).
+            // Move, Scale and Rotate keep one-finger camera drags off their 3D handles (grips) in the editor;
+            // in a play test no grips are reported, so their handles still use full tool mode there.
+            controls.toolMode((boxSelect || (play && tool)) && !panels);
+            // A play test (the Server view's tools): Studio draws far fewer frames, so the tools' presses wait
+            // longer for it to see the pointer over a handle.
+            controls.slowStudio(play);
             enabled = true;
             JSONObject touch = data.optJSONObject("nativeTouch");
-            String nextToken = play && client && touch != null && touch.optBoolean("ready")
+            String nextToken = game && touch != null && touch.optBoolean("ready")
                     && touch.optInt("protocol") == 1 && touch.optInt("port") == NativeTouchClient.PORT
                     ? touch.optString("token") : "";
             if (!nativeToken.equals(nextToken)) cancel();
@@ -287,13 +296,16 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         android.view.ViewGroup parent = (android.view.ViewGroup) view.getParent();
         visualsView = view;
         if (show && visuals == null) {
-            visuals = new TouchVisuals(activity, controls, (x, y) -> {
+            Rect viewport = new Rect();
+            RectF source = new RectF();
+            visuals = new TouchVisuals(activity, controls, (x, y, out) -> {
                 // Game coordinates -> X screen (crop) -> this view (the renderer's source/viewport).
+                // Called ~40 times a frame while the stick animates: no allocations.
                 float sx = crop[0] + x * crop[2] / width, sy = crop[1] + y * crop[3] / height;
-                Rect viewport = visualsView.getInputViewport();
-                RectF source = visualsView.getInputSourceRect();
-                return new float[] {viewport.left + (sx - source.left) * viewport.width() / Math.max(1f, source.width()),
-                        viewport.top + (sy - source.top) * viewport.height() / Math.max(1f, source.height())};
+                visualsView.getInputViewport(viewport);
+                visualsView.getInputSourceRect(source);
+                out[0] = viewport.left + (sx - source.left) * viewport.width() / Math.max(1f, source.width());
+                out[1] = viewport.top + (sy - source.top) * viewport.height() / Math.max(1f, source.height());
             });
         }
         if (visuals == null) return;
@@ -322,6 +334,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     @Override public boolean onTouch(MainActivity activity, MotionEvent event) {
         // Studio's own dialog drawn over the place: its taps, and nothing else (as behind a modal dialog).
         if (player.studiodroid.overlay.DialogTaps.active()) return player.studiodroid.overlay.DialogTaps.onTouch(activity, event);
+        if (carry) { carryTouch(activity, event); return true; }
         if (!enabled || crop == null) return false;
         owner = new WeakReference<>(activity);
         LorieView view = activity.getLorieView();
@@ -491,6 +504,13 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 } else if (scriptGesture == SELECT) {
                     float[] p = toX(event.getX(), event.getY());
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+                    // An asset held and dragged in the Toolbox (or Asset Manager) tab: on into the place, the button
+                    // still down, so Studio's own drag and drop puts it where the finger lets go.
+                    if (!pluginGesture && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > 48 * activity.getResources().getDisplayMetrics().density
+                            && MobileOverlay.carryDragOut(activity)) {
+                        carry = true;
+                        scriptGesture = NONE;
+                    }
                 }
                 if (scriptGesture == SCROLL) {
                     scrollBy(activity, view, event.getX(), event.getY(), event.getY() - scriptLastY);
@@ -505,6 +525,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
                     if (keyboardOnTap) showKeyboard(activity, view);
+                    // A panel's tab (the Assistant's chat...): the keyboard only when the tap put the focus on a text
+                    // field, as Studio reports it (TextFieldKeyboard).
+                    else TextFieldKeyboard.checkAfterTap(activity, 150);
                     // A tap on the autocomplete list only highlights the suggestion in Studio; Enter inserts it.
                     final int ax = Math.round(p[0]), ay = Math.round(p[1]);
                     new Thread(() -> {
@@ -539,6 +562,31 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 if (scriptGesture == PINCH) { zoomSteps = 0; handler.post(hideZoomLabel); }
                 scriptGesture = NONE;
                 break;
+        }
+    }
+
+    /** A drag carried out of the Toolbox's tab (carryDragOut): the mouse button is still down from the hold. */
+    private boolean carry;
+
+    /** The carried drag's finger: the pointer follows it over whatever the screen shows now (the place, or Explorer
+     *  when it passes over that button: MobileOverlay.carryHover), and lets go where it lifts. */
+    private void carryTouch(MainActivity activity, MotionEvent event) {
+        owner = new WeakReference<>(activity);
+        LorieView view = activity.getLorieView();
+        int action = event.getActionMasked();
+        if (crop == null) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) carry = false;
+            return;
+        }
+        float[] p = toX(event.getX(0), event.getY(0));
+        if (action == MotionEvent.ACTION_MOVE) {
+            MobileOverlay.carryHover(activity, event.getRawX(), event.getRawY());
+            view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+            view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
+            carry = false;
+            MobileOverlay.carryDone(activity);
         }
     }
 
@@ -877,6 +925,14 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         MainActivity activity = owner.get();
         if (!play && activity != null) MobileOverlay.sendCommand(activity, String.format(java.util.Locale.ROOT,
                 "tapat %.1f %.1f", x, y));
+    }
+
+    @Override public void hold(float x, float y) {
+        // Edit: a finger held still on a part adds it to the selection (or takes it out), as a shift-click.
+        MainActivity activity = owner.get();
+        if (play || activity == null || activity.isDestroyed()) return;
+        activity.getLorieView().performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+        MobileOverlay.sendCommand(activity, String.format(java.util.Locale.ROOT, "addselect %.1f %.1f", x, y));
     }
 
     private void queueState(String body) {

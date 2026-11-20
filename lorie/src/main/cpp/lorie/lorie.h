@@ -307,6 +307,7 @@ struct Renderer {
     volatile int regionCount = 0;
     volatile int clearRgb = 0;   // the surface around the picture, 0xRRGGBB (black by default)
     volatile int cropDim = 255;  // brightness of the main picture, 0-255 (regions are drawn over it undimmed)
+    volatile int regionCornerRadius = 0;   // regions' corners rounded by this many surface pixels (0: square)
     // Source point a pinch wants kept at a given viewport fraction. Negative sourceX = no pinch.
     volatile float pinchAnchorSourceX = -1.f, pinchAnchorSourceY = -1.f;
     volatile float pinchAnchorFracX = 0.5f, pinchAnchorFracY = 0.5f;
@@ -344,6 +345,12 @@ struct Renderer {
 
     GLuint g_texture_program = 0, gv_pos = 0, gv_coords = 0;
     GLuint g_texture_program_bgra = 0, gv_pos_bgra = 0, gv_coords_bgra = 0;
+    // Rounded-corner regions: the same texture draw, with fragments outside the rounded rectangle
+    // discarded, in one draw call instead of one scissored draw per corner row. [0] rgba, [1] bgra.
+    struct {
+        GLuint program, pos, coords;
+        GLint rect, radius;
+    } roundedProgram[2]{};
 
     EGLint configAttribs[13] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
@@ -379,6 +386,7 @@ struct Renderer {
     void setRegions(const int *data, int count);
     void setClearColor(int rgb);
     void setDim(int level);
+    void setRegionCornerRadius(int px);
     void setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY);
     void clearZoomAnchor();
     void setFollowCursorPan(bool enabled);
@@ -390,11 +398,13 @@ struct Renderer {
     void applyPendingGpuCopies();
     void redrawLocked(bool* waitingForBuffers);
     bool shouldWait(bool* waitingForBuffers);
+    bool frameDue();
     void threadLoop();
     void bindTexture(GLuint id) const;
     void notifyGpuCopyDone() const;
     void reportViewport(int dstX, int dstY, int dstW, int dstH, float left, float top, float width, float height);
     void drawRegion(GLuint id, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint8_t flip);
+    bool drawRoundedRegion(float u0, float v0, float u1, float v1, uint8_t flip, int x, int y, int w, int h, int radius);
     void drawCursor(float displayWidth, float displayHeight, float sourceLeft, float sourceTop, float cursorX, float cursorY);
 };
 #endif

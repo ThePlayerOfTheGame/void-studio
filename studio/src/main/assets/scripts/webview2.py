@@ -1,6 +1,7 @@
 """Ends WebView2 helper processes that outlive their browser process."""
 import os
 import signal
+import threading
 import time
 
 
@@ -36,3 +37,18 @@ def reap_webview():
             print('[studio-droid] ended WebView2 helper %d (its browser had exited)' % pid, flush=True)
         except OSError:
             pass
+
+
+def start_reaper(every=10.0):
+    """reap_webview on a thread of its own: its scan reads every process's cmdline (~700 through PRoot), and on
+    fill.py's main loop that held up its look at the screen every 10 s."""
+    def run():
+        while True:
+            time.sleep(every)
+            try:
+                reap_webview()
+            except Exception as error:   # never let one bad scan end the thread
+                print('[studio-droid] WebView2 reaper: %s' % error, flush=True)
+    thread = threading.Thread(target=run, name='webview2 reaper', daemon=True)
+    thread.start()
+    return thread

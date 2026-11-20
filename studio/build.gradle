@@ -70,6 +70,17 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.1.0'
 }
 
+// The Credits screen (home/CreditsActivity) reads third_party/credits.json and the licence texts from the
+// app's assets: the notices of everything the app ships travel inside it. Copied, so third_party/ stays
+// the one place they are kept (tools/credits.py writes CREDITS.md from the same file).
+def creditsAssets = layout.buildDirectory.dir('generated/creditsAssets').get().asFile
+tasks.register('copyCreditsAssets', Sync) {
+    from(rootProject.file('third_party')) { into 'third_party' }
+    into creditsAssets
+}
+android.sourceSets.main.assets.srcDir(creditsAssets)
+tasks.named('preBuild').configure { dependsOn 'copyCreditsAssets' }
+
 tasks.register('verifyVoidRuntimeAssets') {
     doLast {
         if (!file('src/main/assets/rootfs-extra-void-aarch64.tgz').isFile())

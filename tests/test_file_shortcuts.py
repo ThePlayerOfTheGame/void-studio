@@ -77,8 +77,6 @@ class FileShortcutTests(unittest.TestCase):
         self.assertEqual(items.get('Save to Roblox As'), 'saveas')
         self.assertEqual(items.get('Publish'), 'publish')
         self.assertEqual(items.get('Publish As'), 'publishas')
-        self.assertIn('fileItem("Studio Settings", function() studioSettings.open() end)', plugin)
-        self.assertIn('elseif current == "settings" then studioSettings.render()', plugin)
 
 
 class XlibPressTests(unittest.TestCase):
