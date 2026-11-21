@@ -10,6 +10,11 @@ Crypto is taken from the kernel's own feature list. Atomics and LRCPC come from 
 an old kernel doesn't list them, from running LDADD / LDAPR on every core in a throwaway child process: a CPU
 without it dies with SIGILL there, never in Studio. Big.LITTLE phones can mix cores, so a feature
 is only used when every core has it.
+
+The newer extensions the bundled libarm64ecfex.dll can use (FlagM, FlagM2, LRCPC2, FRINTTS, AFP, RPRES, DotProd,
+FCMA, 128-bit PMULL) come from the kernel's list; DotProd and LRCPC2 also from a per-core probe (UDOT, LDAPUR),
+since a 4.9 kernel lists neither on cores that have them (the POCO F1's Kryo 385 has DotProd). The rest are on
+ARMv8.3+ cores only, which run kernels that list them.
 """
 import ctypes
 import mmap
@@ -19,6 +24,18 @@ import sys
 
 LDAPR_X1_X0 = 0xF8BFC001  # ldapr x1, [x0]
 LDADD_W1_W2_X0 = 0xB8210002  # ldadd w1, w2, [x0] (LSE)
+UDOT_V0_V1_V2 = 0x6E829420  # udot v0.4s, v1.16b, v2.16b (DotProd)
+LDAPUR_W1_X0 = 0x99400001  # ldapur w1, [x0] (LRCPC2)
+# FEX_HOSTFEATURES name for each feature the kernel's list names ("Features" in /proc/cpuinfo), in FEX's order.
+KERNEL_FLAGS = (
+    ('flagm', 'enableflagm'),
+    ('flagm2', 'enableflagm2'),
+    ('frint', 'enablefrintts'),
+    ('afp', 'enableafp'),
+    ('rpres', 'enablerpres'),
+    ('fcma', 'enablefcma'),
+    ('pmull', 'enablepmull128'),
+)
 RET = 0xD65F03C0
 
 
@@ -113,6 +130,11 @@ def main():
         enable.append('enablelrcpc')
     if {'aes', 'pmull', 'sha1', 'sha2', 'crc32'} <= flags:
         enable.append('enablecrypto')
+    if 'ilrcpc' in flags or ('enablelrcpc' in enable and runs_on_all_cores(LDAPUR_W1_X0)):
+        enable.append('enablelrcpc2')
+    if 'asimddp' in flags or runs_on_all_cores(UDOT_V0_V1_V2):
+        enable.append('enabledotprod')
+    enable += [name for flag, name in KERNEL_FLAGS if flag in flags]
     return ','.join(enable)
 
 

@@ -415,9 +415,42 @@ void Renderer::setFiltering(jint f) {
     filtering = f;
 }
 
+// Whether the GPU sees what the CPU writes into a buffer it keeps locked, with no unlock/lock in between: all of a
+// 64x64 pattern, read back through the GPU (a non-coherent cached mapping leaves at least some lines stale). That is
+// what the X server does to the root buffer between frames; when it holds, lorieRedraw's per-frame unlock/lock
+// (0.3-2 ms) is not needed. BUF is locked by the caller at PIXELS; the FBO on it is bound.
+static bool cpuWritesSeenWhileLocked(AHardwareBuffer *buf, volatile uint32_t *pixels) {
+    AHardwareBuffer_Desc d = {};
+    AHardwareBuffer_describe(buf, &d);
+    const uint32_t w = d.width, h = d.height, stride = d.stride ? d.stride : d.width;
+    if (w > 64 || h > 64)
+        return false;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++)
+                pixels[y * stride + x] = (uint32_t) ((x * 4 + pass * 0x40) | (y * 4 << 8) | ((0x80 ^ (pass * 0x7f)) << 16));
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        static uint32_t seen[64 * 64];
+        glReadPixels(0, 0, (GLsizei) w, (GLsizei) h, GL_RGBA, GL_UNSIGNED_BYTE, seen);
+        if (glGetError() != GL_NO_ERROR)
+            return false;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t want = (uint32_t) ((x * 4 + pass * 0x40) | (y * 4 << 8) | ((0x80 ^ (pass * 0x7f)) << 16));
+                if ((seen[y * w + x] & 0xffffff) != want) {
+                    loge("GPU does not see CPU writes to a locked buffer (pass %d, %u,%u: got %06x, want %06x)",
+                         pass, x, y, seen[y * w + x] & 0xffffff, want);
+                    return false;
+                }
+            }
+    }
+    return true;
+}
+
 // Mimics what the X server and the renderer do to the root buffer: the server holds a CPU lock
-// while the renderer draws into the same buffer. Needs a current GLES context.
-static bool cpuAndGpuShareAhbMemory(EGLDisplay egl_display) {
+// while the renderer draws into the same buffer. Needs a current GLES context. *CPU_WRITES_SEEN: also the other
+// way, without a relock (cpuWritesSeenWhileLocked).
+static bool cpuAndGpuShareAhbMemory(EGLDisplay egl_display, int *cpu_writes_seen) {
     const EGLint imageAttributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
     AHardwareBuffer_Desc desc = {
             .width = 64,
@@ -479,6 +512,16 @@ static bool cpuAndGpuShareAhbMemory(EGLDisplay egl_display) {
         }
     }
 
+    // CPU writes seen by the GPU while the lock is held (never unlocked in between).
+    if (result && cpu_writes_seen) {
+        pixels = nullptr;
+        if (AHardwareBuffer_lock(buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+                                 -1, nullptr, (void **) &pixels) == 0 && pixels) {
+            *cpu_writes_seen = cpuWritesSeenWhileLocked(buf, pixels);
+            AHardwareBuffer_unlock(buf, nullptr);
+        }
+    }
+
 out:
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (fbo)
@@ -491,7 +534,7 @@ out:
     return result;
 }
 
-void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled) {
+void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled, int* frame_coherent) {
     // Some devices do not support sampling from HAL_PIXEL_FORMAT_BGRA_8888, here we are checking it.
     const EGLint imageAttributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
     EGLint numConfigs;
@@ -588,10 +631,18 @@ void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled) 
         // Present's GPU offload writes the root buffer from the renderer while the X server keeps
         // it locked for CPU drawing. That only works when the CPU and GPU views of an
         // AHardwareBuffer are one memory, which is not the case on e.g. gfxstream.
-        if (!*gpu_present_disabled && !cpuAndGpuShareAhbMemory(egl_display)) {
-            loge("CPU and GPU views of AHardwareBuffer are not coherent on this device, disabling Present GPU offload");
+        // (Probed also when the offload is off already: the result says whether the X server's per-frame relock of
+        // the root buffer is needed, frame_coherent.)
+        int writes_seen = 0;
+        if (!cpuAndGpuShareAhbMemory(egl_display, &writes_seen)) {
+            if (!*gpu_present_disabled)
+                loge("CPU and GPU views of AHardwareBuffer are not coherent on this device, disabling Present GPU offload");
             *gpu_present_disabled = 1;
+            writes_seen = 0;
         }
+        if (frame_coherent)
+            *frame_coherent = writes_seen;
+        loge("Xlorie: CPU writes to a locked AHardwareBuffer are %sseen by the GPU without a relock", writes_seen ? "" : "not ");
 
         glActiveTexture(GL_TEXTURE0); checkGlError();
         glGenTextures(1, &texture); checkGlError();
@@ -614,9 +665,9 @@ void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled) 
     }
 }
 
-void rendererTestCapabilities(int* legacy_drawing, int* gpu_present_disabled) {
+void rendererTestCapabilities(int* legacy_drawing, int* gpu_present_disabled, int* frame_coherent) {
     Renderer scratch;
-    scratch.testCapabilities(legacy_drawing, gpu_present_disabled);
+    scratch.testCapabilities(legacy_drawing, gpu_present_disabled, frame_coherent);
 }
 
 void Renderer::setSharedState(struct lorie_shared_server_state* newState) {

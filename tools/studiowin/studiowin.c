@@ -44,11 +44,29 @@ static void load_touch_compatibility(void)
    started with, so after the app switches between portrait and landscape it must not be asked. */
 static const char *screen_file;
 
-/* "W H" written atomically by fill.py; FALSE when it is missing or malformed. */
+/* "W H" written atomically by fill.py; FALSE when it is missing or malformed. Read again only when its write time or
+   size changed (the watch asked twice a second; each open a few traced system calls under PRoot). */
 static BOOL screen_rect(RECT *out)
 {
+    static FILETIME seen_time;
+    static DWORD seen_size;
+    static BOOL seen, seen_ok;
+    static RECT seen_rect;
     if (!screen_file)
         return FALSE;
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(screen_file, GetFileExInfoStandard, &a)) {
+        seen = FALSE;
+        return FALSE;
+    }
+    if (seen && !CompareFileTime(&a.ftLastWriteTime, &seen_time) && a.nFileSizeLow == seen_size) {
+        if (seen_ok) *out = seen_rect;
+        return seen_ok;
+    }
+    seen = TRUE;
+    seen_time = a.ftLastWriteTime;
+    seen_size = a.nFileSizeLow;
+    seen_ok = FALSE;
     FILE *f = fopen(screen_file, "r");
     if (!f)
         return FALSE;
@@ -60,7 +78,40 @@ static BOOL screen_rect(RECT *out)
     out->left = out->top = 0;
     out->right = w;
     out->bottom = h;
+    seen_rect = *out;
+    seen_ok = TRUE;
     return TRUE;
+}
+
+/* Whether PID is RobloxStudioBeta.exe. Answers are kept for a while: two passes a second asked OpenProcess and
+   QueryFullProcessImageNameW for every top-level window of every process each time. (A while only: pids are
+   reused.) */
+#define PID_SLOTS 32
+#define PID_KEEP_MS 30000
+static struct { DWORD pid, at; BOOL studio; } pid_seen[PID_SLOTS];
+
+static BOOL studio_pid(DWORD pid)
+{
+    DWORD now = GetTickCount();
+    int slot = 0;
+    for (int i = 0; i < PID_SLOTS; i++) {
+        if (pid_seen[i].pid == pid && now - pid_seen[i].at < PID_KEEP_MS) return pid_seen[i].studio;
+        if (now - pid_seen[i].at > now - pid_seen[slot].at || !pid_seen[i].pid) slot = i;   /* the oldest, or free */
+    }
+    BOOL studio = FALSE;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (p) {
+        WCHAR path[MAX_PATH];
+        DWORD len = MAX_PATH;
+        studio = QueryFullProcessImageNameW(p, 0, path, &len) && wcsstr(path, L"RobloxStudioBeta.exe");
+        CloseHandle(p);
+    } else {
+        return FALSE;   /* (not kept: it may only be starting) */
+    }
+    pid_seen[slot].pid = pid;
+    pid_seen[slot].at = now;
+    pid_seen[slot].studio = studio;
+    return studio;
 }
 
 static BOOL CALLBACK pick(HWND hwnd, LPARAM unused)
@@ -80,14 +131,7 @@ static BOOL CALLBACK pick(HWND hwnd, LPARAM unused)
         return TRUE;
     DWORD pid;
     GetWindowThreadProcessId(hwnd, &pid);
-    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!p)
-        return TRUE;
-    WCHAR path[MAX_PATH];
-    DWORD len = MAX_PATH;
-    BOOL ok = QueryFullProcessImageNameW(p, 0, path, &len);
-    CloseHandle(p);
-    if (!ok || !wcsstr(path, L"RobloxStudioBeta.exe"))
+    if (!studio_pid(pid))
         return TRUE;
     if (touch_attach) touch_attach(hwnd);
     RECT r;
@@ -101,21 +145,21 @@ static BOOL CALLBACK pick(HWND hwnd, LPARAM unused)
     return TRUE;
 }
 
-/* Export authoritative visibility and Wine's X id; _WINE_HWND_STYLE can be stale. */
+/* Export authoritative visibility and Wine's X id; _WINE_HWND_STYLE can be stale. One pass does both: the Studio
+   windows' ids and visibility are kept here, and (visibility-watch) the main window is picked in the same walk. */
 static unsigned studio_windows;
+static int picking;
+static struct { ULONG_PTR xid; int visible; } seen_windows[256];
 static BOOL CALLBACK visibility(HWND hwnd, LPARAM unused)
 {
-    DWORD pid, len = MAX_PATH;
-    WCHAR path[MAX_PATH];
+    DWORD pid;
     GetWindowThreadProcessId(hwnd, &pid);
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return TRUE;
-    BOOL ok = QueryFullProcessImageNameW(process, 0, path, &len);
-    CloseHandle(process);
-    if (!ok || !wcsstr(path, L"RobloxStudioBeta.exe")) return TRUE;
+    if (!studio_pid(pid)) return TRUE;
+    if (picking) pick(hwnd, 0);
     ULONG_PTR xid = (ULONG_PTR)GetPropW(hwnd, L"__wine_x11_whole_window");
-    if (xid) {
-        printf(" %llx:%d", (unsigned long long)xid, !!IsWindowVisible(hwnd));
+    if (xid && studio_windows < sizeof seen_windows / sizeof *seen_windows) {
+        seen_windows[studio_windows].xid = xid;
+        seen_windows[studio_windows].visible = !!IsWindowVisible(hwnd);
         studio_windows++;
     }
     return TRUE;
@@ -187,18 +231,20 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "visibility-watch")) load_touch_compatibility();
         unsigned idle = 0;
         do {
-            if (!strcmp(argv[1], "visibility-watch")) {
-                best = NULL;
-                best_area = 0;
-                EnumWindows(pick, 0);
+            picking = !strcmp(argv[1], "visibility-watch");
+            best = NULL;
+            best_area = 0;
+            studio_windows = 0;
+            EnumWindows(visibility, 0);
+            if (picking) {
                 RECT r;
                 /* Do not enlarge splash windows or sign-in prompts before the main UI exists. */
                 if (best && GetWindowRect(best, &r) && r.right - r.left >= 600 && r.bottom - r.top >= 400)
                     fill_main();
             }
-            studio_windows = 0;
             printf("windows");
-            EnumWindows(visibility, 0);
+            for (unsigned i = 0; i < studio_windows; i++)
+                printf(" %llx:%d", (unsigned long long)seen_windows[i].xid, seen_windows[i].visible);
             printf("\n");
             fflush(stdout);
             if (!strcmp(argv[1], "visibility")) return 0;

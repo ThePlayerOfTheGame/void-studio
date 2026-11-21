@@ -482,6 +482,16 @@ function retheme(name)
 	end
 	-- Not Studio's own theme (settings().Studio.Theme): set from this polling thread it hard-asserts
 	-- "UIContext::requireUIContext not on UI thread" and Studio hangs.
+	if _G.__sdMobile then
+		_G.__sdMobile.theme = {
+			name = THEME_NAME, classic = CLASSIC == true,
+			bg = T.nav[1], bg2 = T.bg2[1], btn = T.btn[1], btnA = T.btn[2],
+			emph = T.emph[1], emphText = T.emphText[1], text = T.text[1], text2 = T.text2[1],
+			dim = T.dim[1], stroke = T.stroke[1], strokeA = T.stroke[2],
+			play = T.play[1], playInk = T.playInk[1], success = T.success[1],
+		}
+	end
+	if _G.__sdAnimatorsApply then task.defer(_G.__sdAnimatorsApply) end
 	if retheme_hooks then
 		for _, fn in retheme_hooks do pcall(fn) end
 	end
@@ -523,6 +533,22 @@ function rescale()
 	if landscape then s = math.min(s, abs.Y / 280, abs.X / 520) else s = math.min(s, abs.X / 340, abs.Y / 480) end
 	s = math.max(s, 0.1)
 	scaler.Scale = s
+	-- For StudioDroidAnimators.lua (Moon/Eclipse Animator laid out for the phone): mobile or not, the top under the
+	-- app's document tabs, GUI units per dp, orientation and current theme palette.
+	_G.__sdMobile = {
+		mobile = appMobile,
+		top = corner.Y.Offset + appTopCover * s,
+		dp = s,
+		landscape = landscape,
+		theme = {
+			name = THEME_NAME, classic = CLASSIC == true,
+			bg = T.nav[1], bg2 = T.bg2[1], btn = T.btn[1], btnA = T.btn[2],
+			emph = T.emph[1], emphText = T.emphText[1], text = T.text[1], text2 = T.text2[1],
+			dim = T.dim[1], stroke = T.stroke[1], strokeA = T.stroke[2],
+			play = T.play[1], playInk = T.playInk[1], success = T.success[1],
+		},
+	}
+	if _G.__sdAnimatorsApply then task.defer(_G.__sdAnimatorsApply) end
 	-- (UIScale scales a frame's size, not its position: the corner stays in GUI pixels.)
 	root.Position = corner
 	root.Size = UDim2.fromOffset(abs.X / s, abs.Y / s)
@@ -913,6 +939,7 @@ function selectTool(name, absolute)
 		end
 	end
 	currentTool = name
+	dragPartsCache = nil
 	if cameraSurface then cameraSurface.Visible = appMobile and name == nil and not testing and not handlesUp and not commentCursor end
 	for n, b in toolButtons do setOn(b, n == name, "padLine") end
 	if notifyHandles then notifyHandles() end
@@ -1257,6 +1284,10 @@ function fileMenuItems()
 				print("[StudioDroid] export " .. item)
 			end
 		end)
+	end
+	if game.PlaceId == 0 then
+		fileItem("Save", "save")
+		fileItem("Save Copy", "export Download a Copy")
 	end
 	if game.PlaceId ~= 0 then
 		fileSeparator("Roblox")
@@ -2295,6 +2326,8 @@ function foreignWindows(blocks, vs)
 			or (f:IsA("ImageLabel") and f.Image ~= "" and f.ImageTransparency < 1)
 			or (f:IsA("TextLabel") and f.Text ~= "" and f.TextTransparency < 1)
 	end
+	local gy, gh = gui.AbsolutePosition.Y, gui.AbsoluteSize.Y
+	local sy = (gh > 0 and gy ~= 0) and (vs.Y / gh) or 1
 	local function windows(parent, off, depth)
 		for _, f in parent:GetChildren() do
 			if #blocks >= 120 then return end
@@ -2302,14 +2335,19 @@ function foreignWindows(blocks, vs)
 				local size = f.AbsoluteSize
 				if size.X * size.Y >= whole * 0.6 then
 					-- A container over the whole view (windows inside it): its windows, not it.
-					if depth < 4 then windows(f, off, depth + 1) end
+					if depth < 6 then windows(f, off, depth + 1) end
 				elseif size.X >= 8 and size.Y >= 8 and drawn(f) then
-					table.insert(blocks, { f.AbsolutePosition.X + off.X, f.AbsolutePosition.Y + off.Y, size.X, size.Y })
-				elseif depth < 6 then
+					local y = (f.AbsolutePosition.Y + off.Y - gy) * sy
+					table.insert(blocks, { f.AbsolutePosition.X + off.X, y, size.X, size.Y * sy })
+				elseif depth < 7 then
 					-- An invisible holder (Moon Animator's spans the view's left half, over the stick): what it
 					-- holds, not its whole area, or the stick and the camera under it stop answering.
 					windows(f, off, depth + 1)
 				end
+			elseif (f:IsA("Folder") or f:IsA("Configuration")) and depth < 6 then
+				-- Eclipse Animator nests its Primary/Animator windows inside Frame > Folder(Tabs) and popups inside
+				-- Folder(Components)/Folder(MenuBarDropdowns).
+				windows(f, off, depth + 1)
 			end
 		end
 	end
@@ -2351,8 +2389,13 @@ end
 function partDragTool()
 	return currentTool == "select" or currentTool == "move" or currentTool == "scale" or currentTool == "rotate"
 end
--- The selection's unlocked parts on screen (a model's own parts), at most 48.
+-- The selection's unlocked parts on screen (a model's own parts), at most 48. Kept until the selection or the tool
+-- changes (or DRAG_PARTS_KEEP s pass: a part added to a selected model): handlesState and handleGrips ask for it
+-- every 0.15 s while the camera moves, and a selected model's GetDescendants each time was most of that.
+-- (Globals: the top level is at Luau's local limit.)
+dragPartsCache, dragPartsAt, DRAG_PARTS_KEEP = nil, 0, 2
 function selectedDragParts()
+	if dragPartsCache and os.clock() - dragPartsAt < DRAG_PARTS_KEEP then return dragPartsCache end
 	local parts = {}
 	local function take(o)
 		if #parts < 48 and o:IsA("BasePart") and not o.Locked and not o:IsA("Terrain") and o:IsDescendantOf(workspace) then
@@ -2369,8 +2412,10 @@ function selectedDragParts()
 			end
 		end
 	end
+	dragPartsCache, dragPartsAt = parts, os.clock()
 	return parts
 end
+on(Selection.SelectionChanged, function() dragPartsCache = nil end)
 -- The transform tools' keyboard hint panel (DraggerFramework's HotkeyUsageInfo/HotkeyHelp, and the "summon
 -- handles" note, both portalled into CoreGui as SummonHandlesNoteGui) sits in the view's bottom right corner:
 -- a phone has no keyboard for it and it covers the place, so it stays hidden in the mobile view.
@@ -2644,11 +2689,18 @@ do
 		return grips
 	end
 end
-function editLayout()
+-- PREV: the last layout, for a grips-only update (the camera or the handles moved; nothing in the UI did): its blocks
+-- are kept instead of walking the whole layout and CoreGui's plugin windows again.
+function editLayout(prev)
 	local vs = cam().ViewportSize
 	-- Also with a transform tool on: the app then gives one finger to the tool and two to the camera.
 	local active = appMobile and gui.Enabled and not testing and RunService:IsEdit()
 	local function rect(o) return { o.AbsolutePosition.X, o.AbsolutePosition.Y, o.AbsoluteSize.X, o.AbsoluteSize.Y } end
+	if prev and prev.camera == active and prev.screen[1] == vs.X and prev.screen[2] == vs.Y then
+		local layout = table.clone(prev)
+		layout.grips = active and handleGrips(vs) or {}
+		return layout
+	end
 	local blocks = {}
 	for _, o in root:GetDescendants() do
 		if #blocks >= 120 then break end
@@ -2678,15 +2730,21 @@ function editLayout()
 end
 if not PLAY_DM then task.spawn(function()
 	local http = game:GetService("HttpService")
-	local sent, sentAt, layout, scannedAt, posting, stale = nil, 0, nil, 0, false, false
+	local sent, layout, scannedAt, posting, stale = nil, nil, 0, false, false
 	-- Scans in a row that found the same layout: a still screen is scanned every 2 s, not every second (each
 	-- scan walks all of the layout's descendants). Anything added or removed scans again at the next turn.
-	local lastScan, same, lastHandleSig, handleScanQueued = nil, 0, nil, false
-	on(root.DescendantAdded, function() same, scannedAt = 0, 0 end)
-	on(root.DescendantRemoving, function() same, scannedAt = 0, 0 end)
-	local function scan()
+	-- uiAt: when the layout's own UI last changed (a grips-only scan keeps the blocks only when none did since).
+	local lastScan, same, lastHandleSig, handleScanQueued, uiAt, fullAt = nil, 0, nil, false, 0, 0
+	on(root.DescendantAdded, function() same, scannedAt, uiAt = 0, 0, os.clock() end)
+	on(root.DescendantRemoving, function() same, scannedAt, uiAt = 0, 0, os.clock() end)
+	-- The bridge lost the layout (fill.py restarted, a request failed): the same one is posted again.
+	layoutLost = function() sent = nil end
+	-- GRIPSONLY: the camera or handles moved; a full scan (blocks too) when the UI changed since the last one.
+	local function scan(gripsOnly)
 		stale = false
-		layout, scannedAt = editLayout(), os.clock()
+		local keep = gripsOnly and layout and fullAt > uiAt and os.clock() - fullAt < 2 and layout or nil
+		layout, scannedAt = editLayout(keep), os.clock()
+		if not keep then fullAt = scannedAt end
 		lastHandleSig = #layout.grips > 0 and handlesState() or nil
 		if (#layout.grips > 0) ~= handlesUp then
 			handlesUp = #layout.grips > 0
@@ -2698,25 +2756,46 @@ if not PLAY_DM then task.spawn(function()
 		lastScan = body
 		if posting then
 			if body ~= sent then stale = true end   -- posted again once the one in flight is through
-		elseif body ~= sent or os.clock() - sentAt > 2 then
-			-- Off the poll's path: posted inline, it held the stick's release up by a round trip.
+		elseif body ~= sent then
+			-- Off the poll's path: posted inline, it held the stick's release up by a round trip. Only a changed
+			-- layout (or after the bridge lost it: layoutLost); the same one was posted again every 2 s.
 			posting = true
 			task.spawn(function()
 				if pcall(function() http:PostAsync("http://127.0.0.1:8791/controls/layout", body,
-					Enum.HttpContentType.ApplicationJson, false) end) then sent, sentAt = body, os.clock() end
+					Enum.HttpContentType.ApplicationJson, false) end) then sent = body end
 				posting = false
 				if stale then scan() end
 			end)
 		end
 	end
-	notifyHandles = function(delaySec)
+	notifyHandles = function(delaySec, gripsOnly)
 		same = 0
 		if not appMobile or handleScanQueued then return end
 		handleScanQueued = true
 		task.delay(delaySec or 0.06, function()
 			handleScanQueued = false
-			if alive and appMobile then scan() end
+			if alive and appMobile then scan(gripsOnly) end
 		end)
+	end
+	_G.__sdNotifyLayout = function()
+		same, scannedAt, uiAt = 0, 0, os.clock()
+		if notifyHandles then notifyHandles(0.05, false) end
+	end
+	-- The camera (or the handles) moving: the grips only matter for the next finger down, so they are worked out
+	-- once it has been still for GRIP_SETTLE s, not every 0.15 s of an orbit; and only the grips (gripsOnly).
+	local GRIP_SETTLE = 0.15
+	local movedAt, settleQueued = 0, false
+	local function gripsAfterSettle()
+		movedAt = os.clock()
+		if settleQueued then return end
+		settleQueued = true
+		local function check()
+			local left = GRIP_SETTLE - (os.clock() - movedAt)
+			if left > 0.01 then task.delay(left, check); return end
+			settleQueued = false
+			if alive and appMobile and handlesUp then scan(true) end
+		end
+		task.delay(GRIP_SETTLE, check)
 	end
 	on(Selection.SelectionChanged, function()
 		if partDragTool() or handlesUp then
@@ -2738,12 +2817,17 @@ if not PLAY_DM then task.spawn(function()
 			end)
 		end
 	end
+	local movingSig = nil
 	while alive do
-		-- Every 0.15 s while handles are moving on screen (camera orbiting/flying or handles dragged);
-		-- back to 1-2 s once still so holding a selection with Move/Scale/Rotate stays quiet at idle.
+		-- Handles moving on screen (camera orbiting/flying or handles dragged): the grips once they settle
+		-- (gripsAfterSettle), not every 0.15 s; 1-2 s once still so holding a selection with Move/Scale/Rotate
+		-- stays quiet at idle.
 		local nowSig = handlesUp and handlesState() or nil
-		local moving = nowSig ~= nil and nowSig ~= lastHandleSig
-		local every = moving and 0.15 or (same >= 5 and 2.0 or 1.0)
+		if nowSig ~= nil and nowSig ~= lastHandleSig and nowSig ~= movingSig then
+			movingSig = nowSig
+			gripsAfterSettle()
+		end
+		local every = same >= 5 and 2.0 or 1.0
 		if appMobile and (not layout or os.clock() - scannedAt > every) then
 			scan()
 		end
@@ -2780,11 +2864,12 @@ if not PLAY_DM then task.spawn(function()
 					cameraZoomPending += z
 					if z ~= 0 then movedCam = true end
 				end
-				if movedCam and handlesUp then notifyHandles(0.12) end
+				if movedCam and handlesUp then gripsAfterSettle() end
 				if result.redraw then redrawView() end
 			elseif not ok and not stickHeld and appStick.axis.Magnitude > 0 then
 				releaseStick()   -- no answer: never keep flying on the last one
 			end
+			if not ok and layoutLost then layoutLost() end
 			-- The poll itself waits at the bridge; a fixed 1/30 s here only delayed the next answer.
 			task.wait(ok and 0 or 0.1)
 		else
@@ -3426,7 +3511,10 @@ elseif plugin then
 	-- own are there from the start).
 	pcall(function()
 		on(game:GetService("CoreGui").ChildAdded, function(g)
-			if appMobile and os.clock() < allowWidgetsUntil and g:IsA("ScreenGui") and g ~= gui then
+			if appMobile and os.clock() < allowWidgetsUntil and g:IsA("ScreenGui") and g ~= gui
+				and g.Name ~= "StudioDroidAnimatorBar"
+				and not string.find(g.Name, "MoonAnimator", 1, true)
+				and not string.find(g.Name, "Eclipse", 1, true) then
 				scaledGuis[g] = true
 				scaleWidget(g, true)
 			end
@@ -3553,6 +3641,7 @@ elseif plugin then
 		-- "addselect X Y": a finger held on a part (the app's long press), Studio's shift-click: the part joins
 		-- the selection, or leaves it if it was in it already, so several parts are picked one hold at a time.
 		local function addSelectAt(x, y)
+			if _G.__sdAnimatorOwns3DTap then return end
 			if currentTool == "box" or testing or not RunService:IsEdit() then return end
 			for _, m in touchMenus do if m.Visible then return end end
 			tapToken += 1   -- an earlier tap still settling must not put its own selection back
@@ -3564,7 +3653,8 @@ elseif plugin then
 			Selection:Set(list)
 		end
 		local function tapAt(x, y)
-			if os.clock() - uiTappedAt < 0.8 then return end
+			if _G.__sdAnimatorOwns3DTap then return end
+			if os.clock() - math.max(uiTappedAt, _G.__sdUiTappedAt or 0) < 0.8 then return end
 			-- A tap on an open menu is the menu's: this command can arrive before the row's own tap does, and
 			-- the part behind the row was selected as the menu closed.
 			for _, m in touchMenus do if m.Visible then return end end
@@ -3582,7 +3672,8 @@ elseif plugin then
 				local mine = tapToken
 				-- A moment later, so a button of the layout under the finger is pressed first (uiTappedAt).
 				task.wait(0.15)
-				if os.clock() - uiTappedAt < 0.8 then return end
+				if _G.__sdAnimatorOwns3DTap then return end
+				if os.clock() - math.max(uiTappedAt, _G.__sdUiTappedAt or 0) < 0.8 then return end
 				local target = targetAt(x, y)
 				if mine ~= tapToken then return end   -- a newer tap decides
 				if target == nil and currentTool == nil then return end   -- looking around keeps the selection
@@ -3618,8 +3709,19 @@ elseif plugin then
 				end
 			end)
 		end
+		-- Long poll: fill.py answers at once with a command, a camera zoom, or a text size or comment cursor other
+		-- than the last one it sent (have), else after 5 s. (It was asked four times a second, forever.) The first
+		-- ask, and the one after a failure, is answered at once.
+		local have = nil
 		while alive do
-			local ok, body = pcall(function() return http:GetAsync("http://127.0.0.1:8791/plugincmd", true) end)
+			local url = "http://127.0.0.1:8791/plugincmd" .. (have and "?wait=5&have=" .. have or "")
+			local ok, body = pcall(function() return http:GetAsync(url, true) end)
+			if ok then
+				have = (body:match("\ntextsize (%d)") or "0") .. "," .. (body:match("\ncommentcursor (%d)") or "0")
+			else
+				have = nil
+				if layoutLost then layoutLost() end
+			end
 			local cmd = ok and (string.match(body, "^[^\r\n]*") or "") or ""
 			local zoomInput = ok and tonumber(body:match("\nzoom ([^\r\n]+)")) or nil
 			if zoomInput and zoomInput == zoomInput and math.abs(zoomInput) <= 4
@@ -3720,7 +3822,8 @@ elseif plugin then
 					warn("[StudioDroid] command failed (" .. cmd .. "): " .. tostring(problem))
 				end
 			end
-			task.wait(0.25)
+			-- (The wait is fill.py's now; a short pause only after a failure.)
+			task.wait(ok and 0 or 0.5)
 		end
 	end)
 	-- A script open in Studio's editor: the app shows the editor instead of the 3D view (fill.py follows
@@ -3811,7 +3914,11 @@ elseif plugin then
 			if ok and s and s == editing then push() end
 		end)
 		follow()
-		task.spawn(function()
+		-- The app's own script editor is off (MobileOverlay.APP_SCRIPT_EDITOR): nothing ever sends an edit, so no
+		-- /scriptedit poll either (it asked once a second while a script was open, and fill.py looked for the edit
+		-- file four times each). (A global: the top level is at Luau's local limit.)
+		APP_SCRIPT_EDITOR = false
+		if APP_SCRIPT_EDITOR then task.spawn(function()
 			while alive do
 				-- No script open: the app's editor has nothing to send, so no request (each one had fill.py look
 				-- for its edit file four times through PRoot).
@@ -3835,7 +3942,7 @@ elseif plugin then
 					task.wait(1)
 				end
 			end
-		end)
+		end) end
 	end
 	update()
 else

@@ -100,6 +100,35 @@ public final class Runtime {
     }
 
     /**
+     * "Offline mode" (local files only): skips Roblox cloud APIs/updates and routes Studio's internal
+     * requests through a loopback cache proxy so local .rbxl/.rbxlx files open and render offline.
+     */
+    public static boolean offlineMode(Context ctx) {
+        boolean on = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getBoolean("offlineMode", false);
+        syncOfflineMarker(ctx, on);
+        return on;
+    }
+
+    public static void setOfflineMode(Context ctx, boolean on) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("offlineMode", on).apply();
+        syncOfflineMarker(ctx, on);
+    }
+
+    private static void syncOfflineMarker(Context ctx, boolean on) {
+        try {
+            File marker = new File(rootfs(ctx), "root/.studio-droid-offline");
+            if (on) {
+                if (!marker.exists() && marker.getParentFile() != null && marker.getParentFile().isDirectory())
+                    java.nio.file.Files.write(marker.toPath(), "1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } else if (marker.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                marker.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
      * 3 GB phones and smaller: unsupported. Studio peaks at about 2 GB (more under box64); a 2.7 GB
      * Galaxy A20 was killed at the sign-in page, and a simulated 3 GB emulator took 7 minutes to open
      * a place. Android reports 4 GB phones as about 3.5-3.8 GB and 3 GB phones as 2.7-2.9 GB, so the
@@ -194,6 +223,30 @@ public final class Runtime {
     }
 
     /**
+     * The rootfs's /dev/shm. Android has none, and Wine's fsync keeps its shared memory there (shm_open): without it
+     * env.sh's probe (winesync.py) found fsync unusable on kernels that have futex_waitv. Wine's server unlinks its
+     * old file of a prefix when it starts, so nothing in here outlives the next run.
+     */
+    static File shmDir(Context ctx) {
+        File dir = new File(ctx.getFilesDir(), "shm");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        return dir;
+    }
+
+    /**
+     * The kernel's release (uname -r) for env.sh's fast-sync cache key: Android's SELinux denies apps
+     * /proc/sys/kernel/osrelease and /proc/version, and uname() costs no process here.
+     */
+    static String kernelRelease() {
+        try {
+            return android.system.Os.uname().release;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
      * A process running `bash /opt/studio-droid/scripts/SCRIPT ARGS...` inside the rootfs.
      * fakeRoot makes PRoot report uid 0 (XBPS needs it); everything else runs as the app's user.
      */
@@ -208,16 +261,19 @@ public final class Runtime {
             cmd.add("--link2symlink");
         }
         cmd.addAll(Arrays.asList("-r", rootfs(ctx).getAbsolutePath(), "-w", "/root",
-                "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", tmp.getAbsolutePath() + ":/tmp",
+                "-b", "/dev", "-b", shmDir(ctx).getAbsolutePath() + ":/dev/shm",
+                "-b", "/proc", "-b", "/sys", "-b", tmp.getAbsolutePath() + ":/tmp",
                 "-b", "/system", "-b", "/vendor"));
         if (new File("/apex").isDirectory())
             cmd.addAll(Arrays.asList("-b", "/apex"));
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
                 "SD_LOW_MEMORY=" + (memorySaver(ctx) || veryLowMemoryDevice(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
+                "SD_OFFLINE=" + (offlineMode(ctx) ? "1" : "0"),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
                 "SD_DISPLAY_W=" + realSize(ctx).x, "SD_DISPLAY_H=" + realSize(ctx).y,
+                "SD_KERNEL=" + kernelRelease(),
                 "/bin/bash", "/opt/studio-droid/scripts/" + script));
         cmd.addAll(Arrays.asList(args));
 

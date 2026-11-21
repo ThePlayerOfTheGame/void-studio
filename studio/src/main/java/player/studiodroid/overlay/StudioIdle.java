@@ -1,11 +1,15 @@
 package player.studiodroid.overlay;
 
 import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.runtime.StudioAudio;
+import player.studiodroid.runtime.XServerService;
 
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+
+import com.termux.x11.MainActivity;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -70,18 +74,46 @@ final class StudioIdle {
         }
     };
 
+    /** Run once on the main thread when Studio is let go again (a touch, or the app back on the screen). */
+    private static final java.util.ArrayList<Runnable> onWake = new java.util.ArrayList<>();
+
+    /**
+     * RUN, once, on the main thread the next time Studio stops resting: for a watcher that stops asking Studio while
+     * it rests (each ask is a request on Studio's UI thread) and carries on after. Any thread.
+     */
+    static void onWake(Runnable run) {
+        synchronized (onWake) {
+            if (!onWake.contains(run)) onWake.add(run);
+        }
+    }
+
+    /** Hands the waiting onWake runnables to the main thread. Any thread (touches come in on the UI thread). */
+    private static void woken() {
+        Runnable[] waiting;
+        synchronized (onWake) {
+            if (onWake.isEmpty()) return;
+            waiting = onWake.toArray(new Runnable[0]);
+            onWake.clear();
+        }
+        for (Runnable r : waiting) handler.post(r);
+    }
+
     static void touched() {
         lastTouch = SystemClock.uptimeMillis();
         unpace();
+        woken();
         start();
         if (Boolean.TRUE.equals(sent)) update();   // awake at once: the first finger already sees a live view
     }
 
     static void foreground(boolean shown) {
         front = shown;
+        StudioAudio.foreground(shown);   // no sound read or played while the app is off the screen
+        markAway(!shown);
         if (shown) {
             lastTouch = SystemClock.uptimeMillis();
             unpace();
+            woken();
         }
         start();
         update();
@@ -102,6 +134,28 @@ final class StudioIdle {
                 sentDark = false;
                 Log.i(TAG, "Studio awake (for a click)");
             });
+    }
+
+    /**
+     * /tmp/studio-droid-away while the app is off the screen: fill.py's main loop then looks every 10 s instead of
+     * every second (its X tree walk, Studio's log, its asks), and its /tmp watch wakes it the moment the file goes.
+     * Written before Studio is told "idle 2", removed before "idle 0", so the loop is never slow on the screen.
+     */
+    private static void markAway(boolean away) {
+        MainActivity a = MainActivity.getFocusedOrAnyInstance();
+        if (a == null) return;
+        File f = new File(XServerService.tmpDir(a), "studio-droid-away");
+        try {
+            if (away) {
+                //noinspection ResultOfMethodCallIgnored
+                f.createNewFile();
+            } else {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "away marker: " + e);
+        }
     }
 
     private static void start() {

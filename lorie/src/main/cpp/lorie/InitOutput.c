@@ -40,6 +40,7 @@
 #include "opaque.h"
 
 #include "lorie.h"
+#include <android/looper.h>
 
 #define DRM_FORMAT_MOD_LINEAR 0
 
@@ -80,6 +81,7 @@ typedef struct {
 
     Bool dri3;
     Bool gpuPresentDisabled;
+    int frameCoherent;   // the GPU sees CPU writes to a locked AHardwareBuffer (rendererTestCapabilities)
 
     uint64_t vblank_interval;
     struct xorg_list vblank_queue;
@@ -445,6 +447,7 @@ void lorieSetCursorVisible(Bool visible) {
         return;
     pvfb->state->cursor.visible = visible && !pvfb->state->cursor.hidden;
     pvfb->state->cursor.moved = TRUE;
+    lorieChoreographerWake();
     pthread_cond_signal(rendererCond);
 }
 
@@ -454,6 +457,7 @@ void lorieSetCursorHidden(Bool hidden) {
     pvfb->state->cursor.hidden = hidden;
     pvfb->state->cursor.visible = !hidden;
     pvfb->state->cursor.moved = TRUE;
+    lorieChoreographerWake();
     pthread_cond_signal(rendererCond);
 }
 
@@ -464,6 +468,7 @@ static void lorieMoveCursor(DeviceIntPtr pDev, unused ScreenPtr pScr, int x, int
     pvfb->state->cursor.x = x;
     pvfb->state->cursor.y = y;
     pvfb->state->cursor.moved = TRUE;
+    lorieChoreographerWake();
     // No need to explicitly lock the mutex, it will cause waiting for rendering to be finished.
     // We are simply signaling the renderer in the case if it sleeps.
     pthread_cond_signal(rendererCond);
@@ -578,6 +583,24 @@ static void lorieBlockHandler(__unused void *data, __unused void *timeout) {
     ddxRequestDone();
 }
 
+// Foreground static-screen backoff: on the screen, with no Present vblank waiting and QUIET_TICKS ticks in a row
+// with nothing to draw (no damage, no cursor change), Choreographer is slowed to 10 Hz too, as when backgrounded:
+// the X server (pinned to the big cores) then lets them sleep over a still picture. Anything to draw wakes it at
+// once (lorieChoreographerWake, from the X server thread: damage, cursor, a queued vblank) through an eventfd on the
+// Choreographer's looper. Each chain of ticks carries a generation as its data; a wake starts a new chain and the
+// old chain's pending 100 ms tick, seeing a stale generation, ends. LORIE_IDLE_BACKOFF=0 turns it off.
+#define QUIET_TICKS 12
+static AChoreographer *choreo;
+static uintptr_t choreoGen;            // the looper thread's only
+static int choreoWakeFd = -1;
+static volatile int choreoSlow;        // 1: backgrounded, 2: a still screen (only this one is woken early)
+static volatile int quietTicks;        // X server thread: ticks in a row with nothing to draw
+static int idleBackoff = -1;
+
+static void lorieDamaged(__unused DamagePtr damage, __unused RegionPtr region, __unused void *closure) {
+    lorieChoreographerWake();
+}
+
 static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
     int status, nonEmpty;
     LoriePixmapPriv* priv;
@@ -600,15 +623,17 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
         return TRUE;
 
     if (nonEmpty && priv->buffer) {
-        // Some gralloc implementations need a fresh lock to see the X server's writes. On this
-        // cached dma-buf path the coherency probe already passed, and a per-frame unlock/lock
-        // costs 0.3-2 ms. Opt back in with LORIE_FRAME_AHB_RELOCK=1.
+        // Some gralloc implementations need a fresh lock to see the X server's writes; a per-frame
+        // unlock/lock costs 0.3-2 ms. Off by default where rendererTestCapabilities saw the GPU read
+        // CPU writes to a locked AHardwareBuffer (frameCoherent) and the root is one; on elsewhere (the
+        // old, known-correct behaviour). LORIE_FRAME_AHB_RELOCK=0/1 decides either way.
         static int frameRelock = -1;
         if (frameRelock < 0) {
             const char *relock = getenv("LORIE_FRAME_AHB_RELOCK");
-            // Default on: it is the old, known-correct behaviour. Set the file/env to 0 to skip
-            // the per-frame unlock/lock on devices where the coherency probe passed.
-            frameRelock = relock ? atoi(relock) != 0 : 1;
+            int ahb = LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER;
+            frameRelock = relock && *relock ? atoi(relock) != 0 : !(pvfb->frameCoherent && ahb);
+            log(INFO, "Xlorie: per-frame root buffer relock %s (%s)", frameRelock ? "on" : "off",
+                relock && *relock ? "LORIE_FRAME_AHB_RELOCK" : pvfb->frameCoherent && ahb ? "probed coherent" : "default");
         }
         if (frameRelock && priv->locked) {
             LorieBuffer_unlock(priv->buffer);
@@ -620,6 +645,12 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
         DamageEmpty(pvfb->damage);
         pvfb->state->drawRequested = TRUE;
     }
+
+    if (nonEmpty || pvfb->state->drawRequested || pvfb->state->cursor.moved || pvfb->state->cursor.updated
+            || !xorg_list_is_empty(&pvfb->vblank_queue))
+        quietTicks = 0;
+    else if (quietTicks < QUIET_TICKS * 100)
+        quietTicks++;
 
     if (pvfb->state->drawRequested || pvfb->state->cursor.moved || pvfb->state->cursor.updated) {
         pvfb->state->rootWindowTextureID = LorieBuffer_description(priv->buffer)->id;
@@ -655,7 +686,9 @@ static CARD32 lorieHeartbeat(unused OsTimerPtr timer, unused CARD32 time, unused
 static Bool lorieCreateScreenResources(ScreenPtr pScreen) {
     pScreen->devPrivate = pScreen->CreatePixmap(pScreen, pScreen->width, pScreen->height, pScreen->rootDepth, CREATE_PIXMAP_USAGE_LORIEBUFFER_BACKED);
 
-    pvfb->damage = DamageCreate(NULL, NULL, DamageReportNone, TRUE, pScreen, NULL);
+    // (NonEmpty: lorieDamaged hears when the region goes from empty to damaged, once per frame at most; the region
+    // itself is kept as with DamageReportNone.)
+    pvfb->damage = DamageCreate(lorieDamaged, NULL, DamageReportNonEmpty, TRUE, pScreen, NULL);
     if (!pvfb->damage)
         FatalError("Couldn't setup damage\n");
 
@@ -737,7 +770,9 @@ static Bool lorieRRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height,
         DamageDestroy(pvfb->damage);
     }
 
-    pvfb->damage = DamageCreate(NULL, NULL, DamageReportNone, TRUE, pScreen, NULL);
+    // (NonEmpty: lorieDamaged hears when the region goes from empty to damaged, once per frame at most; the region
+    // itself is kept as with DamageReportNone.)
+    pvfb->damage = DamageCreate(lorieDamaged, NULL, DamageReportNonEmpty, TRUE, pScreen, NULL);
     if (!pvfb->damage)
         FatalError("Couldn't setup damage\n");
 
@@ -820,16 +855,67 @@ static void lorieWorkingQueueCallback(int fd, int __unused ready, void __unused 
     eventfd_read(fd, &dummy);
 }
 
+static void loriePostTick(int delayMs) {
+    void *data = (void *) choreoGen;
+    if (delayMs)
+        AChoreographer_postFrameCallbackDelayed(choreo, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, data, delayMs);
+    else
+        AChoreographer_postFrameCallback(choreo, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, data);
+}
+
+static int lorieChoreographerWoken(int fd, __unused int events, __unused void *data) {
+    eventfd_t dummy;
+    eventfd_read(fd, &dummy);
+    if (choreoSlow == 2) {
+        choreoSlow = 0;
+        choreoGen++;
+        loriePostTick(0);
+    }
+    return 1;
+}
+
+// X server thread: something is to be drawn. Back to every frame now if the still-screen backoff is on.
+void lorieChoreographerWake(void) {
+    quietTicks = 0;
+    if (choreoSlow == 2 && choreoWakeFd >= 0)
+        eventfd_write(choreoWakeFd, 1);
+}
+
 void lorieChoreographerFrameCallback(__unused long t, AChoreographer* d) {
+    if (!choreo) {
+        // First tick (cmdentrypoint), on the Choreographer's looper thread.
+        choreo = AChoreographer_getInstance();
+        if (idleBackoff < 0) {
+            const char *v = getenv("LORIE_IDLE_BACKOFF");
+            idleBackoff = v && *v ? atoi(v) != 0 : 1;
+        }
+        ALooper *looper = ALooper_forThread();
+        if (idleBackoff && looper) {
+            choreoWakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            if (choreoWakeFd >= 0 && ALooper_addFd(looper, choreoWakeFd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT,
+                                                   lorieChoreographerWoken, NULL) != 1) {
+                close(choreoWakeFd);
+                choreoWakeFd = -1;
+            }
+        }
+        choreoGen = (uintptr_t) d;
+    }
+    if ((uintptr_t) d != choreoGen)
+        return;   // the chain a wake replaced
     // Backgrounded (no surface) with no Present vblank waiting: nothing needs the display's 60-120 Hz
     // tick, so slow it to 10 Hz instead of waking the server every frame. Each slow tick still runs
     // lorieRedraw (msc keeps counting) and goes back to every frame as soon as the surface returns
     // or a vblank is queued. Racy read of the list from this thread is fine: a stale answer only
-    // costs one 100 ms tick.
-    if (pScreenPtr && pvfb->state && !pvfb->state->surfaceAvailable && xorg_list_is_empty(&pvfb->vblank_queue))
-        AChoreographer_postFrameCallbackDelayed(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d, 100);
+    // costs one 100 ms tick. On the screen, a still picture (quietTicks) is slowed the same way, and
+    // woken at once by anything to draw (lorieChoreographerWake).
+    int noVblank = pScreenPtr && pvfb->state && xorg_list_is_empty(&pvfb->vblank_queue);
+    if (noVblank && !pvfb->state->surfaceAvailable)
+        choreoSlow = 1;
+    else if (noVblank && choreoWakeFd >= 0 && quietTicks >= QUIET_TICKS)
+        choreoSlow = 2;
     else
-        AChoreographer_postFrameCallback(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d);
+        choreoSlow = 0;
+    loriePostTick(choreoSlow ? 100 : 0);
     if (pScreenPtr) {
         QueueWorkProc(lorieRedraw, NULL, NULL);
         lorieWakeServer();
@@ -927,7 +1013,7 @@ void InitOutput(ScreenInfo * screen_info, int argc, char **argv) {
     screen_info->bitmapBitOrder = BITMAP_BIT_ORDER;
     screen_info->numPixmapFormats = ARRAY_SIZE(depths);
 
-    rendererTestCapabilities(&pvfb->root.legacyDrawing, &pvfb->gpuPresentDisabled);
+    rendererTestCapabilities(&pvfb->root.legacyDrawing, &pvfb->gpuPresentDisabled, &pvfb->frameCoherent);
     xorgGlxCreateVendor();
     lorieInitClipboard();
 
@@ -957,6 +1043,7 @@ static Bool loriePresentQueueVblank(__unused RRCrtcPtr crtc, uint64_t event_id, 
 
     *vblank = (struct vblank) { .id = event_id, .msc = msc };
     xorg_list_add(&vblank->link, &pvfb->vblank_queue);
+    lorieChoreographerWake();
 
     return Success;
 #pragma clang diagnostic pop
@@ -1095,6 +1182,7 @@ Bool lorieTryScheduleGpuCopy(PixmapPtr pixmap, PixmapPtr dst, RegionPtr update, 
 
     __atomic_store_n(&pvfb->state->gpuCopyQueue.writeIndex, writeIndex + 1, __ATOMIC_RELEASE); // release-publish entry writes above
     pthread_cond_signal(rendererCond);
+    lorieChoreographerWake();   // (no damage for an offloaded copy: the still-screen backoff ends here)
 
     *out_serial = entry->serial;
     gpuCopyAttempts++;

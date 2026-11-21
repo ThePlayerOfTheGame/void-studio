@@ -42,6 +42,8 @@ public class XServerService extends Service {
         File root = new File(Runtime.rootfs(ctx), "root");
         env.put("LORIE_DRAW_ON_DEMAND", knob(root, ".studio-droid-draw-on-demand", "0"));
         env.put("LORIE_POST_SWAP_CLEAR", knob(root, ".studio-droid-post-swap-clear", "1"));
+        // Still-screen Choreographer backoff (10 Hz over a picture with nothing to draw, woken by any change).
+        env.put("LORIE_IDLE_BACKOFF", knob(root, ".studio-droid-idle-backoff", "1"));
         String relock = knob(root, ".studio-droid-frame-relock", null);
         if (relock != null)
             env.put("LORIE_FRAME_AHB_RELOCK", relock);

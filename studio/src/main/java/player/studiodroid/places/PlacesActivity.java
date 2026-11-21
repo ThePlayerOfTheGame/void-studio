@@ -115,6 +115,9 @@ public class PlacesActivity extends Activity {
     private boolean accountsLoading;
     private PopupWindow accountPopup;
     private LinearLayout accountMenu;
+    private boolean offlineMode;
+    private JSONObject offlineCacheStats;
+    private volatile boolean cachingOffline;
 
     private void applyTheme() {
         builtDark = StudioTheme.dark(this);
@@ -138,8 +141,8 @@ public class PlacesActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        // The theme was changed elsewhere (the touch layout's File menu) while this screen was behind.
-        if (builtDark != StudioTheme.dark(this))
+        // The theme or offline mode was changed elsewhere (File menu / Studio Settings) while behind.
+        if (builtDark != StudioTheme.dark(this) || offlineMode != Runtime.offlineMode(this))
             recreate();
     }
 
@@ -148,6 +151,8 @@ public class PlacesActivity extends Activity {
         super.onCreate(savedInstanceState);
         applyTheme();
         active = true;
+        offlineMode = Runtime.offlineMode(this);
+        if (offlineMode) page = "files";
         desktop = getIntent().getBooleanExtra(EXTRA_DESKTOP, false);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         StudioTheme.systemBars(this, NAV);
@@ -172,11 +177,14 @@ public class PlacesActivity extends Activity {
         fileBar.addView(file, new LinearLayout.LayoutParams(-2, -1));
         // Keep the popup anchor around the account label, rather than the whole remaining bar.
         fileBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
-        subtitle = text("", 12, TEXT2, false);
+        subtitle = text(offlineMode ? "Offline mode  •  Local files" : "", 12, TEXT2, false);
         subtitle.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         subtitle.setPadding(0, 0, px(12), 0);
-        // The account: switch between the accounts Studio is signed in with, or add another.
-        subtitle.setOnClickListener(this::showAccounts);
+        // The account: switch between the accounts Studio is signed in with, or toggle offline mode when offline.
+        subtitle.setOnClickListener(v -> {
+            if (offlineMode) toggleOfflineMode(false);
+            else showAccounts(v);
+        });
         fileBar.addView(subtitle, new LinearLayout.LayoutParams(-2, -1));
         root.addView(fileBar, new LinearLayout.LayoutParams(-1, px(32)));
 
@@ -190,7 +198,7 @@ public class PlacesActivity extends Activity {
         menu.setContentDescription("Menu");
         menu.setOnClickListener(v -> showDrawer(true));
         bar.addView(menu, new LinearLayout.LayoutParams(px(48), px(48)));
-        pageTitle = text("Home", 22, TEXT, true);
+        pageTitle = text(pageName(page), 22, TEXT, true);
         pageTitle.setPadding(px(6), 0, 0, 0);
         bar.addView(pageTitle, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(bar);
@@ -247,14 +255,14 @@ public class PlacesActivity extends Activity {
         state.setPadding(px(12), px(16), px(12), px(16));
         File cache = cacheFile();
         // Sign-in can change the account while an older account's picker cache still exists.
-        boolean useCache = !getIntent().getBooleanExtra("refreshAccount", false);
+        boolean useCache = !offlineMode && !getIntent().getBooleanExtra("refreshAccount", false);
         fresh = false;
         draw();
         // The last list and Studio's registry (user.reg, often megabytes) are read off the UI thread; the list
         // is shown when they are in, unless the live one came first.
-        pool.execute(() -> {
+        if (useCache) pool.execute(() -> {
             JSONObject cached = null;
-            if (useCache && cache.exists()) {
+            if (cache.exists()) {
                 try {
                     cached = new JSONObject(new String(Files.readAllBytes(cache.toPath())));
                 } catch (IOException | JSONException ignored) {
@@ -268,18 +276,18 @@ public class PlacesActivity extends Activity {
             JSONObject shown = cached;
             if (shown != null)
                 handler.post(() -> {
-                    if (dead || data != null) return;
+                    if (dead || data != null || offlineMode) return;
                     data = shown;
                     fresh = true;
                     draw();
                 });
         });
         load();
-        refreshAccounts();
+        if (!offlineMode) refreshAccounts();
         String start = getIntent().getStringExtra(EXTRA_START);
         if ("new".equals(start))
             createPlace(null);
-        else if ("recent".equals(start))
+        else if ("recent".equals(start) && !offlineMode)
             goTo("recent");
     }
 
@@ -289,8 +297,9 @@ public class PlacesActivity extends Activity {
             showDrawer(false);
             return;
         }
-        if (!page.equals("home")) {
-            goTo("home");
+        String rootPage = offlineMode ? "files" : "home";
+        if (!page.equals(rootPage)) {
+            goTo(rootPage);
             return;
         }
         if (desktop) {
@@ -324,6 +333,7 @@ public class PlacesActivity extends Activity {
     }
 
     private void load(int attempt, int generation) {
+        final boolean offline = offlineMode;
         pool.execute(() -> {
             if (attempt == 0) {
                 try {
@@ -332,7 +342,8 @@ public class PlacesActivity extends Activity {
                     Log.e(TAG, "cannot update the scripts", e);
                 }
             }
-            String json = run("list");
+            String json = offline ? run("list", "--offline") : run("list");
+            JSONObject cacheStats = offline ? runOffline("status") : null;
             // (Off the UI thread: only asked when the list says signed out.)
             boolean signedIn;
             try {
@@ -340,35 +351,48 @@ public class PlacesActivity extends Activity {
             } catch (JSONException | RuntimeException e) {
                 signedIn = false;
             }
-            boolean credentials = !signedIn && attempt < 4 && MobileOverlay.credentialsPresent(this);
+            boolean credentials = !offline && !signedIn && attempt < 4 && MobileOverlay.credentialsPresent(this);
             handler.post(() -> {
                 if (dead || generation != loadGeneration)
                     return;
+                if (cacheStats != null)
+                    offlineCacheStats = cacheStats;
                 try {
                     JSONObject fresh = new JSONObject(json);
                     JSONObject user = fresh.optJSONObject("user");
-                    if (switchingTo != 0 && (!fresh.optBoolean("signedIn") || user == null
+                    if (!offline && switchingTo != 0 && (!fresh.optBoolean("signedIn") || user == null
                             || user.optLong("id") != switchingTo))
                         throw new JSONException("account not ready");
-                    data = fresh;
-                    if (fresh.optBoolean("signedIn")) {
+                    boolean netFail = !offline && fresh.optBoolean("networkFailed");
+                    if (netFail && data != null && !data.optBoolean("offline")) {
+                        // Keep the cached online experiences rather than replacing them with empty lists.
+                        mergeLocalFiles(data, fresh);
                         this.fresh = true;
-                        File cache = cacheFile();
-                        pool.execute(() -> {
-                            try {
-                                Files.write(cache.toPath(), json.getBytes());
-                            } catch (IOException e) {
-                                Log.w(TAG, "cannot save the place list", e);
-                            }
-                        });
-                    } else if (credentials) {
-                        // Studio may finish login between two reads of user.reg. Retry only while a
-                        // credential exists; a genuinely signed-out account should see the sign-in
-                        // button on the first result instead of waiting through four retries.
-                        handler.postDelayed(() -> load(attempt + 1, generation), 2500);
-                        return;
+                        Toast.makeText(this, "No internet connection — showing cached places & local files.",
+                                Toast.LENGTH_SHORT).show();
                     } else {
-                        this.fresh = true;
+                        data = fresh;
+                        if (offline || fresh.optBoolean("signedIn")) {
+                            this.fresh = true;
+                            if (!offline && !netFail) {
+                                File cache = cacheFile();
+                                pool.execute(() -> {
+                                    try {
+                                        Files.write(cache.toPath(), json.getBytes());
+                                    } catch (IOException e) {
+                                        Log.w(TAG, "cannot save the place list", e);
+                                    }
+                                });
+                            }
+                        } else if (credentials) {
+                            // Studio may finish login between two reads of user.reg. Retry only while a
+                            // credential exists; a genuinely signed-out account should see the sign-in
+                            // button on the first result instead of waiting through four retries.
+                            handler.postDelayed(() -> load(attempt + 1, generation), 2500);
+                            return;
+                        } else {
+                            this.fresh = true;
+                        }
                     }
                 } catch (JSONException e) {
                     if (attempt < 4) {
@@ -392,6 +416,33 @@ public class PlacesActivity extends Activity {
                 draw();
             });
         });
+    }
+
+    /** Replace only the local "files" section in TARGET with FRESH's local files when online fetch fails. */
+    private static void mergeLocalFiles(JSONObject target, JSONObject fresh) {
+        JSONArray freshSecs = fresh.optJSONArray("sections");
+        JSONObject freshFiles = null;
+        for (int i = 0; freshSecs != null && i < freshSecs.length(); i++) {
+            JSONObject s = freshSecs.optJSONObject(i);
+            if (s != null && "files".equals(s.optString("kind"))) {
+                freshFiles = s;
+                break;
+            }
+        }
+        if (freshFiles == null) return;
+        JSONArray targetSecs = target.optJSONArray("sections");
+        if (targetSecs == null) return;
+        for (int i = 0; i < targetSecs.length(); i++) {
+            JSONObject s = targetSecs.optJSONObject(i);
+            if (s != null && "files".equals(s.optString("kind"))) {
+                try {
+                    targetSecs.put(i, freshFiles);
+                } catch (JSONException ignored) {
+                }
+                return;
+            }
+        }
+        targetSecs.put(freshFiles);
     }
 
     // ---------------------------------------------------------------- accounts
@@ -606,6 +657,80 @@ public class PlacesActivity extends Activity {
         }
     }
 
+    /** scripts/offline.sh in the rootfs; its JSON output, or null on failure. */
+    private JSONObject runOffline(String... args) {
+        try {
+            Process p = Runtime.script(this, false, "offline.sh", args).redirectErrorStream(false).start();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (InputStream in = p.getInputStream()) {
+                byte[] buf = new byte[8192];
+                for (int n; (n = in.read(buf)) > 0; )
+                    out.write(buf, 0, n);
+            }
+            p.waitFor();
+            String text = out.toString().trim();
+            int start = text.lastIndexOf('{');
+            return start >= 0 ? new JSONObject(text.substring(start)) : null;
+        } catch (IOException | InterruptedException | JSONException e) {
+            Log.e(TAG, "offline.sh " + String.join(" ", args), e);
+            return null;
+        }
+    }
+
+    private void toggleOfflineMode(boolean on) {
+        if (offlineMode == on) return;
+        Runtime.setOfflineMode(this, on);
+        offlineMode = on;
+        loadGeneration++;
+        data = null;
+        fresh = false;
+        page = on ? "files" : "home";
+        pageTitle.setText(pageName(page));
+        subtitle.setText(on ? "Offline mode  •  Local files" : "");
+        Toast.makeText(this, on
+                ? "Offline mode on — local files & cached assets only"
+                : "Offline mode off — showing Roblox experiences", Toast.LENGTH_SHORT).show();
+        draw();
+        load();
+        if (!on) refreshAccounts();
+    }
+
+    private void cacheAssetsForOffline() {
+        if (cachingOffline) {
+            Toast.makeText(this, "Already caching assets for offline…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        cachingOffline = true;
+        Toast.makeText(this, "Caching assets from local files for offline use…", Toast.LENGTH_LONG).show();
+        pool.execute(() -> {
+            try {
+                RuntimeService.installAssets(this, Runtime.rootfs(this));
+            } catch (IOException ignored) {
+            }
+            JSONObject res = runOffline("cache");
+            handler.post(() -> {
+                cachingOffline = false;
+                if (dead) return;
+                if (res == null) {
+                    Toast.makeText(this, "Couldn't cache offline assets. Check your connection.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                JSONObject st = res.optJSONObject("status");
+                if (st != null) offlineCacheStats = st;
+                int dl = res.optInt("downloaded", 0);
+                int have = res.optInt("alreadyCached", 0);
+                int fail = res.optInt("failed", 0);
+                long mb = st != null ? Math.round(st.optLong("assetsBytes", 0) / (1024.0 * 1024.0)) : 0;
+                Toast.makeText(this,
+                        "Cached " + (dl + have) + " assets (" + mb + " MB)"
+                                + (dl > 0 ? ", " + dl + " new" : "")
+                                + (fail > 0 ? ", " + fail + " unavailable" : "") + ".",
+                        Toast.LENGTH_LONG).show();
+                if (offlineMode) draw();
+            });
+        });
+    }
+
     /** scripts/places.sh in the rootfs; its JSON output. */
     private String run(String... args) {
         try {
@@ -653,7 +778,7 @@ public class PlacesActivity extends Activity {
         list.removeAllViews();
         drawDrawer();
         if (!fresh) {
-            state.setText("Checking your Studio sign-in…");
+            state.setText(offlineMode ? "Loading local files…" : "Checking your Studio sign-in…");
             list.addView(state);
             return;
         }
@@ -661,9 +786,9 @@ public class PlacesActivity extends Activity {
             list.addView(state);
             return;
         }
-        if (!data.optBoolean("signedIn")) {
+        if (!offlineMode && !data.optBoolean("signedIn")) {
             list.addView(newFileRow());
-            state.setText("Sign in to Roblox to load your experiences. The sign-in page will appear here.");
+            state.setText("Sign in to Roblox to load your experiences, or switch to Offline mode for local files only.");
             list.addView(state);
             Button signIn = new Button(this);
             // Accounts Studio is still signed in with (after "Add another account" was cancelled) stay reachable.
@@ -680,13 +805,38 @@ public class PlacesActivity extends Activity {
                 finish();
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, px(52));
-            lp.setMargins(0, px(8), 0, px(12));
+            lp.setMargins(0, px(8), 0, px(10));
             list.addView(signIn, lp);
+            Button offlineBtn = new Button(this);
+            offlineBtn.setText("Offline mode (local files only)");
+            offlineBtn.setAllCaps(false);
+            offlineBtn.setTextSize(15);
+            offlineBtn.setTextColor(TEXT);
+            offlineBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            offlineBtn.setBackground(round(RAISE, px(10), LINE));
+            offlineBtn.setOnClickListener(v -> toggleOfflineMode(true));
+            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, px(48));
+            olp.setMargins(0, 0, 0, px(12));
+            list.addView(offlineBtn, olp);
+            return;
+        }
+        if (offlineMode) {
+            subtitle.setText("Offline mode  •  Local files");
+            if (page.equals("templates"))
+                drawGrid(filtered(data.optJSONArray("templates")), true);
+            else
+                drawFiles(false);
             return;
         }
         JSONObject user = data.optJSONObject("user");
-        if (user != null)
-            subtitle.setText(user.optString("displayName", user.optString("name")) + "  @" + user.optString("name") + "  \u25be");
+        if (user != null) {
+            String uname = user.optString("name", "");
+            String dname = user.optString("displayName", uname);
+            if (!uname.isEmpty() && !"null".equals(uname))
+                subtitle.setText((dname.isEmpty() || "null".equals(dname) ? uname : dname) + "  @" + uname + "  \u25be");
+            else
+                subtitle.setText("Accounts  \u25be");
+        }
         if (page.equals("home")) drawHome();
         else if (page.equals("files")) drawFiles(false);
         else if (page.equals("templates")) drawGrid(filtered(data.optJSONArray("templates")), true);
@@ -845,7 +995,15 @@ public class PlacesActivity extends Activity {
             list.addView(heading("Local Files", null, () -> goTo("files")));
             shown = shown.subList(0, Math.min(4, shown.size()));
         } else {
+            if (offlineMode) list.addView(offlineBanner());
             list.addView(newFileRow());
+            if (offlineMode) {
+                List<JSONObject> templates = filtered(data == null ? null : data.optJSONArray("templates"));
+                if (!templates.isEmpty() && search.getText().length() == 0) {
+                    list.addView(heading("Cached Templates", null, () -> goTo("templates")));
+                    list.addView(cardRow(templates, true));
+                }
+            }
             if (shown.isEmpty()) {
                 state.setText("No place files on this phone yet.");
                 list.addView(state);
@@ -853,6 +1011,45 @@ public class PlacesActivity extends Activity {
         }
         for (JSONObject item : shown)
             list.addView(fileRow(item));
+    }
+
+    private View offlineBanner() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(round(RAISE, px(10), LINE));
+        card.setPadding(px(14), px(12), px(14), px(12));
+        card.addView(text("Offline mode — Local files only", 15, TEXT, true));
+        String info = "Opens .rbxl and .rbxlx files without internet using cached assets.";
+        if (offlineCacheStats != null) {
+            int assets = offlineCacheStats.optInt("assets", 0);
+            long mb = Math.round(offlineCacheStats.optLong("totalBytes", 0) / (1024.0 * 1024.0));
+            info = assets + " cached assets • " + mb + " MB cache ready for offline use.";
+        }
+        TextView sub = body(info, 12.5f, DIM);
+        sub.setPadding(0, px(4), 0, px(10));
+        card.addView(sub);
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView openBtn = text("Open from File", 13, 0xffffffff, true);
+        openBtn.setGravity(Gravity.CENTER);
+        openBtn.setPadding(px(12), px(8), px(12), px(8));
+        openBtn.setBackground(round(ACCENT, px(7), 0));
+        openBtn.setOnClickListener(v -> startActivity(new Intent(this, FilePickerActivity.class)
+                .putExtra(FilePickerActivity.EXTRA_ACTION, "openfile")));
+        btns.addView(openBtn, new LinearLayout.LayoutParams(-2, -2));
+        TextView onlineBtn = text("Go Online", 13, TEXT2, false);
+        onlineBtn.setGravity(Gravity.CENTER);
+        onlineBtn.setPadding(px(12), px(8), px(12), px(8));
+        onlineBtn.setBackground(round(FIELD, px(7), LINE));
+        onlineBtn.setOnClickListener(v -> toggleOfflineMode(false));
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-2, -2);
+        olp.leftMargin = px(8);
+        btns.addView(onlineBtn, olp);
+        card.addView(btns);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, px(6), 0, px(10));
+        card.setLayoutParams(lp);
+        return card;
     }
 
     private void drawOthers() {
@@ -938,13 +1135,23 @@ public class PlacesActivity extends Activity {
             plus.addView(p, new FrameLayout.LayoutParams(-1, -1));
         }
         create.addView(plus, new LinearLayout.LayoutParams(px(24), px(24)));
-        TextView label = text("New Experience", 15, TEXT, true);
+        TextView label = text(offlineMode ? "New Local File" : "New Experience", 15, TEXT, true);
         label.setPadding(px(14), 0, 0, 0);
         create.addView(label);
         create.setOnClickListener(v -> { showDrawer(false); createPlace(v); });
         drawerItems.addView(create);
         View gap = new View(this);
         drawerItems.addView(gap, new LinearLayout.LayoutParams(1, px(10)));
+        if (offlineMode) {
+            drawerItems.addView(drawerHeading("Offline mode"));
+            drawerItems.addView(drawerItem(null, "\u2630", "Local Files", "files"));
+            if (data != null && data.optJSONArray("templates") != null && data.optJSONArray("templates").length() > 0)
+                drawerItems.addView(drawerItem("Medium/Template|Large/TemplateFill", "\u25a4", "Cached Templates", "templates"));
+            View onlineRow = drawerItem(null, "\u21bb", "Switch to Online Mode", "online");
+            onlineRow.setOnClickListener(v -> { showDrawer(false); toggleOfflineMode(false); });
+            drawerItems.addView(onlineRow);
+            return;
+        }
         if (section("recent") != null) drawerItems.addView(drawerItem("Medium/Recents|Large/RecentFilled", "\u25f7", "Recents", "recent"));
         drawerItems.addView(drawerItem("Medium/Home|Large/HomeFilled", "\u2302", "Home", "home"));
         drawerItems.addView(drawerItem("Medium/Experiences|Large/ExperienceFilled", "\u25a6", "Experiences", "mine"));
@@ -1252,7 +1459,7 @@ public class PlacesActivity extends Activity {
         c.picked = StudioTheme.pick(this, RAISE, PANEL);
         String[] choices = {StudioTheme.AUTO, StudioTheme.LIGHT, StudioTheme.DARK};
         int chosen = java.util.Arrays.asList(choices).indexOf(StudioTheme.choice(this));
-        new StudioMenu(this, c)
+        StudioMenu menu = new StudioMenu(this, c)
                 .item("Desktop mode", null, () -> {
                     MobileOverlay.useDesktopMode(this);
                     startForegroundService(new Intent(this, RuntimeService.class)
@@ -1264,11 +1471,16 @@ public class PlacesActivity extends Activity {
                 .separator()
                 .item("New", "Ctrl+N", () -> createPlace(null))
                 .item("Open from File", "Ctrl+O", () -> startActivity(new Intent(this, FilePickerActivity.class)
-                        .putExtra(FilePickerActivity.EXTRA_ACTION, "openfile")))
-                .item("Open from Roblox", null, () -> goTo("mine"))
-                .item("On this phone", null, () -> goTo("files"))
+                        .putExtra(FilePickerActivity.EXTRA_ACTION, "openfile")));
+        if (!offlineMode)
+            menu.item("Open from Roblox", null, () -> goTo("mine"));
+        menu.item("On this phone", null, () -> goTo("files"))
                 .separator()
-                .item("Refresh places", null, this::load)
+                .choice("Offline mode", new String[] {"Off", "On"}, offlineMode ? 1 : 0,
+                        i -> toggleOfflineMode(i == 1));
+        if (!offlineMode)
+            menu.item("Cache assets for offline", null, this::cacheAssetsForOffline);
+        menu.item(offlineMode ? "Refresh local files" : "Refresh places", null, this::load)
                 .separator()
                 .item("Studio Settings", "Alt+S", () -> startActivity(new Intent(this, StudioSettingsActivity.class)))
                 .choice("Theme", new String[] {"Auto", "Light", "Dark"}, Math.max(0, chosen), i -> {
@@ -1323,23 +1535,30 @@ public class PlacesActivity extends Activity {
     }
 
     private void open(String target, String name, String icon, String creator) {
-        if (target.endsWith("MIC-DEV.rbxl") && !refreshing) {
-            refreshing = true;
-            pool.execute(() -> {
-                run("refresh");   // latest cloud save, without a Team Create session
-                handler.post(() -> {
-                    refreshing = false;
-                    open(target, name, icon, creator);
+        if (offlineMode) {
+            if (target != null && target.startsWith("roblox-studio:")) {
+                Toast.makeText(this, "Offline mode only opens local files.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+        } else {
+            if (target.endsWith("MIC-DEV.rbxl") && !refreshing) {
+                refreshing = true;
+                pool.execute(() -> {
+                    run("refresh");   // latest cloud save, without a Team Create session
+                    handler.post(() -> {
+                        refreshing = false;
+                        open(target, name, icon, creator);
+                    });
                 });
-            });
-            return;
-        }
-        if (!MobileOverlay.credentialsPresent(this)) {
-            // A cached list can outlive a sign-out. Do not wait on a place that Studio cannot open.
-            MobileOverlay.beginSignIn(this);
-            startActivity(new Intent(this, com.termux.x11.MainActivity.class));
-            finish();
-            return;
+                return;
+            }
+            if (!MobileOverlay.credentialsPresent(this)) {
+                // A cached list can outlive a sign-out. Do not wait on a place that Studio cannot open.
+                MobileOverlay.beginSignIn(this);
+                startActivity(new Intent(this, com.termux.x11.MainActivity.class));
+                finish();
+                return;
+            }
         }
         MobileOverlay.beginPlace();                  // wait for the new place's touch layout
         MobileOverlay.keepAwake(this, 10 * 60_000);   // a big place can take several minutes
@@ -1478,6 +1697,8 @@ public class PlacesActivity extends Activity {
                         return;
                     }
                     if (!cached.exists()) {
+                        if (offlineMode)
+                            return;
                         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
                         c.setConnectTimeout(10000);
                         c.setReadTimeout(15000);

@@ -89,6 +89,8 @@ class Display:
             raise OSError('cannot open the X display')
         self.root = X.XDefaultRootWindow(self.d)
         self.wm_class = X.XInternAtom(self.d, b'WM_CLASS', 0)
+        # WM_CLASS by window id: Wine sets it once, before the window is mapped; tree() drops the ids that are gone.
+        self.classes = {}
 
     def close(self):
         if self.d:
@@ -119,23 +121,39 @@ class Display:
         return None
 
     def _class(self, win):
+        cached = self.classes.get(win)
+        if cached:
+            return cached
         kind, fmt, n, left, data = W(), I(), W(), W(), D()
         X.XGetWindowProperty(self.d, win, self.wm_class, 0, 256, 0, 0, kind, fmt, n, left, data)
         if not data.value:
             return ''
         value = ctypes.string_at(data, n.value).split(b'\0')[0].decode(errors='replace')
         X.XFree(data)
+        if value:   # (not an empty one: it may not be set yet)
+            self.classes[win] = value
         return value
 
     def window(self, win, depth=0):
+        """WIN's attributes. DEPTH 1: a child of the root, whose position is the root's already (no
+        XTranslateCoordinates round trip). In a walk (DEPTH > 0) an unmapped window gets no name and only a class
+        known from before: nothing looks for one by them (they are all asked for viewable ones), and its two round
+        trips were most of a walk's (Wine keeps many hidden windows)."""
         a = Attributes()
         if not X.XGetWindowAttributes(self.d, win, ctypes.byref(a)):
             return None
-        ax, ay, child = I(), I(), W()
-        X.XTranslateCoordinates(self.d, win, self.root, 0, 0, ax, ay, child)
+        if depth == 1:
+            x, y = a.x + a.border_width, a.y + a.border_width
+        else:
+            ax, ay, child = I(), I(), W()
+            X.XTranslateCoordinates(self.d, win, self.root, 0, 0, ax, ay, child)
+            x, y = ax.value, ay.value
         out = Window()
-        out.id, out.name, out.cls = win, self._name(win), self._class(win)
-        out.x, out.y, out.w, out.h = ax.value, ay.value, a.width, a.height
+        if depth > 0 and a.map_state != 2:
+            out.id, out.name, out.cls = win, None, self.classes.get(win, '')
+        else:
+            out.id, out.name, out.cls = win, self._name(win), self._class(win)
+        out.x, out.y, out.w, out.h = x, y, a.width, a.height
         out.viewable, out.depth = a.map_state == 2, depth
         # Override-redirect: Qt's popups (menus, autocomplete, tooltips), not dialogs a window manager places.
         out.popup = bool(a.override_redirect)
@@ -150,8 +168,12 @@ class Display:
                 w = self.window(kid, depth)
                 if w:
                     out.append(w)
-                    walk(kid, depth + 1)
+                    if w.viewable:   # (an unmapped window's children are not on the screen either)
+                        walk(kid, depth + 1)
         walk(self.root, 1)
+        seen = {w.id for w in out}
+        for gone in [k for k in self.classes if k not in seen]:
+            del self.classes[gone]
         return out
 
     def top_level(self):
@@ -219,6 +241,15 @@ class Display:
         XT.XTestFakeMotionEvent(self.d, -1, int(x), int(y), 0)
         XT.XTestFakeButtonEvent(self.d, 1, 0, 0)
         X.XFlush(self.d)
+
+    def key(self, keysym, down):
+        """One key pressed (DOWN) or let go, nothing else (a modifier held across other input)."""
+        if XT is None:
+            return
+        code = X.XKeysymToKeycode(self.d, keysym)
+        if code:
+            XT.XTestFakeKeyEvent(self.d, code, 1 if down else 0, 0)
+            X.XFlush(self.d)
 
     def press(self, keysym, shift=False, ctrl=False, alt=False):
         """Press and release a keysym (XK_F5 = 0xffc2), optionally with Ctrl, Alt and/or Shift held

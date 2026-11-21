@@ -123,20 +123,25 @@ def read_visibility(process):
 WS_CAPTION = 0x00C00000
 
 
-def captioned(display, window):
-    """A window with a title bar (a dialog), not a panel's or a popup's."""
-    style = prop(display, window, b'_WINE_HWND_STYLE')
+def captioned(display, window, style=None):
+    """A window with a title bar (a dialog), not a panel's or a popup's. STYLE: its _WINE_HWND_STYLE, when it was
+    read already (scan): not asked of the X server again."""
+    if style is None:
+        style = prop(display, window, b'_WINE_HWND_STYLE')
     return bool(style) and style[0] & WS_CAPTION == WS_CAPTION
 
 
-def scan(display):
-    """Return (Studio windows, strays among them); both are lists of X window ids."""
+def scan(display, styles=None):
+    """Return (Studio windows, strays among them); both are lists of X window ids. STYLES, a dict, gets each Studio
+    window's _WINE_HWND_STYLE (for captioned: one round trip less per window)."""
     studio, strays, areas = [], [], {}
     for window in root_children(display):
         style = prop(display, window, b'_WINE_HWND_STYLE')
         if not style or text_prop(display, window, b'WM_CLASS').split('\0')[0] not in CLASSES:
             continue  # Not a Studio window.
         studio.append(window)
+        if styles is not None:
+            styles[window] = style
         attrs = Attributes()
         mapped = X.XGetWindowAttributes(display, window, ctypes.byref(attrs)) and attrs.map_state == 2
         areas[window] = attrs.width * attrs.height
@@ -182,7 +187,8 @@ def watch(display):
     shown = set()
     idle_until = time.monotonic() + 180  # Studio takes a while to open its first window.
     while time.monotonic() < idle_until and process.poll() is None:
-        studio, strays = scan(display)
+        styles = {}
+        studio, strays = scan(display, styles)
         now = time.monotonic()
         if studio:
             idle_until = now + 60
@@ -202,7 +208,8 @@ def watch(display):
                 if fresh and visible.get(window) is False:   # (not a sliver, withdrawn whatever Win32 says)
                     withdrawn.add(window)
         if fresh:
-            shown = (shown | {w for w in studio if visible.get(w) is True and captioned(display, w)}) & set(studio)
+            shown = (shown | {w for w in studio if visible.get(w) is True
+                              and captioned(display, w, styles.get(w))}) & set(studio)
         withdrawn &= set(studio)
         if fresh:
             for window in [w for w in withdrawn if visible.get(w) is True]:

@@ -35,16 +35,16 @@ public final class SignInLayer extends View {
     static final String SCREEN = "1920x1080";
     private static final String TAG = "studio-droid-signin-layer";
 
-    // The card's layout at 96 DPI (880 x 494), in card units {x, y, w, h}: the left column's logo, heading,
+    // The card's layout at 96 DPI (880 x 534), in card units {x, y, w, h}: the left column's logo, heading,
     // subtitle, and its centred rest (button, account line, Terms/Privacy); the right column's bordered box
     // with a margin around it. COLUMN is the left column's vertical extent.
     private static final float[][] PIECES = {
-            {48, 44, 249, 33},      // ROBLOX Studio logo
-            {44, 162, 95, 36},      // "Sign in"
-            {44, 200, 260, 23},     // "Jump back into your experiences"
-            {24, 238, 367, 232},    // Sign in button, "Don't have an account? Create one", Terms, Privacy
+            {48, 44, 250, 36},      // ROBLOX Studio logo
+            {44, 182, 107, 36},     // "Sign in"
+            {44, 221, 299, 27},     // "Jump back into your experiences"
+            {24, 256, 368, 244},    // Sign in button, "Don't have an account? Create one", Terms, Privacy
     };
-    private static final float[] RIGHT = {391, 23, 466, 447}, COLUMN = {24, 470};
+    private static final float[] RIGHT = {391, 24, 466, 487}, COLUMN = {24, 511};
     private static final float BOX_INSET = 24, BOX_WIDTH = 418;
 
     private final Rect[] src = new Rect[PIECES.length + 1], dst = new Rect[PIECES.length + 1];

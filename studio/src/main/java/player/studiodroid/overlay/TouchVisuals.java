@@ -227,14 +227,21 @@ public final class TouchVisuals extends View {
         return false;
     }
 
+    /** The unit startSize and endSize were last sized for. */
+    private float sizedUnit = -1;
+
     private void drawDynamic(Canvas c) {
         float s = controls.unit(), w = controls.screenWidth(), h = controls.screenHeight();
         float[] rest = controls.stickRest();
         if (rest == null) return;
         track(s, w, h);
-        // ResizeThumbstick: the start image rests at the corner, 74 units, the end image 0.8 of 45 on it.
-        if (startSize.value < 0) startSize.set(74 * s);
-        if (endSize.value < 0) endSize.set(45 * s * 0.8f);
+        // ResizeThumbstick: the start image rests at the corner, 74 units, the end image 0.8 of 45 on it. Again when
+        // the unit changes (DynamicThumbstick resizes on the screen's size too): first drawn while a place was opening,
+        // when Studio's view was still small (296 x 114, a small-screen unit of 1), the stick kept half its size for
+        // the whole session (POCO F1, 2026-11-21).
+        if (startSize.value < 0 || (s != sizedUnit && !startSize.running)) startSize.set(isFirstTouch ? 74 * s : 0);
+        if (endSize.value < 0 || (s != sizedUnit && !endSize.running)) endSize.set(45 * s * (isFirstTouch ? 0.8f : 1));
+        sizedUnit = s;
         float sx = placed ? startX : rest[0], sy = placed ? startY : rest[1];
         float ex = placed ? endX : rest[0], ey = placed ? endY : rest[1];
 

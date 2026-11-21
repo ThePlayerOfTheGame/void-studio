@@ -43,10 +43,14 @@
  *                          (texttaps: clicks in a popup that left the focus in a text field, so far)
  *   menupress MENU|NAME    that menu bar item pressed without its menu opening (alternatives: NAME|NAME2)
  *   qactions TEXT          Qt objects under Studio's windows whose name or action text contains TEXT (any case)
+ *   qchecked NAME          the QAction with exactly that objectName, kept for the next ask (no walk over every
+ *                          Qt object): {"found":b,"checked":b|null}
  *   qaction NAME           the action with that exact objectName or text pressed, as menupress does (the AI tab
  *                          presses toggleAssistantDockAction: Studio's Assistant is in no menu of the mobile layout)
  *   pluginactions | pluginaction SUFFIX    plugins' own actions (PluginQAction): listed, or one pressed
  *   winfo HWND             debugging: the window's Qt class, size limits and Win32 children
+ *   wins                   debugging: every visible top-level window's Win32 style, class, rect, Qt class, role and
+ *                          whether it counts as a popup for read/popups (popup_candidate)
  *   assistsize W H        the Assistant's Settings dialog made W x H instead of its fixed 720 x 480 (0: off):
  *                          StudioWidget::setFixedSize is detoured and that one 720 x 480 call rewritten, so the
  *                          Luau page lays itself out to fit the phone (720 x 480 setFixedSize rewritten) {"ok":b}
@@ -655,6 +659,29 @@ static BOOL CALLBACK collect(HWND hwnd, LPARAM unused)
     return TRUE;
 }
 
+/* windows[] was filled for the request being answered (find_windows); commands that never look at it don't. */
+static int windows_fresh;
+
+static void find_windows(void)
+{
+    nwindows = 0;
+    main_window = NULL;
+    main_area = 0; main_named = 0;
+    EnumWindows(collect, 0);
+    windows_fresh = 1;
+}
+
+/* The main window found last time, while it is still there: Studio's own, by its title (the one collect prefers).
+   Walking every top-level window twice per request (here and again on the UI thread) was most of a quick request. */
+static int main_window_kept(void)
+{
+    DWORD pid = 0;
+    if (!main_window || !main_named || !IsWindow(main_window) || !IsWindowVisible(main_window)) return 0;
+    GetWindowThreadProcessId(main_window, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+
 
 /* The main window's DockPanelManager: a QObject child of it (Qt's findChildren). */
 static void *panel_manager(void)
@@ -786,6 +813,57 @@ static void *object_named(const char *want)
             qt_string_dtor(&name);
         }
         list_release(objs);
+    }
+    return found;
+}
+
+/* qchecked NAME: one QAction found by its exact objectName and kept, with a Qt weak reference to it (what QPointer
+   holds: QtSharedPointer::ExternalRefCountData, {weakref, strongref}; strongref drops to 0 when the object is
+   destroyed), so the next ask is one look instead of a walk over every QObject under Studio's windows. The app asks
+   for the Comments panel's addAnnotationAction twice a second. */
+typedef struct { volatile LONG weakref, strongref; } WeakRef;
+static WeakRef *(*qt_weak_ref)(const void *);   /* ExternalRefCountData::getAndRef(const QObject *) */
+static void *kept_action;
+static WeakRef *kept_action_ref;
+static char kept_action_name[128];
+
+static void *action_named(const char *want)
+{
+    if (kept_action && kept_action_ref && kept_action_ref->strongref != 0 && !strcmp(kept_action_name, want))
+        return kept_action;
+    if (kept_action_ref) {
+        /* (Destroyed or another name: the reference is dropped. Were it the last one, the block, Qt's, is left (a
+           few bytes) rather than freed from this DLL's heap: the destroyed object kept no other.) */
+        InterlockedDecrement(&kept_action_ref->weakref);
+        kept_action_ref = NULL;
+    }
+    kept_action = NULL;
+    size_t wn = strlen(want);
+    if (!wn || wn >= sizeof kept_action_name || !qt_find || !qt_find_children || !qt_object_meta || !qt_from_utf8)
+        return NULL;
+    if (!windows_fresh) find_windows();
+    void *name = NULL;
+    qt_from_utf8(&name, want, (int)wn);   /* findChildren compares the name itself: no QString per object here */
+    void *found = NULL;
+    for (int w = 0; w < nwindows && !found; w++) {
+        void *root = qt_find((uintptr_t)windows[w]);
+        if (!root) continue;
+        ListData *objs = (ListData *)qt_list_null;
+        qt_find_children(root, &name, qt_object_meta, &objs, 1 /* Qt::FindChildrenRecursively */);
+        for (int k = objs->begin; k < objs->end && !found; k++) {
+            void *o = objs->array[k];
+            void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)o)[1]);
+            if (cast(o, "QAction")) found = o;
+        }
+        list_release(objs);
+    }
+    qt_string_dtor(&name);
+    if (found && qt_weak_ref) {
+        kept_action_ref = qt_weak_ref(found);
+        if (kept_action_ref) {
+            kept_action = found;
+            memcpy(kept_action_name, want, wn + 1);
+        }
     }
     return found;
 }
@@ -1056,14 +1134,19 @@ static void monitor_power(int on)
     if (monitor_sent) monitor_off = !on;
 }
 
+static BOOL CALLBACK hide_menu_window(HWND hwnd, LPARAM unused)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() && hwnd != main_window && IsWindowVisible(hwnd)) hide_if_menu(hwnd);
+    return TRUE;
+}
+
+/* (A walk of its own: it runs from a timer on the UI thread, and the request thread may be filling windows[].
+   hide_if_menu leaves anything but a popup menu alone, the main window too.) */
 static void hide_all_menus(void)
 {
-    nwindows = 0;
-    main_window = NULL;
-    main_area = 0; main_named = 0;
-    EnumWindows(collect, 0);
-    for (int i = 0; i < nwindows; i++)
-        if (windows[i] != main_window) hide_if_menu(windows[i]);
+    EnumWindows(hide_menu_window, 0);
 }
 
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp);
@@ -1311,11 +1394,24 @@ static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(window_hook, code, wp, lp);
 }
 
+/* Whether window H of Studio's may be a menu or one of the popups "popups" reports, from its Win32 style and size
+   alone (callable off the UI thread): a WS_POPUP window other than the main one, without a title bar, and more
+   than a sliver. In the mobile layout the floated panels (Explorer, Properties...) are WS_POPUP too, but captioned,
+   and Qtitan draws each one's shadow with four WS_POPUP windows 4 px thin: with those counted a popup was always up.
+   Menus, Explorer's Insert Object list, combo box lists and tooltips have no caption. */
+#define SLIVER 8
+static int popup_candidate(HWND h)
+{
+    LONG style = GetWindowLongW(h, GWL_STYLE);
+    RECT r;
+    return h != main_window && (style & WS_POPUP) && (style & WS_CAPTION) != WS_CAPTION && GetWindowRect(h, &r)
+        && r.right - r.left > SLIVER && r.bottom - r.top > SLIVER;
+}
+
 /* A popup of Studio's other than a menu: a frameless window, not the main one or a floating panel's. */
 static int is_popup(HWND h)
 {
-    LONG style = GetWindowLongW(h, GWL_STYLE);
-    if (h == main_window || !(style & WS_POPUP) || (style & WS_CAPTION) == WS_CAPTION) return 0;
+    if (!popup_candidate(h)) return 0;
     void *widget = qt_find((uintptr_t)h);
     const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
     if (!meta || !strcmp(qt_class_name(meta), "Qtitan::DockWindow")) return 0;
@@ -1508,27 +1604,52 @@ static PresentFn cap_present[2];
 static Present1Fn cap_present1[2];
 static volatile LONG cap_interval_us;   /* 0: no cap */
 static volatile LONG cap_presents;      /* presents since the last "framecap" ask (Studio's frame count) */
-static LONGLONG cap_last, cap_freq;
+static LONGLONG cap_freq;
 static DWORD cap_depth_tls = TLS_OUT_OF_INDEXES;
 static int cap_hooked;
+/* Each swap chain's last present, apart: one time for all of them made a second swap chain's presents (a panel's,
+   the ribbon's) count against the 3D view's, and a 30 fps cap gave it 15. A few slots, the oldest one reused. */
+#define CAP_SLOTS 8
+static struct { void *chain; LONGLONG last; } cap_slots[CAP_SLOTS];
+static SRWLOCK cap_lock = SRWLOCK_INIT;
 
-static void cap_pace(void)
+static int cap_slot(void *chain)   /* cap_lock held */
+{
+    int free = -1, oldest = 0;
+    for (int i = 0; i < CAP_SLOTS; i++) {
+        if (cap_slots[i].chain == chain) return i;
+        if (!cap_slots[i].chain && free < 0) free = i;
+        if (cap_slots[i].last < cap_slots[oldest].last) oldest = i;
+    }
+    int i = free >= 0 ? free : oldest;
+    cap_slots[i].chain = chain;
+    cap_slots[i].last = 0;
+    return i;
+}
+
+static void cap_pace(void *chain)
 {
     LONG interval = cap_interval_us;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    AcquireSRWLockExclusive(&cap_lock);
+    LONGLONG last = cap_slots[cap_slot(chain)].last;
+    ReleaseSRWLockExclusive(&cap_lock);
     if (interval > 0 && cap_freq) {
-        LONGLONG step = cap_freq * interval / 1000000, due = cap_last + step;
+        LONGLONG step = cap_freq * interval / 1000000, due = last + step;
         if (now.QuadPart < due) {
             DWORD ms = (DWORD)((due - now.QuadPart) * 1000 / cap_freq);
             if (ms > 0) Sleep(ms > 1000 ? 1000 : ms);
             QueryPerformanceCounter(&now);
         }
         /* The next one is due a step after this one was, unless this came late: then a step after now. */
-        cap_last = now.QuadPart > due + step ? now.QuadPart : (due > now.QuadPart ? now.QuadPart : due);
+        last = now.QuadPart > due + step ? now.QuadPart : (due > now.QuadPart ? now.QuadPart : due);
     } else {
-        cap_last = now.QuadPart;
+        last = now.QuadPart;
     }
+    AcquireSRWLockExclusive(&cap_lock);
+    cap_slots[cap_slot(chain)].last = last;
+    ReleaseSRWLockExclusive(&cap_lock);
 }
 
 static int cap_enter(void)
@@ -1546,14 +1667,14 @@ static void cap_leave(void)
 #define CAP_HOOKS(i) \
 static long __stdcall cap_present_##i(void *self, unsigned sync, unsigned flags) \
 { \
-    if (cap_enter() && !(flags & 1 /* DXGI_PRESENT_TEST */)) { InterlockedIncrement(&cap_presents); cap_pace(); } \
+    if (cap_enter() && !(flags & 1 /* DXGI_PRESENT_TEST */)) { InterlockedIncrement(&cap_presents); cap_pace(self); } \
     long hr = cap_present[i](self, sync, flags); \
     cap_leave(); \
     return hr; \
 } \
 static long __stdcall cap_present1_##i(void *self, unsigned sync, unsigned flags, const void *params) \
 { \
-    if (cap_enter() && !(flags & 1)) { InterlockedIncrement(&cap_presents); cap_pace(); } \
+    if (cap_enter() && !(flags & 1)) { InterlockedIncrement(&cap_presents); cap_pace(self); } \
     long hr = cap_present1[i](self, sync, flags, params); \
     cap_leave(); \
     return hr; \
@@ -1631,19 +1752,44 @@ static int cap_install(void)
     return found;
 }
 
+/* Commands that need no list of Studio's windows (only main_window, a window they are given, or none). */
+static int needs_windows(const char *cmd)
+{
+    static const char *const without[] = {"idle ", "framecap ", "imfocus", "scrollby ", "moveto ", "closewin ",
+                                          "assistsize ", "popupat ", "tabfit ", "modeless ", "qchecked ", "hide 0", "wheel "};
+    if (!strncmp(cmd, "hide 1", 6) && hide_menus) return 0;   /* already on: nothing to look for */
+    for (size_t i = 0; i < sizeof without / sizeof *without; i++)
+        if (!strncmp(cmd, without[i], strlen(without[i]))) return 0;
+    return 1;
+}
+
+/* imfocus: Qt's focus object asked for Qt::ImEnabled (resolve()). */
+typedef void *(*FocusObjectFn)(void);
+typedef void (*QueryCtorFn)(void *, int);
+typedef void *(*QueryValueFn)(const void *, void *, int);
+typedef char (*SendEventFn)(void *, void *);
+typedef char (*VariantBoolFn)(const void *);
+typedef void (*VariantDtorFn)(void *);
+typedef void (*QueryDtorFn)(void *);
+static FocusObjectFn im_focus_object;
+static QueryCtorFn im_query_ctor;
+static QueryValueFn im_query_value;
+static QueryDtorFn im_query_dtor;
+static SendEventFn im_send_event;
+static VariantBoolFn im_variant_bool;
+static VariantDtorFn im_variant_dtor;
+
 static void run(const char *cmd)
 {
     outlen = 0;
     out[0] = 0;
-    nwindows = 0;
-    main_window = NULL;
-    main_area = 0; main_named = 0;
-    EnumWindows(collect, 0);
+    if (needs_windows(cmd) && !windows_fresh) find_windows();
     if (!strcmp(cmd, "read")) {
         int shown = 0;
         emit("{\"menus\":[");
         for (int i = 0; i < nwindows; i++) {
-            if (windows[i] == main_window) continue;
+            /* (A menu is a WS_POPUP window: the accessibility interface of every other one was asked for nothing.) */
+            if (!popup_candidate(windows[i])) continue;
             void *iface = iface_of(windows[i]);
             if (!iface || VCALL(iface, V_ROLE, RoleFn)(iface) != ROLE_POPUPMENU) continue;
             RECT r;
@@ -1788,31 +1934,29 @@ static void run(const char *cmd)
         /* imfocus: whether the focus is on something that takes typed text (a Luau TextBox in a plugin window, the
            Assistant's chat box...): Qt's focus object asked for Qt::ImEnabled, as Qt's own Windows input context
            asks before it lets an IME type there. The app shows Android's keyboard for it. */
-        HMODULE core = GetModuleHandleW(L"Qt5Core.dll"), gui = GetModuleHandleW(L"Qt5Gui.dll");
-        typedef void *(*FocusObjectFn)(void);
-        typedef void (*QueryCtorFn)(void *, int);
-        typedef void *(*QueryValueFn)(const void *, void *, int);
-        typedef char (*SendEventFn)(void *, void *);
-        typedef char (*VariantBoolFn)(const void *);
-        typedef void (*VariantDtorFn)(void *);
-        typedef void (*QueryDtorFn)(void *);
-        FocusObjectFn focus_object = gui ? (FocusObjectFn)(void *)GetProcAddress(gui, "?focusObject@QGuiApplication@@SAPEAVQObject@@XZ") : NULL;
-        QueryCtorFn query_ctor = gui ? (QueryCtorFn)(void *)GetProcAddress(gui,
-            "??0QInputMethodQueryEvent@@QEAA@V?$QFlags@W4InputMethodQuery@Qt@@@@@Z") : NULL;
-        QueryValueFn query_value = gui ? (QueryValueFn)(void *)GetProcAddress(gui,
-            "?value@QInputMethodQueryEvent@@QEBA?AVQVariant@@W4InputMethodQuery@Qt@@@Z") : NULL;
-        QueryDtorFn query_dtor = gui ? (QueryDtorFn)(void *)GetProcAddress(gui, "??1QInputMethodQueryEvent@@UEAA@XZ") : NULL;
-        SendEventFn send_event = core ? (SendEventFn)(void *)GetProcAddress(core,
-            "?sendEvent@QCoreApplication@@SA_NPEAVQObject@@PEAVQEvent@@@Z") : NULL;
-        VariantBoolFn variant_bool = core ? (VariantBoolFn)(void *)GetProcAddress(core, "?toBool@QVariant@@QEBA_NXZ") : NULL;
-        VariantDtorFn variant_dtor = core ? (VariantDtorFn)(void *)GetProcAddress(core, "??1QVariant@@QEAA@XZ") : NULL;
+        /* (The functions are resolved once, in resolve(): the app asks this every 60 ms while a finger is down.) */
+        FocusObjectFn focus_object = im_focus_object;
+        QueryCtorFn query_ctor = im_query_ctor;
+        QueryValueFn query_value = im_query_value;
+        QueryDtorFn query_dtor = im_query_dtor;
+        SendEventFn send_event = im_send_event;
+        VariantBoolFn variant_bool = im_variant_bool;
+        VariantDtorFn variant_dtor = im_variant_dtor;
         HWND f = GetFocus();
         char cls[128] = "";
         if (f) GetClassNameA(f, cls, sizeof cls);
         void *obj = focus_object ? focus_object() : NULL;
         const void *meta = obj ? ((const void *(*)(const void *))((*(void ***)obj)[0]))(obj) : NULL;
         int enabled = -1;
-        if (obj && query_ctor && query_value && query_dtor && send_event && variant_bool && variant_dtor) {
+        /* QAbstractItemView (QTreeWidget / PropertiesWidget::RobloxPropertiesTreeWidget, QListView, QTableView...)
+           answers Qt::ImEnabled=true whenever the current row has Qt::ItemIsEditable (so desktop Qt can start
+           AnyKeyPressed editing), even with no editor open—summoning Android's keyboard after picking a Properties
+           dropdown option, toggling a checkbox, or picking a BrickColor. Actual text/number edits focus a child
+           editor widget (QLineEdit, QSpinBox, editable QComboBox...), which is not a QAbstractItemView. */
+        void *(*cast)(void *, const char *) = obj ? (void *(*)(void *, const char *))((*(void ***)obj)[1]) : NULL;
+        if (cast && cast(obj, "QAbstractItemView")) {
+            enabled = 0;
+        } else if (obj && query_ctor && query_value && query_dtor && send_event && variant_bool && variant_dtor) {
             /* QInputMethodQueryEvent is 40 bytes in Qt 5.15 (QEvent 24, queries 4, a QVector); room to spare. */
             unsigned char ev[128] __attribute__((aligned(16))) = {0};
             unsigned char var[32] __attribute__((aligned(16))) = {0};
@@ -1825,6 +1969,27 @@ static void run(const char *cmd)
         }
         emit("{\"hwnd\":%llu,\"wclass\":\"%s\",\"qclass\":\"%s\",\"enabled\":%d}\n", (unsigned long long)(uintptr_t)f, cls,
              meta && qt_class_name ? qt_class_name(meta) : "", enabled);
+    } else if (!strcmp(cmd, "wins")) {
+        /* Debugging: every visible top-level window of Studio's: Win32 style, extended style, class, rectangle, Qt
+           class, accessibility role, and whether it counts as a popup for "read"/"popups" (popup_candidate). */
+        emit("{\"main\":%llu,\"windows\":[", (unsigned long long)(uintptr_t)main_window);
+        for (int i = 0; i < nwindows; i++) {
+            HWND h = windows[i];
+            char cls[128] = "";
+            RECT r = {0};
+            GetClassNameA(h, cls, sizeof cls);
+            GetWindowRect(h, &r);
+            void *w = qt_find ? qt_find((uintptr_t)h) : NULL;
+            const void *meta = w ? ((const void *(*)(const void *))((*(void ***)w)[0]))(w) : NULL;
+            void *iface = iface_of(h);
+            emit("%s{\"hwnd\":%llu,\"style\":\"0x%08lx\",\"exstyle\":\"0x%08lx\",\"class\":\"%s\",\"qt\":\"%s\","
+                 "\"role\":%d,\"rect\":[%ld,%ld,%ld,%ld],\"candidate\":%s}", i ? "," : "",
+                 (unsigned long long)(uintptr_t)h, (unsigned long)GetWindowLongW(h, GWL_STYLE),
+                 (unsigned long)GetWindowLongW(h, GWL_EXSTYLE), cls, meta && qt_class_name ? qt_class_name(meta) : "",
+                 iface ? VCALL(iface, V_ROLE, RoleFn)(iface) : -1, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 popup_candidate(h) ? "true" : "false");
+        }
+        emit("]}\n");
     } else if (!strncmp(cmd, "winfo ", 6)) {
         /* Debugging: winfo HWND: the window's Qt class, its size limits and its Win32 children. */
         unsigned long long id = 0;
@@ -1978,12 +2143,16 @@ static void run(const char *cmd)
              tool hide NAME          its window out of sight (Win32 only: still open and floating for Qt)
              tool park W H NAME      the same, floated first at (6, 4) W x H if it is docked in the main window
                                      (Studio docks Explorer beside the 3D view when it starts)
+             tool lazypark X Y W H NAME  park for a panel the app has shown; one it never has is closed if
+                                     Studio opened it from its saved layout, else left alone (fill.py's heavy
+                                     panels: floated at startup the Toolbox made its Creator Store web view, a
+                                     WebView2 browser of ~1.4 GB that swapped the POCO F1 for a minute)
              tool dock NAME          back in the main window (desktop mode)
              tool bar H NAME         its own title bar at least H pixels tall, its text larger to match (dragged
                                      with a finger); dragged, it no longer docks into the main window
            NAME is the caption's start: Properties is "Properties - Part "Baseplate"" with a selection. */
         char op[8] = {0}, name[128] = {0};
-        int x = 0, y = 0, w = 0, h = 0, n = 0;
+        int x = 0, y = 0, w = 0, h = 0, n = 0, lazy = 0;
         int fresh = !strncmp(cmd + 5, "float ", 6);   /* a plugin's panel: Studio closes it with the plugin */
         if (!strncmp(cmd + 5, "show ", 5) || fresh) {
             n = sscanf(cmd + (fresh ? 11 : 10), "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
@@ -2000,6 +2169,10 @@ static void run(const char *cmd)
         } else if (!strncmp(cmd + 5, "park ", 5)) {
             n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "park");
+        } else if (!strncmp(cmd + 5, "lazypark ", 9)) {
+            n = sscanf(cmd + 14, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
+            strcpy(op, "park");
+            lazy = 1;
         } else {
             n = sscanf(cmd + 5, "%7s %127[^\n]", op, name) == 2;
         }
@@ -2043,6 +2216,24 @@ static void run(const char *cmd)
            moment, narrowing the 3D view). */
         void *own = !docked ? qtn_top_window(panel) : NULL;
         HWND hwnd = own && qt_win_id ? (HWND)qt_win_id(own) : NULL;
+        if (lazy && !app_shown(panel)) {
+            /* Never shown by the app: nothing made for it. Open from Studio's saved layout (docked beside the 3D
+               view, or floating), it is closed instead: open, it renders (the Toolbox its web view) for nobody.
+               Only at the first look in this Studio (fill.py's first park, as the place opens): later an open one is
+               the app's, opened from its tab a moment before the tab's "tool show" (closed then, the tab stayed
+               black; POCO F1, 2026-11-21). */
+            static void *lazy_seen[16];
+            int first = 1, free_at = -1;
+            for (int i = 0; i < 16; i++) {
+                if (lazy_seen[i] == panel) first = 0;
+                if (!lazy_seen[i] && free_at < 0) free_at = i;
+            }
+            if (first && free_at >= 0) lazy_seen[free_at] = panel;
+            int closing = first && shown && qtn_close_panel;
+            if (closing) qtn_close_panel(manager, panel);
+            emit("{\"ok\":true,\"lazy\":\"%s\"}\n", closing ? "closed" : "skipped");
+            return;
+        }
         if (!strcmp(op, "close")) {   /* tool close NAME: closed, as its window's close button does */
             if (qtn_close_panel) qtn_close_panel(manager, panel);
             ok = qtn_close_panel != NULL;
@@ -2169,13 +2360,21 @@ static void run(const char *cmd)
                 for (int i = 0; i < 8 && slot < 0; i++)
                     if (!painted_panels[i]) painted_panels[slot = i] = panel;
             int sized = slot >= 0 && made_size[slot][0] == w && made_size[slot][1] == h;
+            /* Only its height new (the app's ribbon folded or opened): resized where it is, below, not remade. */
+            int taller = slot >= 0 && painted && !sized && made_size[slot][0] == w && made_size[slot][1] > 100;
             if (slot >= 0) made_size[slot][0] = w, made_size[slot][1] = h;   /* made (again) for it below if not */
             RECT away;
             (void)sized;   /* another size is shown as it is (the app fits it); "tool park" remakes it out of sight */
             if (hwnd && painted && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &away)) {
                 /* (Also one already shown: the strip moves when the screen changes size.) */
                 /* Moved away by "tool hide" (or made away by "tool park"): at X, Y (the panel strip), on top. */
-                if (frame_off[slot].x > -10000) {
+                if (frame_off[slot].x > -10000 && taller && own && qt_set_geometry) {
+                    int rect[4] = {x, y, x + w - 1, y + h - 1};
+                    qt_set_geometry(own, rect);
+                    SetWindowPos(hwnd, HWND_TOP, x + frame_off[slot].x, y + frame_off[slot].y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE);
+                    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                } else if (frame_off[slot].x > -10000) {
                     SetWindowPos(hwnd, HWND_TOP, x + frame_off[slot].x, y + frame_off[slot].y, 0, 0,
                                  SWP_NOSIZE | SWP_NOACTIVATE);
                 } else {
@@ -2209,6 +2408,21 @@ static void run(const char *cmd)
             /* Painted before the answer: the app shows the window once it has it, never its blank first frame. */
             HWND shown_hwnd = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
             if (shown_hwnd) RedrawWindow(shown_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        } else if (!strcmp(op, "park") && app_shown(panel) && hwnd && own && qt_set_geometry && w > 100 && h > 100
+                   && panel_slot(panel) >= 0 && frame_off[panel_slot(panel)].x > -10000
+                   && made_size[panel_slot(panel)][0] == w && made_size[panel_slot(panel)][1] != h
+                   && !window_off_size(hwnd, w, h)) {
+            /* Only taller or shorter (the app's ribbon folded or opened: fill.py gives the panels the room it frees):
+               its window resized where it is, in the strip or moved away, not made again (a remake floats it anew,
+               seconds, and was taken for a dialog meanwhile). */
+            int slot = panel_slot(panel);
+            RECT at;
+            if (GetWindowRect(hwnd, &at)) {
+                int ax = at.left - frame_off[slot].x, ay = at.top - frame_off[slot].y;
+                int rect[4] = {ax, ay, ax + w - 1, ay + h - 1};
+                qt_set_geometry(own, rect);
+                made_size[slot][1] = h;
+            }
         } else if (!strcmp(op, "park") && app_shown(panel) && !(hwnd && w > 100 && h > 100 && panel_slot(panel) >= 0
                    && (made_size[panel_slot(panel)][0] != w || made_size[panel_slot(panel)][1] != h))
                    && !window_off_size(hwnd, w, h)) {
@@ -2430,6 +2644,12 @@ static void run(const char *cmd)
             }
             emit("{\"ok\":%s}\n", ok ? "true" : "false");
         }
+    } else if (!strncmp(cmd, "qchecked ", 9)) {
+        /* qchecked NAME: the QAction with exactly that objectName: {"found":b,"checked":b|null} (null: not checkable). */
+        void *a = action_named(cmd + 9);
+        int checkable = a && qt_action_checkable && qt_action_checked && qt_action_checkable(a);
+        emit("{\"found\":%s,\"checked\":%s}\n", a ? "true" : "false",
+             checkable ? (qt_action_checked(a) ? "true" : "false") : "null");
     } else if (!strcmp(cmd, "popups")) {
         /* Studio's popups up now other than menus (Explorer's Insert Object list, from its "+"; put in its panel,
            studio_widget_move): {"popups":[[x,y,w,h]]}. The app shows them with the panel. */
@@ -2788,6 +3008,42 @@ static void run(const char *cmd)
             emit("],\"panels\":%d,\"panel\":%d", n, at);
         }
         emit("}\n");
+    } else if (!strncmp(cmd, "wheel ", 6)) {
+        /* wheel X Y DELTA: a mouse wheel turn of DELTA (120 a notch; less is part of one) at screen point X,Y, posted
+           to the window there. X can only turn the wheel a whole notch, and a notch is 100 px of a Luau panel's
+           ScrollingFrame (the Toolbox, the Asset Manager): a finger dragging there moved it 5.5 times as far, in
+           jumps. Parts of a notch let the app scroll it as far as the finger goes. */
+        POINT pt = {0, 0};
+        int delta = 0, mode = 2;
+        HWND at = NULL;
+        if (sscanf(cmd + 6, "%ld %ld %d %d", &pt.x, &pt.y, &delta, &mode) >= 3 && delta) {
+            at = WindowFromPoint(pt);
+            /* As Windows (and Wine) deliver a wheel: to the window with the keyboard focus on Studio's UI thread, which
+               Qt passes on to the window under the cursor. Posted to the window under the point, Qt dropped it. */
+            if (at && mode >= 1) {
+                GUITHREADINFO gti = {sizeof gti};
+                DWORD tid = GetWindowThreadProcessId(at, NULL);
+                HWND root = GetAncestor(at, GA_ROOT);
+                if (mode == 1) at = root;
+                else if (mode >= 2 && GetGUIThreadInfo(tid, &gti) && gti.hwndFocus) at = gti.hwndFocus;
+                else at = root;
+            }
+            SetCursorPos(pt.x, pt.y);
+        }
+        if (at && mode == 4) {
+            /* As input, the way a wheel turn arrives from X (Wine's own path): Studio took no posted wheel message. */
+            INPUT in = {0};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            in.mi.mouseData = (DWORD)delta;
+            SendInput(1, &in, sizeof in);
+        } else if (at) {
+            WPARAM wp = MAKEWPARAM(0, (short)delta);
+            LPARAM lp = MAKELPARAM(pt.x, pt.y);
+            if (mode == 3) SendMessageTimeoutW(at, WM_MOUSEWHEEL, wp, lp, SMTO_ABORTIFHUNG, 500, NULL);
+            else PostMessageW(at, WM_MOUSEWHEEL, wp, lp);
+        }
+        emit("{\"ok\":%s,\"hwnd\":%lu}\n", at ? "true" : "false", (unsigned long)(uintptr_t)at);
     } else if (!strncmp(cmd, "scrollby ", 9)) {
         /* scrollby X Y DY: the scroll area under screen point X,Y (a dialog's list: Beta Features, Studio Settings)
            scrolled by DY pixels, as a finger dragging its content DY down. A wheel notch moved it a whole line at a
@@ -2889,8 +3145,10 @@ static void run(const char *cmd)
         if (dark && !monitor_off) monitor_power(0);
         emit("{\"ok\":%s,\"monitor\":%s}\n", qt_set_app_state ? "true" : "false", monitor_sent ? "true" : "false");
     } else if (!strncmp(cmd, "hide ", 5)) {
+        /* (Already on, the WH_CALLWNDPROCRET hook moves each menu as it is shown: nothing to look for again.) */
+        int was = hide_menus;
         hide_menus = cmd[5] == '1';
-        if (hide_menus)
+        if (hide_menus && !was)
             for (int i = 0; i < nwindows; i++)
                 if (windows[i] != main_window) hide_if_menu(windows[i]);
         emit("{\"ok\":true}\n");
@@ -2971,13 +3229,45 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(hook, code, wp, lp);
 }
 
+static BOOL CALLBACK check_popup(HWND hwnd, LPARAM found)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd)) return TRUE;
+    if (popup_candidate(hwnd)) { *(int *)found = 1; return FALSE; }
+    return TRUE;
+}
+
+/* Whether one of Studio's windows other than the main one is a visible popup (a menu, Explorer's Insert Object
+   list...). Walks top-level windows directly without GetWindowTextW (which sends a synchronous cross-thread
+   WM_GETTEXT to Studio's UI thread for every window). */
+static int popup_up(void)
+{
+    int found = 0;
+    EnumWindows(check_popup, (LPARAM)&found);
+    return found;
+}
+
 static int request(const char *cmd)
 {
-    nwindows = 0;
-    main_window = NULL;
-    main_area = 0; main_named = 0;
-    EnumWindows(collect, 0);
+    windows_fresh = 0;
+    if (!main_window_kept()) find_windows();
     if (!main_window) return 0;
+    int polled = !strcmp(cmd, "read") || !strcmp(cmd, "popups");
+    if (polled && !popup_up()) {
+        /* The app asks these over and over (menus, a panel's popups): with no popup window up at all the answer is
+           known here, and Studio's UI thread is not woken for it. */
+        outlen = 0;
+        out[0] = 0;
+        if (*cmd == 'r') {
+            POINT c = {0};
+            GetCursorPos(&c);
+            emit("{\"menus\":[],\"cursor\":[%ld,%ld]}\n", c.x, c.y);
+        } else {
+            emit("{\"popups\":[],\"texttaps\":%d}\n", text_taps);
+        }
+        return 1;
+    }
     DWORD ui = GetWindowThreadProcessId(main_window, NULL);
     if (ui != hooked_thread) {
         if (hook) UnhookWindowsHookEx(hook);
@@ -3124,6 +3414,17 @@ static int resolve(void)
     qt_object_name = (void *(*)(const void *, void *))(void *)GetProcAddress(core, "?objectName@QObject@@QEBA?AVQString@@XZ");
     qt_null_string = (const void *)GetProcAddress(core, "?shared_null@QArrayData@@2QBU1@B");
     qt_class_name = (ClassNameFn)(void *)GetProcAddress(core, "?className@QMetaObject@@QEBAPEBDXZ");
+    im_focus_object = (FocusObjectFn)(void *)GetProcAddress(gui, "?focusObject@QGuiApplication@@SAPEAVQObject@@XZ");
+    im_query_ctor = (QueryCtorFn)(void *)GetProcAddress(gui,
+        "??0QInputMethodQueryEvent@@QEAA@V?$QFlags@W4InputMethodQuery@Qt@@@@@Z");
+    im_query_value = (QueryValueFn)(void *)GetProcAddress(gui,
+        "?value@QInputMethodQueryEvent@@QEBA?AVQVariant@@W4InputMethodQuery@Qt@@@Z");
+    im_query_dtor = (QueryDtorFn)(void *)GetProcAddress(gui, "??1QInputMethodQueryEvent@@UEAA@XZ");
+    im_send_event = (SendEventFn)(void *)GetProcAddress(core, "?sendEvent@QCoreApplication@@SA_NPEAVQObject@@PEAVQEvent@@@Z");
+    im_variant_bool = (VariantBoolFn)(void *)GetProcAddress(core, "?toBool@QVariant@@QEBA_NXZ");
+    im_variant_dtor = (VariantDtorFn)(void *)GetProcAddress(core, "??1QVariant@@QEAA@XZ");
+    qt_weak_ref = (WeakRef *(*)(const void *))(void *)GetProcAddress(core,
+        "?getAndRef@ExternalRefCountData@QtSharedPointer@@SAPEAU12@PEBVQObject@@@Z");
     if (qt_class_name) hook_widget_move();
     return qt_find && qt_query && qt_utf16 && qt_string_dtor && qt_focus && qt_parent;
 }
@@ -3147,9 +3448,18 @@ static DWORD WINAPI serve(LPVOID unused)
         if (c == INVALID_SOCKET) { Sleep(100); continue; }
         DWORD timeout = 2000;
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof timeout);
+        /* Read in blocks up to the newline (one request per connection: anything after it is dropped). A byte per
+           recv was a Wine socket call per byte. */
         char line[512] = {0};
         int got = 0;
-        while (got < (int)sizeof line - 1 && recv(c, line + got, 1, 0) == 1 && line[got] != '\n') got++;
+        char *end = NULL;
+        while (got < (int)sizeof line - 1 && !end) {
+            int n = recv(c, line + got, (int)sizeof line - 1 - got, 0);
+            if (n <= 0) break;
+            end = memchr(line + got, '\n', (size_t)n);
+            got += n;
+        }
+        if (end) got = (int)(end - line);
         line[got] = 0;
         if (got && line[got - 1] == '\r') line[got - 1] = 0;
         if (request(line)) send(c, out, (int)outlen, 0);

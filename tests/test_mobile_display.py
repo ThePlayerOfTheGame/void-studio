@@ -675,16 +675,31 @@ class PlayViewTests(unittest.TestCase):
 
 
 class CommentCursorTests(unittest.TestCase):
-    def test_fresh_file_is_on_and_stale_or_missing_is_off(self):
+    def test_state_follows_file_and_unchanged_state_does_not_expire(self):
+        # The app writes the file only when the state changes: an old file still holds the live state.
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'studio-droid-commentcursor')
-            with patch.object(fill, 'COMMENT_CURSOR', path):
+            with patch.object(fill, 'COMMENT_CURSOR', path), patch.object(fill.WATCH, 'active', False), \
+                    patch.object(fill, 'COMMENT_CURSOR_SEEN', [None, 0]):
                 self.assertEqual(fill.comment_cursor(), 0)
                 Path(path).write_text('1\n')
                 self.assertEqual(fill.comment_cursor(), 1)
                 Path(path).write_text('0\n')
+                os.utime(path, ns=(os.stat(path).st_mtime_ns + 10**9,) * 2)
                 self.assertEqual(fill.comment_cursor(), 0)
                 Path(path).write_text('1\n')
                 old = os.stat(path).st_mtime - 60
                 os.utime(path, (old, old))
+                self.assertEqual(fill.comment_cursor(), 1)
+                os.remove(path)
                 self.assertEqual(fill.comment_cursor(), 0)
+
+    def test_unchanged_file_is_not_read_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'studio-droid-commentcursor')
+            Path(path).write_text('1\n')
+            with patch.object(fill, 'COMMENT_CURSOR', path), patch.object(fill.WATCH, 'active', False), \
+                    patch.object(fill, 'COMMENT_CURSOR_SEEN', [None, 0]):
+                self.assertEqual(fill.comment_cursor(), 1)
+                with patch('builtins.open', side_effect=AssertionError('read again')):
+                    self.assertEqual(fill.comment_cursor(), 1)

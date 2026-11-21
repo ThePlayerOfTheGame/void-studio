@@ -7,9 +7,16 @@ read again. POCO F1, Studio 0.747: ~250 MB less memory that has to stay in RAM o
 The rewrite drops the Authenticode signature (its table points at file offsets); nothing on the phone
 checks it, and studioinstall.py only checks downloads.
 
+A PE with data past its last section other than its signature (an installer's payload, a self-extractor's archive,
+debug data outside the sections) is never rewritten: that overlay would be lost.
+
   perealign.py SRC DST          write the rewritten copy to DST
   perealign.py --in-place EXE   rewrite EXE (through a temporary file; the original stays on failure)
-Exit status: 0 rewritten, 1 nothing to do (already mappable, or a PE this does not handle), 2 error.
+  perealign.py --in-place [--min-size BYTES] FILE...
+                                each FILE at least BYTES long (default 0) rewritten; a line per file:
+                                "realigned PATH", "unchanged PATH" or "failed PATH: why"
+Exit status: 0 rewritten, 1 nothing to do (already mappable, or a PE this does not handle), 2 error. With several
+files: 0 unless one failed (2).
 """
 import mmap, os, struct, sys
 
@@ -40,6 +47,8 @@ def layout(data):
         secs.append((o, vs, va, rs, rp))
     if all(rp % PAGE == 0 for _, _, _, rs, rp in secs if rs):
         return None   # already mappable
+    if overlay(data, opt, secs):
+        return None   # data past the sections that the rewrite would drop
     hdr_end = sec0 + 40 * nsec
     first_va = min(va for _, _, va, _, _ in secs)
     if hdr_end > first_va:
@@ -82,6 +91,28 @@ def layout(data):
                 ptr = struct.unpack_from('<I', data, old + 24)[0]
                 patches.append((e + 24, struct.pack('<I', to_new(ptr))))
     return head, pieces, patches, end
+
+
+def overlay(data, opt, secs):
+    """Whether DATA has bytes past its last section's raw data other than the certificate table (Authenticode, which
+    the rewrite drops on purpose) and a little zero padding: an overlay the rewritten file would not carry."""
+    end = max((rp + rs for _, _, _, rs, rp in secs if rs), default=0)
+    size = len(data)
+    if size <= end:
+        return False
+    ndir = struct.unpack_from('<I', data, opt + 108)[0]
+    cert_off = cert_size = 0
+    if ndir > 4:
+        cert_off, cert_size = struct.unpack_from('<II', data, opt + 112 + 8 * 4)   # a file offset, not an RVA
+    rest = []
+    if cert_size and cert_off >= end:
+        rest = [(end, cert_off), (cert_off + cert_size, size)]
+    else:
+        rest = [(end, size)]
+    for lo, hi in rest:
+        if hi > lo and (hi - lo > PAGE or any(data[lo:hi])):
+            return True
+    return False
 
 
 def write(data, plan, out):
@@ -137,8 +168,33 @@ def rewrite(src, dst):
     return 1
 
 
+def rewrite_all(paths, min_size=0):
+    """--in-place on each of PATHS at least MIN_SIZE bytes long: a line per file; 0, or 2 when one failed."""
+    status = 0
+    for path in paths:
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) < min_size:
+                continue
+            done = rewrite(path, path)
+            print('%s %s' % ('realigned' if done else 'unchanged', path), flush=True)
+        except (OSError, ValueError, struct.error) as error:
+            print('failed %s: %s' % (path, error), flush=True)
+            status = 2
+    return status
+
+
 if __name__ == '__main__':
     args = sys.argv[1:]
+    if args[:1] == ['--in-place'] and (len(args) > 2 or args[1:2] == ['--min-size']):
+        rest, min_size = args[1:], 0
+        if rest[:1] == ['--min-size']:
+            try:
+                min_size = int(rest[1])
+            except (IndexError, ValueError):
+                print(__doc__, file=sys.stderr)
+                sys.exit(2)
+            rest = rest[2:]
+        sys.exit(rewrite_all(rest, min_size))
     try:
         if args[:1] == ['--in-place'] and len(args) == 2:
             done = rewrite(args[1], args[1])

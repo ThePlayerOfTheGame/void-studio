@@ -52,9 +52,15 @@ layout or use the full desktop window. No root needed.
 - **Has two ways to edit:**
   - **Mobile mode:** Studio's 3D view with a touch layout, a script editor, plugin menus and
     multi-touch in Play. Studio's own dialogs open over the place, as on a desktop, or as the
-    app's own sheet.
+    app's own sheet. Explorer, Properties, Output, the Toolbox, the Asset Manager, Comments and
+    the Assistant are tabs. Their lists scroll with the finger, pixel for pixel, and a panel that
+    is still being made shows Studio's own three-square loading mark instead of a black screen.
+  - **Animator add-on:** Moon Animator 2 and Eclipse Animator are laid out for a phone, with the
+    timeline along the top and touch buttons for play, frame steps, increments and move/rotate.
   - **Desktop mode:** the complete Studio window, for a mouse and keyboard or a larger screen.
 - **Keeps your sign-in and places through updates** to Studio, Wine or the app.
+- **Opens local places offline.** While online it caches what your local places use; without a
+  connection a loopback-only proxy answers Studio from that cache.
 
 ## Requirements
 
@@ -85,6 +91,9 @@ to work hard. What the app does to keep it usable:
 | **GPU path** | Turnip draws straight to memory (no tile flicker), frames are presented with MAILBOX so none tears, and the X server's copy reads cached buffers. About 55 frames/s while turning the camera on a Snapdragon 845. |
 | **Memory tiers** | Under 6 GB, or with *Memory saver* on: fewer DXVK and software-rendering threads, a small video-memory budget, single-process WebView2, a plainer edit view and a lean built-in plugin set. |
 | **Less to load** | Mobile mode sets aside Studio's built-in plugins it never shows, and Studio's crash uploader is stopped once Studio is up (about 100 MB). |
+| **No hidden browser** | The Toolbox's Creator Store web page is switched off on the phone: it started a WebView2 browser of about 1.1 GB as a place opened, swapped a 6 GB phone for half a minute, and always failed to load. The Toolbox shows its regular asset list instead. |
+| **Panels when needed** | The Toolbox, Asset Manager, Comments and Assistant are made the first time their tab is opened, not as every place opens; each one made at startup was another window and another resize of the 3D view. |
+| **Turning the phone** | The panel strip beside Studio's window is sized for both orientations, so rotating only reshapes the 3D view: about 0.6 s to landscape and 2 s back, where Studio's window used to be relaid out twice (8 to 11 s). |
 
 ## How it works
 
@@ -140,6 +149,7 @@ Run the tests with `python3 -m unittest discover -s tests`.
 | `studio/src/main/assets/scripts/` | Scripts that run inside the Linux userland: setup, the Studio launcher, the window and dialog helpers |
 | `lorie/`, `lorie-stub/` | Termux:X11's X server, which Void Studio is built on, and the API stub it compiles against |
 | `tools/` | Sources of the Windows helpers, build helpers (PRoot, the Void extras, WebStudio) and the credits generator |
+| &nbsp;&nbsp;`luau/` | Readers for Studio's signed built-in plugins: decompress an `.rbxm`, pull a script's bytecode, disassemble it (Luau bytecode v14) |
 | `tests/` | Python unit tests for the scripts and the touch protocol |
 | `third_party/` | The credits list and every third-party license text |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), building, design notes, and the original Termux:X11 README |

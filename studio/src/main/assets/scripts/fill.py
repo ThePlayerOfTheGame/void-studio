@@ -30,6 +30,24 @@ from studiolog import LOGS, SIGNIN, StudioLog  # noqa: E402
 from studiodialogs import LARGE_DIALOG, DialogMirror, dialog_crop, placed  # noqa: E402
 from webview2 import start_reaper  # noqa: E402
 from appcommands import COMMAND, request, read_command, take_command, write_command, clear_command, plugin_command  # noqa: E402
+from tmpwatch import TmpWatch  # noqa: E402
+
+# The files under /tmp the app and the touch plugin talk through, watched with inotify (main() starts it): the loops
+# below compare change counts instead of stat()ing and opening them every 50 ms through PRoot. Inactive (no inotify
+# here), they look on their timers as before.
+WATCH = TmpWatch('/tmp')
+# Cuts the main loop's wait short (main_wait), set with each thing it answers at once: the mode or theme written, a
+# command from the app, the plugin's state, Studio Settings moved, a dialog gone, a File item tapped, the app back.
+MAIN_WAKE = threading.Event()
+# There while the app is off the screen (StudioIdle, as it tells Studio "idle 2"): the main loop looks every AWAY_WAIT
+# seconds instead of every second, and the watch wakes it the moment the file goes.
+AWAY = '/tmp/studio-droid-away'
+AWAY_WAIT = 10.0
+# When Studio last wrote a plugin-loading line (studiolog "pluginload"). Until it has been quiet for PLUGIN_QUIET s
+# the report says "loading 1", and the app keeps a place that is opening under its cover: each plugin runs on Studio's
+# main thread, and the view stuttered through the account's installed plugins as it appeared (POCO, 2026-11-21).
+PLUGIN_LOAD = [0.0]
+PLUGIN_QUIET = 2.0
 
 MODE = '/tmp/studio-droid-mode'
 THEME = '/tmp/studio-droid-theme'
@@ -421,6 +439,7 @@ def settings_front(tree, size, front, xd=None):
     SETTINGS['at'] = tuple(done['rect'][:2]) if ok else None
     # (After the move: the main loop looks again at once, and reports it where it is now, not where it was.)
     SETTINGS['moved'] = time.monotonic()
+    MAIN_WAKE.set()
     return win
 
 
@@ -692,6 +711,38 @@ def home_page(main):
     return (main.name or '').strip() == 'Roblox Studio'
 
 
+# Ctrl held for StudioDroidAnimators (/key/ctrl/...): its own X connection (Xlib's are not shared between threads here),
+# and let go after CTRL_HOLD_MAX s without an "up" (a lost request must not leave every later tap a Ctrl-click).
+CTRL = {'display': None, 'down': False, 'timer': None}
+CTRL_LOCK = threading.Lock()
+CTRL_HOLD_MAX = 15.0
+
+
+def hold_ctrl(down):
+    with CTRL_LOCK:
+        if CTRL['timer'] is not None:
+            CTRL['timer'].cancel()
+            CTRL['timer'] = None
+        if down == CTRL['down']:
+            if down:
+                CTRL['timer'] = threading.Timer(CTRL_HOLD_MAX, hold_ctrl, (False,))
+                CTRL['timer'].daemon = True
+                CTRL['timer'].start()
+            return
+        try:
+            if CTRL['display'] is None:
+                CTRL['display'] = xlib.Display()
+            CTRL['display'].key(0xffe3, down)   # Control_L
+            CTRL['down'] = down
+        except Exception as e:   # (no X: nothing held)
+            print('[studio-droid] ctrl %s: %s' % ('down' if down else 'up', e), flush=True)
+            return
+        if down:
+            CTRL['timer'] = threading.Timer(CTRL_HOLD_MAX, hold_ctrl, (False,))
+            CTRL['timer'].daemon = True
+            CTRL['timer'].start()
+
+
 def report(text):
     """Write the crop file only when it changes (the app reloads on every write)."""
     try:
@@ -705,9 +756,32 @@ def report(text):
     os.replace(CROP + '.part', CROP)
 
 
+def signin_surface(tree, min_w, min_h):
+    """The StartPage/sign-in Direct3D surface, if mapped and large enough for the sign-in card.
+    Docked widgets (e.g. Collection Debugger, Explorer, Output) shrink the central login surface
+    relative to Studio's main window; centering the card against this surface keeps it aligned."""
+    if not tree:
+        return None
+    found = [w for w in surfaces(tree) if w.viewable and w.w >= min_w and w.h >= min_h]
+    return max(found, key=lambda w: w.w * w.h) if found else None
+
+
+def lower_signin_junk(tree, win):
+    """Lower Wine's 100x100 DirectComposition fallback windows ("RobloxStudio") stacked above
+    Studio's main window while signing in so they do not draw a black box over the QR instructions."""
+    if not tree:
+        return
+    for w in tree:
+        if w.id == win.id:
+            break
+        if w.depth == 1 and w.viewable and w.name == 'RobloxStudio' and w.w <= 120 and w.h <= 120:
+            display().lower(w.id)
+
+
 def signin_card(tree, win):
-    """Studio's sign-in page is one fixed-size card (880 x 494 at 96 DPI) centred in Studio's main window
-    below its 26-pixel top strip (measured at 2264x943 and 1920x1080). The app shows its pieces stacked."""
+    """Studio's sign-in page is one fixed-size card (880 x 534 at 96 DPI) centred in Studio's login
+    surface (or main window below its 26-pixel top strip before the surface maps). The app shows its
+    pieces stacked."""
     global SIGNED_IN, SIGNIN_READY_AT
     if not os.path.exists(SIGNIN):
         SIGNED_IN = False
@@ -721,9 +795,18 @@ def signin_card(tree, win):
         SIGNIN_READY_AT = time.monotonic() + 2.0   # the page was already up before the app's marker
     if not SIGNIN_READY_AT or time.monotonic() < SIGNIN_READY_AT:
         return 'signin loading\n'
+    lower_signin_junk(tree, win)
     scale = int(os.environ.get('SD_DPI', '96') or 96) / 96
-    cw, ch, strip = round(880 * scale), round(494 * scale), round(26 * scale)
+    cw, ch, strip = round(880 * scale), round(534 * scale), round(26 * scale)
     x, y, w, h = win.geometry()
+    # Wait until Studio's main window has expanded to the full sign-in screen (no panel strip)
+    # so the 880x534 card is never clipped or reported at a negative X offset.
+    if w < cw or h < ch + strip:
+        return 'signin loading\n'
+    surf = signin_surface(tree, cw, ch)
+    if surf is not None:
+        sx, sy, sw, sh = picture_rect(surf, win)
+        return 'signin %d %d %d %d\n' % (sx + (sw - cw) // 2, sy + (sh - ch) // 2, cw, ch)
     return 'signin %d %d %d %d\n' % (x + (w - cw) // 2, y + strip + (h - strip - ch) // 2, cw, ch)
 
 
@@ -735,6 +818,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
                                                                        1 if ui else 0, 1 if PLAY else 0,
                                                                        1 if TESTING else 0)
             + SIGNIN_CARD
+            + ('loading 1\n' if time.monotonic() - PLUGIN_LOAD[0] < PLUGIN_QUIET and not PLAY and not TESTING else '')
             + ('settings away %s\n' % (SETTINGS['kind'] or 'studio') if SETTINGS['away'] and SETTINGS['id'] else '')
             + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
             + ('sel %s\n' % PLUGIN_STATE['sel'] if PLUGIN_STATE['sel'] and not PLAY and not TESTING else '')
@@ -1070,17 +1154,63 @@ def text_size_now(now):
 COMMENT_CURSOR = '/tmp/studio-droid-commentcursor'
 
 
+COMMENT_CURSOR_SEEN = [None, 0]   # (what the file was when last read: a watch count or its stat), its value
+
+
 def comment_cursor():
     """1 while Studio's comment cursor is on (the app's Comments tab: "Add comment" waits for a tap in the place, which
-    the touch plugin's camera surface must let through). The app rewrites the file twice a second while the Comments
-    panel is open; one older than a few seconds (the app gone, or the panel closed without a last write) is off."""
+    the touch plugin's camera surface must let through). The app writes the file when the state changes (no longer
+    twice a second: that woke this watch for nothing), so its age says nothing; main() removes a file a past run
+    left. Read again only when it changed (WATCH's count, else its mtime and size)."""
     try:
-        if time.time() - os.stat(COMMENT_CURSOR).st_mtime > 5:
-            return 0
+        if WATCH.active:
+            key = ('watch', WATCH.count(os.path.basename(COMMENT_CURSOR)))
+        else:
+            st = os.stat(COMMENT_CURSOR)
+            key = ('stat', st.st_mtime_ns, st.st_size)
+        if key == COMMENT_CURSOR_SEEN[0]:
+            return COMMENT_CURSOR_SEEN[1]
         with open(COMMENT_CURSOR) as f:
-            return 1 if f.read(2).startswith('1') else 0
+            value = 1 if f.read(2).startswith('1') else 0
+        COMMENT_CURSOR_SEEN[:] = [key, value]
+        return value
     except (OSError, ValueError):
+        COMMENT_CURSOR_SEEN[:] = [None, 0]
         return 0
+
+
+# Wakes a /plugincmd long poll: a command or the comment cursor written (WATCH), a camera zoom posted.
+PLUGIN_WAKE = threading.Condition()
+PLUGIN_WAIT_MAX = 5.0
+
+
+def wake_plugin():
+    with PLUGIN_WAKE:
+        PLUGIN_WAKE.notify_all()
+
+
+def plugin_takes(cmd):
+    """Whether the touch plugin's /plugincmd takes CMD (else it is fill.py's, or the play test side's)."""
+    return bool(cmd) and plugin_command(cmd) and not cmd.startswith('scripttab ') and not (TESTING and play_side(cmd))
+
+
+def plugin_wait(wait, have):
+    """The /plugincmd long poll: back once there is a command for the plugin, a camera zoom, or a text size or
+    comment cursor other than HAVE ("T,C", what the plugin last got), else after WAIT seconds. The command file is
+    read again only when WATCH saw it change (without the watch, every quarter second: the rate the plugin used to
+    ask at); the rest is fill.py's own state, looked at every quarter second."""
+    end = time.monotonic() + wait
+    name, seen, cmd = os.path.basename(COMMAND), None, ''
+    while True:
+        count = WATCH.count(name) if WATCH.active else None
+        if count is None or count != seen:
+            cmd, seen = read_command(), count
+        now = time.monotonic()
+        if plugin_takes(cmd) or CAMERA_ZOOM or '%d,%d' % (text_size_now(now), comment_cursor()) != have \
+                or now >= end:
+            return
+        with PLUGIN_WAKE:
+            PLUGIN_WAKE.wait(min(0.25, max(0.0, end - now)))
 
 
 CAMERA_ZOOM_LOCK = threading.Lock()  # requests are served in parallel (the editor poll waits)
@@ -1091,11 +1221,19 @@ class ModeHandler(BaseHTTPRequestHandler):
     """Loopback display state, plugin commands and accumulated editor-camera input."""
     protocol_version = 'HTTP/1.1'   # responses set Content-Length, so keep-alive is safe
     def do_GET(self):
-        if self.path == '/plugincmd':
+        if self.path == '/plugincmd' or self.path.startswith('/plugincmd?'):
+            # "/plugincmd?wait=S&have=T,C": a long poll (the plugin asked four times a second, forever).
+            q = parse_qs(self.path[11:]) if '?' in self.path else {}
+            try:
+                wait = max(0.0, min(PLUGIN_WAIT_MAX, float(q.get('wait', ['0'])[0])))
+            except ValueError:
+                wait = 0.0
+            if wait:
+                plugin_wait(wait, q.get('have', [''])[0])
             cmd = read_command()
             # (A script tab is fill.py's own: handle_command, show_script. In a play test, the bars' and the
             # ribbon's commands are the side on screen's: handle_command, not the edit DataModel's plugin.)
-            if cmd and plugin_command(cmd) and not cmd.startswith('scripttab ') and not (TESTING and play_side(cmd)):
+            if plugin_takes(cmd):
                 clear_command()
                 if cmd.startswith('tab:'):
                     PANEL_TAB[0] = cmd in PANEL_TABS
@@ -1116,9 +1254,12 @@ class ModeHandler(BaseHTTPRequestHandler):
             text_size = text_size_now(now)
             body = (cmd + '\nzoom %.9f\ntextsize %d\ncommentcursor %d\n' % (zoom, text_size, comment_cursor())).encode()
         elif self.path == '/scriptedit':
-            # The app editor's latest edit, once (long poll: answered when there is one, else after a second).
+            # The app editor's latest edit, once (long poll: answered when there is one, else after a second). With
+            # the watch, the file is opened only once it was written. (The touch plugin doesn't ask while the
+            # app's own editor is off: APP_SCRIPT_EDITOR.)
             body = b''
             end = time.monotonic() + 1.0
+            name, count = os.path.basename(SCRIPT_EDIT), None
             while True:
                 try:
                     with open(SCRIPT_EDIT, 'rb') as f:
@@ -1127,9 +1268,13 @@ class ModeHandler(BaseHTTPRequestHandler):
                     break
                 except OSError:
                     pass
-                if time.monotonic() >= end:
+                left = end - time.monotonic()
+                if left <= 0:
                     break
-                time.sleep(0.25)   # (each look is a traced syscall; the app's own editor is off)
+                if WATCH.active:
+                    count = WATCH.wait_for(name, WATCH.count(name) if count is None else count, left)
+                else:
+                    time.sleep(0.25)   # (each look is a traced syscall)
         elif self.path.startswith('/state?'):
             q = parse_qs(self.path[7:], keep_blank_values=True)
             PLUGIN_STATE['sel'] = ' '.join(q.get('sel', [''])[0].split())[:120]
@@ -1142,15 +1287,17 @@ class ModeHandler(BaseHTTPRequestHandler):
             people = [p for p in q.get('people', [''])[0].split(';') if re.fullmatch(r'\d+ [^\n]{1,60}', p)]
             PLUGIN_STATE['people'] = ';'.join(people[:50])
             STATE_EVENT.set()
+            MAIN_WAKE.set()
             body = b'ok\n'
         elif self.path == '/mode' or self.path.startswith('/mode?'):
             # The second line is the app's light/dark theme, which the touch layout follows live.
             # "/mode?<what the plugin has>" waits (a second at most) for something else: the plugin resizes its
             # simulated phone as the app's area changes, not up to a second later (its poll was once a second).
             have = unquote(self.path[6:]) if self.path.startswith('/mode?') else None
-            # Woken by the main loop the moment it sees MODE change (it already stats it every 50 ms); the
-            # files are read again every half second for the theme. (Reading both at 20 Hz kept PRoot busy.)
-            end = time.monotonic() + 1.0
+            # Woken the moment MODE or THEME changes (WATCH; without it the main loop, which stats MODE every
+            # 50 ms, and the files are read again every half second for the theme). Reading both at 20 Hz kept
+            # PRoot busy; the wait is 5 s now (it was 1 s: the plugin asked again each second for nothing).
+            end = time.monotonic() + MODE_WAIT_MAX
             while True:
                 seen = MODE_CHANGED[0]
                 text = mode() + '\ntheme ' + theme() + '\n'
@@ -1158,13 +1305,18 @@ class ModeHandler(BaseHTTPRequestHandler):
                     break
                 with MODE_COND:
                     if MODE_CHANGED[0] == seen:
-                        MODE_COND.wait(min(0.5, max(0.0, end - time.monotonic())))
+                        MODE_COND.wait(min(MODE_WAIT_MAX if WATCH.active else 0.5, max(0.0, end - time.monotonic())))
             body = text.encode()
         elif self.path in ('/theme/auto', '/theme/light', '/theme/dark'):
             # The touch layout's File > Theme: the app stores the choice and writes the new theme.
             request('theme ' + self.path.rsplit('/', 1)[1])
             body = b'ok\n'
 
+        elif self.path in ('/key/ctrl/down', '/key/ctrl/up'):
+            # StudioDroidAnimators: Eclipse Animator snaps a drag to its increments only while Ctrl is held, so with its
+            # increments on, Ctrl is held for each drag in the 3D view.
+            hold_ctrl(self.path.endswith('/down'))
+            body = b'ok\n'
         elif self.path in ('/keyboard/show', '/keyboard/hide'):
             # A text box in the touch layout gained or lost focus: the app shows or hides Android's
             # keyboard (Studio can't, it only sees the X display).
@@ -1258,6 +1410,7 @@ class ModeHandler(BaseHTTPRequestHandler):
         # toolbar command.
         with CAMERA_ZOOM_LOCK:
             CAMERA_ZOOM = max(-4.0, min(4.0, CAMERA_ZOOM + delta))
+        wake_plugin()
         self.send_response(204)
         self.send_header('Content-Length', '0')
         self.end_headers()
@@ -1380,6 +1533,7 @@ def click_studio_menu(name, menu='File'):
     NAME can be a tuple of names, the first one present is clicked."""
     open(MENU_JOB_FLAG, 'w').close()
     MENU_WAIT[0] = time.monotonic() + 6
+    MAIN_WAKE.set()
     clicked = False
     try:
         clicked = click_studio_menu_item(name, menu)
@@ -1654,6 +1808,11 @@ def script_window(w):
 
 # The app's panel tabs: Studio's own dock panels, by caption (Comments: Studio's notes pinned in a published place).
 TOOL_PANELS = ('Explorer', 'Properties', 'Output', 'Assistant', 'Comments', 'Toolbox', 'Asset Manager')
+# Panels made in the strip only once the app has shown them (studiomenu.dll "tool lazypark"); until then Studio's own
+# open one is closed. Floated at every start with the rest, the Toolbox made its Creator Store web view: a WebView2
+# browser that took ~1.4 GB and swapped the POCO F1 for a minute as the place appeared (2026-11-21), and each of these
+# docked beside the 3D view on its way out, narrowing it. The app's tabs open them with Studio's own actions.
+LAZY_PANELS = ('Assistant', 'Comments', 'Toolbox', 'Asset Manager')
 TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'row': 0, 'k': None, 'busy': False, 'park_at': 0.0}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
 TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measured), title bar included
@@ -1662,7 +1821,41 @@ TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measu
 # windows wide (emulator: a 2912 x 1299 X screen for a 1408-wide Studio); stacked it is two (2160 x 1299,
 # a quarter fewer pixels for the X server, Wine and DXVK to hold).
 STRIP_ROWS = 2
-PANEL_MAX_W = 760   # the widest a panel's window is made (X pixels): three columns of them still fit the X screen
+# The widest a panel's window is made (X pixels). 688: four columns of them (a 2816 strip, STRIP_MAX) leave Studio's
+# window room on a 4096 screen whichever way the phone is turned (760 made a 3104 strip, too wide to share).
+PANEL_MAX_W = 688
+# The strip's slot width last seen upright ("tall") and turned ("wide"), kept across runs. The strip is made wide enough
+# for both, so turning the phone changes neither its width nor Studio's window: only the simulated phone is reshaped.
+# Sized for one shape only, each turn wrote the new strip width before the screen had grown for it, Studio's window
+# was squeezed to its least width, then the screen grew and it widened again: two relayouts, 6-9 s of black
+# (POCO F1, 2026-11-21), and the turned view ended smaller (608 x 172 shown at 2x) than it had been on the way.
+STRIP_FILE = '/tmp/studio-droid-strip'
+STRIP_SLOTS = {}
+STRIP_MAX = 4096 - 1200   # the widest strip both shapes share: room left for Studio's window on a 4096 screen
+
+
+def strip_slots():
+    if not STRIP_SLOTS:
+        STRIP_SLOTS['loaded'] = 1
+        try:
+            with open(STRIP_FILE) as f:
+                STRIP_SLOTS.update({k: int(v) for k, v in json.load(f).items() if k in ('tall', 'wide')})
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    return STRIP_SLOTS
+
+
+def remember_slot(shape, slot):
+    slots = strip_slots()
+    if slots.get(shape) == slot:
+        return
+    slots[shape] = slot
+    try:
+        with open(STRIP_FILE + '.part', 'w') as f:
+            json.dump({k: v for k, v in slots.items() if k in ('tall', 'wide')}, f)
+        os.replace(STRIP_FILE + '.part', STRIP_FILE)
+    except OSError:
+        pass
 
 
 def strip_place(i):
@@ -1741,7 +1934,8 @@ def park_tool_windows(size):
         for i, name in enumerate(TOOL_PANELS):
             x, y = strip_place(i)
             w, h = panel_window_size(name, size)
-            MENUS.ask('tool park %d %d %d %d %s' % (x, y, w, h, name), timeout=6)
+            MENUS.ask('tool %s %d %d %d %d %s' % ('lazypark' if name in LAZY_PANELS else 'park', x, y, w, h, name),
+                      timeout=6)
             if name == 'Properties':   # (the same size again is nothing to the DLL)
                 MENUS.ask('tool font %d %s' % (round(PANEL_FONT_PX * panel_zoom()), name), timeout=6)
     finally:
@@ -1763,7 +1957,7 @@ def check_floaters():
         FLOATER[2] = False
 
 
-def strip_layout(m, height):
+def strip_layout(m, height, remember=False):
     """The panel strip for mode M on a screen HEIGHT high: (SIDE, slot, row, k, W, H), None when there is none.
     Only the height matters, so MobileFit can ask for a screen size knowing the strip that will come with it
     (side_for): asked for with the strip of the old height, each new height brought another strip width, which took
@@ -1792,12 +1986,35 @@ def strip_layout(m, height):
     k = max(k, target[0] / PANEL_MAX_W)
     W, H = round(target[0] / k), round(target[1] / k)
     slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
+    cols = -(-(len(TOOL_PANELS) + 1) // STRIP_ROWS)
+    # Spaced for the phone's other shape too (STRIP_SLOTS): the strip keeps its width when the phone turns.
+    shape = 'wide' if target[0] > target[1] else 'tall'
+    if remember:
+        remember_slot(shape, slot)
+    both = max(slot, strip_slots().get('tall' if shape == 'wide' else 'wide', 0))
+    if cols * both <= STRIP_MAX:
+        slot = both
     # Each panel, then the scripts: a tab moves nothing (moved in: black).
-    return -(-(len(TOOL_PANELS) + 1) // STRIP_ROWS) * slot, slot, row, k, W, H
+    return cols * slot, slot, row, k, W, H
+
+
+def folded_room(m, W):
+    """X pixels the panels' room gains with the ribbon folded (the mode's 8th field 0; its height is the 10th, phone
+    pixels): their windows are that much taller then, the same width, so the app shows them to the bottom bar with no
+    black band under them (2026-11-21). Their size is made for the ribbon open (content_target), whose room is less."""
+    try:
+        if len(m) >= 10 and int(m[7]) == 0:
+            # Shown W X pixels across the app's width (m[3] phone pixels): phone pixels to X pixels.
+            return round(int(m[9]) * W / max(1, int(m[3])))
+    except ValueError:
+        pass
+    return 0
 
 
 def side_for(height):
     """The strip's width (SIDE) once the screen is HEIGHT high, for the mode last seen."""
+    if os.path.exists(SIGNIN):
+        return 0
     layout = strip_layout(TOOL_WINDOW.get('mode'), height)
     return layout[0] if layout else SIDE
 
@@ -1808,19 +2025,21 @@ def tool_window_step(m, size):
     covers none of the 3D view, so the view never waits for Studio to draw what a panel had covered (black)."""
     global SIDE
     TOOL_WINDOW['mode'] = m
-    if not (m and m[0] == 'mobile' and len(m) >= 5):
+    if not (m and m[0] == 'mobile' and len(m) >= 5) or os.path.exists(SIGNIN):
         TOOL_WINDOW['size'] = None
-        SIDE = 0
-        assistant_size_step()   # off in desktop mode
+        if SIDE != 0:
+            SIDE = 0
+            screen()
+        assistant_size_step()   # off in desktop mode and while signing in
         return
     assistant_size_step()   # the Assistant's Settings fits the tab (studiomenu.dll), the hook up before it is opened
-    layout = strip_layout(m, size[1])
+    layout = strip_layout(m, size[1], remember=True)
     if not layout:
         return
     SIDE, slot, row, k, W, H = layout
     place = (TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row'])
     TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row'], TOOL_WINDOW['k'] = max(6, size[0] - SIDE + 4), slot, row, k
-    want = (W + TOOL_CHROME[0], min(row - 8, H + TOOL_CHROME[1]))
+    want = (W + TOOL_CHROME[0], min(row - 8, H + TOOL_CHROME[1] + folded_room(m, W)))
     old = TOOL_WINDOW['size']
     if old and abs(want[0] - old[0]) <= 4 and abs(want[1] - old[1]) <= 4:
         # The same area to a pixel or two (the tools' band rounds differently shown and hidden): made again for
@@ -1887,6 +2106,14 @@ def raise_x(xid):
 PLACE_CAPTION = ['']   # the place's document caption, from Studio's window title (the main loop keeps it)
 MODE_COND = threading.Condition()   # notified by the main loop when MODE changes (the /mode long poll)
 MODE_CHANGED = [0]
+MODE_WAIT_MAX = 5.0
+
+
+def mode_changed():
+    with MODE_COND:
+        MODE_CHANGED[0] += 1
+        MODE_COND.notify_all()
+    MAIN_WAKE.set()
 COMMAND_SEEN = threading.Event()   # tab_commands saw a command that is not its own: the main loop answers now
 
 
@@ -1895,14 +2122,25 @@ def tab_commands():
     it the active document and raises its window (show_script); the place's tab, the place's (show_place; X, Y:
     the editor's top left, for the fallback)."""
     checks, seen = 0, ''
+    name, count = os.path.basename(COMMAND), None
     while True:
-        time.sleep(0.05)
+        if WATCH.active:
+            # Woken when the command file changes; a quarter second at most meanwhile, for the checks below.
+            have = WATCH.count(name)
+            if count == have:
+                have = WATCH.wait_for(name, have, 0.25 if SCRIPT_WINDOW.get('target') and checks < 2 else 1.0)
+            if count == have and not (SCRIPT_WINDOW.get('target') and checks < 2):
+                continue
+            count = have
+        else:
+            time.sleep(0.05)
         cmd = read_command()
         if not cmd.startswith(TAB_COMMANDS):
             # Once per command: one the touch plugin takes (plugin_command) stays in the file until its next poll,
             # and setting this every 50 ms meanwhile made the main loop walk the whole X tree 20 times a second.
             if cmd and cmd != seen:
                 COMMAND_SEEN.set()
+                MAIN_WAKE.set()
             seen = cmd
             # Taps over: the script last tapped is the one Studio reports in front (1.5 s on, its report having
             # caught up), else it is made so again, twice at most (tapped quickly, an earlier one now and then
@@ -2051,6 +2289,7 @@ def dialog_click(cmd):
             if not xd.viewable(window):
                 with REPORT_LOCK:
                     DIALOG_GONE[0] = time.monotonic()
+                    MAIN_WAKE.set()
                     text = view_report()
                     if text:
                         report(text)
@@ -2132,56 +2371,97 @@ def handle_command(tree):
     clear_command()
 
 
+def main_wait(timeout, waited, seen):
+    """The main loop's pause between looks: TIMEOUT s at most, cut short by what it answers at once. WAITED: when
+    the X tree was last read. SEEN keeps the mode file's change count (its mtime without the watch) and the away
+    marker's count between calls.
+
+    With the watch it sleeps on MAIN_WAKE, which everything below sets: the 20 looks a second it used to take
+    were most of fill.py's wakes, in the background too. Without it, it looks every 50 ms as before."""
+    end = time.monotonic() + timeout
+    while True:
+        if WATCH.active:
+            MAIN_WAKE.clear()   # (before the looks: whatever is set after them ends the wait below at once)
+        else:
+            time.sleep(0.05)
+        if time.monotonic() < MENU_WAIT[0] - 5:   # a File item just tapped: the app covers it at once
+            if WATCH.active:
+                time.sleep(0.05)   # (every 50 ms for that second, as before)
+            return
+        if WATCH.active:
+            at = WATCH.count(os.path.basename(MODE))   # (the watch itself wakes the /mode long poll)
+        else:
+            try:
+                at = os.stat(MODE).st_mtime_ns
+            except OSError:
+                at = None
+        if at != seen['mode']:
+            changed, seen['mode'] = seen['mode'] is not None, at
+            if not WATCH.active:
+                mode_changed()
+            if changed:
+                return
+        if WATCH.active and WATCH.count(os.path.basename(AWAY)) != seen['away']:
+            return   # the app came back on the screen (or left it): looked at now, the next wait chosen anew
+        # A command from the app (Play, Stop, Client/Server, a dialog's button) is answered now, not on the
+        # next look up to a second later.
+        # (Not the tab commands tab_commands takes: Studio's UI thread answered the main loop's asks then, and
+        # Studio Settings' move waited behind them.)
+        # (tab_commands is the one that looks at the file; it sets COMMAND_SEEN.)
+        if COMMAND_SEEN.is_set():
+            COMMAND_SEEN.clear()
+            return
+        if SETTINGS['moved'] > waited:   # Studio Settings just moved (settings_switch): reported where it is now
+            return
+        if STATE_EVENT.is_set():   # the selection or snap changed: the app's bars follow now
+            STATE_EVENT.clear()
+            return
+        if DIALOG_GONE[0] > waited:   # the dialog just tapped went away (dialog_click): looked at again now
+            return
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        if WATCH.active:
+            MAIN_WAKE.wait(left)
+
+
 def main():
     global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI, TABS
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
+    try:
+        os.remove(COMMENT_CURSOR)   # a past run's: the app writes it only when the state changes
+    except OSError:
+        pass
+    WATCH.on_change((os.path.basename(MODE), os.path.basename(THEME)), mode_changed)
+    WATCH.on_change((os.path.basename(COMMAND), os.path.basename(COMMENT_CURSOR)), wake_plugin)
+    WATCH.on_change((os.path.basename(AWAY),), MAIN_WAKE.set)
+    if not WATCH.start():
+        print('[studio-droid] no inotify on /tmp: looking at its files on timers', flush=True)
     threading.Thread(target=tab_commands, name='tab commands', daemon=True).start()
     start_mode_server()
     # The Plugins bar's icons, from the plugins' own files (Studio's menu has none for them).
     start_reaper()   # WebView2 helpers left without their browser (webview2.py), off this loop
     threading.Thread(target=pluginicons.watch, args=(os.path.dirname(LOGS),), name='plugin icons',
                      daemon=True).start()
-    mode_at = None
+    seen_files = {'mode': None, 'away': None}
+    away, away_name = False, os.path.basename(AWAY)
     while True:
         # A second between looks, cut short when the app writes a new mode (the tools row toggled: the screen
         # is refitted now, not up to a second later). A tenth while a popup is up (a tap in its search field
         # brings up the keyboard at once).
         # (Quickly too just after Studio Settings was moved back in front: its tab is shown as soon as it is there, not
-        # up to a second later.)
+        # up to a second later.) AWAY_WAIT while the app is off the screen (only with the watch, which ends that
+        # wait the moment it comes back).
         waited = TREE_AT[0]   # (a move during the last round too: its report was not written)
-        for _ in range(2 if fit.busy() or time.monotonic() < MENU_WAIT[0] or POPUPS[0]
-                       or time.monotonic() < SETTINGS['moved'] + 3 else 20):
-            time.sleep(0.05)
-            if time.monotonic() < MENU_WAIT[0] - 5:   # a File item just tapped: the app covers it at once
-                break
-            try:
-                at = os.stat(MODE).st_mtime_ns
-            except OSError:
-                at = None
-            if at != mode_at:
-                changed, mode_at = mode_at is not None, at
-                with MODE_COND:
-                    MODE_CHANGED[0] += 1
-                    MODE_COND.notify_all()
-                if changed:
-                    break
-            # A command from the app (Play, Stop, Client/Server, a dialog's button) is answered now, not on the
-            # next look up to a second later.
-            # (Not the tab commands tab_commands takes: Studio's UI thread answered the main loop's asks then, and
-            # Studio Settings' move waited behind them.)
-            # (tab_commands is the one that looks at the file, every 50 ms; it sets COMMAND_SEEN.)
-            if COMMAND_SEEN.is_set():
-                COMMAND_SEEN.clear()
-                break
-            if SETTINGS['moved'] > waited:   # Studio Settings just moved (settings_switch): reported where it is now
-                break
-            if STATE_EVENT.is_set():   # the selection or snap changed: the app's bars follow now
-                STATE_EVENT.clear()
-                break
-            if DIALOG_GONE[0] > waited:   # the dialog just tapped went away (dialog_click): looked at again now
-                break
+        if WATCH.active and WATCH.count(away_name) != seen_files['away']:
+            seen_files['away'] = WATCH.count(away_name)
+            away = os.path.exists(AWAY)
+        elif not WATCH.active:
+            away = False
+        quick = fit.busy() or time.monotonic() < MENU_WAIT[0] or POPUPS[0] or time.monotonic() < SETTINGS['moved'] + 3
+        main_wait(0.1 if quick else AWAY_WAIT if away else 1.0, waited, seen_files)
         if studio_running():
             seen = time.monotonic()
         elif time.monotonic() - seen > 30:
@@ -2256,6 +2536,8 @@ def main():
             elif what == b'playend':
                 PLAY, TESTING = False, False
                 CLIENT_SURFACE[0] = None
+            elif what == b'pluginload':
+                PLUGIN_LOAD[0] = time.monotonic()
             elif what in (b'ui', b'ui0'):
                 PLAY, TESTING = False, False
                 ui = what == b'ui'

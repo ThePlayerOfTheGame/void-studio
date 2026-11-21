@@ -306,6 +306,12 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 visualsView.getInputSourceRect(source);
                 out[0] = viewport.left + (sx - source.left) * viewport.width() / Math.max(1f, source.width());
                 out[1] = viewport.top + (sy - source.top) * viewport.height() / Math.max(1f, source.height());
+                String note = width + "x" + height + " unit " + controls.unit() + " crop " + java.util.Arrays.toString(crop)
+                        + " source " + source + " viewport " + viewport;
+                if (!note.equals(lastMapNote)) {
+                    lastMapNote = note;
+                    Log.i("StudioDroid", "stick map " + note);
+                }
             });
         }
         if (visuals == null) return;
@@ -423,12 +429,46 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         }
     };
 
+    /**
+     * A Luau panel's ScrollingFrame (the Toolbox, the Asset Manager, Explorer, the Assistant, Comments) moves 100 of
+     * its pixels per wheel notch, not a line of 18: by notches it ran 5.5 times as far as the finger, in jumps (POCO
+     * F1, 2026-11-21). It takes parts of a notch too (120 to the notch, measured: 12 is 10 px, 60 is 50 px), which
+     * X cannot send: studiomenu.dll posts them ("wheel X Y DELTA"), so it moves as far as the finger, pixel for pixel.
+     */
+    private static final float LUAU_WHEEL_PER_PX = 120f / 100f;
+    private static final java.util.concurrent.ExecutorService WHEEL = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicInteger wheelPending = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicBoolean wheelQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile int wheelX, wheelY;
+    private float wheelAcc;
+
+    /** DYX of Studio's pixels (down: content down) for the Luau panel under X, Y, sent as parts of a notch. One
+     *  request at a time: what comes meanwhile is added to the next. */
+    private void luauWheel(int x, int y, float dyX) {
+        wheelAcc += dyX * LUAU_WHEEL_PER_PX;
+        int d = (int) wheelAcc;
+        if (d == 0) return;
+        wheelAcc -= d;
+        wheelX = x;
+        wheelY = y;
+        wheelPending.addAndGet(d);
+        if (wheelQueued.compareAndSet(false, true)) WHEEL.execute(() -> {
+            wheelQueued.set(false);
+            int n = wheelPending.getAndSet(0);
+            if (n != 0) PluginMenus.ask("wheel " + wheelX + " " + wheelY + " " + Math.max(-30000, Math.min(30000, n)) + " 0");
+        });
+    }
+
     /** DY phone pixels of finger travel (down: content down) as wheel notches, with the pointer at X, Y. */
     private void scrollBy(MainActivity activity, LorieView view, float x, float y, float dy) {
         float[] a = toX(x, y), b = toX(x, y + 100);
         float xPerPx = Math.abs(b[1] - a[1]) / 100f;
         float step = xPerPx > 0 ? LINE_X / xPerPx : 40 * activity.getResources().getDisplayMetrics().density;
         view.sendMouseEvent(a[0], a[1], InputStub.BUTTON_UNDEFINED, false, false);
+        if (xPerPx > 0 && MobileOverlay.luauPanelTab()) {
+            luauWheel(Math.round(a[0]), Math.round(a[1]), dy * xPerPx);
+            return;
+        }
         scrollAcc += dy;
         while (scrollAcc > step) { view.sendMouseWheelEvent(0, -120); scrollAcc -= step; }
         while (scrollAcc < -step) { view.sendMouseWheelEvent(0, 120); scrollAcc += step; }
@@ -455,6 +495,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     };
 
     /** View coordinates to X screen coordinates (through the crop). */
+    private String lastMapNote;
+
     private float[] toX(float x, float y) {
         MainActivity activity = owner.get();
         if (activity == null) return new float[] {x, y};
@@ -468,6 +510,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             case MotionEvent.ACTION_DOWN:
                 handler.removeCallbacks(fling);   // a finger down stops a fling
                 flingVelocity = 0;
+                wheelAcc = 0;
                 scriptGesture = TAP;
                 scriptDownX = event.getX();
                 scriptDownY = scriptLastY = event.getY();
@@ -524,20 +567,26 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
-                    if (keyboardOnTap) showKeyboard(activity, view);
-                    // A panel's tab (the Assistant's chat...): the keyboard only when the tap put the focus on a text
-                    // field, as Studio reports it (TextFieldKeyboard).
-                    else TextFieldKeyboard.checkAfterTap(activity, 150);
-                    // A tap on the autocomplete list only highlights the suggestion in Studio; Enter inserts it.
-                    final int ax = Math.round(p[0]), ay = Math.round(p[1]);
-                    new Thread(() -> {
-                        org.json.JSONObject at = PluginMenus.ask("popupat " + ax + " " + ay);
-                        if (at != null && at.optBoolean("popup"))
-                            handler.postDelayed(() -> {
-                                view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, true);
-                                view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, false);
-                            }, 120);
-                    }, "autocomplete tap").start();
+                    if (keyboardOnTap) {
+                        showKeyboard(activity, view);
+                        // A tap on the script editor's autocomplete list only highlights the suggestion in Studio;
+                        // Enter inserts it. Only in the script editor (keyboardOnTap): in panels (Properties
+                        // dropdowns, BrickColor palette, Insert Object), a stray Enter after picking an option
+                        // re-opens an inline editor on the row.
+                        final int ax = Math.round(p[0]), ay = Math.round(p[1]);
+                        new Thread(() -> {
+                            org.json.JSONObject at = PluginMenus.ask("popupat " + ax + " " + ay);
+                            if (at != null && at.optBoolean("popup"))
+                                handler.postDelayed(() -> {
+                                    view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, true);
+                                    view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, false);
+                                }, 120);
+                        }, "autocomplete tap").start();
+                    } else {
+                        // A panel's tab (Properties, Explorer, Assistant...): the keyboard only when the tap put the
+                        // focus on a text field, as Studio reports it (TextFieldKeyboard).
+                        TextFieldKeyboard.checkAfterTap(activity, 150);
+                    }
                 } else if (scriptGesture == SELECT) {
                     releaseSelect(view, event.getX(), event.getY());
                 } else if (scriptGesture == PINCH) {

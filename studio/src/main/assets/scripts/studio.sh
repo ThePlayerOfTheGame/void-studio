@@ -74,8 +74,9 @@ REG
 # sign-in. Put every install in the rollout. Studio updates into a new folder: done on every start.
 set_flags() {
     python3 - "$1/ClientSettings/ClientAppSettings.json" <<'PY'
-import glob, json, os, sys
+import glob, json, os, shutil, sys
 path = sys.argv[1]
+offline_port = os.environ.get('SD_OFFLINE_PROXY_PORT', '').strip()
 try:
     flags = json.load(open(path))
 except (OSError, ValueError):
@@ -128,14 +129,42 @@ else:
 # DeviceSimulatorToolbar: trimmed from the version folder, but its OTA copy still loaded (the second
 # slowest plugin, ~0.4 s). The touch plugin uses StudioDeviceSimulatorService, not this toolbar; Play
 # was checked without it.
+WEB_WARMUP = ('FFlagWebBrowserEnablePreInitialize3', 'FFlagWebBrowserEnablePreInitialize4', 'FFlagWebBrowserMultiPreload')
 try:
     mobile = open('/tmp/studio-droid-mode').read().startswith('mobile')
 except OSError:
     mobile = False
 if mobile:
-    flags['FStringDisableOTAForPlugins'] = 'Toolbox,AssetManager,SuperTemplate,DeviceSimulatorToolbar'
+    # And every plugin trim_mobile_plugins set aside: its OTA copy would load it again (and it is updated over
+    # the air now and then, which brought trimmed ones back).
+    ota_off = {'Toolbox', 'AssetManager', 'SuperTemplate', 'DeviceSimulatorToolbar'}
+    stash = os.path.join(version_dir, '.studio-droid-mobile-plugins')
+    for root, _, files in os.walk(stash):
+        ota_off.update(f[:-5] for f in files if f.endswith('.rbxm') and '/OTA' not in root[len(stash):])
+    flags['FStringDisableOTAForPlugins'] = ','.join(sorted(ota_off))
+    # Studio warms an embedded browser (WebView2) up front and preloads Creator Store pages in it
+    # (FStringWebBrowserMultiPreloadPaths "/store/models,/studio"). On the POCO (2026-11-21) that
+    # browser started as the place appeared, ran translated beside it for ~90 s and then failed
+    # anyway ("CreateCoreWebView2Controller: result=-2147024726", Toolbox "WebBrowserWidget failed
+    # to load"). Whether the Toolbox still makes its own web view without the warm-up is to be seen
+    # in the next POCO log (StudioEmbeddedBrowserWebView2 lines).
+    # The warm-up flags alone did not stop it (11:01 run): the Toolbox's own Creator Store web view started the browser
+    # (four translated processes, relaunched once) the moment Auto Recovery was answered, and the view fell to 2-9 fps
+    # for 10 s. ToolboxRemoveWebViewIxp + CreatorStoreWVEnableABTest2 put every install on that web view; off, the
+    # Toolbox is left to Roblox's experiment.
+    for name in WEB_WARMUP + ('FFlagToolboxRemoveWebViewIxp', 'FFlagCreatorStoreWVEnableABTest2'):
+        flags[name] = False
+    # Still the Toolbox made its Creator Store web view whenever it was open: a WebView2 browser of four translated
+    # processes and ~1.1 GB, started as the place appeared, that swapped the POCO F1 at up to 100 MB/s for 20-40 s
+    # and then failed every time ("CreateCoreWebView2Controller: result=-2147024726", 2026-11-21). The Toolbox's own
+    # debug flag (DefineFastFlag, WebViewDebugFlags) has its WebViewManagerContext report the web view unavailable,
+    # and it shows its Luau asset list (ListView), as it did after the failure.
+    flags['FFlagDebugWebViewMockUnsupported'] = True
 else:
     flags.pop('FStringDisableOTAForPlugins', None)
+    for name in WEB_WARMUP + ('FFlagToolboxRemoveWebViewIxp', 'FFlagCreatorStoreWVEnableABTest2',
+                              'FFlagDebugWebViewMockUnsupported'):
+        flags.pop(name, None)
 # Studio's render throttle (RBX::Studio::RenderThrottler) starts when it loses the focus, but only after
 # StudioRenderThrottleFocusLossDelaySeconds (120 in 0.746). The app takes the focus away itself after 20 s
 # without a touch (studiomenu.dll "idle 1", StudioIdle.java): throttle at once then. On the emulator an idle
@@ -153,6 +182,39 @@ flags['DFFlagDebugEnableRemoteProfiling2'] = False
 flags['FIntOpenTelemetrySampleRateHundredthPercent'] = 0
 flags['FIntStudioPluginOTATimerIntervalSeconds'] = 3600
 flags['FIntStudioCheckTeamServerExistsFrequency'] = 60000
+# Offline mode: route Roblox internal HTTP/HTTPS through the local loopback cache proxy (never
+# external/plugin URLs like 127.0.0.1:8791) and keep Studio's SQLite asset TTLs valid offline.
+# When Studio cannot fetch remote flags offline it reads StudioAppSettings.json instead of
+# ClientAppSettings.json, so merge these overrides into a reversible copy of StudioAppSettings.json.
+sas = os.path.join(roblox_root, 'ClientSettings', 'StudioAppSettings.json')
+sas_orig = sas + '.studio-droid-orig'
+if offline_port:
+    flags['DFStringHttpCurlProxyHostAndPort'] = '127.0.0.1:' + offline_port
+    flags.pop('DFStringHttpCurlProxyHostAndPortForExternalUrl', None)
+    flags['DFIntHttp3FtsReqs'] = 0
+    flags['DFIntSQLiteCacheAssetDeliveryResponseTTLSeconds'] = 31536000
+    if os.path.isfile(sas):
+        if not os.path.isfile(sas_orig):
+            shutil.copy2(sas, sas_orig)
+        try:
+            merged = json.load(open(sas_orig))
+            if isinstance(merged, dict):
+                for k, v in flags.items():
+                    merged[k] = str(v) if isinstance(v, (bool, int)) else v
+                with open(sas + '.part', 'w') as out:
+                    json.dump(merged, out)
+                os.replace(sas + '.part', sas)
+        except (OSError, ValueError):
+            pass
+else:
+    for k in ('DFStringHttpCurlProxyHostAndPort', 'DFStringHttpCurlProxyHostAndPortForExternalUrl',
+              'DFIntHttp3FtsReqs', 'DFIntSQLiteCacheAssetDeliveryResponseTTLSeconds'):
+        flags.pop(k, None)
+    if os.path.isfile(sas_orig):
+        try:
+            os.replace(sas_orig, sas)
+        except OSError:
+            pass
 # Write the non-versioned file Studio now prefers (the version-folder one is deprecation-warned)
 # as well as the legacy path, so an update cannot drop every override.
 for target in dict.fromkeys((path, os.path.join(roblox_root, 'ClientSettings', 'ClientAppSettings.json'))):
@@ -364,6 +426,16 @@ install_touch() {
     printf '%s' "$key" > "$stamp"
 }
 
+# Moon Animator 2 / Eclipse Animator laid out for the phone in mobile mode (StudioDroidAnimators.luau: their window
+# over the top fifth of the view, touch buttons beside it). It does nothing until one of them is open.
+install_animators() {
+    local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
+    local src=/opt/studio-droid/scripts/StudioDroidAnimators.luau
+    [ -f "$src" ] || return 0
+    mkdir -p "$dir"
+    cmp -s "$src" "$dir/StudioDroidAnimators.lua" 2>/dev/null || cp -f "$src" "$dir/StudioDroidAnimators.lua"
+}
+
 # Classic (2019-2021) Studio icons for the app's bars and the touch plugin, recovered by content
 # from the installed RobloxStudioBeta.exe (classic_icons.py; nothing of Roblox's ships with the app).
 # /root/classic-icons is read by the app; the copy in Studio's content folder is the plugin's
@@ -450,13 +522,20 @@ install)
     exec bash "$0" run
     ;;
 run)
-    run_start=$(date +%s.%N)
-    mark() { echo "[studio-droid] +$(awk -v s="$run_start" -v n="$(date +%s.%N)" 'BEGIN{printf "%.2f", n-s}') $*"; }
+    # Step times from Bash's own clock ($EPOCHREALTIME, Bash 5): a date and an awk per step were two process
+    # starts through PRoot each. (date where that is missing.)
+    usec() { local t=${EPOCHREALTIME:-$(date +%s.%N)}; local f=${t#*.}000000; USEC=$(( ${t%.*} * 1000000 + 10#${f:0:6} )); }
+    usec; run_start=$USEC
+    mark() { usec; local d=$(( USEC - run_start )); printf '[studio-droid] +%d.%02d %s\n' $(( d / 1000000 )) $(( d % 1000000 / 10000 )) "$*"; }
+    OFFLINE_MODE=0
+    if [ "${SD_OFFLINE:-0}" = 1 ] || [ -f /root/.studio-droid-offline ]; then
+        OFFLINE_MODE=1
+    fi
     # Without Roblox's installer Studio can't update itself: check Roblox's current version in the
     # background. The installed version starts immediately; the updater builds a hidden version
     # folder and renames it when complete, so the next launch picks it up. A lock stops duplicates
-    # and /root/.studio-droid-no-update skips the check entirely for offline/benchmark runs.
-    if [ ! -f /root/.studio-droid-no-update ]; then
+    # and /root/.studio-droid-no-update (or offline mode) skips the check entirely.
+    if [ "$OFFLINE_MODE" != 1 ] && [ ! -f /root/.studio-droid-no-update ]; then
         (
             exec 8>/tmp/studio-droid-update.lock
             flock -n 8 || exit 0
@@ -470,29 +549,61 @@ run)
     mark "cleanup"
     # Studio keeps every sound it downloads in Temp/Roblox/sounds and never trims it (8 GB on a phone
     # after a few sessions). Drop what has not been used for a day; Studio downloads again what it needs.
-    find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Temp/Roblox/sounds" -type f -mmin +1440 -delete 2>/dev/null || true
+    # Keep cached sounds untouched in offline mode so places still have audio without internet.
+    if [ "$OFFLINE_MODE" != 1 ]; then
+        nice -n 10 find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Temp/Roblox/sounds" -type f -mmin +1440 \
+            -delete >/dev/null 2>&1 &
+    fi
+    # Studio's exe and its large DLLs (Qt, the FBX SDK...: PE32+ files of 2 MB or more), rewritten once per
+    # version so Wine maps their code from the file instead of copying it into memory only swap can take
+    # (perealign.py; the exe alone, POCO F1: ~250 MB less). A PE with data past its sections is left alone. A
+    # stamp in the version folder keeps the next starts from running Python for nothing.
+    # /root/.studio-droid-no-realign turns it off; what was rewritten stays until the next Studio update.
+    realign_stamp="$dir/.studio-droid-realigned"
+    if [ ! -f /root/.studio-droid-no-realign ] && [ -f "$dir/RobloxStudioBeta.exe" ] \
+            && [ "$(cat "$realign_stamp" 2>/dev/null)" != 2 ]; then
+        realign_ok=1
+        realigned=$(python3 /opt/studio-droid/scripts/perealign.py --in-place --min-size 2097152 \
+                        "$dir/RobloxStudioBeta.exe" "$dir"/*.dll 2>&1) || realign_ok=0
+        while read -r what path; do
+            case "$what" in
+                realigned) echo "[studio-droid] ${path##*/} rewritten so Wine maps it from the file" ;;
+                failed) echo "[studio-droid] ${path%%:*} left as it is (perealign failed)" ;;
+            esac
+        done <<< "$realigned"
+        [ "$realign_ok" = 1 ] && printf 2 > "$realign_stamp"
+    fi
+    # WebView2's msedge.dll (~350 MB, the sign-in page's browser), once per runtime folder, in the background:
+    # a WebView2 that starts meanwhile maps the old file, which the rewrite replaces, not changes.
+    if [ ! -f /root/.studio-droid-no-realign ]; then
+        for edge in "$WINEPREFIX"/drive_c/webview2/*/msedge.dll; do
+            [ -f "$edge" ] && [ ! -f "${edge%/*}/.studio-droid-realigned" ] || continue
+            ( nice -n 10 python3 /opt/studio-droid/scripts/perealign.py --in-place --min-size 2097152 "$edge" \
+                  | grep -q '^failed' || printf 2 > "${edge%/*}/.studio-droid-realigned" ) >/dev/null 2>&1 &
+        done
+    fi
+    mark "realign"
     # FEX's translated-code cache (env.sh, FEX_DISKCACHE) is one file for every Studio version, capped
     # at 1 GB, and FEX adds nothing once it is full. On a POCO F1 it filled on 2026-11-07 with code of
     # the builds before; every Studio update since was translated from scratch on each start, and the
-    # 1.1 GB stayed on the phone's storage. Full: start it again, so it holds the Studio in use now.
+    # 1.1 GB stayed on the phone's storage. Started again when Studio changes (a new version, or its exe
+    # rewritten: a stamp beside the cache holds the version and the exe's size and time).
+    # Not when it is full: a full cache of the build that runs is the best one there is. Wiping it at 1 GB
+    # (as before 2026-11-21) threw it away about every third launch of the same build (one session adds
+    # ~430 MB), and that launch translated everything again while the place opened: the POCO stuttered
+    # through the whole start (log: "FEX code cache was full").
     fexcache="$WINEPREFIX/drive_c/users/$USER/AppData/Local/fex-emu/DiskCache"
-    if [ -d "$fexcache" ] && [ "$(du -sm "$fexcache" 2>/dev/null | cut -f1)" -ge 1000 ] 2>/dev/null; then
-        rm -rf "$fexcache"
-        echo "[studio-droid] FEX code cache was full: started again for this Studio"
+    if [ -d "$fexcache" ]; then
+        fexstamp="${fexcache%/*}/.studio-droid-diskcache-studio"
+        fexkey="$(basename "$dir") $(stat -c '%s %Y' "$dir/RobloxStudioBeta.exe" 2>/dev/null)"
+        fexwas=$(cat "$fexstamp" 2>/dev/null)
+        if [ -n "$fexwas" ] && [ "$fexwas" != "$fexkey" ]; then
+            rm -rf "$fexcache"
+            echo "[studio-droid] FEX code cache was for another Studio build: started again"
+        fi
+        printf '%s' "$fexkey" > "$fexstamp"
     fi
     mark "cache"
-    # Studio's exe, rewritten once per version so Wine maps its code from the file instead of copying
-    # ~200 MB of it into memory only swap can take (perealign.py; POCO F1: ~250 MB less). Nothing to do
-    # when already rewritten. /root/.studio-droid-no-realign turns it off; the rewritten exe then stays
-    # until the next Studio update installs a fresh one.
-    if [ ! -f /root/.studio-droid-no-realign ] && [ -f "$dir/RobloxStudioBeta.exe" ]; then
-        case "$(python3 /opt/studio-droid/scripts/perealign.py --in-place "$dir/RobloxStudioBeta.exe" 2>&1)" in
-            realigned) echo "[studio-droid] Studio's exe rewritten so Wine maps it from the file" ;;
-            unchanged) ;;
-            *) echo "[studio-droid] Studio's exe left as it is (perealign failed)" ;;
-        esac
-    fi
-    mark "realign"
     # Only one Studio startup may touch the reversible plugin stash at a time. Cleanup runs before the
     # lock so a requested place can terminate a stale warm Studio that is still holding the lock.
     exec 9>/tmp/studio-droid-studio.lock
@@ -505,7 +616,56 @@ run)
     mark "plugins"
     remember_recent "$2"
     arg=$2
+    if [ "$OFFLINE_MODE" = 1 ]; then
+        case "$arg" in roblox-studio:*) arg= ;; esac
+    fi
+    # Resolve a local .rbxl/.rbxlx path so online launches can warm the offline asset cache in the background.
+    local_place_unix=
+    case "$arg" in
+        *.rbxl|*.rbxlx|*.RBXL|*.RBXLX)
+            case "$arg" in
+                /*) local_place_unix=$arg ;;
+                [Cc]:/*|[Cc]:\\*) local_place_unix="$WINEPREFIX/drive_c/$(printf '%s' "${arg#?:}" | tr '\\' '/' | sed 's|^/||')" ;;
+            esac
+            ;;
+    esac
     case "$arg" in /*) arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;; esac
+    OFFLINE_PROXY_PID=
+    OFFLINE_PROXY_PORT=
+    stop_offline_proxy() {
+        if [ -n "${OFFLINE_PROXY_PID:-}" ]; then
+            kill "$OFFLINE_PROXY_PID" 2>/dev/null || true
+            OFFLINE_PROXY_PID=
+        fi
+        rm -f /tmp/studio-droid-offline-proxy.port
+    }
+    if [ "$OFFLINE_MODE" = 1 ]; then
+        rm -f /tmp/studio-droid-offline-proxy.port /tmp/studio-droid-offline-proxy.log
+        python3 /opt/studio-droid/scripts/offline.py prepare-studio "$dir" >/tmp/studio-droid-offline-prep.log 2>&1 || true
+        python3 -u /opt/studio-droid/scripts/offline.py proxy \
+            --port-file /tmp/studio-droid-offline-proxy.port \
+            --log /tmp/studio-droid-offline-proxy.log \
+            >/tmp/studio-droid-offline-proxy.err 2>&1 &
+        OFFLINE_PROXY_PID=$!
+        trap stop_offline_proxy EXIT
+        for _ in $(seq 1 50); do
+            if [ -s /tmp/studio-droid-offline-proxy.port ]; then
+                OFFLINE_PROXY_PORT=$(tr -dc '0-9' < /tmp/studio-droid-offline-proxy.port)
+                [ -n "$OFFLINE_PROXY_PORT" ] && break
+            fi
+            sleep 0.1
+        done
+        say "offline mode: local cache proxy on 127.0.0.1:${OFFLINE_PROXY_PORT:-none}"
+    else
+        python3 /opt/studio-droid/scripts/offline.py cleanup-studio "$dir" >/dev/null 2>&1 || true
+        if [ -n "$local_place_unix" ] && [ -f "$local_place_unix" ]; then
+            (
+                exec 7>/tmp/studio-droid-offline-cache.lock
+                flock -n 7 || exit 0
+                nice -n 15 python3 /opt/studio-droid/scripts/offline.py cache "$local_place_unix"
+            ) >/dev/null 2>&1 &
+        fi
+    fi
     # MCP backs independent Play controls, as in WebStudio. Its integration lives
     # in Assistant.rbxm, which the mobile profile must keep as well as this setting.
     python3 /opt/studio-droid/scripts/studiosettings.py "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
@@ -516,7 +676,7 @@ run)
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
     set_dpi
     mark "dpi"
-    set_flags "$dir"
+    SD_OFFLINE_PROXY_PORT="$OFFLINE_PROXY_PORT" set_flags "$dir"
     mark "flags"
     # Studio starts RobloxCrashHandler.exe beside itself only to upload crash reports to Roblox. Under
     # FEX it holds ~100 MB of a phone's RAM for the whole session. Studio refuses to start without the
@@ -532,6 +692,7 @@ run)
     install_classic
     mark "classic icons"
     install_touch
+    install_animators
     mark "touch plugin"
     start_fill
     mark "fill watchers"
@@ -541,15 +702,24 @@ run)
     say "starting $(basename "$dir")"
     touch /tmp/studio-droid-studio-start   # fill.py: Studio logs from before this are the previous session's
     # Studio never prunes its logs folder (180 files / 84 MB after a few weeks); fill.py lists it to find the
-    # newest log, a stat per file through PRoot. Logs older than a week are not needed by anything.
-    find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs" -maxdepth 1 -type f -name '*.log' -mtime +7 \
-        -delete 2>/dev/null || true
+    # newest log, a stat per file through PRoot. Logs older than a week are not needed by anything. (In the
+    # background: Studio starts now.)
+    nice -n 10 find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs" -maxdepth 1 -type f -name '*.log' \
+        -mtime +7 -delete >/dev/null 2>&1 &
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     say "Studio exited ($?)"
+    stop_offline_proxy
     # Studio's helpers (WebView2, StudioMCP) can outlive it and keep the session (and the app's idea that
     # Studio is running) alive forever: end them with it.
     sleep 2
     $WINESERVER -k 2>/dev/null
+    if [ "$OFFLINE_MODE" = 1 ]; then
+        # Restore real account credentials, cacert.pem, and StudioAppSettings.json immediately on exit
+        # so switching back online never sees temporary offline state.
+        sas="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/ClientSettings/StudioAppSettings.json"
+        [ -f "$sas.studio-droid-orig" ] && mv -f "$sas.studio-droid-orig" "$sas" 2>/dev/null || true
+        python3 /opt/studio-droid/scripts/offline.py cleanup-studio "$dir" >/dev/null 2>&1 || true
+    fi
     # Keep the mobile plugin profile stashed for the next mobile launch; desktop mode restores it.
     case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in
         desktop) restore_mobile_plugins "$dir" ;;

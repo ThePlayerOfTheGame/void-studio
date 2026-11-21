@@ -393,7 +393,7 @@ public class HomeActivity extends Activity {
         MobileOverlay.keepAwake(this, 5 * 60_000);
         // On a constrained phone Studio's own start page (WebView2) spends most of the headroom before
         // a place is even chosen. Use the app's picker and start Studio with the selected place.
-        if (Runtime.lowMemoryDevice(this) && !RuntimeService.studioRunning()) {
+        if ((Runtime.lowMemoryDevice(this) || Runtime.offlineMode(this)) && !RuntimeService.studioRunning()) {
             toPlaces(new Intent(this, PlacesActivity.class).putExtra(PlacesActivity.EXTRA_DESKTOP, true), null);
             return;
         }
@@ -407,8 +407,8 @@ public class HomeActivity extends Activity {
         MobileOverlay.uiReady = false;
         MobileOverlay.keepAwake(this, 5 * 60_000);
         // The empty start page creates WebView2 before the user has chosen a place. Avoid that
-        // multi-process memory spike on constrained phones; the selected place starts directly.
-        if (!Runtime.lowMemoryDevice(this) && !RuntimeService.studioRunning())
+        // multi-process memory spike on constrained phones (and in offline mode); the selected place starts directly.
+        if (!Runtime.lowMemoryDevice(this) && !Runtime.offlineMode(this) && !RuntimeService.studioRunning())
             startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_STUDIO));
         toPlaces(new Intent(this, PlacesActivity.class), displayIntent());
     }

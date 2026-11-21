@@ -67,6 +67,10 @@ class StudioLog:
         # Only this Studio's log: until it creates one, the newest is the previous session's.
         if re.search(rb'login \[end\]\[failure\]', data) and studio_log(newest):
             events.append(b'signedout')
+        # Studio loading plugins: each one runs on its main thread, so the 3D view freezes for it (26 of an
+        # account's installed plugins took 4.4 s, Moon Animator 1.4 s at once, as a place appeared on the POCO).
+        if re.search(rb'plugins requested to load for gst|Running plugin |loadPlugin ', data):
+            events.append(b'pluginload')
         if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
             try:
                 if os.path.getmtime(newest) >= os.path.getmtime(SIGNIN):

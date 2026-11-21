@@ -14,6 +14,12 @@ import java.io.InputStream;
  * Studio's sound. Wine plays into a PulseAudio null sink in the rootfs (studio.sh start_audio); this reads
  * the sink's monitor as raw 48 kHz stereo s16le (studio.sh audio) and plays it through an AudioTrack for as
  * long as Studio runs.
+ *
+ * Not while the app is off the screen: Studio is then held stopped most of the time (StudioIdle paces its
+ * container), so the sink's clock went on streaming 192 KB/s of silence that the track played, running dry each
+ * time a burst was late. The reader (parec) is ended then and started again when the app is back. And after
+ * SILENCE_MS of nothing but silence the track is paused and flushed (Studio idles silent most of the time): the
+ * PCM is still read, so the first sound after it starts the track again, prefilled as at the start.
  */
 public final class StudioAudio {
     private static final String TAG = "StudioDroid";
@@ -27,7 +33,15 @@ public final class StudioAudio {
      * tens of thousands of times a session, which is what made it crunchy on the POCO F1. */
     private static final int BUFFER = RATE * FRAME / 5, PREFILL = RATE * FRAME / 16;   // 200 ms, 62 ms
 
+    /** Silence this long pauses the track (samples within SILENT_LEVEL of 0 count as silence: dither). */
+    private static final int SILENCE_MS = 1500, SILENT_LEVEL = 4;
+
     private static Thread player, installer;
+    /** The app is off the screen (StudioIdle "idle 2"): no reader, no track. */
+    private static volatile boolean away;
+    private static final Object awayLock = new Object();
+    /** The running reader, ended from foreground(false) so the player's blocking read returns. */
+    private static volatile Process reading;
 
     private StudioAudio() {
     }
@@ -43,6 +57,29 @@ public final class StudioAudio {
             return;
         player = new Thread(() -> play(app), "studio audio");
         player.start();
+    }
+
+    /**
+     * The app came on (SHOWN) or went off the screen. Off it, the reader ends and the track is released; back on, a
+     * new reader starts at once (a stream that starts afresh starts on a frame). Any thread.
+     */
+    public static void foreground(boolean shown) {
+        synchronized (awayLock) {
+            if (away == !shown) return;
+            away = !shown;
+            awayLock.notifyAll();
+        }
+        Process r = reading;
+        if (!shown && r != null) r.destroy();
+    }
+
+    /** Whether the 10 ms of s16le samples in BUF[0, LEN) are all (near) silent. */
+    static boolean silent(byte[] buf, int len) {
+        for (int i = 0; i + 1 < len; i += 2) {
+            int v = (short) ((buf[i] & 0xff) | (buf[i + 1] << 8));
+            if (v > SILENT_LEVEL || v < -SILENT_LEVEL) return false;
+        }
+        return true;
     }
 
     /** Installs added PulseAudio after setup ran without it (older installs). */
@@ -71,6 +108,15 @@ public final class StudioAudio {
         for (int i = 0; i < 20 && !RuntimeService.studioRunning(); i++)
             sleep(500);
         while (RuntimeService.studioRunning()) {
+            synchronized (awayLock) {
+                while (away && RuntimeService.studioRunning()) {
+                    try {
+                        awayLock.wait(2000);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            }
+            if (!RuntimeService.studioRunning()) break;
             Process reader = null;
             AudioTrack track = null;
             try {
@@ -79,6 +125,8 @@ public final class StudioAudio {
                 // noise (POCO F1, 2026-11-14).
                 reader = Runtime.script(ctx, false, "studio.sh", "audio").redirectErrorStream(false)
                         .redirectError(Runtime.logFile(ctx, "audio")).start();
+                reading = reader;
+                if (away) throw new IOException("the app went off the screen");
                 int min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
                 track = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
@@ -89,8 +137,9 @@ public final class StudioAudio {
                         .setBufferSizeInBytes(Math.max(min * 2, BUFFER))
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
-                long written = 0;
+                long written = 0, quiet = 0;
                 boolean playing = false;
+                final long silenceBytes = (long) RATE * FRAME * SILENCE_MS / 1000;
                 InputStream in = reader.getInputStream();
                 byte[] buf = new byte[RATE * FRAME / 100 + FRAME];   // 10 ms, and room to finish a split frame
                 int n, rest = 0;
@@ -112,6 +161,20 @@ public final class StudioAudio {
                         rest = 0;
                         continue;
                     }
+                    // A long silence: the track is paused and emptied, the PCM still read (and dropped) until sound
+                    // comes again, which is written and played as at the start (after PREFILL).
+                    quiet = silent(buf, whole) ? quiet + whole : 0;
+                    if (quiet >= silenceBytes) {
+                        if (playing) {
+                            track.pause();
+                            track.flush();
+                            playing = false;
+                            written = 0;
+                        }
+                        rest = total - whole;
+                        System.arraycopy(buf, whole, buf, 0, rest);
+                        continue;
+                    }
                     for (int offset = 0; offset < whole;) {
                         int wrote = track.write(buf, offset, whole - offset);
                         if (wrote <= 0) throw new IOException("AudioTrack write failed: " + wrote);
@@ -126,8 +189,10 @@ public final class StudioAudio {
                     System.arraycopy(buf, whole, buf, 0, rest);
                 }
             } catch (IOException | RuntimeException e) {
-                Log.e(TAG, "Studio audio stopped", e);
+                if (away) Log.i(TAG, "Studio audio paused (the app is off the screen)");
+                else Log.e(TAG, "Studio audio stopped", e);
             } finally {
+                reading = null;
                 if (track != null) {
                     track.pause();
                     track.flush();
@@ -136,7 +201,7 @@ public final class StudioAudio {
                 if (reader != null)
                     reader.destroy();
             }
-            sleep(2000);   // the PulseAudio server is (re)starting with Studio
+            if (!away) sleep(2000);   // the PulseAudio server is (re)starting with Studio
         }
     }
 

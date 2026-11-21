@@ -20,13 +20,46 @@ EDIT_QUALITY_FILES = (
 )
 
 
+# A play test draws at the game's graphics quality (UserGameSettings.SavedQualityLevel, 1-10, 0 Automatic: the
+# phone's GPU and RAM picked by Studio, often high) and RenderSettings.QualityLevel (1-21). Capped on phones under
+# 6 GB (SD_LOW_MEMORY=2), where a play test runs a second DataModel beside the editor's; elsewhere left alone.
+# SD_PLAY_QUALITY sets the cap (1-10; 0 leaves both alone).
+PLAY_QUALITY_LOW_MEMORY = 3
+
+
 def cap_edit_quality(root, level=EDIT_QUALITY):
     """Lowers EditQualityLevel (a RenderSettings property: settings().Rendering) to LEVEL in Studio's settings
     files. 0 is Automatic, which Studio draws at the highest level (21): it counts as above any cap."""
+    return cap_token(root, 'EditQualityLevel', level, 'RenderSettings', 'editor quality')
+
+
+def play_quality(env=None):
+    """The play test's quality cap (SavedQualityLevel's 1-10 scale) for this phone: 0 for none."""
+    env = os.environ if env is None else env
+    try:
+        level = int(env.get('SD_PLAY_QUALITY', ''))
+    except ValueError:
+        level = PLAY_QUALITY_LOW_MEMORY if env.get('SD_LOW_MEMORY') == '2' else 0
+    return max(0, min(10, level))
+
+
+def cap_play_quality(root, level):
+    """Lowers the play test's graphics quality: UserGameSettings.SavedQualityLevel to LEVEL (1-10) and
+    RenderSettings.QualityLevel to 2 * LEVEL (its 1-21 scale). Automatic (0) counts as above any cap."""
+    if level <= 0:
+        return []
+    patched = cap_token(root, 'SavedQualityLevel', level, 'UserGameSettings', 'play quality')
+    patched += cap_token(root, 'QualityLevel', min(21, 2 * level), 'RenderSettings', 'play render quality')
+    return patched
+
+
+def cap_token(root, token_name, level, item_class, label):
+    """Lowers the settings token TOKEN_NAME to LEVEL in Studio's settings files, inserting it into ITEM_CLASS's
+    properties where Studio left it out (at its default, Automatic: above any cap). 0 is no cap."""
     if level <= 0:
         return []
     patched = []
-    pattern = re.compile(r'(<token name="EditQualityLevel">)(\d+)(</token>)')
+    pattern = re.compile(r'(<token name="%s">)(\d+)(</token>)' % re.escape(token_name))
     for name in EDIT_QUALITY_FILES:
         path = Path(root) / name
         try:
@@ -41,14 +74,14 @@ def cap_edit_quality(root, level=EDIT_QUALITY):
             updated = pattern.sub(lambda m: m.group(1) + str(level) + m.group(3), text, count=1)
             old = 'Automatic' if current == 0 else match.group(2)
         else:
-            # Studio omits a token while it sits at its default (Automatic). Insert it into RenderSettings,
-            # the item it belongs to, before that item's </Properties> (the reader takes any order). A file
-            # without RenderSettings (UserGameSettings only) is not where Studio would look for it.
-            item = re.search(r'<Item class="RenderSettings"[^>]*>', text)
+            # Studio omits a token while it sits at its default (Automatic). Insert it into its item (RenderSettings
+            # for EditQualityLevel), before that item's </Properties> (the reader takes any order). A file without
+            # that item (UserGameSettings only) is not where Studio would look for it.
+            item = re.search(r'<Item class="%s"[^>]*>' % re.escape(item_class), text)
             closing = item and re.compile(r'(?m)^([ \t]*)</Properties>').search(text, item.end())
             if not closing:
                 continue
-            token = '%s\t<token name="EditQualityLevel">%d</token>\n' % (closing.group(1), level)
+            token = '%s\t<token name="%s">%d</token>\n' % (closing.group(1), token_name, level)
             updated = text[:closing.start()] + token + text[closing.start():]
             old = 'default'
         part = path.with_suffix(path.suffix + '.part')
@@ -57,10 +90,10 @@ def cap_edit_quality(root, level=EDIT_QUALITY):
             os.replace(part, path)
         except OSError as error:
             part.unlink(missing_ok=True)
-            print('[studio-droid] cannot cap editor quality in %s: %s' % (name, error), file=sys.stderr)
+            print('[studio-droid] cannot cap %s in %s: %s' % (label, name, error), file=sys.stderr)
             continue
         patched.append(str(path))
-        print('[studio-droid] editor quality %s -> %d (%s)' % (old, level, name))
+        print('[studio-droid] %s %s -> %d (%s)' % (label, old, level, name))
     return patched
 
 
@@ -165,3 +198,4 @@ if __name__ == '__main__':
     except ValueError:
         quality = EDIT_QUALITY
     cap_edit_quality(sys.argv[1], quality)
+    cap_play_quality(sys.argv[1], play_quality())

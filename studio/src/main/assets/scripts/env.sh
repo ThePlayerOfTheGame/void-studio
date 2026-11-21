@@ -16,15 +16,53 @@ export WINEPREFIX=/root/prefix WINEARCH=win64 WINEDEBUG=${WINEDEBUG:--all}
 # No .NET: Studio imports no mscoree, and wine-mono cost 330 MB of the prefix (plus a slow install
 # in wineboot) on every phone. Disabling mscoree is also what stops wineboot from installing it.
 export WINEDLLOVERRIDES="mscoree="
-# No futex_waitv (fsync) or /dev/ntsync on phone kernels: Wine's server-side sync works everywhere.
+# Wine's fast sync: fsync needs futex_waitv (Linux 5.16+), ntsync /dev/ntsync (6.14+); most phone kernels have
+# neither, and Wine's server-side sync works everywhere. winesync.py finds out once per kernel (cached; it also
+# checks that a futex in /dev/shm crosses PRoot's processes) and the fastest one there is used. SD_WINEFSYNC /
+# SD_WINENTSYNC (0/1) or a file /root/.studio-droid-winesync ("none", "fsync" or "ntsync") decide instead.
+# Not under box64 (its x86-64 Wine's system calls go through box64's own table). (Soda 11, like Proton 10 and
+# later, has no esync any more.)
 export WINEESYNC=0 WINEFSYNC=0 WINENTSYNC=0
-# (Soda 11, like Proton 10 and later, has no esync any more: only fsync and ntsync, which need
-# kernels 5.16 and 6.14.)
+if [ -n "${SD_WINEFSYNC+x}${SD_WINENTSYNC+x}" ]; then
+    export WINEFSYNC=${SD_WINEFSYNC:-0} WINENTSYNC=${SD_WINENTSYNC:-0}
+elif [ "${SD_ENGINE:-}" != box64 ]; then
+    winesync=
+    if [ -f /root/.studio-droid-winesync ]; then
+        read -r winesync < /root/.studio-droid-winesync || true
+    elif command -v python3 >/dev/null 2>&1; then
+        # The app passes the kernel release (SD_KERNEL): Android's SELinux denies apps /proc/sys/kernel/osrelease.
+        # (read, not uname/head, without it: env.sh is sourced by every script, and each fork is a PRoot process
+        # start.) Key version 2 and the /dev/shm mark: phones that cached "none" before the app bound /dev/shm
+        # (fsync's shared memory) ask again.
+        osrelease=${SD_KERNEL:-}
+        [ -n "$osrelease" ] || { read -r osrelease 2>/dev/null < /proc/sys/kernel/osrelease || osrelease=; }
+        shm=
+        [ -d /dev/shm ] && shm=shm
+        key="2 $osrelease ${SD_ENGINE:-native} $shm"
+        cache=/root/.cache/studio-droid-winesync
+        { read -r cached_key; read -r winesync; } 2>/dev/null < "$cache" || cached_key=
+        if [ "$cached_key" != "$key" ]; then
+            winesync=$(timeout 10 python3 /opt/studio-droid/scripts/winesync.py 2>/dev/null) || winesync=
+            case "$winesync" in
+                none|fsync|ntsync) mkdir -p /root/.cache && printf '%s\n%s\n' "$key" "$winesync" > "$cache" ;;
+                *) winesync= ;;   # not cached: asked again next time
+            esac
+        fi
+    fi
+    case "$winesync" in
+        ntsync) export WINENTSYNC=1 ;;
+        fsync) export WINEFSYNC=1 ;;
+    esac
+fi
 # Proton-based Soda names windows steam_app_<id> when this is set (and warns without it).
 export SteamGameId=robloxstudio
 # Studio's sign-in page is WebView2 (Edge). Its GPU process dies on software or translated
-# Direct3D here ("WebView2 process ended unexpectedly"), so let it draw on the CPU.
-export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS---disable-gpu --disable-gpu-compositing}"
+# Direct3D here ("WebView2 process ended unexpectedly"), so let it draw on the CPU. Its GPU, audio and storage
+# services run inside the browser process instead of one more translated process each (on every phone; under
+# 6 GB more, below).
+export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS---in-process-gpu --disable-gpu --disable-gpu-compositing --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess}"
+# Wine's touch-keyboard helper tabtip.exe held 85-140 MB for nothing: the phone's own keyboard is used.
+WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d"
 # Where setup put Microsoft's Fixed Version WebView2 (on ARM, where its usual 32-bit installer
 # cannot run): WebView2's loader uses this folder instead of an installed runtime.
 for d in "$WINEPREFIX"/drive_c/webview2/*/msedgewebview2.exe; do
@@ -42,9 +80,16 @@ done
 # maxFrameLatency=1: one queued frame instead of DXVK's default three, so the slow emulated CPU
 # never gets ahead of the GPU with frames (and their memory) waiting, and input lags less.
 DXVK_CONFIG="dxvk.tearFree=True;dxgi.syncInterval=0;dxgi.maxFrameLatency=1"
+# Turnip (kgsl) drives the GPU; else Mesa's lavapipe draws on the CPU (see the Vulkan section below).
+turnip=0
+[ -f /opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json ] && [ -e /dev/kgsl-3d0 ] && turnip=1
 if [ "${SD_LOW_MEMORY:-0}" = 1 ]; then
     export MALLOC_ARENA_MAX=2
-    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=1024;dxgi.maxSharedMemory=512"
+    # Two shader compiler threads on a real GPU (Turnip compiles fast, and one made new materials hitch longer);
+    # one with lavapipe, whose compiled code stays in the heap.
+    threads=1
+    [ "$turnip" = 1 ] && threads=2
+    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=$threads;dxgi.maxDeviceMemory=1024;dxgi.maxSharedMemory=512"
 elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # Under 6 GB (less than the POCO F1). A 3 GB Galaxy A20 filled its RAM and all 2 GB of swap at
     # the sign-in screen and Android killed Studio, so everything that can give memory back does:
@@ -52,10 +97,8 @@ elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     #   GPU driver) "video memory" is the phone's RAM, so report little of it.
     # - Fewer software-rendering threads, each with its own tile buffers.
     # - A plainer edit view (studiosettings.py; 10 elsewhere).
-    # - Wine's touch-keyboard helper tabtip.exe held 85-140 MB for nothing: the phone's own
-    #   keyboard is used.
-    # - WebView2 (Studio's embedded browser) runs its GPU, network and storage work inside the
-    #   browser process instead of one translated process each, with one renderer.
+    # - WebView2 (Studio's embedded browser) also runs its network work inside the browser process,
+    #   with one renderer (its GPU, audio and storage services are in-process on every phone, above).
     export MALLOC_ARENA_MAX=1 LP_NUM_THREADS=${LP_NUM_THREADS:-4} SD_EDIT_QUALITY=${SD_EDIT_QUALITY:-3}
     # (Tried on the A20 and dropped, no measurable saving at the sign-in page: 4 CPUs through
     # WINE_CPU_TOPOLOGY + BOX64_MAXCPU, BOX64_DYNAREC_PURGE, dxvk.maxChunkSize=16. Studio still
@@ -70,8 +113,15 @@ elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # heap 415 -> 95 MB), Play ~2,160 -> ~2,125 MB. Pipelines are then built when first drawn, which
     # can hitch once per new material. Untested on Turnip.
     DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=256;dxgi.maxSharedMemory=256;dxvk.enableGraphicsPipelineLibrary=False"
-    WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d"
     export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
+fi
+# lavapipe on any phone: no graphics pipeline libraries (the reason is above: its heap keeps every shader's
+# compiled code twice). Untested on Turnip, which keeps them.
+if [ "$turnip" = 0 ]; then
+    case "$DXVK_CONFIG" in
+        *enableGraphicsPipelineLibrary*) ;;
+        *) DXVK_CONFIG="$DXVK_CONFIG;dxvk.enableGraphicsPipelineLibrary=False" ;;
+    esac
 fi
 # Benchmark hooks, all opt-in files so the shipped defaults stay conservative.
 [ -f /root/.studio-droid-frame-cap ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxFrameRate=$(cat /root/.studio-droid-frame-cap)"
@@ -112,9 +162,13 @@ if [ "$SD_ENGINE" = fex ]; then
     #   capped at 1 GB by FEX), so later launches skip most of the JIT work that dominates
     #   Studio's start-up on a phone.
     # - X87ReducedPrecision runs x87 maths in 64-bit floats instead of a slow 80-bit soft path.
-    # TSO stays at FEX's defaults: Studio is heavily multithreaded, and FEX warns that turning TSO
-    # off breaks such programs. SD_FEX_DISKCACHE=0 turns the cache off for comparisons.
-    export FEX_DISKCACHE=${SD_FEX_DISKCACHE:-1} FEX_X87REDUCEDPRECISION=1
+    # TSO stays on for ordinary loads and stores: Studio is heavily multithreaded, and FEX warns that turning
+    # TSO off breaks such programs. Vector loads/stores and memcpy/memset get no TSO barriers (FEX's Steam
+    # defaults: data passed between threads goes through ordinary stores and atomics); SD_FEX_VECTORTSO=1 /
+    # SD_FEX_MEMCPYTSO=1 put them back. SD_FEX_DISKCACHE=0 turns the cache off for comparisons; stale entries
+    # (code of a Studio build since replaced) are pruned from it.
+    export FEX_DISKCACHE=${SD_FEX_DISKCACHE:-1} FEX_X87REDUCEDPRECISION=1 FEX_DISKCACHEPRUNESTALEENTRIES=1
+    export FEX_TSOENABLED=1 FEX_VECTORTSOENABLED=${SD_FEX_VECTORTSO:-0} FEX_MEMCPYSETTSOENABLED=${SD_FEX_MEMCPYTSO:-0}
     [ -f /root/.studio-droid-fex-cache-mem ] && export FEX_DISKCACHEMEMORYSIZE=$(cat /root/.studio-droid-fex-cache-mem)
     # On kernels before 4.11 Wine can't read the CPU's ID registers, so FEX takes the phone for a
     # bare ARMv8.0 CPU (no LSE atomics, no LRCPC, no crypto) and emulates every x86 lock with slow
@@ -123,7 +177,7 @@ if [ "$SD_ENGINE" = fex ]; then
     if [ -z "${SD_FEX_HOSTFEATURES+x}" ]; then
         # Bump probe_version whenever cpufeatures.py changes. Without it the cache key stays
         # identical and an empty result from an older/broken probe is trusted forever.
-        probe_version=2
+        probe_version=3
         key="$probe_version $(uname -r) $(grep -E '^(CPU part|Features)' /proc/cpuinfo 2>/dev/null | sort -u | tr -s ' \n' ' ')"
         cache=/root/.cache/studio-droid-hostfeatures
         if [ "$(head -1 "$cache" 2>/dev/null)" != "$key" ]; then
@@ -164,7 +218,7 @@ reset_tudebug() {
 }
 
 # Vulkan: Turnip (kgsl) on Adreno phones; the rootfs' own Mesa drivers elsewhere.
-if [ -f /opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json ] && [ -e /dev/kgsl-3d0 ]; then
+if [ "$turnip" = 1 ]; then
     export VK_ICD_FILENAMES=/opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json
     # sysmem: draw straight to memory instead of in GMEM tiles. With tiles, fast camera turns showed
     # rectangles from the previous frame (the X server read the frame before every tile had been

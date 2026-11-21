@@ -38,6 +38,16 @@ PREFIX = os.environ.get('WINEPREFIX', '/root/prefix')
 USER = os.environ.get('USER', 'user')
 REG = os.path.join(PREFIX, 'user.reg')
 RECENT = os.environ.get('SD_RECENT', '/root/.studio-droid-recent')
+IMPORTS_DIR = os.environ.get('SD_IMPORTS_DIR', '/root/imports')
+
+
+def _offline():
+    """Load the sibling offline.py helper without requiring it on sys.path beforehand."""
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import offline
+    return offline
 
 
 def registry():
@@ -116,10 +126,14 @@ def accounts():
             if isinstance(entry, dict):
                 users.update(entry)
             raw = raw[end:]
-    signed = set(int(i) for i in re.findall(r'RobloxStudioAuth\.ROBLOSECURITY(\d+)\]', text))
+    offline_uid = _offline().OFFLINE_UID
+    signed = set(int(i) for i in re.findall(r'RobloxStudioAuth\.ROBLOSECURITY(\d+)\]', text) if int(i) != offline_uid)
     listed = [{'id': int(uid), 'name': info.get('username', uid), 'picture': info.get('profilePicUrl', '')}
               for uid, info in users.items() if uid.isdigit() and int(uid) in signed]
-    return {'active': active_user(text), 'accounts': listed}
+    active = active_user(text)
+    if active == offline_uid:
+        active = None
+    return {'active': active, 'accounts': listed}
 
 
 def set_active(user_id):
@@ -259,9 +273,9 @@ def account():
     text = registry()
     key = hexvalue(section(text, r'Software\\\\Wine\\\\Credential Manager'), 'EncryptionKey')
     active = active_user(text)
-    if active is None:
-        # No active account (after "Add another account"): Studio shows its sign-in page, so does the picker,
-        # with the other signed-in accounts still in the account menu.
+    if active is None or active == _offline().OFFLINE_UID:
+        # No active account (after "Add another account" or temporary offline placeholder): Studio shows its
+        # sign-in page, so does the picker, with the other signed-in accounts still in the account menu.
         return None, None
     pattern = str(active)
     m = re.search(r'^\[Software\\\\Wine\\\\Credential Manager\\\\Generic: https://www\.roblox\.com:RobloxStudioAuth\.ROBLOSECURITY(' + pattern + r')\]', text, re.M)
@@ -375,6 +389,8 @@ def recent_universes(text):
 
 
 def recent_files(text):
+    if USER_ID is None:
+        return []
     body = section(text, r'Software\\\\Roblox\\\\RobloxStudio\\\\' + str(USER_ID) + r'rbxRecentFiles_v\d+')
     return [v.replace('\\\\', '\\') for k, v in re.findall(r'^"(\d+name)"="(.*)"$', body, re.M)]
 
@@ -443,11 +459,11 @@ def templates():
 
 
 def local_files(text):
-    """Place files on this phone: Documents/Places plus Studio's recent files, newest first."""
+    """Place files on this phone: Documents/Places, imported places, plus Studio's recent files, newest first."""
     folder = os.path.join(PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places')
     seen, out = set(), []
 
-    def add(windows):
+    def add(windows, display_name=None):
         path = windows.replace('\\', '/')
         unix = path
         if re.match(r'^[A-Za-z]:/', path):
@@ -456,12 +472,22 @@ def local_files(text):
         if key in seen or not os.path.isfile(unix):
             return
         seen.add(key)
-        out.append({'name': os.path.splitext(os.path.basename(path))[0], 'file': windows,
+        name = display_name or os.path.splitext(os.path.basename(path))[0]
+        out.append({'name': name, 'file': windows,
                     'modified': int(os.path.getmtime(unix))})
     try:
         for name in os.listdir(folder):
             if name.lower().endswith(('.rbxl', '.rbxlx')):
                 add('C:/users/' + USER + '/Documents/Places/' + name)
+    except OSError:
+        pass
+    try:
+        for name in os.listdir(IMPORTS_DIR):
+            if name.lower().endswith(('.rbxl', '.rbxlx')):
+                # Strip FilePickerActivity's leading "<epochms>-" prefix for a clean title.
+                stem = os.path.splitext(name)[0]
+                clean = re.sub(r'^\d{10,16}-', '', stem) or stem
+                add(os.path.join(IMPORTS_DIR, name), display_name=clean)
     except OSError:
         pass
     for f in recent_files(text):
@@ -506,11 +532,25 @@ def universe_list(url):
     return out
 
 
-def listing():
+def listing(offline_mode=None):
     text = registry()
+    off = _offline()
+    if offline_mode is None:
+        offline_mode = off.is_offline()
+    if offline_mode:
+        files = local_files(text)
+        sections = [{'title': 'Local files', 'kind': 'files', 'items': files}] if files else []
+        return {
+            'signedIn': True,
+            'offline': True,
+            'user': {'id': USER_ID or 0, 'name': 'Offline', 'displayName': 'Offline Mode'},
+            'sections': sections,
+            'templates': off.cached_templates(),
+        }
     if not COOKIE:
         return {'signedIn': False, 'sections': []}
     me = safe(lambda: get('https://users.roblox.com/v1/users/authenticated'), {})
+    network_failed = not bool(me)
     mine = universe_list('https://develop.roblox.com/v1/user/universes?isArchived=false&limit=50&sortOrder=Desc')
     groups = safe(lambda: get(f'https://groups.roblox.com/v1/users/{USER_ID}/groups/roles'), {}).get('data', [])
 
@@ -534,6 +574,8 @@ def listing():
         thumbs_f, privacy_f, templates_f = pool.submit(thumbnails, every), pool.submit(privacy, every), pool.submit(templates)
         info, pics, thumbs, private = info_f.result(), pics_f.result(), thumbs_f.result(), privacy_f.result()
         template_list = templates_f.result()
+    if template_list:
+        off.save_template_catalog(template_list)
 
     def card(u):
         g = info.get(u)
@@ -565,8 +607,19 @@ def listing():
     files = local_files(text)
     if files:
         sections.append({'title': 'Local files', 'kind': 'files', 'items': files})
-    return {'signedIn': True, 'user': {'id': USER_ID, 'name': me.get('name'), 'displayName': me.get('displayName')},
-            'sections': sections, 'templates': template_list}
+    uname = me.get('name')
+    dname = me.get('displayName')
+    if not uname:
+        for acc in accounts().get('accounts', []):
+            if acc.get('id') == USER_ID and acc.get('name'):
+                uname = acc['name']
+                dname = dname or uname
+                break
+    out = {'signedIn': True, 'user': {'id': USER_ID, 'name': uname or '', 'displayName': dname or uname or ''},
+           'sections': sections, 'templates': template_list}
+    if network_failed:
+        out['networkFailed'] = True
+    return out
 
 
 def places(universe):
@@ -834,20 +887,39 @@ def new_place():
 
 
 def from_template(place, name):
-    """A new local place file from one of Studio's templates (downloaded with the signed-in account)."""
+    """A new local place file from one of Studio's templates (cached on disk for offline reuse)."""
     folder = os.path.join(PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places')
     os.makedirs(folder, exist_ok=True)
     base = re.sub(r'[^A-Za-z0-9 _-]', '', name).strip().replace(' ', '') or 'Template'
     n = 1
     while os.path.exists(os.path.join(folder, f'{base}{n}.rbxl')):
         n += 1
-    headers = {'User-Agent': 'RobloxStudio/StudioDroid', 'Accept': 'application/octet-stream'}
-    if COOKIE:
-        headers['Cookie'] = '.ROBLOSECURITY=' + COOKIE
-    req = urllib.request.Request('https://assetdelivery.roblox.com/v1/asset/?id=%d' % place, headers=headers)
-    with urllib.request.urlopen(req, timeout=90) as response:
-        data = response.read()
-    if not data.startswith(b'<roblox'):
+    off = _offline()
+    cached = off.cached_template_path(place)
+    data = None
+    if off.is_offline():
+        if cached:
+            with open(cached, 'rb') as f:
+                data = f.read()
+        else:
+            raise ValueError('template not cached for offline use')
+    else:
+        headers = {'User-Agent': 'RobloxStudio/StudioDroid', 'Accept': 'application/octet-stream'}
+        if COOKIE:
+            headers['Cookie'] = '.ROBLOSECURITY=' + COOKIE
+        req = urllib.request.Request('https://assetdelivery.roblox.com/v1/asset/?id=%d' % place, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=90) as response:
+                data = response.read()
+            if data.startswith(b'<roblox'):
+                off.save_template_cache(place, data, name)
+        except Exception:
+            if cached:
+                with open(cached, 'rb') as f:
+                    data = f.read()
+            else:
+                raise
+    if not data or not data.startswith(b'<roblox'):
         raise ValueError('not a place file')
     path = os.path.join(folder, f'{base}{n}.rbxl')
     with open(path + '.part', 'wb') as f:
@@ -877,6 +949,9 @@ def refresh_local_mic():
 
 def main():
     global USER_ID, COOKIE
+    offline_arg = '--offline' in sys.argv[2:]
+    if not offline_arg and not _offline().is_offline():
+        _offline().cleanup_offline_credentials()
     USER_ID, COOKIE = account()
     if sys.argv[1:2] == ['accounts']:
         print(json.dumps(accounts()))
@@ -911,7 +986,8 @@ def main():
         else:
             print(json.dumps(set_settings(int(sys.argv[2]), changes)))
     else:
-        print(json.dumps(listing()))
+        offline_arg = '--offline' in sys.argv[2:]
+        print(json.dumps(listing(offline_mode=True if offline_arg else None)))
 
 
 if __name__ == '__main__':

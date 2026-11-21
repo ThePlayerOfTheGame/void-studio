@@ -335,6 +335,21 @@ public class StudioSettingsActivity extends Activity {
             cap.cat = "Performance";
             cap.value = String.valueOf(player.studiodroid.overlay.BatteryFrameCap.enabled(this));
             got.get("Studio").add(2, cap);
+            // Offline mode (local files only) & offline asset cache controls.
+            Setting offline = new Setting();
+            offline.section = "Studio";
+            offline.name = OFFLINE_MODE;
+            offline.tag = "offline";
+            offline.cat = "Offline";
+            offline.value = String.valueOf(Runtime.offlineMode(this));
+            got.get("Studio").add(3, offline);
+            Setting offlineCache = new Setting();
+            offlineCache.section = "Studio";
+            offlineCache.name = OFFLINE_CACHE;
+            offlineCache.tag = "offlinecache";
+            offlineCache.cat = "Offline";
+            offlineCache.value = "";
+            got.get("Studio").add(4, offlineCache);
         }
         JSONObject names = api != null && api.optJSONObject("enums") != null ? api.optJSONObject("enums") : new JSONObject();
         String failed = problem;
@@ -353,6 +368,10 @@ public class StudioSettingsActivity extends Activity {
     private static final String MEMORY_SAVER = "Memory saver";
     private static final String FPS_CAP = "Cap at " + player.studiodroid.overlay.BatteryFrameCap.CAP_FPS
             + " FPS below " + player.studiodroid.overlay.BatteryFrameCap.LOW_PERCENT + "% battery";
+    private static final String OFFLINE_MODE = "Offline mode (local files only)";
+    private static final String OFFLINE_CACHE = "Offline asset cache";
+    private volatile boolean offlineCacheBusy;
+    private JSONObject offlineCacheStats;
 
     /** Studio's theme as the registry has it ("Default" when it was never changed); read from user.reg. */
     private String theme() {
@@ -394,7 +413,7 @@ public class StudioSettingsActivity extends Activity {
                 return true;
             case "token":
                 return s.enumName != null;
-            case "theme": case "memory": case "fpscap":
+            case "theme": case "memory": case "fpscap": case "offline": case "offlinecache":
                 return true;
             default:
                 return false;   // folders (QDir), fonts (QFont) and binary data stay as Studio has them
@@ -507,6 +526,83 @@ public class StudioSettingsActivity extends Activity {
         } catch (JSONException e) {
             throw new IOException("theme: " + out);
         }
+    }
+
+    private static String formatOfflineCache(JSONObject stats) {
+        if (stats == null)
+            return "Checking cached offline assets…";
+        int assets = stats.optInt("assets", 0);
+        int localFiles = stats.optInt("localFiles", 0);
+        long totalMb = Math.round(stats.optLong("totalBytes", 0) / (1024.0 * 1024.0));
+        long assetMb = Math.round(stats.optLong("assetsBytes", 0) / (1024.0 * 1024.0));
+        return assets + " cached assets (" + assetMb + " MB) • " + localFiles
+                + " local files • " + totalMb + " MB total cache";
+    }
+
+    private JSONObject runOfflineScript(String... args) {
+        try {
+            RuntimeService.installAssets(this, Runtime.rootfs(this));
+            Process p = Runtime.script(this, false, "offline.sh", args).redirectErrorStream(false).start();
+            String out;
+            try (InputStream in = p.getInputStream()) {
+                out = new String(readAll(in), StandardCharsets.UTF_8).trim();
+            }
+            p.waitFor();
+            int start = out.lastIndexOf('{');
+            if (start >= 0) return new JSONObject(out.substring(start));
+        } catch (Exception e) {
+            Log.w(TAG, "offline.sh " + String.join(" ", args), e);
+        }
+        return null;
+    }
+
+    private void refreshOfflineCache(TextView summary) {
+        pool.execute(() -> {
+            JSONObject got = runOfflineScript("status");
+            handler.post(() -> {
+                if (dead) return;
+                if (got != null) offlineCacheStats = got;
+                summary.setText(formatOfflineCache(offlineCacheStats));
+            });
+        });
+    }
+
+    private void runOfflineCacheAction(String action, TextView summary, TextView cacheBtn, TextView clearBtn) {
+        if (offlineCacheBusy) return;
+        offlineCacheBusy = true;
+        cacheBtn.setEnabled(false);
+        clearBtn.setEnabled(false);
+        cacheBtn.setText("cache".equals(action) ? "Caching…" : "Cache local files");
+        summary.setText("cache".equals(action)
+                ? "Scanning local .rbxl/.rbxlx files and caching assets…"
+                : "Clearing offline cache…");
+        pool.execute(() -> {
+            JSONObject res = runOfflineScript(action);
+            handler.post(() -> {
+                if (dead) return;
+                offlineCacheBusy = false;
+                cacheBtn.setEnabled(true);
+                clearBtn.setEnabled(true);
+                cacheBtn.setText("Cache local files");
+                if (res != null) {
+                    JSONObject st = res.optJSONObject("status");
+                    if (st != null) offlineCacheStats = st;
+                    if ("cache".equals(action)) {
+                        int dl = res.optInt("downloaded", 0);
+                        int have = res.optInt("alreadyCached", 0);
+                        int fail = res.optInt("failed", 0);
+                        String msg = "Cached " + (dl + have) + " assets (" + dl + " new"
+                                + (fail > 0 ? ", " + fail + " unavailable" : "") + ").";
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(this, "Cleared offline asset cache.", Toast.LENGTH_SHORT).show();
+                    }
+                } else {
+                    Toast.makeText(this, "Couldn't update offline cache.", Toast.LENGTH_LONG).show();
+                }
+                summary.setText(formatOfflineCache(offlineCacheStats));
+            });
+        });
     }
 
     /** One setting's value changed in the file's text, inside its section's item; everything else kept as it is. */
@@ -660,6 +756,60 @@ public class StudioSettingsActivity extends Activity {
 
     private View row(Setting s) {
         String v = current(s);
+        if (s.tag.equals("offline")) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(0, px(8), 0, px(10));
+            LinearLayout top = new LinearLayout(this);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(text(s.name, 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            Switch sw = new Switch(this);
+            sw.setChecked(Runtime.offlineMode(this));
+            sw.setOnCheckedChangeListener((b, on) -> {
+                Runtime.setOfflineMode(this, on);
+                Toast.makeText(this, on
+                        ? "Offline mode on (local files only). Applies when Studio restarts."
+                        : "Offline mode off. Applies when Studio restarts.", Toast.LENGTH_SHORT).show();
+            });
+            top.addView(sw);
+            row.addView(top);
+            TextView hint = text("Opens local .rbxl/.rbxlx files without internet using cached assets.", 12, DIM, false);
+            hint.setPadding(0, px(5), 0, 0);
+            row.addView(hint);
+            row.setOnClickListener(x -> sw.toggle());
+            return row;
+        }
+        if (s.tag.equals("offlinecache")) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(0, px(8), 0, px(12));
+            row.addView(text(s.name, 15, TEXT, false));
+            TextView summary = text(formatOfflineCache(offlineCacheStats), 12, DIM, false);
+            summary.setPadding(0, px(4), 0, px(10));
+            row.addView(summary);
+            if (offlineCacheStats == null && !offlineCacheBusy)
+                refreshOfflineCache(summary);
+            LinearLayout btns = new LinearLayout(this);
+            btns.setOrientation(LinearLayout.HORIZONTAL);
+            TextView cacheBtn = text(offlineCacheBusy ? "Caching…" : "Cache local files", 13.5f, 0xffffffff, true);
+            cacheBtn.setGravity(Gravity.CENTER);
+            cacheBtn.setPadding(px(14), px(9), px(14), px(9));
+            cacheBtn.setBackground(round(ACCENT, px(8), 0));
+            cacheBtn.setEnabled(!offlineCacheBusy);
+            TextView clearBtn = text("Clear cache", 13.5f, TEXT2, false);
+            clearBtn.setGravity(Gravity.CENTER);
+            clearBtn.setPadding(px(14), px(9), px(14), px(9));
+            clearBtn.setBackground(round(FIELD, px(8), LINE));
+            clearBtn.setEnabled(!offlineCacheBusy);
+            cacheBtn.setOnClickListener(x -> runOfflineCacheAction("cache", summary, cacheBtn, clearBtn));
+            clearBtn.setOnClickListener(x -> runOfflineCacheAction("clear", summary, cacheBtn, clearBtn));
+            btns.addView(cacheBtn, new LinearLayout.LayoutParams(-2, -2));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+            clp.leftMargin = px(10);
+            btns.addView(clearBtn, clp);
+            row.addView(btns);
+            return row;
+        }
         if (s.tag.equals("fpscap")) {
             // Applied at once (BatteryFrameCap switches Studio live): not an edit waiting for Save.
             LinearLayout row = new LinearLayout(this);

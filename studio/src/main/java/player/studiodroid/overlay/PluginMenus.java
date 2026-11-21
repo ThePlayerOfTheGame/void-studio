@@ -1,5 +1,6 @@
 package player.studiodroid.overlay;
 
+import player.studiodroid.runtime.RuntimeService;
 import player.studiodroid.runtime.XServerService;
 import player.studiodroid.runtime.Runtime;
 import player.studiodroid.ui.StudioPluginIcons;
@@ -72,6 +73,11 @@ public final class PluginMenus {
 
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
     private static final java.util.concurrent.atomic.AtomicBoolean hiding = new java.util.concurrent.atomic.AtomicBoolean();
+    /** RuntimeService.studioStarts() of the Studio whose DLL took "hide 1" (-1: none yet), and when (uptime). */
+    private static volatile int hiddenFor = -1;
+    private static volatile long hiddenAt;
+    /** Told once per Studio, then only this often in case (the DLL keeps it: it moves each menu as it is shown). */
+    private static final long HIDE_REFRESH_MS = 60_000;
     /** A menus() poll is queued or running (see startWatching). */
     private static final java.util.concurrent.atomic.AtomicBoolean polling = new java.util.concurrent.atomic.AtomicBoolean();
     private static final Handler ui = new Handler(Looper.getMainLooper());
@@ -864,7 +870,8 @@ public final class PluginMenus {
     /** Watches for menus Studio opens by itself (a plugin's PluginMenu:ShowAsync, a context menu). */
     static void startWatching(MainActivity activity) {
         // Studio's menus go off screen as it shows them: the app shows them instead.
-        io.execute(() -> ask("hide 1"));
+        hiddenFor = -1;
+        io.execute(PluginMenus::hideMenus);
         if (watcher != null) return;
         watcher = new Runnable() {
             int ticks;
@@ -873,11 +880,14 @@ public final class PluginMenus {
                 // Resting: no menu opens without a touch (which wakes Studio first), and each ask woke Studio's
                 // UI thread 2.5 times a second through the paced container.
                 if (StudioIdle.resting()) { ui.postDelayed(this, 400); return; }
-                // The DLL is loaded after Studio starts (and again for a new Studio): keep it told.
+                // The DLL is loaded after Studio starts (and again for a new Studio): told until it answers, then
+                // again only for a new Studio (RuntimeService.studioStarts, as BatteryFrameCap), not every 4.8 s.
                 // Not queued again while the last one waits (Studio answers late in a play test, and the
                 // backlog delayed every other request to the DLL).
-                if (ticks++ % 12 == 0 && hiding.compareAndSet(false, true))
-                    io.execute(() -> { try { ask("hide 1"); } finally { hiding.set(false); } });
+                boolean told = hiddenFor == RuntimeService.studioStarts()
+                        && android.os.SystemClock.uptimeMillis() - hiddenAt < HIDE_REFRESH_MS;
+                if (ticks++ % 12 == 0 && !told && hiding.compareAndSet(false, true))
+                    io.execute(() -> { try { hideMenus(); } finally { hiding.set(false); } });
                 // fill.py clicking an item of Studio's own File menu (the touch layout's File > Export...) is
                 // not a menu to show: it opens and closes by itself.
                 boolean helperMenu = new java.io.File(XServerService.tmpDir(activity), "studio-droid-menujob").exists();
@@ -906,7 +916,18 @@ public final class PluginMenus {
         ui.postDelayed(watcher, 1000);
     }
 
+    /** "hide 1" to the DLL; remembered for this Studio once it answers. IO thread. */
+    private static void hideMenus() {
+        int studio = RuntimeService.studioStarts();
+        JSONObject answer = ask("hide 1");
+        if (answer != null && answer.optBoolean("ok")) {
+            hiddenFor = studio;
+            hiddenAt = android.os.SystemClock.uptimeMillis();
+        }
+    }
+
     static void stopWatching() {
+        hiddenFor = -1;
         io.execute(() -> ask("hide 0"));
         if (watcher != null) ui.removeCallbacks(watcher);
         watcher = null;

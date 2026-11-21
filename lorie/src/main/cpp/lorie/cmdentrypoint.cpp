@@ -214,7 +214,8 @@ static jboolean start(JNIEnv *env, jobject self, jobjectArray args) {
 
     AChoreographer *choreographer = AChoreographer_getInstance();
     // Trigger it first time
-    AChoreographer_postFrameCallback(choreographer, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, choreographer);
+    // (Its data is the chain's generation, 0: lorieChoreographerFrameCallback.)
+    AChoreographer_postFrameCallback(choreographer, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, nullptr);
 
     xorg_list_init(&registeredBuffers);
     pthread_create(&t, nullptr, +[](void* cookie) -> void* {

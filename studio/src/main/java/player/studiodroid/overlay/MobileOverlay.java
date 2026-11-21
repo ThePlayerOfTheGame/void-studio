@@ -89,6 +89,11 @@ public final class MobileOverlay {
     private static boolean openingLeft;
     private static long openingReadySince;
     private static final long OPENING_SETTLE = 2500;
+    /** After the settle, the cover also stays while Studio is still loading plugins (fill.py "loading 1"): each runs on
+     * its main thread, and an account's installed plugins froze the new view again and again as it appeared (POCO,
+     * 2026-11-21: 26 plugins, 4.4 s, 1.4 s at once). At most PLUGINS_WAIT after the settle. */
+    private static long pluginsWaitSince;
+    private static final long PLUGINS_WAIT = 15_000;
     /** Studio is on its start page (no place open): nothing to go back to from the place picker. */
     public static volatile boolean atHome;
     private static final long OPENING_TIMEOUT = 360_000;   // a big cloud place takes minutes on a phone
@@ -136,6 +141,8 @@ public final class MobileOverlay {
     /** Each panel's rectangle as studiomenu.dll last reported it, by "name W H X SLOT": the panels do not move, so
      * a tab shows one at once and the DLL only confirms it. */
     private static final java.util.Map<String, int[]> toolRects = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Panel keys whose place has been asked again after their first answer (syncToolWindow's recheck). */
+    private static final java.util.Set<String> toolRechecked = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final java.util.concurrent.ExecutorService TOOL_WINDOWS =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private static Runnable pluginWatch;
@@ -277,6 +284,7 @@ public final class MobileOverlay {
         settingsLeaving = false;
         tabTapped = null;
         toolRects.clear();   // the last session's panel places: an empty part of the strip until the new panel is up
+        toolRechecked.clear();
     }
 
     /** The place's icon and creator, for the loading cover's art (from the place picker). */
@@ -807,8 +815,11 @@ public final class MobileOverlay {
         new Thread(() -> {
             try {
                 File cached = new File(activity.getCacheDir(), "cover-" + Integer.toHexString(big.hashCode()));
-                if (!cached.exists())
+                if (!cached.exists()) {
+                    if (Runtime.offlineMode(activity))
+                        return;
                     download(big, cached);
+                }
                 Bitmap blur = decodeArt(cached, 96), card = decodeArt(cached, 256);
                 handler.post(() -> {
                     if (activity.isDestroyed())
@@ -928,6 +939,11 @@ public final class MobileOverlay {
         if (known != null && !java.util.Arrays.equals(known, toolCrop)) {
             toolCrop = known;
             applyCrop(activity);
+        } else if (known == null && toolCrop != null && !want.equals(toolShown)) {
+            // Another panel, not known up yet: what is behind the tab (the place) until it is, not the last panel's
+            // picture. (The same panel at a new size, the ribbon folded or opened, stays up while it is resized.)
+            toolCrop = null;
+            applyCrop(activity);
         }
         TOOL_WINDOWS.execute(() -> {
             int[] next = null;
@@ -941,9 +957,27 @@ public final class MobileOverlay {
             final int[] crop = next;
             handler.post(() -> {
                 if (!java.util.Objects.equals(key, toolWanted)) return;   // another tab since
+                // Placed again a moment later: shown first as the tab strip was still being laid out, it stayed
+                // where that put it (the panel high, a black band under it) until another tab was chosen.
+                if (crop != null) handler.postDelayed(() -> {
+                    if (java.util.Objects.equals(key, toolWanted)) applyCrop(activity);
+                }, 300);
+                // And its place asked once more a moment later: a panel Studio has just made is put in the strip by
+                // fill.py's park right after the first answer (11 px higher on the POCO F1), and the crop kept the
+                // old rectangle, a black band under the panel until another tab was chosen.
+                if (crop != null && toolRechecked.add(key)) handler.postDelayed(() -> {
+                    if (java.util.Objects.equals(key, toolWanted)) {
+                        toolWanted = "recheck " + key;
+                        syncToolWindow(activity);
+                    }
+                }, 1500);
                 if (crop == null && toolRetries > 0) {
                     // Asked again a second later (only while this panel is still the one wanted).
                     toolRetries--;
+                    // Not up at all: opened again first. Studio can have closed it meanwhile (fill.py closes these
+                    // panels once as a place opens when Studio brought them back from its saved layout; tapped just
+                    // before that, the button found it open and left it, and the tab stayed black).
+                    reopenStudioPanel(chromeTab);
                     toolWanted = "retry " + key;
                     handler.postDelayed(() -> {
                         if (("retry " + key).equals(toolWanted)) syncToolWindow(activity);
@@ -1288,6 +1322,20 @@ public final class MobileOverlay {
             String id = new String(rc4(key, blob), java.nio.charset.StandardCharsets.US_ASCII);
             if (!id.matches("\\d+"))
                 id = new String(rc4(key, blob), java.nio.charset.StandardCharsets.UTF_16LE);
+            // If offline mode's synthetic userid (999999999) is currently active in user.reg, check the
+            // real account saved in offline-cred.json so switching back online preserves sign-in state.
+            if ("999999999".equals(id)) {
+                try {
+                    File marker = new File(Runtime.rootfs(ctx), "root/.studio-droid-offline-cache/offline-cred.json");
+                    if (!marker.isFile()) return false;
+                    long prev = new org.json.JSONObject(new String(Files.readAllBytes(marker.toPath())))
+                            .optLong("previousActiveUid", 0);
+                    if (prev <= 0 || prev == 999999999L) return false;
+                    id = String.valueOf(prev);
+                } catch (Exception ignored) {
+                    return false;
+                }
+            }
             return id.matches("\\d+")
                     && text.contains("Generic: https://www.roblox.com:RobloxStudioAuth.ROBLOSECURITY" + id + "]");
         } catch (IOException | RuntimeException e) {
@@ -1393,7 +1441,10 @@ public final class MobileOverlay {
         String mode = enabled ? "mobile " + Runtime.mobilePixels(activity, area.width()) + " "
                 + Runtime.mobilePixels(activity, area.height()) + " " + area.width() + " " + area.height()
                 + " " + (lastBottomInset > 0 ? lastBottomInset : 0) + " " + (tabStrip != null ? STRIP_DP : 0)
-                + " " + Math.max(0, lastToolsInset) + " " + Math.max(1, panelRoom) : "desktop";
+                + " " + Math.max(0, lastToolsInset) + " " + Math.max(1, panelRoom)
+                // And the ribbon's height (phone pixels): with it folded the panels' room is that much taller, and
+                // fill.py makes their windows taller by as much, their width kept (a black band under them otherwise).
+                + " " + dp(activity, TOOLS_DP) : "desktop";
         recordMode(activity, mode);
     }
 
@@ -1429,7 +1480,7 @@ public final class MobileOverlay {
         int[] behind = null;   // the place's 3D view under a dialog (fill.py "behind"), for its dimmed backdrop
         String panel = null;
         String dialogInfo = null, sel = null, snapLine = null, people = null;
-        boolean published = false;
+        boolean published = false, pluginsLoading = false;
         String tabs = null;
         int[] tool = null;
         boolean settingsReading = false, settingsBehind = false;
@@ -1464,6 +1515,10 @@ public final class MobileOverlay {
             }
             if (line.startsWith("snap ")) {
                 snapLine = line.substring(5).trim();
+                continue;
+            }
+            if (line.equals("loading 1")) {   // Studio is loading plugins (fill.py PLUGIN_LOAD)
+                pluginsLoading = true;
                 continue;
             }
             if (line.equals("published")) {   // the place is on Roblox (PlaceId set): Studio's Comments work in it
@@ -1533,7 +1588,7 @@ public final class MobileOverlay {
             } catch (NumberFormatException ignored) {
             }
         }
-        if (signedOut && enabled && !signingIn) {
+        if (signedOut && enabled && !signingIn && !Runtime.offlineMode(activity)) {
             // Studio's own login failed (Roblox revoked the active account's token) and its sign-in page is up: a
             // place it was started with never opens, so show the sign-in screen instead of the loading cover.
             Log.i(TAG, "Studio is signed out; showing its sign-in page");
@@ -1678,6 +1733,9 @@ public final class MobileOverlay {
         ScriptEditor.show(activity, root, nativeEditor ? scriptArea : null);
         ScriptEditor.showSwitch(activity, root, APP_SCRIPT_EDITOR && !nativeEditor ? scriptArea : null);
         int[] panelWindow = isPanelTab(chromeTab) ? toolCrop : null;   // a panel's tab over whatever Studio shows
+        // A panel's tab whose panel Studio is still making: Studio's loading mark in its place, not the place or black.
+        showPanelLoading(activity, view, isPanelTab(chromeTab) && toolCrop == null && dialogCrop == null
+                && !settingsWaiting && enabled && !signingIn);
         if (panelWindow != null) {
             // A popup of the panel's (Explorer's Insert Object list) opens beside it, outside its window: Explorer
             // asks for it left of its "+" (a desktop's Explorer sits at the screen's right edge), and Studio keeps it
@@ -1731,6 +1789,11 @@ public final class MobileOverlay {
             // Made for the area with the ribbon folded (the panels keep one size, fill.py content_target): with the
             // ribbon open it is that much taller than the room, so it is drawn a little narrower to show whole (its
             // last rows were out of reach under the bars). A few pixels' difference is still cut, as before.
+            // Right under the tab strip where it really is: worked out from the area's top, the picture sat 26 px
+            // too high with the ribbon open (POCO F1, 2026-11-21: the Toolbox's top row under the strip and a black
+            // bar between the panel and the bottom bar).
+            int under = belowStrip(view, area.top + strip);
+            strip = Math.max(0, under - area.top);
             float k = area.width() / (float) panelWindow[2];
             float fit = (area.height() - strip) / (float) Math.max(1, panelWindow[3]);
             if (fit < k * 0.97f) k = fit;
@@ -1755,6 +1818,7 @@ public final class MobileOverlay {
             Rect area = new Rect(view.getAvailableRect());
             area.bottom += toolsBand(activity);
             int strip = tabStrip != null ? dp(activity, STRIP_DP) : 0;
+            strip = Math.max(0, belowStrip(view, area.top + strip) - area.top);
             float k = area.width() / (float) editor[2];
             int h = Math.min(area.height() - strip, Math.round(editor[3] * k));
             int srcH = Math.round(h / k);
@@ -1787,6 +1851,10 @@ public final class MobileOverlay {
             // Not when the dialog itself lies over most of that view on the X screen (Studio Settings, made the
             // phone's shape): the backdrop was the same dialog again, larger and offset, around the card.
             if (back != null && overlap(src, back) > 0.1f * back[2] * back[3]) back = null;
+            // Lying over a corner or edge of it (Auto Recovery as the place opens), the dialog itself was in that backdrop:
+            // the small original showed in the bottom left beside the large copy (POCO, 2026-11-21). The largest part of
+            // the view clear of it instead.
+            if (back != null && overlap(src, back) > 0) back = clearOf(back, src);
             int[] place = back != null && back[2] > 64 && back[3] > 64 ? fillCrop(back, area.width(), area.height()) : null;
             // As wide as the phone allows (the user tried it unzoomed, at the place's scale, and asked for the zoom
             // back, 2026-11-15). (A tab: the whole of it, its Close button too, even when its shape is not quite the
@@ -1901,6 +1969,7 @@ public final class MobileOverlay {
             lastOpening = opening;
             openingLeft = false;
             openingReadySince = 0;
+            pluginsWaitSince = 0;
         }
         if (opening != null && (home || !uiReady))
             openingLeft = true;
@@ -1914,6 +1983,15 @@ public final class MobileOverlay {
             if (left > 0) {
                 viewportReady = false;
                 handler.postDelayed(() -> applyCrop(activity), left + 50);
+            } else if (pluginsLoading) {
+                // (fill.py writes the report again once Studio has been quiet: that reload lifts the cover)
+                if (pluginsWaitSince == 0)
+                    pluginsWaitSince = now;
+                long more = PLUGINS_WAIT - (now - pluginsWaitSince);
+                if (more > 0) {
+                    viewportReady = false;
+                    handler.postDelayed(() -> applyCrop(activity), more + 50);
+                }
             }
         } else if (!viewportReady) {
             openingReadySince = 0;
@@ -1935,7 +2013,12 @@ public final class MobileOverlay {
             Log.i(TAG, "sign-in: crop " + (crop != null) + " home " + home + " ui " + uiReady);
             return;
         }
-        if (dialog && uiReady && !home && behind != null && opening != null) {
+        // (Not while Studio is still loading plugins behind the dialog, up to PLUGINS_WAIT: answered quickly, the place
+        // then showed mid-load and stuttered. The dialog is shown either way.)
+        boolean pluginsHold = pluginsLoading && (pluginsWaitSince == 0 || System.currentTimeMillis() - pluginsWaitSince < PLUGINS_WAIT);
+        if (dialog && pluginsHold && pluginsWaitSince == 0)
+            pluginsWaitSince = System.currentTimeMillis();
+        if (dialog && uiReady && !home && behind != null && opening != null && !pluginsHold) {
             // A dialog over a place that has opened (Auto Recovery comes once the place is drawn and the touch plugin
             // is up): the opening is over. Kept pending, the cover came back after Ignore and the place was waited
             // for again (OPENING_SETTLE), though it was already there under the dialog (2026-11-14).
@@ -1966,6 +2049,23 @@ public final class MobileOverlay {
                 }
             }, 5200);
         }
+    }
+
+    /** The largest part of rectangle A (x, y, w, h) beside B (left, right, above or below it), or null when that is
+     * under a third of A. */
+    static int[] clearOf(int[] a, int[] b) {
+        int ax2 = a[0] + a[2], ay2 = a[1] + a[3], bx2 = b[0] + b[2], by2 = b[1] + b[3];
+        int[][] parts = {
+            {a[0], a[1], Math.min(b[0], ax2) - a[0], a[3]},     // left of it
+            {Math.max(bx2, a[0]), a[1], ax2 - Math.max(bx2, a[0]), a[3]},   // right of it
+            {a[0], a[1], a[2], Math.min(b[1], ay2) - a[1]},     // above it
+            {a[0], Math.max(by2, a[1]), a[2], ay2 - Math.max(by2, a[1])},   // below it
+        };
+        int[] best = null;
+        for (int[] r : parts)
+            if (r[2] > 0 && r[3] > 0 && (best == null || (long) r[2] * r[3] > (long) best[2] * best[3]))
+                best = r;
+        return best != null && 3L * best[2] * best[3] >= (long) a[2] * a[3] ? best : null;
     }
 
     /** The area two rectangles (x, y, w, h) share. */
@@ -2054,24 +2154,62 @@ public final class MobileOverlay {
         c.picked = C_TITLEBAR;
         player.studiodroid.ui.StudioMenu menu = new player.studiodroid.ui.StudioMenu(activity, c);
         String[] choices = {StudioTheme.AUTO, StudioTheme.LIGHT, StudioTheme.DARK};
+        boolean offline = Runtime.offlineMode(activity);
+        boolean pendingSep = false;
+        String pendingCaption = "";
+        boolean hasAnyRow = false;
         for (int i = 0; i < rows.length(); i++) {
             org.json.JSONObject row = rows.optJSONObject(i);
             if (row == null) continue;
             String item = row.optString("item", "");
             if (row.optBoolean("separator")) {
-                menu.separator();
-                String caption = row.optString("caption", "");
-                if (!caption.isEmpty()) menu.caption(caption);
+                pendingSep = hasAnyRow;
+                pendingCaption = row.optString("caption", "");
+                if (offline && ("Roblox".equals(pendingCaption) || "Publish".equals(pendingCaption))) {
+                    pendingCaption = "";
+                }
             } else if (row.optBoolean("theme")) {
+                if (pendingSep) { menu.separator(); pendingSep = false; }
+                if (!pendingCaption.isEmpty()) { menu.caption(pendingCaption); pendingCaption = ""; }
                 int chosen = java.util.Arrays.asList(choices).indexOf(StudioTheme.choice(activity));
                 menu.choice("Theme", new String[] {"Auto", "Light", "Dark"}, Math.max(0, chosen),
                         pick -> sendCommand(activity, "fileitem:theme " + choices[pick]));
+                hasAnyRow = true;
             } else if (!item.isEmpty()) {
+                if (offline && isCloudOnlyFileItem(item))
+                    continue;
+                if (pendingSep) { menu.separator(); pendingSep = false; }
+                if (!pendingCaption.isEmpty()) { menu.caption(pendingCaption); pendingCaption = ""; }
                 menu.item(item, null, () -> sendCommand(activity, "fileitem:" + item));
+                hasAnyRow = true;
             }
         }
         sendCommand(activity, "fileitem:open");   // (closes the Insert or Color menu if one is up)
         menu.show(anchor);
+    }
+
+    /** Cloud-only File menu entries hidden while Offline mode (local files only) is enabled. */
+    private static boolean isCloudOnlyFileItem(String item) {
+        switch (item) {
+            case "Open from Roblox":
+            case "Recent":
+            case "Save to Roblox":
+            case "Save to Roblox with Notes":
+            case "Save to Roblox As":
+            case "Manage Audience":
+            case "Experience Settings":
+            case "Avatar Settings":
+            case "Open Configs":
+            case "Publish":
+            case "Publish As":
+            case "Publish with Notes":
+            case "Save Selection to Roblox":
+            case "Publish to Package":
+            case "Publish as Plugin":
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static void sendCommand(Context activity, String command) {
@@ -2293,6 +2431,11 @@ public final class MobileOverlay {
             lp.topMargin = pictureTop(activity);
             frame.addView(tabStrip, lp);
             tabStrip.setElevation(dp(activity, 2));
+            // A panel or script is placed under the strip where it is laid out (belowStrip): moved (the ribbon opened
+            // or folded), the picture follows once the strip has its new place.
+            tabStrip.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                if (t != ot || b != ob) applyCrop(activity);
+            });
         }
         tabStripKey = key;
         tabStrip.setBackgroundColor(C_TABBAR);
@@ -2378,6 +2521,14 @@ public final class MobileOverlay {
         return bottomToolsShown && contentNotView() && !wideBars(activity) ? dp(activity, TOOLS_DP) : 0;
     }
 
+    /** The tab in front is one of Studio's Luau panels (its lists are ScrollingFrames: StudioInput scrolls them by
+     *  pixels through studiomenu.dll), not a Qt one (Properties, Output: a wheel notch is a line there). */
+    public static boolean luauPanelTab() {
+        String tab = chromeTab;
+        return "toolbox".equals(tab) || "assets".equals(tab) || "assistant".equals(tab) || "comments".equals(tab)
+                || "explorer".equals(tab);
+    }
+
     private static boolean isPanelTab(String tab) {
         return "explorer".equals(tab) || "properties".equals(tab) || "output".equals(tab)
                 || "assistant".equals(tab) || "comments".equals(tab) || "toolbox".equals(tab) || "assets".equals(tab);
@@ -2420,31 +2571,35 @@ public final class MobileOverlay {
         if ("comments".equals(tab)) watchCommentCursor(activity);
     }
 
-    private static boolean commentWatch, commentCursorOn;
+    private static volatile boolean commentWatch, commentCursorOn;
+    /** What the comment cursor file last said (null: not written by this app run yet). */
+    private static volatile Boolean commentCursorWritten;
 
     /** The Comments tab's "Add comment" (or a comment's "reply in place") turns on Studio's comment cursor, which waits
      *  for a click in the place. While the Comments panel is open Studio's action is looked at twice a second: once its
      *  cursor is on the place is shown, where the next tap pins the comment. The touch plugin puts its camera surface
-     *  (a full-view button that took the click) away meanwhile: told through a file of its own, rewritten on every look
-     *  (fill.py hands it to the plugin with each command poll, and takes a file gone stale as off), not the command
-     *  file, which holds one command at a time and lost this one to the tab's or the tap's own. */
+     *  (a full-view button that took the click) away meanwhile: told through a file of its own, written when the state
+     *  changes (fill.py hands it to the plugin with each command poll), not the command file, which holds one command
+     *  at a time and lost this one to the tab's or the tap's own. Rewriting it on every look woke fill.py's watch of
+     *  tmp/ twice a second for nothing.
+     *  While Studio rests (StudioIdle: nobody touched the screen for a while, or the app is away) nothing is asked: the
+     *  look comes back with the next touch or the app's return. Each ask is a request on Studio's UI thread. */
     private static void watchCommentCursor(MainActivity activity) {
         if (commentWatch) return;
         commentWatch = true;
         TOOL_WINDOWS.execute(new Runnable() {
             @Override public void run() {
                 boolean open = openPanels.contains("comments") && !activity.isDestroyed();
-                boolean on = false;
-                if (open) {
-                    org.json.JSONObject r = PluginMenus.ask("qactions addAnnotationAction");
-                    org.json.JSONArray found = r != null ? r.optJSONArray("found") : null;
-                    for (int i = 0; found != null && i < found.length(); i++) {
-                        org.json.JSONObject a = found.optJSONObject(i);
-                        if (a != null && "addAnnotationAction".equals(a.optString("name")) && a.optBoolean("checked"))
-                            on = true;
-                    }
+                if (open && StudioIdle.resting()) {
+                    commentWatch = false;
+                    StudioIdle.onWake(() -> {
+                        if (openPanels.contains("comments") && !activity.isDestroyed()) watchCommentCursor(activity);
+                    });
+                    return;
                 }
-                writeCommentCursor(activity, on);
+                boolean on = open && commentCursorChecked();
+                if (!Boolean.valueOf(on).equals(commentCursorWritten) && writeCommentCursor(activity, on))
+                    commentCursorWritten = on;
                 if (on && !commentCursorOn)
                     handler.post(() -> {
                         if ("comments".equals(chromeTab)) selectTab(activity, "view");
@@ -2459,14 +2614,32 @@ public final class MobileOverlay {
         });
     }
 
-    private static void writeCommentCursor(MainActivity activity, boolean on) {
+    /** Whether Studio's addAnnotationAction is checked. "qchecked" finds that one action by its exact name (and
+     *  keeps it for the next ask); an older studiomenu.dll answers "{}" and is asked with "qactions", which walks
+     *  every Qt object under Studio's windows. */
+    private static boolean commentCursorChecked() {
+        org.json.JSONObject r = PluginMenus.ask("qchecked addAnnotationAction");
+        if (r != null && r.has("checked")) return r.optBoolean("checked");
+        r = PluginMenus.ask("qactions addAnnotationAction");
+        org.json.JSONArray found = r != null ? r.optJSONArray("found") : null;
+        for (int i = 0; found != null && i < found.length(); i++) {
+            org.json.JSONObject a = found.optJSONObject(i);
+            if (a != null && "addAnnotationAction".equals(a.optString("name")) && a.optBoolean("checked"))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean writeCommentCursor(MainActivity activity, boolean on) {
         try {
             File tmp = XServerService.tmpDir(activity);
             File part = new File(tmp, "studio-droid-commentcursor.part");
             Files.write(part.toPath(), (on ? "1\n" : "0\n").getBytes());
             if (!part.renameTo(new File(tmp, "studio-droid-commentcursor"))) throw new IOException("cannot replace it");
+            return true;
         } catch (IOException e) {
             Log.w(TAG, "cannot write the comment cursor state", e);
+            return false;
         }
     }
 
@@ -3176,6 +3349,74 @@ public final class MobileOverlay {
     }
 
     /** Where the picture starts: below the unified header and the selected tab's inline buttons. */
+    private static StudioLoadingIndicator panelLoading;
+    private static String panelLoadingAt;
+    private static volatile boolean panelLoadingWanted;
+
+    /** Studio's three-square loading mark (StudioLoadingIndicator) over the panel's room, below the tab strip, while a
+     *  panel tab waits for Studio to make its panel; drawn at the scale the panel will be, as Studio draws it in it. */
+    private static void showPanelLoading(MainActivity activity, LorieView view, boolean show) {
+        activity.runOnUiThread(() -> {
+            FrameLayout frame = chromeRoot(activity);
+            if (frame == null || view == null) return;
+            panelLoadingWanted = show;
+            boolean up = panelLoading != null && panelLoading.getParent() == frame && panelLoading.getVisibility() == View.VISIBLE;
+            if (!show && !up) return;
+            // (Placed again while it is held over a panel that has just come up: the tools' row goes away with the
+            // panel's arrival, and its room showed black under the mark until it went.)
+            Rect area = new Rect(view.getAvailableRect());
+            area.bottom += toolsBand(activity);
+            int top = belowStrip(view, area.top + (tabStrip != null ? dp(activity, STRIP_DP) : 0));
+            int[] at = new int[2], base = new int[2];
+            view.getLocationInWindow(at);
+            frame.getLocationInWindow(base);
+            int x = at[0] - base[0] + area.left, y = at[1] - base[1] + top, w = area.width(), h = Math.max(1, area.bottom - top);
+            if (panelLoading == null || panelLoading.getParent() != frame) {
+                if (panelLoading != null && panelLoading.getParent() instanceof ViewGroup)
+                    ((ViewGroup) panelLoading.getParent()).removeView(panelLoading);
+                panelLoading = new StudioLoadingIndicator(activity);
+                panelLoading.setClickable(true);   // (taps wait for the panel; they are not the place's)
+                panelLoading.setElevation(dp(activity, 1));
+                frame.addView(panelLoading, new FrameLayout.LayoutParams(w, h));
+                panelLoadingAt = null;
+            }
+            String place = x + " " + y + " " + w + " " + h;
+            if (!place.equals(panelLoadingAt)) {
+                panelLoadingAt = place;
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h, Gravity.TOP | Gravity.START);
+                lp.leftMargin = x;
+                lp.topMargin = y;
+                panelLoading.setLayoutParams(lp);
+            }
+            boolean dark = themeDark == null || themeDark;
+            int[] size = toolSize;
+            // The panel is drawn as wide as the room: so many phone pixels per Studio pixel (its window less its edges).
+            float scale = size != null && size[0] > 100 ? w / (float) (size[0] - 2) : dp(activity, 1);
+            panelLoading.configure(dark, dark ? 0xFF191A1F : 0xFFF7F7F8, scale);
+            if (show) {
+                if (panelLoading.getVisibility() != View.VISIBLE) panelLoading.setVisibility(View.VISIBLE);
+                return;
+            }
+            // Kept a moment over a panel that has just come up: Studio paints it 1-1.5 s after it is made, black until
+            // then. A tab left meanwhile takes it away at once.
+            boolean leftTab = !isPanelTab(chromeTab);
+            panelLoading.postDelayed(() -> {
+                if (!panelLoadingWanted && panelLoading != null) panelLoading.setVisibility(View.GONE);
+            }, leftTab ? 0 : 2000);
+        });
+    }
+
+    /** The tab strip's bottom edge in the picture view's coordinates (where it is laid out now), or FALLBACK while
+     *  there is no strip or it has not been laid out yet. */
+    private static int belowStrip(View view, int fallback) {
+        View strip = tabStrip;
+        if (strip == null || strip.getHeight() <= 0 || strip.getVisibility() != View.VISIBLE || view == null) return fallback;
+        int[] at = new int[2], base = new int[2];
+        strip.getLocationInWindow(at);
+        view.getLocationInWindow(base);
+        return at[1] - base[1] + strip.getHeight();
+    }
+
     private static int pictureTop(MainActivity activity) {
         return dp(activity, TOP_DP + nameDp()) + Math.max(0, lastToolsInset);
     }
@@ -3227,10 +3468,14 @@ public final class MobileOverlay {
             return;
         }
         if (isPanelTab(tab)) openPanels.add(tab);
-        if ("assistant".equals(tab)) openAssistant();
-        if ("comments".equals(tab)) openStudioPanel("comments", "Comments");
-        if ("toolbox".equals(tab)) openStudioPanel("toolbox", "Toolbox");
-        if ("assets".equals(tab)) openStudioPanel("asset manager", "Asset Manager");
+        if (!"explorer".equals(tab) && !"properties".equals(tab) && !"output".equals(tab)) {
+            // Opened by Studio's action now, maybe from closed (fill.py makes these only once they are first shown):
+            // its last place in the strip is not shown before Studio has it up again. Shown at once, it was a
+            // black screen for a second and a half on the POCO F1 (2026-11-21).
+            String prefix = panelName(tab) + " ";
+            toolRects.keySet().removeIf(k -> k.startsWith(prefix));
+        }
+        reopenStudioPanel(tab);
         selectTab(activity, tab);
     }
 
@@ -3264,6 +3509,14 @@ public final class MobileOverlay {
         updateTabStrip(activity);
     }
 
+    /** Studio's panel for TAB opened through its action, if it is one of those (not Explorer, Properties, Output). */
+    private static void reopenStudioPanel(String tab) {
+        if ("assistant".equals(tab)) openAssistant();
+        else if ("comments".equals(tab)) openStudioPanel("comments", "Comments");
+        else if ("toolbox".equals(tab)) openStudioPanel("toolbox", "Toolbox");
+        else if ("assets".equals(tab)) openStudioPanel("asset manager", "Asset Manager");
+    }
+
     /** One of Studio's panels opened, unless it is open: Studio makes it with its checkable View action, the one whose
      *  text is TEXT ("Comments", "Toolbox", "Asset Manager"; the mobile layout has no menu for them), found
      *  among the actions matching SEARCH. Queued ahead of the tab's "tool show", as openAssistant. */
@@ -3278,6 +3531,11 @@ public final class MobileOverlay {
                     if (!action.optBoolean("checked")) {
                         String name = action.optString("name");
                         PluginMenus.ask("qaction " + (name.isEmpty() ? text : name));
+                        // Until Studio has made it (the panel up, wherever its saved layout puts it), the tab's
+                        // "tool show" queued behind this waits. Asked at once, the DLL floated the panel while the
+                        // plugin was still making it (6 s in a new Studio on the POCO F1), and Studio's own restore,
+                        // done after, left it closed: a black tab. (The action reads checked at once: no sign.)
+                        waitPanel(text, 12000);
                     }
                     break;
                 }
@@ -3293,9 +3551,27 @@ public final class MobileOverlay {
             org.json.JSONObject r = PluginMenus.ask("qactions toggleAssistantDockAction");
             org.json.JSONArray found = r != null ? r.optJSONArray("found") : null;
             org.json.JSONObject action = found != null ? found.optJSONObject(0) : null;
-            if (action != null && !action.optBoolean("checked"))
+            if (action != null && !action.optBoolean("checked")) {
                 PluginMenus.ask("qaction toggleAssistantDockAction");
+                waitPanel("Assistant", 12000);
+            }
         });
+    }
+
+    /** Waits (on TOOL_WINDOWS) until Studio's panel NAME is up (studiomenu.dll finds it shown; "tool move 0 0" moves
+     *  nothing), MS at most. */
+    private static void waitPanel(String name, long ms) {
+        long end = android.os.SystemClock.uptimeMillis() + ms;
+        while (android.os.SystemClock.uptimeMillis() < end) {
+            org.json.JSONObject r = PluginMenus.ask("tool move 0 0 " + name);
+            // (Its rectangle: shown, floating or docked, wherever Studio put it.)
+            if (r != null && r.optJSONArray("rect") != null) return;
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
     }
 
     private static void ribbonCell(MainActivity activity, LinearLayout row, String icon, String label, String key,
