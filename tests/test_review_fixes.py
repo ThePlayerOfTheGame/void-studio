@@ -51,7 +51,8 @@ class ChromeTests(unittest.TestCase):
         main = (ROOT / 'lorie/src/main/java/com/termux/x11/MainActivity.java').read_text()
         self.assertIn('if (hook != null) hook.test(false);', main)
         home = (ROOT / 'studio/src/main/java/player/studiodroid/home/HomeActivity.java').read_text()
-        self.assertIn('"Return to Studio or open the terminal."', home)
+        self.assertIn('"Return to Studio"', home)
+        self.assertIn('"Terminal", "Close Studio"', home)
         self.assertIn('new Intent(this, TerminalActivity.class)\n                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP)', home)
         manifest = (ROOT / 'studio/src/main/AndroidManifest.xml').read_text()
         term_block = manifest[manifest.index('TerminalActivity'):manifest.index('PlacesActivity')]
