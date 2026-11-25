@@ -853,6 +853,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
             + ('settings away %s\n' % (SETTINGS['kind'] or 'studio') if SETTINGS['away'] and SETTINGS['id'] else '')
             + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
             + ('sel %s\n' % PLUGIN_STATE['sel'] if PLUGIN_STATE['sel'] and not PLAY and not TESTING else '')
+            + ('selscript 1\n' if PLUGIN_STATE['selscript'] and not PLAY and not TESTING else '')
             + ('snap %s\n' % PLUGIN_STATE['snap'] if PLUGIN_STATE['snap'] and not PLAY and not TESTING else '')
             + ('people %s\n' % PLUGIN_STATE['people'] if PLUGIN_STATE['people'] and not PLAY and not TESTING else '')
             + ('published\n' if PLUGIN_STATE['published'] and not PLAY and not TESTING else '')
@@ -1153,7 +1154,7 @@ class MobileFit:
 CAMERA_ZOOM = 0.0
 # The touch plugin's selection name and snap settings ("1 1 1 45": move on, step, rotate on, step), for the app's
 # name bar and Snap button; a change wakes the main loop so the report follows at once.
-PLUGIN_STATE = {'sel': '', 'snap': '', 'people': '', 'published': False}
+PLUGIN_STATE = {'sel': '', 'selscript': False, 'snap': '', 'people': '', 'published': False}
 STATE_EVENT = threading.Event()
 # Lua-drawn dialogs and Assistant Settings use Studio's Largest text preference.
 # Restore it outside these surfaces; Explorer has fixed-height rows that clip it.
@@ -1355,6 +1356,7 @@ class ModeHandler(BaseHTTPRequestHandler):
         elif self.path.startswith('/state?'):
             q = parse_qs(self.path[7:], keep_blank_values=True)
             PLUGIN_STATE['sel'] = ' '.join(q.get('sel', [''])[0].split())[:120]
+            PLUGIN_STATE['selscript'] = q.get('selscript', [''])[0] == '1'
             snap = q.get('snap', [''])[0]
             if re.fullmatch(r'[01] [0-9.]+ [01] [0-9.]+', snap):
                 PLUGIN_STATE['snap'] = snap
@@ -1794,7 +1796,7 @@ def arrange_script_window(target, phone_w, screen, active):
         W, H = script_area(target, phone_w, TOOL_WINDOW['k'] if stacked and TOOL_WINDOW['k'] else panel_scale())
         W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
         # Its place in the panel strip, right of Studio's window (the 3D view is never under it), after the panels.
-        sx, sy = strip_place(len(TOOL_PANELS)) if stacked else (6, 4)
+        sx, sy = strip_place(SCRIPT_SLOT) if stacked else (6, 4)
         if stacked and H + SCRIPT_CHROME[1] > TOOL_WINDOW['row'] - 8:
             # As tall as one row of the strip at most: smaller, the same shape (the app shows it as large).
             f = (TOOL_WINDOW['row'] - 8 - SCRIPT_CHROME[1]) / max(1, H)
@@ -1925,6 +1927,16 @@ def script_window(w):
 # The app's panel tabs: Studio's own dock panels, by caption (Comments: Studio's notes pinned in a published place).
 TOOL_PANELS = ('Explorer', 'Properties', 'Output', 'Assistant', 'Comments', 'Toolbox', 'Asset Manager',
                'Animation Editor', 'Accessory Fitting Tool')
+# Strip slot (0..6) per panel, mirrored by MobileOverlay.panelPlace. Animation Editor shares slot 4 with Comments
+# and Accessory Fitting Tool shares slot 6 with Asset Manager so all panels + the script window (SCRIPT_SLOT = 7)
+# stay in 4 columns (<= STRIP_MAX) and leave Studio's main window full width in landscape. MobileOverlay hides the
+# peer before opening a shared-slot panel so they never occupy the same window slot simultaneously.
+PANEL_SLOTS = {
+    'Explorer': 0, 'Properties': 1, 'Output': 2,
+    'Assistant': 3, 'Comments': 4, 'Toolbox': 5, 'Asset Manager': 6,
+    'Animation Editor': 4, 'Accessory Fitting Tool': 6,
+}
+SCRIPT_SLOT = 7
 # Panels made in the strip only once the app has shown them (studiomenu.dll "tool lazypark"); until then Studio's own
 # open one is closed. Floated at every start with the rest, the Toolbox made its Creator Store web view: a WebView2
 # browser that took ~1.4 GB and swapped the POCO F1 for a minute as the place appeared (2026-11-21), and each of these
@@ -2063,10 +2075,10 @@ def park_tool_windows(size):
     beside the 3D view as it starts). They stay there: the app's tabs only choose which one it shows."""
     try:
         combined = combined_panels()
-        for i, name in enumerate(TOOL_PANELS):
+        for name in TOOL_PANELS:
             if name in combined:
                 continue   # (the app's: one window for both, "tool combine")
-            x, y = strip_place(i)
+            x, y = strip_place(PANEL_SLOTS[name])
             w, h = panel_window_size(name, size)
             MENUS.ask('tool %s %d %d %d %d %s' % ('lazypark' if name in LAZY_PANELS else 'park', x, y, w, h, name),
                       timeout=6)
@@ -2120,7 +2132,7 @@ def strip_layout(m, height, remember=False):
     k = max(k, target[0] / PANEL_MAX_W)
     W, H = round(target[0] / k), round(target[1] / k)
     slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
-    cols = -(-(len(TOOL_PANELS) + 1) // STRIP_ROWS)
+    cols = -(-(SCRIPT_SLOT + 1) // STRIP_ROWS)
     # Spaced for the phone's other shape too (STRIP_SLOTS): the strip keeps its width when the phone turns.
     shape = 'wide' if target[0] > target[1] else 'tall'
     if remember:

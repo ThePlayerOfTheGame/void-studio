@@ -333,7 +333,7 @@ LEAN_KEEP='Ribbon StartPage ExplorerPlugin PropertiesPlugin Footer SystemMenu Lo
 CancellableDialog ModerationDialog Notifications ConnectionIndicator DeviceSimulatorToolbar
 HotModuleReplacement TransformDragger SelectDragger MoveDragger ScaleDragger RotateDragger
 StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant PluginManagement AssetManager
-PlaceAnnotations'
+PlaceAnnotations AnimationClipEditor LayeredClothingEditor'
 lean_plugins() {
     local dir="$1" stash="$1/.studio-droid-lean-plugins"
     local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"

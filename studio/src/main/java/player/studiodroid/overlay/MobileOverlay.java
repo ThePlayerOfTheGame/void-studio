@@ -347,6 +347,7 @@ public final class MobileOverlay {
      * the ribbon's buttons give way to its two steppers ("snap" lines of fill.py's report, "act:snap" commands). */
     private static boolean snapMode, snapMoveOn = true, snapRotOn = true;
     private static String snapMove = "1", snapRot = "45", selName;
+    private static boolean selScript;
     private static LinearLayout chromeSnapRow;
     private static final TextView[] snapValues = new TextView[2];
     private static View chromeToolsRow;
@@ -486,10 +487,11 @@ public final class MobileOverlay {
         MainActivity.foregroundHook = StudioIdle::foreground;
         MainActivity.destroyHook = MobileOverlay::detach;
         com.termux.x11.LorieApp.trimMemoryHook = MobileOverlay::onTrimMemory;
-        // Never while one of Studio's dialogs is up: resting tells Qt the app is inactive, and the first click on
-        // an inactive app only activates it, so a tap on the dialog did nothing (POCO F1, 2026-11-12).
-        StudioIdle.editing = () -> enabled && !signingIn && uiReady && !playReady && !playStarting
-                && !DialogTaps.active() && !PluginMenus.showing();
+        // Never while a place is opening, at Home, or while one of Studio's dialogs is up: resting tells Qt the app is
+        // inactive and paces PRoot (which stalled place loads for minutes until the user touched the screen, emulator
+        // 2026-11-25), and the first click on an inactive app only activates it (POCO F1, 2026-11-12).
+        StudioIdle.editing = () -> enabled && !signingIn && uiReady && opening == null && !atHome
+                && !playReady && !playStarting && !DialogTaps.active() && !PluginMenus.showing();
     }
 
     /** Set the colours for the current theme and tell the plugin (StudioTheme.record). True when it changed. */
@@ -755,6 +757,7 @@ public final class MobileOverlay {
             handler.post(() -> applyCrop(activity));
         } else {
             controls.cancel();
+            view.setCodeInput(false);
             view.setCursorHidden(false);
             view.setCrop(0, 0, 0, 0, new android.graphics.Rect());
             setResolution(activity, null);
@@ -1690,7 +1693,7 @@ public final class MobileOverlay {
         int[] behind = null;   // the place's 3D view under a dialog (fill.py "behind"), for its dimmed backdrop
         String panel = null;
         String dialogInfo = null, sel = null, snapLine = null, people = null;
-        boolean published = false, pluginsLoading = false;
+        boolean published = false, pluginsLoading = false, scriptSelected = false;
         String tabs = null;
         int[] tool = null;
         boolean settingsReading = false, settingsBehind = false;
@@ -1721,6 +1724,10 @@ public final class MobileOverlay {
             }
             if (line.startsWith("sel ")) {   // the selection's name (the touch plugin, through fill.py)
                 sel = line.substring(4).trim();
+                continue;
+            }
+            if (line.equals("selscript 1")) {   // the single selected instance is a LuaSourceContainer
+                scriptSelected = true;
                 continue;
             }
             if (line.startsWith("snap ")) {
@@ -1862,7 +1869,7 @@ public final class MobileOverlay {
         if (dialog && !settingsRead && !waiting && ("toolbox".equals(chromeTab) || "assets".equals(chromeTab)))
             selectTab(activity, "view");
         scriptTabsText = tabs;
-        takePluginState(sel, snapLine);
+        takePluginState(activity, sel, scriptSelected, snapLine);
         takePeople(activity, people, published);
         if (scriptShownNow != null) {
             long now = android.os.SystemClock.uptimeMillis();
@@ -2227,6 +2234,7 @@ public final class MobileOverlay {
             openingLeft = false;
             openingReadySince = 0;
             pluginsWaitSince = 0;
+            if (opening != null) StudioIdle.touched();   // wake Studio immediately while loading a place
         }
         if (opening != null && (home || !uiReady))
             openingLeft = true;
@@ -2583,6 +2591,7 @@ public final class MobileOverlay {
 
     /** The phone turned: the bars laid out for it (the activity handles the change itself, so it is not recreated). */
     private static void rotated() {
+        StudioIdle.touched();   // rotating counts as user activity so Studio doesn't stay paced during relayout
         MainActivity activity = themeActivity;
         if (activity == null || activity.isDestroyed() || !enabled || signingIn) return;
         boolean wide = wideBars(activity);
@@ -3104,9 +3113,18 @@ public final class MobileOverlay {
         if ("comments".equals(tab)) return 4;
         if ("toolbox".equals(tab)) return 5;
         if ("assets".equals(tab)) return 6;
-        if ("animation".equals(tab)) return 7;
-        if ("accessory".equals(tab)) return 8;
+        if ("animation".equals(tab)) return 4;   // shares slot 4 with Comments (kept in 4 columns for landscape)
+        if ("accessory".equals(tab)) return 6;   // shares slot 6 with Asset Manager
         return 2;
+    }
+
+    /** Another panel tab that shares TAB's strip slot (hidden before TAB opens so their windows never overlap). */
+    private static String sharedSlotPeer(String tab) {
+        if ("animation".equals(tab)) return "comments";
+        if ("comments".equals(tab)) return "animation";
+        if ("accessory".equals(tab)) return "assets";
+        if ("assets".equals(tab)) return "accessory";
+        return null;
     }
 
     /** What the screen shows: "view" (the place, or the script Studio has in front), a panel, the output. */
@@ -4707,9 +4725,11 @@ public final class MobileOverlay {
     /** The ribbon's Comments button is shown (a published place: Studio's Comments need one). */
     private static boolean commentsShown;
 
-    /** The plugin's selection and snap report ("sel NAME", "snap MOVEON MOVE ROTON ROT"): the bars that show them. */
-    private static void takePluginState(String sel, String snapLine) {
+    /** The plugin's selection and snap report ("sel NAME", "selscript 1", "snap MOVEON MOVE ROTON ROT"): the bars that show them. */
+    private static void takePluginState(MainActivity activity, String sel, boolean scriptSelected, String snapLine) {
         selName = sel == null || sel.isEmpty() ? null : sel;
+        boolean scriptChanged = selScript != scriptSelected;
+        selScript = scriptSelected;
         if (snapLine != null) {
             String[] f = snapLine.split("\\s+");
             if (f.length == 4) {
@@ -4720,6 +4740,7 @@ public final class MobileOverlay {
             }
         }
         updateNameAndSnap();
+        if (scriptChanged) updateChrome(activity);
     }
 
     private static void setTextIfChanged(TextView view, CharSequence text) {
@@ -5114,10 +5135,21 @@ public final class MobileOverlay {
         applyCrop(activity);
     }
 
+    private static void clearSharedSlotPeer(String tab) {
+        String peer = sharedSlotPeer(tab);
+        if (peer == null) return;
+        openPanels.remove(peer);
+        String peerName = panelName(peer);
+        String prefix = peerName + " ";
+        toolRects.keySet().removeIf(k -> k.startsWith(prefix));
+        TOOL_WINDOWS.execute(() -> PluginMenus.ask("tool hide " + peerName));
+    }
+
     private static void onPanelButton(MainActivity activity, String tab) {
         // Over Studio Settings the button brings its panel in front (Settings stays open behind it), open or not.
         if (settingsFront()) {
             leaveSettings(activity);
+            clearSharedSlotPeer(tab);
             if (isPanelTab(tab)) openPanels.add(tab);
             selectTab(activity, tab);
             return;
@@ -5128,6 +5160,7 @@ public final class MobileOverlay {
             closePanelTab(activity, tab);
             return;
         }
+        clearSharedSlotPeer(tab);
         if (isPanelTab(tab)) openPanels.add(tab);
         if (!"explorer".equals(tab) && !"properties".equals(tab) && !"output".equals(tab)) {
             // Opened by Studio's action now, maybe from closed (fill.py makes these only once they are first shown):
@@ -5173,42 +5206,47 @@ public final class MobileOverlay {
     /** Studio's panel for TAB opened through its action, if it is one of those (not Explorer, Properties, Output). */
     private static void reopenStudioPanel(String tab) {
         if ("assistant".equals(tab)) openAssistant();
-        else if ("comments".equals(tab)) openStudioPanel("comments", "Comments");
-        else if ("toolbox".equals(tab)) openStudioPanel("toolbox", "Toolbox");
-        else if ("assets".equals(tab)) openStudioPanel("asset manager", "Asset Manager");
+        else if ("comments".equals(tab)) openStudioPanel("comments", "Comments", tab);
+        else if ("toolbox".equals(tab)) openStudioPanel("toolbox", "Toolbox", tab);
+        else if ("assets".equals(tab)) openStudioPanel("asset manager", "Asset Manager", tab);
         else if ("animation".equals(tab)) openAnimationEditor();
-        else if ("accessory".equals(tab)) openStudioAction("layeredClothingEditorAction", "Accessory Fitting Tool");
+        else if ("accessory".equals(tab)) openStudioAction("layeredClothingEditorAction", "Accessory Fitting Tool", tab);
     }
 
     /** Studio's Animation Editor (its Clip Editor, Avatar > Animation Editor on a desktop): the built-in
      *  AnimationClipEditor plugin's panel, opened with Studio's own action. The plugin loads lazily: the first press
      *  of a session left the action checked and no panel (emulator, 2026-11-25), and pressed off and on again its
-     *  panel came up. So if it does not appear, it is pressed twice more. */
+     *  panel came up. So if it does not appear, it is pressed twice more. Aborts promptly if the user leaves the tab. */
     private static void openAnimationEditor() {
         TOOL_WINDOWS.execute(() -> {
             String name = "Animation Editor";
-            if (!pressStudioAction("animationEditorAction")) return;
-            if (waitPanel(name, 5000)) return;
+            if (!"animation".equals(chromeTab) || !pressStudioAction("animationEditorAction")) return;
+            if (waitPanel(name, 5000, "animation") || !"animation".equals(chromeTab)) return;
             // Pressed off, the plugin makes its panel (closed); pressed on again ~2 s later, it shows it. Off and on at
             // once left it checked and still without a panel (emulator, 2026-11-25).
             org.json.JSONObject r = PluginMenus.ask("qchecked animationEditorAction");
             if (r != null && r.optBoolean("checked")) {
                 PluginMenus.ask("qaction animationEditorAction");
-                try {
-                    Thread.sleep(2500);
-                } catch (InterruptedException e) {
-                    return;
+                long until = android.os.SystemClock.uptimeMillis() + 2500;
+                while (android.os.SystemClock.uptimeMillis() < until) {
+                    if (!"animation".equals(chromeTab)) return;
+                    try {
+                        Thread.sleep(250);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
                 }
             }
+            if (!"animation".equals(chromeTab)) return;
             PluginMenus.ask("qaction animationEditorAction");
-            waitPanel(name, 12000);
+            waitPanel(name, 12000, "animation");
         });
     }
 
     /** Studio's panel NAME opened with its checkable action ACTION (an objectName), unless it is open. */
-    private static void openStudioAction(String action, String name) {
+    private static void openStudioAction(String action, String name, String tab) {
         TOOL_WINDOWS.execute(() -> {
-            if (pressStudioAction(action)) waitPanel(name, 12000);
+            if (pressStudioAction(action)) waitPanel(name, 12000, tab);
         });
     }
 
@@ -5230,6 +5268,7 @@ public final class MobileOverlay {
      *  Configuration: an Accessory made with the Accessory Fitting Tool goes up as an avatar item, a model as a
      *  model). Online only; Studio dims the action with nothing selected. */
     private static void uploadSelection(MainActivity activity) {
+        if (playReady || playStarting) return;
         if (Runtime.offlineMode(activity)) {
             android.widget.Toast.makeText(activity, "Uploading to Roblox needs Online mode (Places > Go Online).",
                     android.widget.Toast.LENGTH_LONG).show();
@@ -5238,8 +5277,9 @@ public final class MobileOverlay {
         TOOL_WINDOWS.execute(() -> {
             org.json.JSONObject r = PluginMenus.ask("qactions publishSelectionToRobloxAction");
             org.json.JSONArray found = r != null ? r.optJSONArray("found") : null;
-            boolean pressed = found != null && found.length() > 0
-                    && PluginMenus.ask("qaction publishSelectionToRobloxAction") != null;
+            org.json.JSONObject act = found != null && found.length() > 0
+                    ? PluginMenus.ask("qaction publishSelectionToRobloxAction") : null;
+            boolean pressed = act != null && act.optBoolean("ok");
             if (!pressed)
                 activity.runOnUiThread(() -> android.widget.Toast.makeText(activity,
                         "Select the accessory (or model) to upload first.", android.widget.Toast.LENGTH_LONG).show());
@@ -5249,7 +5289,7 @@ public final class MobileOverlay {
     /** One of Studio's panels opened, unless it is open: Studio makes it with its checkable View action, the one whose
      *  text is TEXT ("Comments", "Toolbox", "Asset Manager"; the mobile layout has no menu for them), found
      *  among the actions matching SEARCH. Queued ahead of the tab's "tool show", as openAssistant. */
-    private static void openStudioPanel(String search, String text) {
+    private static void openStudioPanel(String search, String text, String tab) {
         TOOL_WINDOWS.execute(() -> {
             org.json.JSONObject r = PluginMenus.ask("qactions " + search);
             org.json.JSONArray found = r != null ? r.optJSONArray("found") : null;
@@ -5264,7 +5304,7 @@ public final class MobileOverlay {
                         // "tool show" queued behind this waits. Asked at once, the DLL floated the panel while the
                         // plugin was still making it (6 s in a new Studio on the POCO F1), and Studio's own restore,
                         // done after, left it closed: a black tab. (The action reads checked at once: no sign.)
-                        waitPanel(text, 12000);
+                        waitPanel(text, 12000, tab);
                     }
                     break;
                 }
@@ -5282,16 +5322,17 @@ public final class MobileOverlay {
             org.json.JSONObject action = found != null ? found.optJSONObject(0) : null;
             if (action != null && !action.optBoolean("checked")) {
                 PluginMenus.ask("qaction toggleAssistantDockAction");
-                waitPanel("Assistant", 12000);
+                waitPanel("Assistant", 12000, "assistant");
             }
         });
     }
 
     /** Waits (on TOOL_WINDOWS) until Studio's panel NAME is up (studiomenu.dll finds it shown; "tool move 0 0" moves
-     *  nothing), MS at most. */
-    private static boolean waitPanel(String name, long ms) {
+     *  nothing), MS at most, or until the user leaves TAB. */
+    private static boolean waitPanel(String name, long ms, String tab) {
         long end = android.os.SystemClock.uptimeMillis() + ms;
         while (android.os.SystemClock.uptimeMillis() < end) {
+            if (tab != null && !tab.equals(chromeTab)) return false;
             org.json.JSONObject r = PluginMenus.ask("tool move 0 0 " + name);
             // (Its rectangle: shown, floating or docked, wherever Studio put it.)
             if (r != null && r.optJSONArray("rect") != null) return true;
@@ -5389,6 +5430,14 @@ public final class MobileOverlay {
         insertLp.setMargins(dp(activity, 2), 0, dp(activity, 2), 0);
         row.addView(insert, insertLp);
         ribbonCells.add(new Object[] {insert, "insert"});
+        // Contextual Open Script button: shown whenever a single LuaSourceContainer is selected (mobile disables
+        // double-click, so tapping a script in Explorer selects or renames it instead of opening it).
+        ribbonCell(activity, row, "script", "Edit", "openscript", v -> {
+            if (playReady || playStarting) return;
+            if (!"view".equals(chromeTab)) selectTab(activity, "view");
+            sendCommand(activity, "openselscript");
+        });
+        row.getChildAt(row.getChildCount() - 1).setVisibility(selScript && !playReady && !playStarting ? View.VISIBLE : View.GONE);
         ribbonLine(activity, row);
         ribbonAct(activity, row, "new", "Part", "parts");
         ribbonAct(activity, row, "material", "Material", "material");
@@ -5753,6 +5802,7 @@ public final class MobileOverlay {
             case "animation": path = "Ribbon/Dark/Large/AnimationEditor"; break;
             case "accessory": path = "Ribbon/Dark/Large/AccessoryFittingTool"; break;
             case "upload": path = "InsertableObjects/Dark/Standard/PublishService"; break;
+            case "script": path = "InsertableObjects/Dark/Standard/Script"; break;
             default:
                 path = "WidgetIcons/Dark/Standard/" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
         }
@@ -5870,6 +5920,11 @@ public final class MobileOverlay {
             } else if ("act".equals(key) || "snap".equals(key) || "insert".equals(key)) {
                 // Edit actions: dimmed only while a test starts. On either side they go to that side's plugin.
                 cell.setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
+            } else if ("upload".equals(key)) {
+                cell.setAlpha(test ? C_DISABLED : 1f);
+            } else if ("openscript".equals(key)) {
+                int want = selScript && !test ? View.VISIBLE : View.GONE;
+                if (cell.getVisibility() != want) cell.setVisibility(want);
             } else if ("play".equals(key)) {
                 ((ImageView) cell.getChildAt(0)).setImageBitmap(studioIcon(activity, test && !chromePaused ? "pause" : "playbig"));
                 ((TextView) cell.getChildAt(1)).setText(test && !chromePaused ? "Pause" : test ? "Resume" : "Play");

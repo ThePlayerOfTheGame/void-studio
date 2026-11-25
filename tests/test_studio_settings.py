@@ -48,6 +48,9 @@ class StudioSettingsTests(unittest.TestCase):
         script = (ROOT / 'studio/src/main/assets/scripts/studio.sh').read_text()
         self.assertRegex(script, r'AnimationClipEditor\.rbxm[|)][^\n]*continue')
         self.assertRegex(script, r'LayeredClothingEditor\.rbxm[|)][^\n]*continue')
+        lean = script[script.index("LEAN_KEEP='"):script.index("'", script.index("LEAN_KEEP='") + 11)]
+        self.assertIn('AnimationClipEditor', lean)
+        self.assertIn('LayeredClothingEditor', lean)
 
     def test_mobile_profile_keeps_the_explorer_plugin(self):
         # The EXPLORER tab is Studio's own Explorer in a window (fill.py tool_window_step).

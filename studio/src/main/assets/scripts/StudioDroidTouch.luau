@@ -1486,6 +1486,9 @@ function insertClass(className)
 	if not ok or not object then say("Cannot insert " .. className, "alert"); return end
 	record("Insert " .. className, function() object.Parent = insertionParent() end)
 	selectInserted(object)
+	if object:IsA("LuaSourceContainer") and object.Parent then
+		task.defer(function() pcall(function() plugin:OpenScript(object) end) end)
+	end
 	insertMenu.Visible = false
 end
 for k, className in { "Part", "Model", "Folder", "Script", "LocalScript", "RemoteEvent" } do
@@ -1572,7 +1575,12 @@ function insertObject(className)
 		placeAhead(object)
 	end
 	record("Insert " .. className, function() object.Parent = parent end)
-	if object.Parent then selectInserted(object) end
+	if object.Parent then
+		selectInserted(object)
+		if object:IsA("LuaSourceContainer") then
+			task.defer(function() pcall(function() plugin:OpenScript(object) end) end)
+		end
+	end
 	objectMenu.Visible = false
 end
 -- The menu's first page: what people insert most as tiles, then the rest of the usual objects by kind. It is
@@ -3380,6 +3388,7 @@ end
 function reportState()
 	local list = selected()
 	local sel = #list == 1 and list[1].Name or (#list > 1 and (#list .. " selected") or "")
+	local selScript = (#list == 1 and list[1]:IsA("LuaSourceContainer")) and "1" or "0"
 	local snap = string.format("%d %s %d %s", Dragger.LinearSnapEnabled and 1 or 0, nice(Dragger.LinearSnapIncrement),
 		Dragger.AngleSnapEnabled and 1 or 0, nice(Dragger.AngleSnapIncrement))
 	-- Who is in the session: in Team Create each collaborator is a Player of the edit DataModel (none in a place
@@ -3396,12 +3405,13 @@ function reportState()
 	end)
 	local who = table.concat(people, ";")
 	local published = game.PlaceId ~= 0 and "1" or "0"   -- Studio's Comments (the app's button) need a place on Roblox
-	local key = sel .. "\n" .. snap .. "\n" .. who .. "\n" .. published
+	local key = sel .. "\n" .. selScript .. "\n" .. snap .. "\n" .. who .. "\n" .. published
 	if key == reportedState then return end
 	reportedState = key
 	task.spawn(pcall, function()
 		local http = game:GetService("HttpService")
-		http:GetAsync("http://127.0.0.1:8791/state?sel=" .. http:UrlEncode(sel) .. "&snap=" .. http:UrlEncode(snap)
+		http:GetAsync("http://127.0.0.1:8791/state?sel=" .. http:UrlEncode(sel) .. "&selscript=" .. selScript
+			.. "&snap=" .. http:UrlEncode(snap)
 			.. "&people=" .. http:UrlEncode(who) .. "&published=" .. published, true)
 	end)
 end
@@ -4859,6 +4869,13 @@ elseif plugin then
 								if close then doc:CloseAsync() else plugin:OpenScript(s) end
 								break
 							end
+						end
+					elseif cmd == "openselscript" then
+						-- Reopen a closed script selected in Explorer (mobile disables double-click so tapping a script
+						-- in Explorer selects or renames it instead of opening it).
+						local list = Selection:Get()
+						if #list == 1 and list[1]:IsA("LuaSourceContainer") then
+							plugin:OpenScript(list[1])
 						end
 					elseif cmd == "closescript" then
 						-- Back to the 3D view: close the open script tabs (Studio keeps unsaved edits in the place).
