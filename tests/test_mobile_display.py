@@ -673,6 +673,27 @@ class PlayViewTests(unittest.TestCase):
             self.assertEqual(fill.play_view(both, client=False).id, 9)
             self.assertEqual(fill.play_view(both, client=True).id, 4)
 
+    def test_client_server_client_ignores_combined_explorer_and_preplay_edit_surface(self):
+        with patch.object(fill, 'CLIENT_SURFACE', [None]), \
+             patch.object(fill, 'EDIT_SURFACE', [9]), \
+             patch.dict(fill.TOOL_WINDOW, {'size': (364, 635), 'row': 648}):
+            explorer = window(360, 310, x=0, y=24, id=2)   # combined Explorer D3D surface under 24 px title bar
+            edit_or_server = window(994, 1164, x=3, y=69, id=9)
+            client = window(807, 1140, x=96, y=102, id=4)
+            # During playstarting (record=False), the lone Edit surface must not be saved as CLIENT_SURFACE.
+            self.assertEqual(fill.play_view([explorer, edit_or_server], record=False).id, 9)
+            self.assertIsNone(fill.CLIENT_SURFACE[0])
+            # Once Play starts with Explorer combined, Explorer is filtered out so Client is recorded cleanly.
+            self.assertEqual(fill.play_view([explorer, client], [1080, 1470], client=True, record=True).id, 4)
+            self.assertEqual(fill.CLIENT_SURFACE[0], 4)
+            # Client -> Server -> Client returns Server then Client accurately.
+            all_three = [explorer, edit_or_server, client]
+            self.assertEqual(fill.play_view(all_three, [1080, 1470], client=False, record=True).id, 9)
+            self.assertEqual(fill.play_view(all_three, [1080, 1470], client=True, record=True).id, 4)
+            # Even if CLIENT_SURFACE were absent, EDIT_SURFACE is excluded so Client wins over Server.
+            fill.CLIENT_SURFACE[0] = None
+            self.assertEqual(fill.play_view(all_three, [1080, 1260], client=True, record=True).id, 4)
+
 
 class CommentCursorTests(unittest.TestCase):
     def test_state_follows_file_and_unchanged_state_does_not_expire(self):

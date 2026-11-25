@@ -303,6 +303,55 @@ class ControlBridgeTests(unittest.TestCase):
                                'stick': [0, 800, 100, 100], 'jump': [0, 0, 0, 0], 'blocks': [], 'grips': grips})
         self.assertEqual(len(self.controls.layout['grips']), 96)
 
+    def test_server_http_layout_and_camera_work_offline_without_mcp(self):
+        import threading, time
+        self.controls.mode_changed(True)
+        # Offline Client has no MCP layout yet -> not ready.
+        self.assertFalse(self.controls.ready())
+        # Server plugin publishes its own layout over HTTP.
+        self.controls.publish({'mode': 'server', 'screen': [954, 1360], 'camera': True, 'scale': 2,
+                               'stick': [0, 880, 380, 340], 'rest': [132, 1108, 148, 148],
+                               'jump': [0, 0, 0, 0], 'blocks': [[20, 40, 200, 300]],
+                               'grips': [[400, 500, 40, 40]]})
+        # Still on Client view: Server layout does not bleed into Client.
+        self.assertFalse(self.controls.ready())
+        profile_client = json.loads((Path(self.directory.name) / 'input').read_text())
+        self.assertEqual(profile_client['view'], 'Client')
+        self.assertFalse(profile_client['ready'])
+        # Switch to Server: immediately ready with Server's own layout, blocks, grips, and rest ring.
+        self.controls.set_view('server')
+        self.assertTrue(self.controls.ready())
+        profile_server = json.loads((Path(self.directory.name) / 'input').read_text())
+        self.assertEqual(profile_server['view'], 'Server')
+        self.assertTrue(profile_server['server'])
+        self.assertTrue(profile_server['ready'])
+        self.assertEqual(profile_server['screen'], [954.0, 1360.0])
+        self.assertEqual(profile_server['rest'], [132.0, 1108.0, 148.0, 148.0])
+        self.assertEqual(profile_server['blocks'], [[20.0, 40.0, 200.0, 300.0]])
+        self.assertEqual(profile_server['grips'], [[400.0, 500.0, 40.0, 40.0]])
+        # Server long-poll receives move, look and zoom directly without MCP.
+        session = self.controls.session
+        self.assertTrue(self.controls.submit({'session': session, 'move': [0.5, -0.5], 'look': [10, -6], 'zoom': 0.2}))
+        got = self.controls.server(0.2)
+        self.assertEqual(got, {'move': [0.5, -0.5], 'look': [10.0, -6.0], 'zoom': 0.2})
+        # Look/zoom drain; held stick stays; leaving Server wakes poll with zeros and restores Client state.
+        threading.Timer(0.05, lambda: self.controls.set_view('client')).start()
+        started = time.monotonic()
+        left = self.controls.server(1.0)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(left, {'move': [0, 0], 'look': [0, 0], 'zoom': 0})
+        self.assertFalse(self.controls.ready())
+        profile_back = json.loads((Path(self.directory.name) / 'input').read_text())
+        self.assertEqual(profile_back['view'], 'Client')
+        self.assertFalse(profile_back.get('server', False))
+
+    def test_server_tap_and_hold_panel_commands_are_whitelisted(self):
+        self.assertIn('tapat 123.5 456.0', bridge.panel_call('tapat 123.5 456.0'))
+        self.assertIn('addselect 12 34', bridge.panel_call('addselect 12 34'))
+        for bad in ('tapat 12', 'tapat -1 2', 'tapat 1 2") os.exit("', 'addselect a b'):
+            with self.assertRaises(ValueError):
+                bridge.panel_call(bad)
+
 
 if __name__ == '__main__':
     unittest.main()

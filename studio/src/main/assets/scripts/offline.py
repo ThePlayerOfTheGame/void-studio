@@ -483,13 +483,15 @@ def cache_asset_ids(asset_ids, cookie=None, max_depth=3, workers=6):
             if is_asset_cached(aid):
                 already += 1
                 # Still inspect cached XML/RBXM/Font payloads in case nested children are missing.
+                # Peek only the first 16 bytes first so large binary textures/audio/meshes are never read into RAM.
                 try:
                     with open(_asset_bin_path(aid), 'rb') as f:
-                        raw = f.read()
-                    if raw[:16].startswith(b'<roblox') or raw[:16].lstrip().startswith(b'{'):
-                        for cid in extract_asset_ids(raw):
-                            if cid not in seen:
-                                next_frontier.add(cid)
+                        head = f.read(16)
+                        if head.startswith(b'<roblox') or head.lstrip().startswith(b'{'):
+                            raw = head + f.read()
+                            for cid in extract_asset_ids(raw):
+                                if cid not in seen:
+                                    next_frontier.add(cid)
                 except OSError:
                     pass
             else:
@@ -1325,16 +1327,22 @@ class OfflineProxy:
             ks, vs = k.decode('latin1').strip(), v.decode('latin1').strip()
             headers.append((ks, vs))
             if ks.lower() == 'content-length':
-                clen = int(vs)
+                try:
+                    clen = max(0, int(vs))
+                except ValueError:
+                    clen = 0
             elif ks.lower() == 'transfer-encoding' and 'chunked' in vs.lower():
                 chunked = True
-        body = rest
         if chunked:
-            while b'\r\n0\r\n\r\n' not in body and not body.startswith(b'0\r\n\r\n'):
+            chunks = [rest]
+            tail = rest[-16:]
+            while b'\r\n0\r\n\r\n' not in tail and not (len(chunks) == 1 and rest.startswith(b'0\r\n\r\n')):
                 chunk = sock.recv(65536)
                 if not chunk:
                     break
-                body += chunk
+                chunks.append(chunk)
+                tail = (tail + chunk)[-16:]
+            body = b''.join(chunks)
             out = bytearray()
             pos = 0
             while pos < len(body):
@@ -1349,12 +1357,15 @@ class OfflineProxy:
                 pos += sz + 2
             body = bytes(out)
         else:
-            while len(body) < clen:
-                chunk = sock.recv(min(65536, clen - len(body)))
+            chunks = [rest]
+            got = len(rest)
+            while got < clen:
+                chunk = sock.recv(min(65536, clen - got))
                 if not chunk:
                     break
-                body += chunk
-            body = body[:clen] if clen else b''
+                chunks.append(chunk)
+                got += len(chunk)
+            body = b''.join(chunks)[:clen] if clen else b''
         return method, target, headers, body
 
     @staticmethod

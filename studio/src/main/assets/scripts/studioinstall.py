@@ -138,10 +138,15 @@ def unpack(archive, target):
                 shutil.copyfileobj(src, out, 1 << 20)
 
 
-def install(roblox, version, installer):
+PENDING = '.studio-droid-pending'   # in a version folder: downloaded, not yet checked (studioupdate.py); never started
+
+
+def install(roblox, version, installer, pending=False):
+    """Download and unpack VERSION. PENDING: marked as not to be started yet, and the other versions are kept
+    (studioupdate.py checks it first, and makes it the one Studio starts or throws it away)."""
     versions = os.path.join(roblox, 'Versions')
     final = os.path.join(versions, version)
-    if os.path.isfile(os.path.join(final, 'RobloxStudioBeta.exe')):
+    if os.path.isfile(os.path.join(final, 'RobloxStudioBeta.exe')) and not (pending and os.path.exists(os.path.join(final, PENDING))):
         return False
     say('installing Roblox Studio %s from Roblox\'s servers' % version)
     packages = parse_manifest(fetch(SETUP + version + '-rbxPkgManifest.txt').decode())
@@ -180,9 +185,14 @@ def install(roblox, version, installer):
         f.write(APP_SETTINGS)
     if not os.path.isfile(os.path.join(work, 'RobloxStudioBeta.exe')):
         raise RuntimeError('RobloxStudioBeta.exe missing after unpacking')
+    if pending:
+        open(os.path.join(work, PENDING), 'w').close()
     shutil.rmtree(final, ignore_errors=True)
     os.rename(work, final)
     shutil.rmtree(downloads, ignore_errors=True)
+    if pending:
+        say('Roblox Studio %s downloaded' % version)
+        return True
     # Older versions are 1-2 GB each on a phone: keep only the new one.
     for name in os.listdir(versions):
         if name != version and (name.startswith('version-') or name.startswith('.partial-')):

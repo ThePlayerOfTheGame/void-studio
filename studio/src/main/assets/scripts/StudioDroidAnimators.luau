@@ -49,6 +49,8 @@ if plugin then
 	if ok and v then userShare = math.clamp(v, MIN_SHARE, MAX_SHARE) end
 end
 local alive = true
+local fixMoonSelBox -- (Moon's box select under the window's UIScale; below)
+local watchMoonTargets -- (below)
 
 local ICONS = {
 	play = "rbxasset://studio_svg_textures/Lua/AnimationEditor/Dark/Standard/Preview@2x.png",
@@ -100,12 +102,13 @@ end
 -- Font scaling helper (stores original TextSize weakly; boosts small text legibly without breaking layouts)
 
 local origTextSize = setmetatable({}, { __mode = "k" })
-local boostedRoots = {}   -- [root] = { objs = { [TextObject] = true }, factor = number, count = number }
+local boostedRoots = setmetatable({}, { __mode = "k" })   -- [root] = { objs = weak, overflow, scale, dirty, conn }
 
 local function restoreFonts(root)
 	local rec = boostedRoots[root]
 	if not rec then return end
 	boostedRoots[root] = nil
+	if rec.conn then rec.conn:Disconnect() end
 	for obj in rec.objs do
 		local orig = origTextSize[obj]
 		if orig then
@@ -120,13 +123,22 @@ local function applyFontScale(root, overflowFactor, scaleNow)
 	if not root or not root.Parent then return end
 	local rec = boostedRoots[root]
 	local overflow = math.clamp(overflowFactor or 1, 0.75, 1.45)
-	local kids = root:GetDescendants()
-	if rec and math.abs(rec.overflow - overflow) < 0.02
-		and math.abs((rec.scale or 1) - (scaleNow or 1)) < 0.02 and rec.count == #kids then
+	local s = math.max(0.25, scaleNow or 1)
+	if rec and not rec.dirty and math.abs(rec.overflow - overflow) < 0.02
+		and math.abs((rec.scale or 1) - s) < 0.02 then
 		return
 	end
-	local objs = rec and rec.objs or {}
-	local s = math.max(0.25, scaleNow or 1)
+	local objs = rec and rec.objs or setmetatable({}, { __mode = "k" })
+	local conn = rec and rec.conn
+	if not conn then
+		conn = root.DescendantAdded:Connect(function(d)
+			local r = boostedRoots[root]
+			if r and (d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox")) then
+				r.dirty = true
+			end
+		end)
+	end
+	local kids = root:GetDescendants()
 	for _, obj in kids do
 		if (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")) and not obj.TextScaled then
 			local orig = origTextSize[obj]
@@ -168,7 +180,7 @@ local function applyFontScale(root, overflowFactor, scaleNow)
 			end
 		end
 	end
-	boostedRoots[root] = { objs = objs, overflow = overflow, scale = s, count = #kids }
+	boostedRoots[root] = { objs = objs, overflow = overflow, scale = s, dirty = false, conn = conn }
 end
 
 ---------------------------------------------------------------------------------------------------------------------
@@ -572,7 +584,7 @@ local eclipseStyleAnim = nil
 function Eclipse.dockStyle()
 	local anim = Eclipse.find()
 	local now = os.clock()
-	if eclipseStyleCache and eclipseStyleAnim == anim and now - eclipseStyleAt < 0.5 then
+	if eclipseStyleCache and eclipseStyleAnim == anim and now - eclipseStyleAt < 2.0 then
 		return eclipseStyleCache
 	end
 
@@ -612,7 +624,8 @@ function Eclipse.dockStyle()
 			local c, g = pickColor(anim, "BackgroundColor3", nil)
 			if g or not isPureWhite(c) then bg, bgGrad, got.Bg = c, g, true end
 		end
-		for _, d in anim:GetDescendants() do
+		local desc = anim:GetDescendants()
+		for _, d in desc do
 			if d:IsA("GuiObject") then
 				local k = d:GetAttribute("ThemeBg")
 				if k == "Bg" and not got.Bg then
@@ -639,7 +652,7 @@ function Eclipse.dockStyle()
 				end
 			end
 		end)
-		for _, d in anim:GetDescendants() do
+		for _, d in desc do
 			if d:IsA("GuiObject") then
 				local k = d:GetAttribute("ThemeBg")
 				if k == "TopBtn" and not got.TopBtn then
@@ -902,8 +915,11 @@ bindTap(playBtn, function()
 end)
 bindStep(fwdBtn, 1)
 bindStep(backBtn, -1)
+local syncEclipseCtrl -- (below)
 bindTap(incBtn, function()
 	if active then active.toggleIncrements() end
+	-- (Ctrl follows at once: off lets go of a held Ctrl, on holds it if a gizmo drag is already running.)
+	if syncEclipseCtrl then syncEclipseCtrl() end
 end)
 bindTap(modeBtn, function()
 	if active then active.mode() end
@@ -1527,6 +1543,155 @@ local function restoreMoonModals(keep)
 	end
 end
 
+---------------------------------------------------------------------------------------------------------------------
+-- Moon's box select under a scaled window. Moon places its selection box (SelectionBoxArea.SelBox) at the press's
+-- screen position minus the area's, as an Offset, and sizes it by the drag in screen pixels: right only at scale 1.
+-- Under the timeline's UIScale (1.2-1.4 on a phone) every Offset is enlarged again, so the box started right of and
+-- below the finger, more the further from the timeline's corner, and its end test (SelBox.AbsolutePosition +
+-- Size.Offset against the tracks' screen positions) picked keyframes beside the box. The start Moon writes is put
+-- back into the area's own units (divided by the scale), so AbsolutePosition is the finger again; the box's own
+-- UIScale of 1/scale draws Moon's screen-pixel Size at its screen size. Size is left as Moon wrote it, so its end
+-- test (screen pixels) is right too.
+local selFix = { box = nil, conn = nil, ui = nil, written = nil }
+
+local function inheritedScale(obj)
+	local k = 1
+	while obj and not obj:IsA("LayerCollector") do
+		local u = obj:FindFirstChildOfClass("UIScale")
+		if u then k *= u.Scale end
+		obj = obj.Parent
+	end
+	return k
+end
+
+local function unfixMoonSelBox()
+	if selFix.conn then selFix.conn:Disconnect() end
+	if selFix.ui then selFix.ui:Destroy() end
+	selFix.box, selFix.conn, selFix.ui, selFix.written = nil, nil, nil, nil
+end
+
+-- Whether OBJ is drawn: it and every frame above it Visible, its ScreenGui on.
+local function shownOnScreen(obj)
+	while obj and obj:IsA("GuiObject") do
+		if not obj.Visible then return false end
+		obj = obj.Parent
+	end
+	return obj ~= nil and (not obj:IsA("LayerCollector") or obj.Enabled)
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- Moon's bottom adjusters: invisible touch zones, the controls left as Moon draws them. The timeline's range bar
+-- (BottomSec.ScrollBar: drag to pan, its Start/End handles to zoom), the play range (BottomSec.PlayArea) and the zoom
+-- slider's knob and -/+ are 7-12 units: about 4 dp on a phone. Each is published here with a pad (in GUI px) and the
+-- area its zone may cover; StudioDroidTouch sends them to the app as "snaps", and a finger landing in one presses
+-- the nearest point of the nearest control there instead, its drag keeping that offset (StudioControls). The zones
+-- stay inside Moon's window (a little into the rows above the bars, none below: the resize grip is there).
+local TARGET_PAD_DP = 12     -- how far around a control its zone reaches
+local TARGET_UP_DP = 6       -- how far above the bars' strip the zones may reach
+local targetWatch = { frame = nil, conns = {}, queued = false }
+
+local function moonTargetParts(frame)
+	local ls = frame:FindFirstChild("LayerSystem", true)
+	local timeline = ls and ls:FindFirstChild("Timeline")
+	local list = ls and ls:FindFirstChild("LayerList")
+	local tBottom = timeline and timeline:FindFirstChild("BottomSec")
+	local lBottom = list and list:FindFirstChild("BottomSec")
+	if not (tBottom and lBottom) then return nil end
+	local function at(root, ...)
+		local o = root
+		for _, name in { ... } do
+			o = o and o:FindFirstChild(name)
+		end
+		return o
+	end
+	return {
+		{ tBottom, at(tBottom, "ScrollBar", "Bar", "Start"), at(tBottom, "ScrollBar", "Bar", "End"),
+			at(tBottom, "ScrollBar", "Bar"), at(tBottom, "PlayArea", "Bar", "Start"),
+			at(tBottom, "PlayArea", "Bar", "End"), at(tBottom, "PlayArea", "Bar", "Middle") },
+		{ lBottom, at(lBottom, "Zoom", "Slider", "Button"), at(lBottom, "Zoom", "Plus"), at(lBottom, "Zoom", "Minus") },
+	}
+end
+
+-- For StudioDroidTouch: { { obj = GuiObject, pad = GUI px, clip = { x, y, w, h } }, ... } in GUI pixels.
+function _G.__sdTouchTargets()
+	local frame = targetWatch.frame
+	if not (alive and frame and frame.Parent and Moon.window() and shownOnScreen(frame)) then return {} end
+	local groups = moonTargetParts(frame)
+	if not groups then return {} end
+	local m = _G.__sdMobile
+	local dp = type(m) == "table" and tonumber(m.dp) or 1
+	local fy = frame.AbsolutePosition.Y + frame.AbsoluteSize.Y
+	local out = {}
+	for _, g in groups do
+		local strip = g[1]
+		local up = TARGET_UP_DP * dp
+		local top = strip.AbsolutePosition.Y - up
+		local clip = { strip.AbsolutePosition.X, top, strip.AbsoluteSize.X, math.max(0, math.min(fy, strip.AbsolutePosition.Y
+			+ strip.AbsoluteSize.Y) - top) }
+		for i = 2, #g do
+			local o = g[i]
+			if o and o:IsA("GuiObject") and shownOnScreen(o) and o.AbsoluteSize.X > 0 and o.AbsoluteSize.Y > 0 then
+				table.insert(out, { obj = o, pad = TARGET_PAD_DP * dp, clip = clip })
+			end
+		end
+	end
+	return out
+end
+
+-- The zones follow the controls: the bars move with every pan and zoom, the knob with the slider.
+function watchMoonTargets(frame)
+	if targetWatch.frame == frame then return end
+	for _, c in targetWatch.conns do c:Disconnect() end
+	targetWatch.conns = {}
+	targetWatch.frame = frame
+	local groups = moonTargetParts(frame)
+	local function changed()
+		if targetWatch.queued then return end
+		targetWatch.queued = true
+		task.delay(0.25, function()
+			targetWatch.queued = false
+			if alive then notifyTouchLayout() end
+		end)
+	end
+	for _, g in groups or {} do
+		for i = 1, #g do
+			local o = g[i]
+			if o and o:IsA("GuiObject") then
+				table.insert(targetWatch.conns, o:GetPropertyChangedSignal("AbsolutePosition"):Connect(changed))
+				table.insert(targetWatch.conns, o:GetPropertyChangedSignal("AbsoluteSize"):Connect(changed))
+			end
+		end
+	end
+	notifyTouchLayout()
+end
+
+local function unwatchMoonTargets()
+	for _, c in targetWatch.conns do c:Disconnect() end
+	targetWatch.conns, targetWatch.frame = {}, nil
+end
+
+function fixMoonSelBox(frame)
+	local areaObj = frame:FindFirstChild("SelectionBoxArea", true)
+	local box = areaObj and areaObj:FindFirstChild("SelBox")
+	if box == selFix.box and (box == nil or selFix.ui and selFix.ui.Parent == box) then return end
+	unfixMoonSelBox()
+	if not (box and box:IsA("GuiObject")) then return end
+	local ui = Instance.new("UIScale")
+	ui.Name = "StudioDroidSelBoxScale"
+	ui.Archivable = false
+	ui.Parent = box
+	selFix.box, selFix.ui = box, ui
+	selFix.conn = box:GetPropertyChangedSignal("Position"):Connect(function()
+		local p = box.Position
+		if p == selFix.written then return end   -- (our own write)
+		local k = inheritedScale(box.Parent)
+		ui.Scale = 1 / k
+		if math.abs(k - 1) < 0.001 then return end
+		selFix.written = UDim2.new(p.X.Scale, p.X.Offset / k, p.Y.Scale, p.Y.Offset / k)
+		box.Position = selFix.written
+	end)
+end
+
 local function fitMoonSubwindows(area, top, dockH, dp, mainScale)
 	local g = Moon.global()
 	if not g then return end
@@ -1637,15 +1802,33 @@ end
 -- and destroys it on the exact frame it ends — zero interference with bone clicks or UI!)
 
 local ctrlHeld = false
+-- Sent in order: each change used to be its own request, and on a short drag "up" could reach fill.py before "down"
+-- (Ctrl then stayed held until fill.py's 15 s watchdog: every drag snapped and every tap was a Ctrl-click, with
+-- increments off too, since this side thought Ctrl was up). The touch plugin sends it when it is loaded (its requests
+-- to fill.py are known to be allowed); else one request at a time from here, the latest state last.
+local ctrlSent, ctrlBusy = false, false
 local function setCtrl(down)
 	if ctrlHeld == down then return end
 	ctrlHeld = down
+	local m = _G.__sdMobile
+	if type(m) == "table" and typeof(m.ctrl) == "Instance" and m.ctrl:IsA("BindableEvent") then
+		m.ctrl:Fire(down)
+		ctrlSent = down
+		return
+	end
+	if ctrlBusy then return end
+	ctrlBusy = true
 	task.spawn(function()
-		pcall(Http.GetAsync, Http, "http://127.0.0.1:8791/key/ctrl/" .. (down and "down" or "up"), true)
+		while ctrlSent ~= ctrlHeld do
+			local state = ctrlHeld
+			pcall(Http.GetAsync, Http, "http://127.0.0.1:8791/key/ctrl/" .. (state and "down" or "up"), true)
+			ctrlSent = state
+		end
+		ctrlBusy = false
 	end)
 end
 
-local function syncEclipseCtrl()
+function syncEclipseCtrl()
 	if active == Eclipse and Eclipse.incrementsOn and bar.Enabled then
 		local cam = workspace.CurrentCamera
 		local dragging = cam ~= nil and cam:FindFirstChild("_EclipseAnimator_DragGuides") ~= nil
@@ -1752,6 +1935,8 @@ function _G.__sdAnimatorsApply()
 					owns3D = candidate.owns3DTap()
 					if candidate == Moon then
 						fitMoonSubwindows(area, topOffset, dockH, dp, mainScale)
+						fixMoonSelBox(frame)
+						watchMoonTargets(frame)
 					else
 						clampEclipsePopups(gui, area, topAbsY)
 					end
@@ -1828,9 +2013,125 @@ task.spawn(function()
 	end
 end)
 
+---------------------------------------------------------------------------------------------------------------------
+-- Moon's lists scroll with a finger. Its lists (the timeline's rig/track list, the Character Inserter, file lists,
+-- checklists...) are Moon's own scroller: a "View" frame whose "Canvas" moves on the mouse wheel, beside a narrow
+-- "ScrollbarFrame". On the phone a finger drag on the rows did nothing and the bar is a few pixels wide. A vertical
+-- drag that starts on a list now moves it with the finger (after a little travel, so a tap on a row stays a tap),
+-- through Moon's own scroller code (clamping, its scrollbar; the timeline follows the rig list's canvas by itself).
+
+local MOON_SCROLL_SLOP = 8   -- screen px of vertical travel before a press on a list becomes a scroll
+local moonViewCache = { at = 0, views = {} }
+local moonScroll = { global = nil, class = nil }
+local moonDrag = nil         -- { view, input, startY, startPos, scale, scrolling }
+
+local function moonViews()
+	local now = os.clock()
+	if now - moonViewCache.at < 2 then return moonViewCache.views end
+	local views = {}
+	local g = Moon.global()
+	for _, w in pairs(g and g.Windows or {}) do
+		local sg = type(w) == "table" and w.ScreenGui
+		if typeof(sg) == "Instance" and sg.Parent then
+			for _, d in sg:GetDescendants() do
+				if d.Name == "View" and d:IsA("GuiObject") and d:FindFirstChild("Canvas") and d.Parent
+					and d.Parent:FindFirstChild("ScrollbarFrame") then
+					table.insert(views, d)
+				end
+			end
+		end
+	end
+	moonViewCache.at, moonViewCache.views = now, views
+	return views
+end
+
+local function moonViewAt(p)
+	local best, bestArea = nil, math.huge
+	for _, v in moonViews() do
+		if v.Parent then
+			local pos, size = v.AbsolutePosition, v.AbsoluteSize
+			if p.X >= pos.X and p.Y >= pos.Y and p.X < pos.X + size.X and p.Y < pos.Y + size.Y
+				and size.X * size.Y < bestArea and shownOnScreen(v) then
+				best, bestArea = v, size.X * size.Y
+			end
+		end
+	end
+	return best
+end
+
+local function moonSetCanvas(view, y)
+	local g = Moon.global()
+	if moonScroll.global ~= g then
+		moonScroll.global, moonScroll.class = g, false
+		local mod = g and type(g.class) == "table" and g.class.MoonScroll
+		if typeof(mod) == "Instance" and mod:IsA("ModuleScript") then
+			local ok, cls = pcall(require, mod)
+			if ok and type(cls) == "table" and type(cls.SetCanvasPosition) == "function" then moonScroll.class = cls end
+		end
+	end
+	if moonScroll.class and pcall(moonScroll.class.SetCanvasPosition, { Canvas = view.Canvas, UI = view.Parent }, y) then
+		return
+	end
+	local canvas = view.Canvas   -- (no scroller class: the canvas alone)
+	local maxY = math.max(0, canvas.Size.Y.Offset - view.AbsoluteSize.Y)
+	canvas.Position = UDim2.new(0, 0, 0, -math.clamp(y, 0, maxY))
+end
+
+local function pointerY(input)
+	return input.UserInputType == Enum.UserInputType.Touch and input.Position.Y or UIS:GetMouseLocation().Y
+end
+
+local moonScrollBegan = UIS.InputBegan:Connect(function(input)
+	local kind = input.UserInputType
+	if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then return end
+	moonDrag = nil
+	if not Moon.window() then return end
+	local p = kind == Enum.UserInputType.Touch and Vector2.new(input.Position.X, input.Position.Y) or UIS:GetMouseLocation()
+	local view = moonViewAt(p)
+	if not view then return end
+	local canvas = view.Canvas
+	local scale = canvas.Size.Y.Offset > 0 and canvas.AbsoluteSize.Y / canvas.Size.Y.Offset or 1
+	if canvas.Size.Y.Offset <= view.AbsoluteSize.Y / math.max(scale, 0.01) then return end   -- all of it shows
+	moonDrag = { view = view, input = kind == Enum.UserInputType.Touch and input or nil, startY = p.Y,
+		startPos = -canvas.Position.Y.Offset, scale = math.max(scale, 0.01), scrolling = false }
+end)
+
+local moonScrollChanged = UIS.InputChanged:Connect(function(input)
+	local d = moonDrag
+	if not d then return end
+	if d.input then
+		if input ~= d.input then return end
+	elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then
+		return
+	end
+	if not d.view.Parent then moonDrag = nil return end
+	local dy = pointerY(input) - d.startY
+	if not d.scrolling then
+		if math.abs(dy) < MOON_SCROLL_SLOP then return end
+		d.scrolling = true
+		d.startY += dy > 0 and MOON_SCROLL_SLOP or -MOON_SCROLL_SLOP   -- no jump by the slop
+		dy = pointerY(input) - d.startY
+	end
+	moonSetCanvas(d.view, d.startPos - dy / d.scale)
+end)
+
+local moonScrollEnded = UIS.InputEnded:Connect(function(input)
+	local d = moonDrag
+	if d and (input == d.input or (not d.input and input.UserInputType == Enum.UserInputType.MouseButton1)) then
+		moonDrag = nil
+	end
+end)
+
 local function cleanup()
 	if not alive then return end
 	alive = false
+	moonDrag = nil
+	unfixMoonSelBox()
+	unwatchMoonTargets()
+	_G.__sdTouchTargets = nil
+	moonScrollBegan:Disconnect()
+	moonScrollChanged:Disconnect()
+	moonScrollEnded:Disconnect()
 	resizing = false
 	_G.__sdAnimatorOwns3DTap = false
 	setCtrl(false)
@@ -1844,6 +2145,13 @@ local function cleanup()
 	restoreMoonModals(nil)
 	for frame in shown do forget(frame) end
 	shown = {}
+	for root, rec in boostedRoots do
+		if rec.conn then rec.conn:Disconnect() end
+	end
+	table.clear(boostedRoots)
+	moonViewCache.at, moonViewCache.views = 0, {}
+	moonScroll.global, moonScroll.class = nil, nil
+	eclipseStyleCache, eclipseStyleAnim = nil, nil
 	if bar and bar.Parent then bar:Destroy() end
 	_G.__sdAnimatorsApply = nil
 	_G.__sdAnimatorsCleanup = nil

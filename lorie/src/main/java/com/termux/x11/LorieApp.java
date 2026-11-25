@@ -34,6 +34,8 @@ import java.util.Map;
 
 public class LorieApp extends Application {
     public static final int NOTIFICATION_ID = 7892;
+    /** Told when Android asks to trim memory (ComponentCallbacks2 levels): Void Studio evicts bitmap caches. */
+    public static java.util.function.IntConsumer trimMemoryHook;
 
     public final Prefs builtInPrefs = new Prefs();
     public final Prefs secondaryPrefs = new Prefs();
@@ -206,6 +208,18 @@ public class LorieApp extends Application {
         MainActivity activity = MainActivity.getInstance(tag);
         if (activity != null && activity.service != null && activity.service.asBinder() == binder)
             activity.disconnectService();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (trimMemoryHook != null) trimMemoryHook.accept(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        if (trimMemoryHook != null) trimMemoryHook.accept(TRIM_MEMORY_RUNNING_CRITICAL);
     }
 
     public static class Receiver extends BroadcastReceiver {

@@ -55,7 +55,47 @@ class AnimatorsAddonTests(unittest.TestCase):
         # Holding Ctrl on every MouseButton1 breaks normal bone clicks; watch _EclipseAnimator_DragGuides instead.
         self.assertIn('_EclipseAnimator_DragGuides', self.anim)
         self.assertIn('http://127.0.0.1:8791/key/ctrl/', self.anim)
-        self.assertNotIn('UIS.InputBegan:Connect', self.anim)
+        # The only press handler is the Moon list scroller, and it never touches Ctrl.
+        for block in self.anim.split('UIS.InputBegan:Connect')[1:]:
+            self.assertNotIn('setCtrl', block.split('\nend)')[0])
+
+    def test_eclipse_ctrl_is_sent_in_order(self):
+        # "up" overtaking "down" left Ctrl held for fill.py's 15 s watchdog, increments off or not.
+        self.assertNotIn('task.spawn(function()\n\t\tpcall(Http.GetAsync', self.anim)
+        self.assertIn('while ctrlSent ~= ctrlHeld do', self.anim)
+        self.assertIn('m.ctrl:Fire(down)', self.anim)
+        touch = (SCRIPTS / 'StudioDroidTouch.luau').read_text()
+        self.assertIn('ctrl = ctrlEvent,', touch)
+        self.assertIn('while sent ~= want do', touch)
+        # Toggling increments lets go of (or takes) Ctrl at once.
+        self.assertIn('if syncEclipseCtrl then syncEclipseCtrl() end', self.anim)
+        self.assertIn('function syncEclipseCtrl()', self.anim)
+        self.assertNotIn('local function syncEclipseCtrl()', self.anim)
+
+    def test_moon_box_select_follows_the_finger_under_ui_scale(self):
+        # Moon puts SelBox at screen px as an Offset; under the timeline's UIScale it landed right of/below the finger.
+        self.assertIn('fixMoonSelBox(frame)', self.anim)
+        self.assertIn('p.X.Offset / k', self.anim)
+        self.assertIn('ui.Scale = 1 / k', self.anim)
+        self.assertIn('unfixMoonSelBox()', self.anim)
+
+    def test_moon_bottom_adjusters_get_invisible_touch_zones(self):
+        # Moon's controls stay as drawn; each is published with a zone instead.
+        self.assertNotIn('enlargeMoonBottom', self.anim)
+        self.assertIn('function _G.__sdTouchTargets()', self.anim)
+        self.assertIn('"ScrollBar", "Bar", "Start"', self.anim)
+        self.assertIn('"Zoom", "Slider", "Button"', self.anim)
+        self.assertIn('watchMoonTargets(frame)', self.anim)
+        self.assertIn('_G.__sdTouchTargets = nil', self.anim)
+        touch = (SCRIPTS / 'StudioDroidTouch.luau').read_text()
+        self.assertIn('snaps = active and touchSnaps(vs) or {}', touch)
+        self.assertIn('layout.snaps = active and touchSnaps(vs) or {}', touch)
+
+    def test_moon_lists_scroll_with_a_finger(self):
+        self.assertIn('MOON_SCROLL_SLOP', self.anim)
+        self.assertIn('g.class.MoonScroll', self.anim)
+        self.assertIn('SetCanvasPosition, { Canvas = view.Canvas, UI = view.Parent }', self.anim)
+        self.assertIn('moonScrollBegan:Disconnect()', self.anim)
 
     def test_screen_insets_none_and_full_restore_on_forget(self):
         self.assertIn('bar.ScreenInsets = Enum.ScreenInsets.None', self.anim)

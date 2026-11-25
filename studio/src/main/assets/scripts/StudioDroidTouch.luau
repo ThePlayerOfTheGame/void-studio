@@ -89,6 +89,21 @@ if not RunService:IsEdit() then
 			pcall(function() game:GetService("StudioTestService"):EndTest(nil) end)
 		end)
 		stop.Parent = ReplicatedStorage
+		-- Client↔Server relay for Play Client tools, ribbon commands and layouts (works offline too, without MCP).
+		local bridge = Instance.new("RemoteEvent")
+		bridge.Name, bridge.Archivable = "StudioDroidClientBridge", false
+		bridge.OnServerEvent:Connect(function(_player, kind, payload)
+			if kind == "layout" and type(payload) == "string" then
+				task.spawn(function()
+					pcall(function()
+						game:GetService("HttpService"):PostAsync("http://127.0.0.1:8791/controls/layout", payload,
+							Enum.HttpContentType.ApplicationJson, false)
+					end)
+				end)
+			end
+		end)
+		bridge.Parent = ReplicatedStorage
+		sdClientBridge = bridge
 		-- The server datamodel builds the layout too (~0.2 s per Play): the Server view is Studio's editor
 		-- camera on the server, and the app's transform tools, tabs and selection strip there reach this
 		-- instance (_G.__sdPlay). Returning here (as builds before 2026-11-12 did) left them with nothing
@@ -99,7 +114,7 @@ if not RunService:IsEdit() then
 		-- the single finger Wine passes on stays free for the game's buttons.
 		-- Observe the actual client input path, rather than assuming that XInput2 contacts
 		-- arriving at Wine are necessarily delivered as independent Roblox touches.
-		local fingers, peak, traceCount = {}, 0, 0
+		local fingers, peak, traceCount = setmetatable({}, { __mode = "k" }), 0, 0
 		local inputIds, nextInputId = setmetatable({}, { __mode = "k" }), 0
 		local function inputId(input)
 			if not inputIds[input] then nextInputId += 1; inputIds[input] = nextInputId end
@@ -518,27 +533,54 @@ local landscape = false
 -- The part of this GUI the app shows, as fractions of it (x, y, w, h): all of it, except in a play test's
 -- Server view, whose surface fills Studio's window while the app shows its middle ("view" from fill.py).
 local visiblePart = { 0, 0, 1, 1 }
+-- Ctrl held for StudioDroidAnimators (Eclipse Animator snaps a drag to its increments only while Ctrl is down):
+-- :Fire(true|false). Sent from here, the plugin whose requests to fill.py are known to go through, and in order,
+-- one request at a time with the latest state last. (Each change used to be its own request; on a short drag "up"
+-- could reach fill.py before "down", and Ctrl stayed held until its 15 s watchdog, increments off or not.)
+local ctrlEvent = Instance.new("BindableEvent")
+do
+	local want, sent, busy = false, false, false
+	ctrlEvent.Event:Connect(function(down)
+		want = down == true
+		if busy then return end
+		busy = true
+		while sent ~= want do
+			local state = want
+			pcall(function()
+				game:GetService("HttpService"):GetAsync("http://127.0.0.1:8791/key/ctrl/" .. (state and "down" or "up"), true)
+			end)
+			sent = state
+		end
+		busy = false
+	end)
+end
 function rescale()
 	local whole = gui.AbsoluteSize
 	if whole.X < 1 then return end
 	local abs = Vector2.new(whole.X * visiblePart[3], whole.Y * visiblePart[4])
 	local corner = UDim2.fromOffset(math.floor(whole.X * visiblePart[1]), math.floor(whole.Y * visiblePart[2]))
 	landscape = abs.X > abs.Y * 1.15
-	local s = (UI_SCALE or 1) * (appMobile and MOBILE_UI_FACTOR or 1)
+	local dpScale = UI_SCALE or 1
 	if appMobile and displayArea and displayArea.X > 0 and displayArea.Y > 0 then
 		-- Android enlarges the reduced Studio framebuffer. Cancel that magnification so one
 		-- layout unit stays a phone dp instead of being scaled a second time by the renderer.
-		s *= math.min(abs.X / displayArea.X, abs.Y / displayArea.Y) * ((DPI or 96) / 96)
+		dpScale *= math.min(abs.X / displayArea.X, abs.Y / displayArea.Y) * ((DPI or 96) / 96)
 	end
+	local s = dpScale * (appMobile and MOBILE_UI_FACTOR or 1)
 	if landscape then s = math.min(s, abs.Y / 280, abs.X / 520) else s = math.min(s, abs.X / 340, abs.Y / 480) end
 	s = math.max(s, 0.1)
 	scaler.Scale = s
+	-- The app's document tab strip is appTopCover Android dp tall; convert to root-scaled units so menus sit flush
+	-- below it even when landscape clamps s below dpScale.
+	local coverPx = appTopCover * dpScale
 	-- For StudioDroidAnimators.lua (Moon/Eclipse Animator laid out for the phone): mobile or not, the top under the
 	-- app's document tabs, GUI units per dp, orientation and current theme palette.
 	_G.__sdMobile = {
+		ctrl = ctrlEvent,
 		mobile = appMobile,
-		top = corner.Y.Offset + appTopCover * s,
+		top = corner.Y.Offset + coverPx,
 		dp = s,
+		coverUnits = coverPx / s,
 		landscape = landscape,
 		theme = {
 			name = THEME_NAME, classic = CLASSIC == true,
@@ -555,6 +597,12 @@ function rescale()
 	cameraScaler.Scale = s
 	cameraRoot.Position, cameraRoot.Size = root.Position, root.Size
 	if relayout then relayout() end
+end
+
+function topCover()
+	if not appMobile then return TOP end
+	local m = _G.__sdMobile
+	return m and m.coverUnits or appTopCover
 end
 
 ---------------------------------------------------------------- toast (WebStudio's: a dot in the message's colour)
@@ -817,14 +865,30 @@ local configuringEditorTouch = false
 local editorTouchAttempted = false
 local editorDeviceArea = nil -- the app area the simulated phone was made for
 local editorDeviceName = nil -- the simulated phone in use (DEVICE or DEVICE .. "2", alternating)
+-- The simulated phone is made as many pixels as the edit view's picture on the X screen (fill.py's "view W H"), its
+-- resolution scale raised as much, so games still see the same phone in points. Studio scales the mouse by the
+-- phone's fit into the view: at 1:1 that is nothing. (At the app's own area size the fit was ~1.43, and a play test's
+-- Server view, drawn at full size without the simulator, still divided the mouse by it: clicks and handle drags
+-- landed at about 0.7 times the finger's place.) A view of another shape than the area (a panel's) is not used.
+sdEditView, sdDeviceK = nil, 1   -- (globals: the top level is at Luau's local limit)
+function deviceK(area)
+	local v = sdEditView
+	if not v or not area or area.X < 1 or area.Y < 1 or v.Y < 1 then return 1 end
+	local want = area.X / area.Y
+	if math.abs(v.X / v.Y - want) > want * 0.02 then return 1 end
+	return math.clamp(v.X / area.X, 0.5, 4)
+end
 function enableEditorTouch()
-	if not appMobile or testing or not RunService:IsEdit() or configuringEditorTouch then return end
-	local area = appArea or workspace.CurrentCamera.ViewportSize
-	if editorTouchAttempted then
-		-- Already simulating: only a new shape of the app's area (its bars changed) needs a new
+	if not appMobile or not RunService:IsEdit() or configuringEditorTouch then return end
+	local forPlay = testing
+	local area = appArea or (not forPlay and workspace.CurrentCamera.ViewportSize or nil)
+	if not area or area.X < 1 or area.Y < 1 then return end
+	if forPlay or editorTouchAttempted then
+		-- Already simulating: only a new shape of the app's area (its bars or Output dock changed) needs a new
 		-- device, or Studio letterboxes the old one and the app crops the view's sides off.
-		if not editorDeviceArea or area.Y < 1 or editorDeviceArea.Y < 1
-			or math.abs(area.X / area.Y - editorDeviceArea.X / editorDeviceArea.Y) < 0.01 then return end
+		if not editorDeviceArea or editorDeviceArea.Y < 1
+			or (math.abs(area.X / area.Y - editorDeviceArea.X / editorDeviceArea.Y) < 0.01
+				and math.abs(deviceK(area) - sdDeviceK) < 0.01) then return end
 	else
 		-- Always our own device at the app's current shape, even when touch is already on: Studio keeps
 		-- the last simulated device across sessions, and one of another shape is letterboxed (a strip of
@@ -835,39 +899,51 @@ function enableEditorTouch()
 	editorDeviceArea = area
 	configuringEditorTouch = true
 	task.spawn(function()
-		-- Switching devices resets Studio's camera: keep the view where the user left it.
-		local cam = workspace.CurrentCamera
-		local view, focus = cam.CFrame, cam.Focus
+		-- Switching devices in Edit resets Studio's camera: keep the view where the user left it.
+		local cam = not forPlay and workspace.CurrentCamera or nil
+		local view, focus = cam and cam.CFrame, cam and cam.Focus
 		local ok, err = pcall(function()
 			local sim = game:GetService("StudioDeviceSimulatorService")
 			local scale = (UI_SCALE or 1) * ((DPI or 96) / 96)
+			local k = deviceK(area)
 			-- A new shape is a second device switched to, the old one removed after: removed first, Studio
 			-- showed its whole viewport for a few frames in between (the picture jumped, zoomed in), and the
 			-- switch took a call longer.
 			local old = editorDeviceName
 			local name = old == DEVICE and DEVICE .. "2" or DEVICE
 			pcall(function() sim:RemoveDeviceAsync(name) end)
-			sim:CreateDeviceAsync({ Name = name, Width = math.round(area.X), Height = math.round(area.Y),
-				PixelDensity = math.round(160 * scale), ResolutionScale = scale, DeviceForm = Enum.DeviceForm.Phone })
+			sim:CreateDeviceAsync({ Name = name, Width = math.round(area.X * k), Height = math.round(area.Y * k),
+				PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = Enum.DeviceForm.Phone })
 			sim:SetDeviceAsync(name)
-			editorDeviceName = name
+			editorDeviceName, sdDeviceK = name, k
 			if not old then sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow) end
 			task.defer(function() pcall(function() sim:RemoveDeviceAsync(old or DEVICE .. "2") end) end)
 		end)
-		for _ = 1, 3 do -- the reset can land a frame or two after the switch
-			task.wait()
-			local c = workspace.CurrentCamera
-			c.CFrame, c.Focus = view, focus
+		if cam and view and focus then
+			for _ = 1, 3 do -- the reset can land a frame or two after the switch
+				task.wait()
+				local c = workspace.CurrentCamera
+				c.CFrame, c.Focus = view, focus
+			end
 		end
 		configuringEditorTouch = false
-		print("[StudioDroid] editor touch simulator=" .. tostring(ok) .. " touch=" .. tostring(UIS.TouchEnabled))
-		if not ok then warn("[StudioDroid] editor touch: " .. tostring(err)) end
+		if forPlay then
+			if not ok then warn("[StudioDroid] play device resize: " .. tostring(err)) end
+		else
+			print("[StudioDroid] editor touch simulator=" .. tostring(ok) .. " touch=" .. tostring(UIS.TouchEnabled))
+			if not ok then warn("[StudioDroid] editor touch: " .. tostring(err)) end
+		end
+		-- The app's area can change again while a device is being made (the phone turned, then the landscape
+		-- pane took the right side, or Output was dragged again): that call found this one busy and returned.
+		-- Checked again now; it does nothing unless the shape differs.
+		task.defer(enableEditorTouch)
 	end)
 end
 function play(area)
 	if testing then return end
 	while configuringEditorTouch do task.wait(0.1) end
 	testing = true
+	configuringEditorTouch = true
 	print("[StudioDroid] playstarting")
 	drawPlay()
 	-- The test runs the game full-screen: the editor's camera controls must not sit on top of it.
@@ -876,17 +952,25 @@ function play(area)
 	-- The game area the app shows (its mode report): the phone's picture the game fills, so its aspect is the phone's.
 	local vs = area or appArea or (workspace.CurrentCamera.ViewportSize * ((DPI or 96) / 96))
 	local scale = (UI_SCALE or 1) * ((DPI or 96) / 96)   -- device pixels per point (density / 160)
+	local k = deviceK(vs)
+	editorDeviceArea = vs
+	editorDeviceName = DEVICE
 	local simulated = pcall(function()
 		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
-		sim:CreateDeviceAsync({ Name = DEVICE, Width = math.round(vs.X), Height = math.round(vs.Y),
-			PixelDensity = math.round(160 * scale), ResolutionScale = scale, DeviceForm = Enum.DeviceForm.Phone })
+		pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
+		sim:CreateDeviceAsync({ Name = DEVICE, Width = math.round(vs.X * k), Height = math.round(vs.Y * k),
+			PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = Enum.DeviceForm.Phone })
 		sim:SetDeviceAsync(DEVICE)
+		sdDeviceK = k
 		sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow)
 	end)
+	configuringEditorTouch = false
+	task.defer(enableEditorTouch)
 	local ok, err = pcall(function() (game:GetService("StudioTestService") :: any):ExecutePlayModeAsync({}) end)
 	if simulated then
 		pcall(function() sim:StopSimulationAsync() end)
 		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
+		pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
 	end
 	testing = false
 	print("[StudioDroid] playend")
@@ -1024,6 +1108,7 @@ do
 	function noteCarried()
 		carriedUntil = os.clock() + 8
 	end
+	if not PLAY_DM then
 	on(workspace.DescendantAdded, function(d) addedAt[d] = os.clock() end)
 	on(workspace.ChildAdded, function(c)
 		if c.Name == "ToolboxTemporaryInsertModel" and RunService:IsEdit() and not testing then
@@ -1051,6 +1136,7 @@ do
 				local okUndo, can, name = pcall(function() return CHS:GetCanUndo() end)
 				last = okUndo and can and type(name) == "string" and name or nil
 				if last and (last:sub(1, 18) == "After insert asset" or os.clock() < carriedUntil) then break end
+				if last and last:sub(1, 7) == "Touch: " then return end
 				last = nil
 			end
 			if not last or shown[list[1]] then return end
@@ -1061,6 +1147,7 @@ do
 			print("[StudioDroid] inserted")
 		end)
 	end)
+	end
 end
 iconButton("focus", { order = 3, radius = 20, color = "text", onTap = focusSelection }).Parent = chip
 iconButton("duplicate", { order = 4, radius = 20, color = "text", onTap = duplicateSelection }).Parent = chip
@@ -1590,7 +1677,7 @@ objectFilter:GetPropertyChangedSignal("Text"):Connect(drawObjects)
 -- Built in its own scope: the plugin's top level is close to Luau's 200-local limit.
 local paletteMenu, prepareColorMenu
 do
-paletteMenu = menuFrame("ColorMenu2", UDim2.fromOffset(340, 0))
+paletteMenu = menuFrame("ColorMenu2", UDim2.fromOffset(428, 0))   -- (Studio's hex picker is 412 wide, +padding)
 paletteMenu.AutomaticSize = Enum.AutomaticSize.Y
 -- A backdrop button: the whole menu is the app's tap area (no camera turns from its empty spots).
 make("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
@@ -1630,6 +1717,9 @@ function showColorTab(name)
 		b.TextColor3 = Color3.fromHex(on and "E5E5E5" or "AAAAAA")
 		b:FindFirstChild("Marker").Visible = on
 	end
+	if paletteMenu.Visible and fitMenu then
+		fitMenu(paletteMenu, root.AbsoluteSize / math.max(scaler.Scale, 0.01))
+	end
 end
 for k, tab in { { "palette", "Palette" }, { "custom", "Custom" } } do
 	local b = make("TextButton", { AutoButtonColor = false, Text = tab[2], TextSize = 14.5, FontFace = Font.new(FONT, W.Regular),
@@ -1643,17 +1733,158 @@ end
 -- Palette page
 local paletteName = text({ text = "Color", size = 14.5, color = "text2", frame = UDim2.new(1, 0, 0, 22) })
 paletteName.TextXAlignment, paletteName.ZIndex, paletteName.Parent = Enum.TextXAlignment.Center, 41, palettePage
-local paletteGrid = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-	LayoutOrder = 1, ZIndex = 41, Parent = palettePage },
-	{ make("UIGridLayout", { CellSize = UDim2.fromOffset(18, 18), CellPadding = UDim2.fromOffset(2, 2),
-		HorizontalAlignment = Enum.HorizontalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder }) })
-for index = 0, 127 do
-	local brick = BrickColor.palette(index)
-	local swatch = make("TextButton", { AutoButtonColor = false, Text = "", LayoutOrder = index, BackgroundColor3 = brick.Color,
-		BorderSizePixel = 0, ZIndex = 42, Parent = paletteGrid })
-	make("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = T.cGrid[1], Parent = swatch })
-	on(swatch.InputBegan, function() paletteName.Text = brick.Name end)
-	onTap(swatch, function() paint("Color " .. brick.Name, brick) end)
+-- Studio's BrickColor picker, as it lays it out (Foundation's BrickColorPicker.lua, from the C++ one in
+-- RobloxCustomWidgets.cpp, read from Studio 0.746's ExtraContent): its 128 colours in its order on a diamond of
+-- hexagons (13 rows; the 128th doesn't fit and is left out, as there), the twelve greys in a pill below, a tap taking
+-- the hexagon whose centre is nearest, the part's colour ringed. Its sizes (tokens at scale 1): hexagons 28 x 32 on a
+-- 16-unit step, rows round(17 * 1.5) apart, the ring 16 more; scaled down to the menu's width, never up.
+local HEX_MAIN = {
+	141, 301, 107, 26, 1012, 303, 1011, 304, 28, 1018, 302, 305, 306, 307, 308, 1021, 309, 310, 1019, 135, 102,
+	23, 1010, 312, 313, 37, 1022, 1020, 1027, 311, 315, 1023, 1031, 316, 151, 317, 318, 319, 1024, 314, 1013,
+	1006, 321, 322, 104, 1008, 119, 323, 324, 325, 320, 11, 1026, 1016, 1032, 1015, 327, 1005, 1009, 29, 328,
+	1028, 208, 45, 329, 330, 331, 1004, 21, 332, 333, 24, 334, 226, 1029, 335, 336, 342, 343, 338, 1007, 339,
+	133, 106, 340, 341, 1001, 1, 9, 1025, 337, 344, 345, 1014, 105, 346, 347, 348, 349, 1030, 125, 101, 350, 192,
+	351, 352, 353, 354, 1002, 5, 18, 217, 355, 356, 153, 357, 358, 359, 360, 38, 361, 362, 199, 194, 363, 364,
+	365, 1003
+}
+local HEX_BOTTOM = { 199, 194, 1002, 325, 348, 26, 302, 311, 320, 335, 1001, 1 }
+local HEX_IMAGE, HEX_RECT, HEX_RECT_SIZE = "rbxasset://LuaPackages/Packages/_Index/FoundationImages/FoundationImages/SpriteSheets/img_set_3x_12.png",
+	Vector2.new(932, 840), Vector2.new(72, 84)
+local HEX_STEP, HEX_W, HEX_H, HEX_RING = 16, 28, 32, 16
+local hexes, hexBounds = {}, nil   -- {brick, x, y, image}, and {minX, minY, width, height} in Studio units
+do
+	local colors = {}
+	for _, id in HEX_MAIN do
+		local ok, brick = pcall(BrickColor.new, id)
+		if ok then table.insert(colors, brick) end
+	end
+	local radius = 7
+	for r = 3, 20, 2 do
+		if r * r - math.floor(r / 2) * (math.floor(r / 2) + 1) > #colors then radius = r - 2 break end
+	end
+	local rowStep, n = math.round((HEX_STEP + 1) * 1.5), 1
+	local minX, maxX, minY, maxY = math.huge, -math.huge, math.huge, -math.huge
+	for row = 0, radius - 1 do
+		for col = 0, 2 * radius - 2 do
+			local fromCenter = math.abs(math.floor(radius / 2) - row) + math.abs(math.floor((2 * radius - 1) / 2) - col)
+			if fromCenter < radius and row % 2 == col % 2 and n <= #colors then
+				local x, y = HEX_STEP * col, rowStep * row
+				table.insert(hexes, { brick = colors[n], x = x, y = y })
+				n += 1
+				minX, maxX = math.min(minX, x - HEX_W / 2), math.max(maxX, x + HEX_W / 2)
+				minY, maxY = math.min(minY, y - HEX_H / 2), math.max(maxY, y + HEX_H / 2)
+			end
+		end
+	end
+	hexBounds = { minX, minY, maxX - minX, maxY - minY }
+end
+local function hexImage(color, z, parent)
+	return make("ImageLabel", { BackgroundTransparency = 1, Image = HEX_IMAGE, ImageRectOffset = HEX_RECT,
+		ImageRectSize = HEX_RECT_SIZE, ImageColor3 = color, AnchorPoint = Vector2.new(0.5, 0.5), ZIndex = z, Parent = parent })
+end
+local hexGrid = make("TextButton", { AutoButtonColor = false, Text = "", BackgroundTransparency = 1, LayoutOrder = 1,
+	ZIndex = 41, Parent = palettePage })
+-- Studio's emphasis blue around the part's colour: over its neighbours (they would hide all but its corners), the
+-- ringed hexagon over the ring.
+local hexRing = hexImage(Color3.fromHex("3B8DF5"), 44, hexGrid)
+hexRing.Visible = false
+for _, h in hexes do h.image = hexImage(h.brick.Color, 43, hexGrid) end
+local hexPill = make("TextButton", { AutoButtonColor = false, Text = "", LayoutOrder = 2, ZIndex = 41, BorderSizePixel = 0,
+	Parent = palettePage }, { make("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+bg(hexPill, "bg3")
+stroke("stroke").Parent = hexPill
+local pillHexes = {}
+for _, id in HEX_BOTTOM do
+	local ok, brick = pcall(BrickColor.new, id)
+	if ok then table.insert(pillHexes, { brick = brick, image = hexImage(brick.Color, 43, hexPill) }) end
+end
+local hexScale, hexSelected = 1, nil
+local function layoutHexes()
+	local width = paletteMenu.Size.X.Offset - 16 - HEX_RING   -- (room at the sides for the ring)
+	if width <= 0 then return end
+	local k = math.min(1, width / hexBounds[3])
+	hexScale = k
+	hexGrid.Size = UDim2.fromOffset(math.floor(hexBounds[3] * k), math.floor(hexBounds[4] * k))
+	for _, h in hexes do
+		h.image.Size = UDim2.fromOffset(HEX_W * k, HEX_H * k)
+		h.image.Position = UDim2.fromOffset((h.x - hexBounds[1]) * k, (h.y - hexBounds[2]) * k)
+	end
+	hexGrid.Size = UDim2.fromOffset(math.floor(hexBounds[3] * k + HEX_RING * k), math.floor(hexBounds[4] * k + HEX_RING * k))
+	local half = HEX_RING * k / 2
+	for _, h in hexes do h.image.Position += UDim2.fromOffset(half, half) end
+	-- The pill: as wide as the menu less 32, 40 high; its hexagons evenly spaced on whole units (as Studio).
+	local pillW = math.floor(hexBounds[3] * k) - math.floor(32 * k)
+	hexPill.Size = UDim2.fromOffset(pillW, math.floor(40 * k))
+	local pad = 8 * k
+	local stepX = math.floor((pillW - 2 * pad) / #pillHexes)
+	local startX = pad + math.floor((pillW - 2 * pad - stepX * (#pillHexes - 1)) / 2)
+	for i, h in pillHexes do
+		h.image.Size = UDim2.fromOffset(HEX_W * k, HEX_H * k)
+		h.image.Position = UDim2.fromOffset(startX + stepX * (i - 1), 20 * k)
+	end
+	-- Positioned after both grids so a ringed grey in the pill uses its updated position too.
+	if hexSelected then
+		hexRing.Size = UDim2.fromOffset((HEX_W + HEX_RING / 2) * k, (HEX_H + HEX_RING / 2) * k)
+		hexRing.Position = hexSelected.image.Position
+	end
+end
+paletteMenu:GetPropertyChangedSignal("Size"):Connect(layoutHexes)
+layoutHexes()
+-- Nearest centre (hexagons aren't boxes), within a hexagon's step of it, as Studio's onGridActivated.
+local function hexAt(position)
+	local k = hexScale * (hexGrid.AbsoluteSize.X / math.max(1, hexGrid.Size.X.Offset))
+	local x = (position.X - hexGrid.AbsolutePosition.X) / k + hexBounds[1] - HEX_RING / 2
+	local y = (position.Y - hexGrid.AbsolutePosition.Y) / k + hexBounds[2] - HEX_RING / 2
+	local best, bestD = nil, math.huge
+	for _, h in hexes do
+		local d = (x - h.x) ^ 2 + (y - h.y) ^ 2
+		if d < bestD then best, bestD = h, d end
+	end
+	return bestD < HEX_STEP * HEX_STEP and best or nil
+end
+local function pillAt(position)
+	local rel = position.X - hexPill.AbsolutePosition.X
+	local w = hexPill.AbsoluteSize.X
+	local pad = 8 * (w / math.max(1, hexPill.Size.X.Offset)) * hexScale
+	if rel < pad or rel > w - pad then return nil end
+	return pillHexes[math.clamp(math.floor((rel - pad) / (w - 2 * pad) * #pillHexes) + 1, 1, #pillHexes)]
+end
+local hexPending = nil
+on(hexGrid.InputBegan, function(input)
+	hexPending = hexAt(input.Position)
+	if hexPending then paletteName.Text = hexPending.brick.Name end
+end)
+on(hexPill.InputBegan, function(input)
+	hexPending = pillAt(input.Position)
+	if hexPending then paletteName.Text = hexPending.brick.Name end
+end)
+onTap(hexGrid, function() if hexPending then paint("Color " .. hexPending.brick.Name, hexPending.brick) end end)
+onTap(hexPill, function() if hexPending then paint("Color " .. hexPending.brick.Name, hexPending.brick) end end)
+-- The part's colour ringed (Studio rings the selected colour); nil clears it.
+function ringHex(color)
+	if hexSelected then hexSelected.image.ZIndex = 43 end
+	hexSelected = nil
+	if color then
+		-- By BrickColor number with small channel tolerance (exact colours drift by a float), the greys in the pill too.
+		local number = BrickColor.new(color).Number
+		for _, list in { hexes, pillHexes } do
+			for _, h in list do
+				local c = h.brick.Color
+				if h.brick.Number == number and math.abs(c.R - color.R) < 0.006
+						and math.abs(c.G - color.G) < 0.006 and math.abs(c.B - color.B) < 0.006 then
+					hexSelected = h
+					break
+				end
+			end
+			if hexSelected then break end
+		end
+	end
+	hexRing.Visible = hexSelected ~= nil
+	if hexSelected then
+		hexRing.Parent = hexSelected.image.Parent
+		hexSelected.image.ZIndex = 45
+	end
+	layoutHexes()
 end
 
 -- Custom page: hue/saturation wheel + value bar, then the fields.
@@ -1671,19 +1902,20 @@ local valueBar = make("ImageButton", { AutoButtonColor = false, Size = UDim2.fro
 	BorderSizePixel = 0, LayoutOrder = 2, ZIndex = 42, Parent = pickRow },
 	{ make("UIStroke", { Color = T.cGrid[1] }) })
 local valueGradient = make("UIGradient", { Rotation = 90, Parent = valueBar })
-local valueMark = make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.new(1, 6, 0, 3), BackgroundColor3 = Color3.new(1, 1, 1),
-	BorderSizePixel = 0, ZIndex = 43, Parent = valueBar })
+local valueMark = make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.new(1, 6, 0, 5), BackgroundColor3 = Color3.new(1, 1, 1),
+	BorderSizePixel = 0, ZIndex = 43, Parent = valueBar }, { corner(2),
+	make("UIStroke", { Color = Color3.fromHex("1A1B1E"), Thickness = 1.5 }) })
 local preview = make("Frame", { Size = UDim2.fromOffset(40, WHEEL), BorderSizePixel = 0, LayoutOrder = 3, ZIndex = 42, Parent = pickRow },
 	{ make("UIStroke", { Color = T.cGrid[1] }) })
 
 local fields = {}
 function fieldRow(order, label, keys)
 	local r = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 28), LayoutOrder = 10 + order, ZIndex = 41,
-		Parent = customPage }, { row(4) })
+		Parent = customPage }, { row(4, Enum.HorizontalAlignment.Center) })
 	local t = text({ text = label, size = 14, color = "text2", frame = UDim2.fromOffset(56, 28) })
 	t.ZIndex, t.Parent = 42, r
 	for k, key in keys do
-		local f = field({ text = "", size = 13.5, frame = UDim2.fromOffset(keys[2] and 82 or 250, 26), order = k })
+		local f = field({ text = "", size = 13.5, frame = UDim2.fromOffset(keys[2] and 82 or 254, 26), order = k })
 		f.ZIndex, f.Parent = 42, r
 		local pad = f:FindFirstChildWhichIsA("UIPadding")
 		if pad then pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 5), UDim.new(0, 3) end
@@ -1780,11 +2012,14 @@ prepareColorMenu = function()
 		paletteName.Text = first.BrickColor.Name
 		setColor(first.Color)   -- Custom starts from the part's colour
 	end
+	ringHex(first and first.Color or nil)
 end
 end
 
+-- Menus made later (the Material grid, on first use) join the others: showMenu closes them, a tap outside closes them.
+lateMenus = lateMenus or {}
 function showMenu(menu)
-	for _, m in { partMenu, objectMenu, fileMenu, colorMenu, insertMenu, paletteMenu } do
+	for _, m in { partMenu, objectMenu, fileMenu, colorMenu, insertMenu, paletteMenu, table.unpack(lateMenus) } do
 		if m and m ~= menu then m.Visible = false end
 	end
 	menu.Visible = not menu.Visible
@@ -1794,23 +2029,52 @@ function showMenu(menu)
 		menu.Size = UDim2.new(0, w, menu.Size.Y.Scale, menu.Size.Y.Offset)
 		-- Drops flush from the top bar like a ribbon dropdown (the app's own bar sits above y = 0), below the app's
 		-- document tabs when they lie over the view.
-		menu.Position = UDim2.fromOffset(math.max(12, (size.X - w) / 2), appMobile and appTopCover or TOP)
+		menu.Position = UDim2.fromOffset(math.max(12, (size.X - w) / 2), topCover())
 		if menu == objectMenu then
 			-- A wide sheet under the bar; the search box stays above the phone's keyboard.
-			local top, wide = appMobile and appTopCover or TOP, math.min(size.X - 16, 460)
+			local top, wide = topCover(), math.min(size.X - 16, 460)
 			objectMenu.Size = UDim2.fromOffset(wide, math.clamp(size.Y - top - 12, 200, 620))
 			objectMenu.Position = UDim2.fromOffset((size.X - wide) / 2, top + 4)
 			objectFilter.Text = ""
 			drawObjects()
+		else
+			fitMenu(menu, size)
 		end
 	end
 end
 _G.__sdMenu = showMenu
+-- A dropdown taller than the room under the bar (the phone on its side: ~300 units) is drawn smaller to fit, its
+-- layout kept (Studio's hex picker stays a hex picker), centred again; never below 45%. Without it the Color page's
+-- lower half, its greys and the Custom page's Apply were off the bottom, and Material lost its last rows.
+function fitMenu(menu, size)
+	local fit = menu:FindFirstChild("FitScale") or make("UIScale", { Name = "FitScale", Parent = menu })
+	fit.Scale = 1
+	task.defer(function()
+		if not menu.Visible then return end
+		local s = math.max(scaler.Scale, 0.01)
+		local h = menu.AbsoluteSize.Y / s
+		local room = size.Y - menu.Position.Y.Offset - 12
+		local k = h > room and room > 0 and math.max(0.45, room / h) or 1
+		local w = (menu.AbsoluteSize.X / s) * k   -- scaled width (AbsoluteSize updates on the next layout pass)
+		fit.Scale = k
+		menu.Position = UDim2.fromOffset(math.max(6, (size.X - w) / 2), menu.Position.Y.Offset)
+	end)
+end
 
 ---------------------------------------------------------------- ribbon actions (the app's merged Tools tab and bottom actions)
 -- "act:NAME" from the app's ribbon. One global function with its own locals: the top level is at Luau's local limit.
 function ribbonAct(name)
 	if name:sub(1, 5) == "snap " then snapCommand(name:sub(6)); return end
+	-- The phone's Back: an open menu closes; with none open, the selection is let go (as Escape-like as Android
+	-- expects). Before, Back brought up the keyboard over the 3D view.
+	if name == "back" then
+		local closed = false
+		for _, m in { partMenu, objectMenu, fileMenu, colorMenu, insertMenu, paletteMenu, table.unpack(lateMenus or {}) } do
+			if m and m.Visible then m.Visible, closed = false, true end
+		end
+		if not closed then Selection:Set({}) end
+		return
+	end
 	local function parts()
 		local out, seen = {}, {}
 		local function add(i)
@@ -1931,6 +2195,7 @@ function ribbonAct(name)
 					record("Material", function() for _, p in list do p.Material = Enum.Material[m] end end)
 				end)
 			end
+			if registerMenu then registerMenu(menu) end   -- (outside taps and the other menus close it)
 		end
 		showMenu(menu)
 	end
@@ -2020,6 +2285,13 @@ do
 	onTap(dismiss, function()
 		for _, m in menus do m.Visible = false end
 	end)
+	function registerMenu(m)
+		table.insert(menus, m)
+		lateMenus = lateMenus or {}
+		table.insert(lateMenus, m)
+		on(m:GetPropertyChangedSignal("Visible"), sync)
+		on(m:GetPropertyChangedSignal("Visible"), function() if appMobile and scanMenus then task.defer(scanMenus) end end)
+	end
 end
 
 local camPad = make("Frame", { Name = "Camera", AnchorPoint = Vector2.new(1, 1), BackgroundTransparency = 1,
@@ -2059,7 +2331,7 @@ function inside(gobj, p)
 end
 function pointer(input) return Vector2.new(input.Position.X, input.Position.Y) end
 on(UIS.InputBegan, function(input)
-	if testing or not RunService:IsEdit() then return end
+	if not ((not testing and RunService:IsEdit()) or (PLAY_DM and gui.Parent and gui.Enabled)) then return end
 	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
 	local p = pointer(input)
 	if dragMovedAt == math.huge then dragMovedAt = os.clock() end   -- a drag whose finger-up was never seen
@@ -2091,7 +2363,7 @@ on(UIS.InputBegan, function(input)
 	end
 end)
 on(UIS.InputChanged, function(input)
-	if testing or not RunService:IsEdit() then
+	if not ((not testing and RunService:IsEdit()) or (PLAY_DM and gui.Parent and gui.Enabled)) then
 		drag = nil
 		if dragMovedAt == math.huge then dragMovedAt = os.clock() end
 		return
@@ -2438,6 +2710,7 @@ end
 do
 	local handleSet = {}
 	local draggerHandles = {}
+	sdDraggerHandles = function() return draggerHandles end   -- (global: the Server view's hdrag)
 	-- Interactive DraggerFramework handle adornments inside CoreGui.DraggerUI (skip duplicate
 	-- Dimmed*/Hidden*/Bright* copies and decorative snap/pivot/grid/tick adornments).
 	local DRAGGER_HANDLES = {
@@ -2471,9 +2744,9 @@ do
 			end
 		end
 	end
-	-- Only the editor uses them (editLayout's grips): a play test's client and server don't scan the whole
-	-- workspace and follow every part added to it.
-	for _, where in PLAY_DM and {} or { CoreGui, workspace } do
+	-- The editor watches CoreGui and workspace; a play test (Server and Client DMs) watches only CoreGui
+	-- (Studio's DraggerUI transform handles), never scanning the running game's workspace.
+	for _, where in PLAY_DM and { CoreGui } or { CoreGui, workspace } do
 		pcall(function()
 			for _, d in where:GetDescendants() do watchHandle(d) end
 			on(where.DescendantAdded, watchHandle)
@@ -2689,6 +2962,40 @@ do
 		return grips
 	end
 end
+-- Small controls of other plugins with a larger invisible touch zone (StudioDroidAnimators' _G.__sdTouchTargets:
+-- Moon Animator's timeline handles and zoom slider): { cx, cy, cw, ch, zx, zy, zw, zh }, the control and its zone in
+-- the layout's viewport pixels (as foreignWindows converts a window). The app presses the control's nearest point
+-- for a finger landing in the zone (StudioControls).
+local function touchSnaps(vs)
+	local f = _G.__sdTouchTargets
+	if type(f) ~= "function" then return {} end
+	local ok, list = pcall(f)
+	if not ok or type(list) ~= "table" then return {} end
+	local inset = Vector2.zero
+	pcall(function() inset = game:GetService("GuiService"):GetGuiInset() end)
+	local gy, gh = gui.AbsolutePosition.Y, gui.AbsoluteSize.Y
+	local sy = (gh > 0 and gy ~= 0) and (vs.Y / gh) or 1
+	local out = {}
+	for _, t in list do
+		local o, clip, pad = t.obj, t.clip, tonumber(t.pad) or 0
+		if #out < 24 and typeof(o) == "Instance" and o:IsA("GuiObject") and type(clip) == "table" then
+			local sg = o:FindFirstAncestorWhichIsA("ScreenGui")
+			local off = (sg and not sg.IgnoreGuiInset) and inset or Vector2.zero
+			local p, sz = o.AbsolutePosition, o.AbsoluteSize
+			-- The zone: the control grown by PAD, kept inside CLIP (GUI pixels).
+			local x0 = math.max(p.X - pad, clip[1])
+			local y0 = math.max(p.Y - pad, clip[2])
+			local x1 = math.min(p.X + sz.X + pad, clip[1] + clip[3])
+			local y1 = math.min(p.Y + sz.Y + pad, clip[2] + clip[4])
+			if x1 > x0 and y1 > y0 then
+				table.insert(out, { p.X + off.X, (p.Y + off.Y - gy) * sy, sz.X, sz.Y * sy,
+					x0 + off.X, (y0 + off.Y - gy) * sy, x1 - x0, (y1 - y0) * sy })
+			end
+		end
+	end
+	return out
+end
+
 -- PREV: the last layout, for a grips-only update (the camera or the handles moved; nothing in the UI did): its blocks
 -- are kept instead of walking the whole layout and CoreGui's plugin windows again.
 function editLayout(prev)
@@ -2699,6 +3006,7 @@ function editLayout(prev)
 	if prev and prev.camera == active and prev.screen[1] == vs.X and prev.screen[2] == vs.Y then
 		local layout = table.clone(prev)
 		layout.grips = active and handleGrips(vs) or {}
+		layout.snaps = active and touchSnaps(vs) or {}
 		return layout
 	end
 	local blocks = {}
@@ -2723,10 +3031,14 @@ function editLayout(prev)
 	-- No stick while one of these menus is open: the app draws its ring over Studio's picture, so it lay over the
 	-- File menu's rows (and a touch there would have flown the camera).
 	local menuOpen = fileMenu.Visible or colorMenu.Visible or insertMenu.Visible or modeMenu.Visible
-		or partMenu.Visible or objectMenu.Visible
+		or partMenu.Visible or objectMenu.Visible or (paletteMenu and paletteMenu.Visible) or false
+	if not menuOpen and lateMenus then
+		for _, m in lateMenus do if m.Visible then menuOpen = true; break end end
+	end
 	return { mode = "edit", screen = { vs.X, vs.Y }, camera = active, scale = scaler.Scale,
 		stick = stick.Visible and not menuOpen and rect(stick) or { 0, 0, 0, 0 }, jump = { 0, 0, 0, 0 },
-		blocks = blocks, grips = grips }
+		blocks = blocks, grips = grips, snaps = active and touchSnaps(vs) or {},
+		menu = menuOpen, sel = #Selection:Get() > 0 }
 end
 if not PLAY_DM then task.spawn(function()
 	local http = game:GetService("HttpService")
@@ -2810,7 +3122,8 @@ if not PLAY_DM then task.spawn(function()
 	-- A menu opened or closed (File, Color, Insert...): its rows are the app's blocks at once. Left to the next
 	-- second's scan (behind the camera's long poll), the first drag on a freshly opened File menu turned the camera
 	-- instead of scrolling it.
-	for _, menu in { fileMenu, colorMenu, insertMenu, modeMenu, partMenu, objectMenu } do
+	scanMenus = scan   -- (registerMenu: a menu made later is scanned the same way)
+	for _, menu in { fileMenu, colorMenu, insertMenu, modeMenu, partMenu, objectMenu, paletteMenu } do
 		if menu then
 			on(menu:GetPropertyChangedSignal("Visible"), function()
 				if appMobile then task.defer(scan) end
@@ -2961,7 +3274,7 @@ function relayout()
 	-- Top left, not over the thumbstick: the selection's name and its Duplicate/Delete actions.
 	-- Mobile mode: just under the app's own bar, floating a little off it and the edge, as the places
 	-- screen's File menu does (ui/StudioMenu.java).
-	local fileTop = appMobile and top + appTopCover + 4 or top + 16   -- (below the app's document tabs)
+	local fileTop = appMobile and top + topCover() + 4 or top + 16   -- (below the app's document tabs)
 	-- No taller than the room under it (landscape), so its last rows can be scrolled to.
 	fileMenu.Size = UDim2.fromOffset(264, math.clamp(bottom - fileTop - 8, 120, 460))
 	local selectionTop = fileMenu.Visible and fileTop + fileMenu.Size.Y.Offset + 8 or top + 24
@@ -3234,9 +3547,16 @@ if not PLAY_DM then
 		end
 		watched[el] = true
 		local again = function() fitComment(el) end
-		el:GetPropertyChangedSignal("Position"):Connect(again)
-		el:GetPropertyChangedSignal("AbsoluteSize"):Connect(again)
-		on(scaler:GetPropertyChangedSignal("Scale"), again)
+		local c1 = el:GetPropertyChangedSignal("Position"):Connect(again)
+		local c2 = el:GetPropertyChangedSignal("AbsoluteSize"):Connect(again)
+		local c3 = on(scaler:GetPropertyChangedSignal("Scale"), again)
+		el.AncestryChanged:Connect(function(_, parent)
+			if not parent then
+				c1:Disconnect()
+				c2:Disconnect()
+				c3:Disconnect()
+			end
+		end)
 		fitComment(el)
 	end
 	local function watchHolder(holder)
@@ -3315,6 +3635,7 @@ if plugin and PLAY_DM then
 	-- (controlbridge.PANEL): "mobile W H [DW DH]" sizes it, "showui"/"hideui" follow the app's
 	-- Tools button, "tab:<name>" and "tool:<name>" are the app's tabs and transform tools.
 	plugin.Unloading:Connect(unmount)
+	local serverScan, serverTapAt, serverAddSelectAt, serverHandleDrag
 	_G.__sdPlay = function(cmd)
 		cmd = tostring(cmd)
 		local w, h = cmd:match("^mobile (%d+) (%d+)")
@@ -3323,17 +3644,39 @@ if plugin and PLAY_DM then
 			appMobile, appArea = true, Vector2.new(tonumber(w), tonumber(h))
 			displayArea = dw and Vector2.new(tonumber(dw), tonumber(dh)) or nil
 			if gui.Parent then rescale() end
+			if serverScan then task.defer(serverScan) end
 			return "ok"
 		end
 		local fx, fy, fw, fh = cmd:match("^view ([%d%.]+) ([%d%.]+) ([%d%.]+) ([%d%.]+)$")
 		if fx then
 			visiblePart = { tonumber(fx), tonumber(fy), tonumber(fw), tonumber(fh) }
 			if gui.Parent then rescale() end
+			if serverScan then task.defer(serverScan) end
 			return "ok"
 		end
 		if cmd == "hideui" then
 			gui.Enabled = false
 			if currentTool then selectTool("none") end
+			pcall(function() plugin:SelectRibbonTool(Enum.RibbonTool.None, UDim2.new()) end)
+			if touchMenus then for _, m in touchMenus do m.Visible = false end end
+			if serverScan then task.defer(serverScan) end
+			return "ok"
+		end
+		if cmd:sub(1, 6) == "tapat " then
+			local tx, ty = cmd:match("^tapat ([%d%.]+) ([%d%.]+)$")
+			if tx and serverTapAt then task.spawn(serverTapAt, tonumber(tx), tonumber(ty)) end
+			return "ok"
+		end
+		if cmd:sub(1, 6) == "hdrag " then
+			local x0, y0, x, y, phase = cmd:match("^hdrag ([%d%.]+) ([%d%.]+) ([%-%d%.]+) ([%-%d%.]+) (%a+)$")
+			if x0 and serverHandleDrag then
+				serverHandleDrag(tonumber(x0), tonumber(y0), tonumber(x), tonumber(y), phase)
+			end
+			return "ok"
+		end
+		if cmd:sub(1, 10) == "addselect " then
+			local tx, ty = cmd:match("^addselect ([%d%.]+) ([%d%.]+)$")
+			if tx and serverAddSelectAt then task.spawn(serverAddSelectAt, tonumber(tx), tonumber(ty)) end
 			return "ok"
 		end
 		appMobile = true
@@ -3347,7 +3690,741 @@ if plugin and PLAY_DM then
 		elseif cmd == "parts" then showMenu(partMenu)
 		elseif cmd == "insertobject" then showMenu(objectMenu)
 		elseif cmd ~= "showui" then return "unknown" end
+		if serverScan then task.defer(serverScan) end
 		return "ok"
+	end
+	-- Shared tap-to-select, multi-select and handle-drag handlers for BOTH Server and Client play DMs.
+	-- The server talks to fill.py over loopback HTTP (/playcmd, /controls/layout, /controls/server) and relays
+	-- client commands & layouts through ReplicatedStorage.StudioDroidClientBridge so both sides work offline too.
+	local polling = true
+	plugin.Unloading:Connect(function() polling = false end)
+	if RunService:IsServer() or RunService:IsClient() then
+		-- Tap-to-select and long-press multi-select on the play 3D view (same rules as edit mode).
+		do
+			local before, beforeAt, curSel, tapToken = {}, 0, Selection:Get(), 0
+			on(Selection.SelectionChanged, function()
+				before, beforeAt, curSel = curSel, os.clock(), Selection:Get()
+			end)
+			local function targetAt(x, y)
+				local hit = pickAt(x, y)
+				local target = hit and hit.Instance
+				if target and (not target:IsA("BasePart") or target.Locked or target:IsA("Terrain")) then return nil end
+				if target then
+					local up = target.Parent
+					while up and up ~= workspace do
+						if up:IsA("Model") then target = up end
+						up = up.Parent
+					end
+				end
+				return target
+			end
+			serverAddSelectAt = function(x, y)
+				if currentTool == "box" or not gui.Parent or not gui.Enabled then return end
+				if touchMenus then for _, m in touchMenus do if m.Visible then return end end end
+				tapToken += 1
+				local target = targetAt(x, y)
+				if not target then return end
+				local list, found = Selection:Get(), nil
+				for i, o in list do if o == target then found = i; break end end
+				if found then table.remove(list, found) else table.insert(list, target) end
+				Selection:Set(list)
+			end
+			serverTapAt = function(x, y)
+				if not gui.Parent or not gui.Enabled then return end
+				if os.clock() - math.max(uiTappedAt, _G.__sdUiTappedAt or 0) < 0.8 then return end
+				if touchMenus then for _, m in touchMenus do if m.Visible then return end end end
+				if currentTool == "box" then return end
+				local at = os.clock()
+				tapToken += 1
+				local mine = tapToken
+				task.wait(0.15)
+				if not polling or not gui.Parent or not gui.Enabled then return end
+				if os.clock() - math.max(uiTappedAt, _G.__sdUiTappedAt or 0) < 0.8 then return end
+				local target = targetAt(x, y)
+				if mine ~= tapToken then return end
+				if target == nil and currentTool == nil then return end
+				local list = beforeAt > at - 1 and before or Selection:Get()
+				local want = (target == nil or (#list == 1 and list[1] == target)) and {} or { target }
+				local function apply()
+					local now = Selection:Get()
+					if #now ~= #want or (want[1] and now[1] ~= want[1]) then Selection:Set(want) end
+				end
+				apply()
+				local watch = Selection.SelectionChanged:Connect(function()
+					if mine == tapToken then task.defer(apply) end
+				end)
+				task.delay(1, function() watch:Disconnect() end)
+			end
+		end
+		-- "hdrag X0 Y0 X Y PHASE" (begin/move/end): a finger on a transform handle (or on the selection) in the Server
+		-- view, dragged here. Studio's own dragger reads the mouse through the device simulator's scale there (the
+		-- Server view itself is not simulated), so its handles were grabbed and moved away from the finger, and a press
+		-- on one deselected. X0 Y0 (where the finger landed) names the drag: a begin or a move lost to the app's one
+		-- command file changes nothing. Move: arrows (along the axis), planes (in the plane); Scale: the face balls (the
+		-- far side stays put); Rotate: the rings; any of them, or Select: the selection itself (along the ground).
+		do
+			local drag, doneKey = nil, nil
+			-- Where on the line O + D t the ray passes closest (D and the ray's direction are unit vectors).
+			local function along(ray, o, d)
+				local u = ray.Direction.Unit
+				local w, b = o - ray.Origin, d:Dot(u)
+				local den = 1 - b * b
+				if den < 1e-4 then return nil end
+				return (b * u:Dot(w) - d:Dot(w)) / den
+			end
+			-- Where the ray meets the plane through O with normal N (nil when edge on or behind).
+			local function onPlane(ray, o, n)
+				local u = ray.Direction.Unit
+				local den = u:Dot(n)
+				if math.abs(den) < 0.02 then return nil end
+				local t = (o - ray.Origin):Dot(n) / den
+				return t > 0 and ray.Origin + u * t or nil
+			end
+			local function frame(a)
+				if not a then return nil end
+				if a:IsA("Terrain") then return CFrame.new() end
+				if a:IsA("BasePart") then return a.CFrame end
+				if a:IsA("Model") then return (a:GetBoundingBox()) end
+				return nil
+			end
+			local function snapLinear(v)
+				local ok, inc = pcall(function() return Dragger.LinearSnapEnabled and Dragger.LinearSnapIncrement or 0 end)
+				return (ok and inc > 0) and math.round(v / inc) * inc or v
+			end
+			local function snapAngle(a)
+				local ok, inc = pcall(function() return Dragger.AngleSnapEnabled and Dragger.AngleSnapIncrement or 0 end)
+				local r = ok and math.rad(inc) or 0
+				return r > 0 and math.round(a / r) * r or a
+			end
+			local function segDist(p, a, b)
+				local ab = b - a
+				local t = ab.Magnitude > 0 and math.clamp((p - a):Dot(ab) / ab:Dot(ab), 0, 1) or 0
+				return (a + ab * t - p).Magnitude
+			end
+			-- The handle of the current tool nearest the point on screen (within 48 px), as what dragging it does.
+			local function handleAt(x, y)
+				local c = cam()
+				local vs, tanHalf = c.ViewportSize, math.tan(math.rad(c.FieldOfView) / 2)
+				local p, best, bestD = Vector2.new(x, y), nil, 48
+				local function screen(w)
+					local s = c:WorldToViewportPoint(w)
+					return Vector2.new(s.X, s.Y), s.Z
+				end
+				local function px(z, studs) return studs * vs.Y / (2 * z * tanHalf) end
+				local function offer(d, h) if d < bestD then best, bestD = h, d end end
+				for o in sdDraggerHandles() do
+					pcall(function()
+						if not o.Parent or not o.Visible or o.Transparency >= 1 then return end
+						local cf = frame(o.Adornee)
+						if not cf then return end
+						local at, n = cf * o.CFrame, o.Name
+						if currentTool == "move" and (n == "Shaft" or n == "Head") then
+							local a3 = n == "Shaft" and at.Position - at.LookVector * o.Height / 2 or at.Position
+							local sa, za = screen(a3)
+							local sb, zb = screen(a3 + at.LookVector * o.Height)
+							if za > 0 and zb > 0 then
+								offer(segDist(p, sa, sb), { kind = "axis", axis = at.LookVector.Unit, origin = at.Position })
+							end
+						elseif currentTool == "move" and n == "Box" then
+							local s = o.Size
+							local axes = { { s.X, at.RightVector }, { s.Y, at.UpVector }, { s.Z, at.LookVector } }
+							table.sort(axes, function(a, b) return a[1] < b[1] end)
+							local sc, z = screen(at.Position)
+							if z > 0 then
+								offer(math.max(0, (sc - p).Magnitude - px(z, s.Magnitude / 2)), { kind = "plane",
+									normal = axes[1][2].Unit, u = axes[2][2].Unit, v = axes[3][2].Unit, origin = at.Position })
+							end
+						elseif currentTool == "scale" and n == "Handle" then
+							local sc, z = screen(at.Position)
+							if z > 0 then
+								offer(math.max(0, (sc - p).Magnitude - px(z, o.Radius * 1.35)), { kind = "scale", at = at.Position })
+							end
+						elseif currentTool == "rotate" and n == "OnTopHandle" and (o.InnerRadius or 0) > 0 then
+							local mid = (o.Radius + o.InnerRadius) / 2
+							local deg = math.clamp(o.Angle or 360, 0, 360)
+							local steps = math.max(2, math.ceil(deg / 15))
+							local right, up, d, prev = at.RightVector, at.UpVector, math.huge, nil
+							for i = 0, steps do
+								local a = math.rad(deg * i / steps)
+								local sp, z = screen(at.Position + (right * math.cos(a) + up * math.sin(a)) * mid)
+								if prev and z > 0 then d = math.min(d, segDist(p, prev, sp)) end
+								prev = z > 0 and sp or nil
+							end
+							offer(d, { kind = "rotate", axis = at.LookVector.Unit, center = at.Position })
+						end
+					end)
+				end
+				return best
+			end
+			local function isSelected(inst)
+				for _, s in Selection:Get() do
+					if inst == s or inst:IsDescendantOf(s) then return true end
+				end
+				return false
+			end
+			-- The selection's parts' corners (a model's parts, at most 200) and their middle.
+			local function corners(items)
+				local pts = {}
+				local function box(cf, size)
+					local h = size / 2
+					for _, sx in { -1, 1 } do
+						for _, sy in { -1, 1 } do
+							for _, sz in { -1, 1 } do table.insert(pts, cf * Vector3.new(h.X * sx, h.Y * sy, h.Z * sz)) end
+						end
+					end
+				end
+				for _, it in items do
+					local o = it.o
+					if o:IsA("BasePart") then box(o.CFrame, o.Size)
+					elseif o:IsA("Model") then box(o:GetBoundingBox()) end
+					if #pts > 1600 then break end
+				end
+				local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
+				for _, q in pts do lo, hi = lo:Min(q), hi:Max(q) end
+				return pts, (lo + hi) / 2
+			end
+			-- The scale handle's axis: of the 12 local and world directions, the one from the selection's middle
+			-- toward the ball.
+			local function scaleAxis(items, at, mid)
+				local f = items[1].o:IsA("BasePart") and items[1].o.CFrame or (items[1].o:IsA("Model") and items[1].o:GetPivot())
+				local cands = { Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }
+				if f then table.insert(cands, f.RightVector); table.insert(cands, f.UpVector); table.insert(cands, f.LookVector) end
+				local mid1 = #items == 1 and items[1].o:IsA("BasePart") and items[1].o.Position or mid
+				local dir, best, bestDot = (at - mid1), nil, -math.huge
+				if dir.Magnitude < 1e-3 then return nil end
+				dir = dir.Unit
+				for _, a in cands do
+					for _, s in { 1, -1 } do
+						local d = (a * s):Dot(dir)
+						if d > bestDot then best, bestDot = a * s, d end
+					end
+				end
+				return best
+			end
+			local function begin(x0, y0)
+				local items = {}
+				for _, o in Selection:Get() do
+					if o:IsA("PVInstance") and not (o:IsA("BasePart") and o.Locked) and o:IsDescendantOf(workspace) then
+						local it = { o = o, pivot = o:GetPivot() }
+						if o:IsA("BasePart") then it.size = o.Size end
+						if o:IsA("Model") then it.scale = o:GetScale() end
+						table.insert(items, it)
+					end
+				end
+				if #items == 0 then return nil end
+				local ray0 = cam():ViewportPointToRay(x0, y0)
+				local h = currentTool ~= "select" and handleAt(x0, y0) or nil
+				if not h then
+					-- Not on a handle: the selection itself, moved along the ground through the point pressed.
+					local hit = pickAt(x0, y0)
+					if not hit or not isSelected(hit.Instance) then return nil end
+					h = { kind = "plane", normal = Vector3.yAxis, u = Vector3.xAxis, v = Vector3.zAxis, origin = hit.Position, free = true }
+				end
+				local d = { kind = h.kind, items = items }
+				if h.kind == "axis" then
+					d.axis, d.origin = h.axis, h.origin
+					d.t0 = along(ray0, h.origin, h.axis)
+					if not d.t0 then return nil end
+				elseif h.kind == "plane" then
+					d.normal, d.u, d.v, d.origin = h.normal, h.u, h.v, h.origin
+					d.p0 = onPlane(ray0, h.origin, h.normal)
+					if not d.p0 then return nil end
+				elseif h.kind == "scale" then
+					local pts, mid = corners(items)
+					d.axis = scaleAxis(items, h.at, mid)
+					if not d.axis then return nil end
+					local lo, hi = math.huge, -math.huge
+					for _, q in pts do
+						local t = q:Dot(d.axis)
+						lo, hi = math.min(lo, t), math.max(hi, t)
+					end
+					d.anchor, d.length = lo, hi - lo
+					if d.length < 1e-3 then return nil end
+					d.t0 = along(ray0, h.at, d.axis)
+					if not d.t0 then return nil end
+					d.origin = h.at
+				elseif h.kind == "rotate" then
+					d.axis, d.center = h.axis, h.center
+					local q = onPlane(ray0, h.center, h.axis)
+					d.edgeOn = q == nil
+					if q then d.r0 = (q - h.center).Unit else d.s0 = Vector2.new(x0, y0) end
+				end
+				d.last = nil
+				return d
+			end
+			-- Each item placed for the finger at X, Y (from where it was when the drag began).
+			local function apply(x, y)
+				local ray = cam():ViewportPointToRay(x, y)
+				local items = drag.items
+				if drag.kind == "axis" then
+					local t = along(ray, drag.origin, drag.axis)
+					if not t then return end
+					local delta = snapLinear(t - drag.t0)
+					if delta == drag.last then return end
+					drag.last = delta
+					for _, it in items do pcall(function() it.o:PivotTo(it.pivot + drag.axis * delta) end) end
+				elseif drag.kind == "plane" then
+					local q = onPlane(ray, drag.origin, drag.normal)
+					if not q then return end
+					local w = q - drag.p0
+					local du, dv = snapLinear(w:Dot(drag.u)), snapLinear(w:Dot(drag.v))
+					local key = du .. " " .. dv
+					if key == drag.last then return end
+					drag.last = key
+					local off = drag.u * du + drag.v * dv
+					for _, it in items do pcall(function() it.o:PivotTo(it.pivot + off) end) end
+				elseif drag.kind == "scale" then
+					local t = along(ray, drag.origin, drag.axis)
+					if not t then return end
+					local newLen = math.max(drag.length + snapLinear(t - drag.t0), 0.001)
+					if newLen == drag.last then return end
+					drag.last = newLen
+					local f, a, anchor = newLen / drag.length, drag.axis, drag.anchor
+					for _, it in items do
+						pcall(function()
+							local pv = it.pivot
+							local shift = a * ((pv.Position:Dot(a) - anchor) * (f - 1))
+							if it.size then
+								-- Only the part's side lying along the axis grows (a part turned to it only moves).
+								local s, cf = it.size, pv
+								local function k(v) return math.abs(v:Dot(a)) > 0.999 and f or 1 end
+								it.o.Size = Vector3.new(s.X * k(cf.RightVector), s.Y * k(cf.UpVector), s.Z * k(cf.LookVector))
+								it.o:PivotTo(pv + shift)
+							elseif it.scale then
+								it.o:ScaleTo(math.max(it.scale * f, 0.001))
+								it.o:PivotTo(pv + shift)
+							end
+						end)
+					end
+				elseif drag.kind == "rotate" then
+					local ang
+					if not drag.edgeOn then
+						local q = onPlane(ray, drag.center, drag.axis)
+						if not q then return end
+						local r1 = (q - drag.center)
+						if r1.Magnitude < 1e-3 then return end
+						r1 = r1.Unit
+						ang = math.atan2(drag.r0:Cross(r1):Dot(drag.axis), drag.r0:Dot(r1))
+					else
+						-- Seen edge on: the finger's travel across the screen turns it (a view height a half turn).
+						local m = Vector2.new(x, y) - drag.s0
+						ang = (m.X + m.Y) / cam().ViewportSize.Y * math.pi
+					end
+					ang = snapAngle(ang)
+					if ang == drag.last then return end
+					drag.last = ang
+					local turn = CFrame.new(drag.center) * CFrame.fromAxisAngle(drag.axis, ang) * CFrame.new(-drag.center)
+					for _, it in items do pcall(function() it.o:PivotTo(turn * it.pivot) end) end
+				end
+			end
+			local WAYPOINT = { axis = "Move", plane = "Move", scale = "Scale", rotate = "Rotate" }
+			serverHandleDrag = function(x0, y0, x, y, phase)
+				if not partDragTool() then drag = nil; return end
+				local key = x0 .. " " .. y0
+				if key == doneKey then return end   -- (that drag already ended)
+				if not drag or drag.key ~= key then
+					drag = begin(x0, y0)
+					if not drag then return end
+					drag.key = key
+				end
+				apply(x, y)
+				if phase == "end" then
+					local kind = drag.kind
+					drag, doneKey = nil, key
+					pcall(function() CHS:SetWaypoint(WAYPOINT[kind] or "Move") end)
+					if notifyHandles then notifyHandles() end
+				end
+			end
+		end
+	end
+	if RunService:IsServer() then
+		-- Server layout publishing + HTTP camera loop (/controls/layout & /controls/server).
+		do
+			local http = game:GetService("HttpService")
+			local sent, layout, scannedAt, posting, stale = nil, nil, 0, false, false
+			local lastScan, same, lastHandleSig, handleScanQueued, uiAt, fullAt = nil, 0, nil, false, 0, 0
+			local lastVisKey = ""
+			local srvAxis, srvAxisAt, srvZoom, lastStepAt = Vector2.zero, 0, 0, os.clock()
+			local function buildServerLayout(prev, visKey)
+				local c = cam()
+				local vs = c and c.ViewportSize or Vector2.zero
+				if vs.X < 1 or vs.Y < 1 then return nil end
+				local active = appMobile and gui.Parent ~= nil and gui.Enabled
+				local vx, vy, vw, vh = vs.X * visiblePart[1], vs.Y * visiblePart[2], vs.X * visiblePart[3], vs.Y * visiblePart[4]
+				if vw < 1 or vh < 1 then vx, vy, vw, vh = 0, 0, vs.X, vs.Y end
+				if prev and prev.camera == active and prev.screen[1] == vs.X and prev.screen[2] == vs.Y and visKey == lastVisKey then
+					local copy = table.clone(prev)
+					copy.grips = active and handleGrips(vs) or {}
+					copy.tool = currentTool or ""
+					return copy
+				end
+				local blocks = {}
+				if gui.Parent then
+					local function rect(o) return { o.AbsolutePosition.X, o.AbsolutePosition.Y, o.AbsoluteSize.X, o.AbsoluteSize.Y } end
+					for _, o in root:GetDescendants() do
+						if #blocks >= 120 then break end
+						if (o:IsA("GuiButton") or o:IsA("ScrollingFrame")) and o ~= cameraSurface and o ~= stick
+							and not o:IsDescendantOf(stick) and o.AbsoluteSize.X >= 8 and o.AbsoluteSize.Y >= 8
+							and o.AbsoluteSize.X * o.AbsoluteSize.Y < vs.X * vs.Y * 0.5 then
+							local okVis, at = true, o
+							while at and at ~= root do
+								if at:IsA("GuiObject") and not at.Visible then okVis = false; break end
+								at = at.Parent
+							end
+							if okVis then table.insert(blocks, rect(o)) end
+						end
+					end
+				end
+				local menuOpen = fileMenu.Visible or colorMenu.Visible or insertMenu.Visible or modeMenu.Visible
+					or partMenu.Visible or objectMenu.Visible or (paletteMenu and paletteMenu.Visible) or false
+				if not menuOpen and lateMenus then
+					for _, m in lateMenus do if m.Visible then menuOpen = true; break end end
+				end
+				local u = math.min(vs.X, vs.Y) > 500 and 2 or 1
+				local stickRect = (active and not menuOpen) and { vx, vy + vh * 0.65, vw * 0.4, vh * 0.35 } or { 0, 0, 0, 0 }
+				local restRect = nil
+				if active and not menuOpen then
+					local cx = vx + math.min(66 * u, vw * 0.3)
+					local cy = vy + vh - math.min(56 * u, vh * 0.35)
+					restRect = { cx, cy, 74 * u, 74 * u }
+				end
+				return {
+					mode = "server", screen = { vs.X, vs.Y }, camera = active, scale = scaler.Scale,
+					stick = stickRect, rest = restRect, jump = { 0, 0, 0, 0 },
+					blocks = blocks, grips = active and handleGrips(vs) or {}, tool = currentTool or "",
+					menu = menuOpen, sel = #Selection:Get() > 0,
+				}
+			end
+			serverScan = function(gripsOnly)
+				if not polling then return end
+				stale = false
+				local visKey = string.format("%.4f,%.4f,%.4f,%.4f", visiblePart[1], visiblePart[2], visiblePart[3], visiblePart[4])
+				local keep = gripsOnly and layout and visKey == lastVisKey and fullAt > uiAt and os.clock() - fullAt < 2 and layout or nil
+				local nextLayout = buildServerLayout(keep, visKey)
+				if not nextLayout then return end
+				layout, scannedAt, lastVisKey = nextLayout, os.clock(), visKey
+				if not keep then fullAt = scannedAt end
+				handlesUp = #layout.grips > 0
+				lastHandleSig = handlesUp and handlesState() or nil
+				local body = http:JSONEncode(layout)
+				if body == lastScan then same += 1 else same = 0 end
+				lastScan = body
+				if posting then
+					if body ~= sent then stale = true end
+				elseif body ~= sent then
+					posting = true
+					task.spawn(function()
+						if pcall(function() http:PostAsync("http://127.0.0.1:8791/controls/layout", body,
+							Enum.HttpContentType.ApplicationJson, false) end) then sent = body end
+						posting = false
+						if stale and polling then serverScan() end
+					end)
+				end
+			end
+			notifyHandles = function(delaySec, gripsOnly)
+				same = 0
+				if not polling or handleScanQueued then return end
+				handleScanQueued = true
+				task.delay(delaySec or 0.06, function()
+					handleScanQueued = false
+					if polling and appMobile and gui.Parent and gui.Enabled then serverScan(gripsOnly) end
+				end)
+			end
+			scanMenus = serverScan
+			on(root.DescendantAdded, function() same, scannedAt, uiAt = 0, 0, os.clock() end)
+			on(root.DescendantRemoving, function() same, scannedAt, uiAt = 0, 0, os.clock() end)
+			on(Selection.SelectionChanged, function()
+				if gui.Parent and gui.Enabled and (partDragTool() or handlesUp) then notifyHandles(0.06) end
+			end)
+			on(UIS.InputEnded, function(input)
+				if gui.Parent and gui.Enabled and handlesUp and input.UserInputType == Enum.UserInputType.MouseButton1 then
+					notifyHandles(0.06)
+				end
+			end)
+			if cam() then on(cam():GetPropertyChangedSignal("ViewportSize"), function() task.defer(serverScan) end) end
+			for _, menu in { fileMenu, colorMenu, insertMenu, modeMenu, partMenu, objectMenu, paletteMenu } do
+				if menu then
+					on(menu:GetPropertyChangedSignal("Visible"), function()
+						if polling and gui.Parent and gui.Enabled then task.defer(serverScan) end
+					end)
+				end
+			end
+			local GRIP_SETTLE = 0.15
+			local movedAt, settleQueued = 0, false
+			local function gripsAfterSettle()
+				movedAt = os.clock()
+				if settleQueued then return end
+				settleQueued = true
+				local function check()
+					local left = GRIP_SETTLE - (os.clock() - movedAt)
+					if left > 0.01 then task.delay(left, check); return end
+					settleQueued = false
+					if polling and appMobile and gui.Parent and gui.Enabled and handlesUp then serverScan(true) end
+				end
+				task.delay(GRIP_SETTLE, check)
+			end
+			local function stepServerCam()
+				local now = os.clock()
+				local dt = math.min(now - lastStepAt, 0.1)
+				if dt <= 0 then return end
+				lastStepAt = now
+				if not (gui.Parent and gui.Enabled) then
+					srvAxis, srvZoom = Vector2.zero, 0
+					return
+				end
+				if srvAxis.Magnitude > 0 and now - srvAxisAt > 0.75 then srvAxis = Vector2.zero end
+				local c = cam()
+				if not c then return end
+				if math.abs(srvZoom) > 0.00001 then
+					local amount = srvZoom * (1 - math.exp(-dt * 18))
+					srvZoom -= amount
+					local distance = math.max((c.Focus.Position - c.CFrame.Position).Magnitude, 10)
+					local step = c.CFrame.LookVector * distance * amount
+					c.CFrame += step
+					c.Focus += step
+				end
+				if srvAxis.Magnitude > 0 then
+					local step = (c.CFrame.RightVector * srvAxis.X - c.CFrame.LookVector * srvAxis.Y) * 32 * dt
+					c.CFrame += step
+					c.Focus += step
+				end
+			end
+			on(RunService.Heartbeat, stepServerCam)
+			pcall(function() on(RunService.RenderStepped, stepServerCam) end)
+			task.spawn(function()
+				local movingSig = nil
+				while polling do
+					local active = appMobile and gui.Parent ~= nil and gui.Enabled
+					if active then
+						local nowSig = handlesUp and handlesState() or nil
+						if nowSig ~= nil and nowSig ~= lastHandleSig and nowSig ~= movingSig then
+							movingSig = nowSig
+							gripsAfterSettle()
+						end
+						local every = same >= 5 and 2.0 or 1.0
+						if not layout or os.clock() - scannedAt > every then serverScan() end
+						local ok, result = pcall(function()
+							return http:JSONDecode(http:GetAsync("http://127.0.0.1:8791/controls/server?wait=0.5", true))
+						end)
+						if not polling then break end
+						if ok and type(result) == "table" and gui.Parent and gui.Enabled then
+							local m, l, z = result.move, result.look, tonumber(result.zoom)
+							local movedCam = false
+							if type(m) == "table" then
+								local a = Vector2.new(tonumber(m[1]) or 0, tonumber(m[2]) or 0)
+								if a.Magnitude > 1 then a = a.Unit end
+								if a ~= srvAxis then movedCam = true end
+								srvAxis, srvAxisAt = a, os.clock()
+							end
+							if type(l) == "table" then
+								local dx, dy = tonumber(l[1]) or 0, tonumber(l[2]) or 0
+								if dx == dx and dy == dy and math.abs(dx) + math.abs(dy) > 0 then
+									local c = cam()
+									if c then
+										local look = c.CFrame.LookVector
+										local yaw = math.atan2(-look.X, -look.Z) - math.rad(dx * 0.25)
+										local pitch = math.clamp(math.asin(look.Y) - math.rad(dy * 0.25), math.rad(-85), math.rad(85))
+										c.CFrame = CFrame.new(c.CFrame.Position) * CFrame.fromOrientation(pitch, yaw, 0)
+										c.Focus = c.CFrame * CFrame.new(0, 0, -20)
+										movedCam = true
+									end
+								end
+							end
+							if z and z == z and math.abs(z) <= 4 then
+								srvZoom += z
+								if z ~= 0 then movedCam = true end
+							end
+							-- If Play is paused and Heartbeat/RenderStepped aren't firing, step zoom/fly directly.
+							if os.clock() - lastStepAt > 0.08 then stepServerCam() end
+							if movedCam and handlesUp then gripsAfterSettle() end
+							if result.redraw then redrawView() end
+						elseif not ok then
+							srvAxis, sent = Vector2.zero, nil
+						end
+						task.wait(ok and 0 or 0.2)
+					else
+						srvAxis, srvZoom = Vector2.zero, 0
+						task.wait(0.25)
+					end
+				end
+			end)
+		end
+		task.spawn(function()
+			local http = game:GetService("HttpService")
+			local lastClientMode = ""
+			local function pushClientMode()
+				if not sdClientBridge then return end
+				local msg = string.format("mode %d %d %d", appTopCover,
+					displayArea and math.floor(displayArea.X) or 0,
+					displayArea and math.floor(displayArea.Y) or 0)
+				if msg ~= lastClientMode then
+					lastClientMode = msg
+					sdClientBridge:FireAllClients(msg)
+				end
+			end
+			while polling do
+				-- The app's document tabs over the view's top (the mode line's last field), as the editor's copy reads it:
+				-- left at 0, this side's menus opened under the tabs (Block half hidden, a tap on Sphere made a Block).
+				local okMode, mode = pcall(function() return http:GetAsync("http://127.0.0.1:8791/mode", true) end)
+				if okMode then
+					if string.match(mode, "^mobile %d+ %d+") then appMobile = true end
+					local prevCover, dw, dh = appTopCover, string.match(mode, "^mobile %d+ %d+ (%d+) (%d+)")
+					if dw and dh and not displayArea then displayArea = Vector2.new(tonumber(dw), tonumber(dh)) end
+					appTopCover = tonumber(string.match(mode, "^mobile %d+ %d+ %d+ %d+ %d+ (%d+)")) or appTopCover
+					if appTopCover ~= prevCover and gui.Parent then rescale(); if serverScan then task.defer(serverScan) end end
+					pushClientMode()
+				end
+				local ok, body = pcall(function() return http:GetAsync("http://127.0.0.1:8791/playcmd?wait=5", true) end)
+				if not polling then break end
+				if ok then
+					for line in string.gmatch(body, "[^\n]+") do
+						if line:sub(1, 7) == "client:" then
+							if sdClientBridge then
+								if lastClientMode ~= "" then sdClientBridge:FireAllClients(lastClientMode) end
+								sdClientBridge:FireAllClients(line:sub(8))
+							end
+						else
+							local done, err = pcall(_G.__sdPlay, line)
+							if not done then warn("[StudioDroid] server command " .. line .. ": " .. tostring(err)) end
+						end
+					end
+				else
+					task.wait(2)
+				end
+			end
+		end)
+	elseif RunService:IsClient() then
+		-- Client relay: receives play commands from the Server plugin (offline-friendly, no MCP needed) and
+		-- publishes the Client touch layout (game controls + open StudioDroidTouch menus + active tool grips).
+		task.spawn(function()
+			local http = game:GetService("HttpService")
+			local ReplicatedStorage = game:GetService("ReplicatedStorage")
+			local Players = game:GetService("Players")
+			local bridge = ReplicatedStorage:WaitForChild("StudioDroidClientBridge", 15)
+			if not (bridge and bridge:IsA("RemoteEvent") and polling) then return end
+			local sent, queued = nil, false
+			local function buildClientLayout()
+				local c = cam()
+				local vs = c and c.ViewportSize or Vector2.zero
+				if vs.X < 1 or vs.Y < 1 then return nil end
+				local stickRect = { 0, vs.Y * 0.55, vs.X * 0.5, vs.Y * 0.45 }
+				local small = math.min(vs.X, vs.Y) <= 500
+				local jsz = small and 70 or 120
+				local jumpRect = { vs.X - (jsz * 1.5 - 10), vs.Y - (small and jsz + 20 or jsz * 1.75), jsz, jsz }
+				local restRect = nil
+				local lp = Players.LocalPlayer
+				local playerGui = lp and lp:FindFirstChild("PlayerGui")
+				local touch = (playerGui and playerGui:FindFirstChild("TouchGui")) or CoreGui:FindFirstChild("TouchGui")
+				local frame = touch and touch:FindFirstChild("TouchControlFrame")
+				if frame then
+					local s = frame:FindFirstChild("ThumbstickFrame")
+					if s and s.Visible then stickRect = { s.AbsolutePosition.X, s.AbsolutePosition.Y, s.AbsoluteSize.X, s.AbsoluteSize.Y } end
+					local d = frame:FindFirstChild("DynamicThumbstickFrame")
+					local start = d and d.Visible and d:FindFirstChild("ThumbstickStart")
+					if start then
+						restRect = { start.AbsolutePosition.X + start.AbsoluteSize.X / 2,
+							start.AbsolutePosition.Y + start.AbsoluteSize.Y / 2, start.AbsoluteSize.X, start.AbsoluteSize.Y }
+					end
+					local j = frame:FindFirstChild("JumpButton")
+					if j and j.Visible then jumpRect = { j.AbsolutePosition.X, j.AbsolutePosition.Y, j.AbsoluteSize.X, j.AbsoluteSize.Y } end
+				end
+				local blocks = {}
+				local function addBlock(o)
+					if #blocks < 128 and o.AbsoluteSize.X >= 8 and o.AbsoluteSize.Y >= 8 then
+						table.insert(blocks, { o.AbsolutePosition.X, o.AbsolutePosition.Y, o.AbsoluteSize.X, o.AbsoluteSize.Y })
+					end
+				end
+				local robloxGui = CoreGui:FindFirstChild("TopBarApp") or CoreGui:FindFirstChild("RobloxGui")
+				if robloxGui then
+					for _, o in robloxGui:GetDescendants() do
+						if o:IsA("GuiButton") and o.Visible then addBlock(o) end
+					end
+				end
+				local uiOn = gui.Parent ~= nil and gui.Enabled
+				if uiOn then
+					for _, o in root:GetDescendants() do
+						if #blocks >= 120 then break end
+						if (o:IsA("GuiButton") or o:IsA("ScrollingFrame")) and o ~= cameraSurface and o ~= stick
+							and not o:IsDescendantOf(stick) and o.AbsoluteSize.X >= 8 and o.AbsoluteSize.Y >= 8
+							and o.AbsoluteSize.X * o.AbsoluteSize.Y < vs.X * vs.Y * 0.5 then
+							local okVis, at = true, o
+							while at and at ~= root do
+								if at:IsA("GuiObject") and not at.Visible then okVis = false; break end
+								at = at.Parent
+							end
+							if okVis then addBlock(o) end
+						end
+					end
+				end
+				if playerGui then
+					for _, o in playerGui:GetDescendants() do
+						if #blocks >= 128 then break end
+						if o:IsA("GuiButton") and o.Visible then addBlock(o) end
+					end
+				end
+				local menuOpen = uiOn and (fileMenu.Visible or colorMenu.Visible or insertMenu.Visible
+					or modeMenu.Visible or partMenu.Visible or objectMenu.Visible
+					or (paletteMenu and paletteMenu.Visible) or false) or false
+				if uiOn and not menuOpen and lateMenus then
+					for _, m in lateMenus do if m.Visible then menuOpen = true; break end end
+				end
+				return {
+					mode = "play", screen = { vs.X, vs.Y }, camera = true, scale = scaler.Scale,
+					stick = stickRect, jump = jumpRect, rest = restRect,
+					blocks = blocks, grips = (uiOn and currentTool ~= nil) and handleGrips(vs) or {},
+					tool = currentTool or "", menu = menuOpen, sel = #Selection:Get() > 0,
+				}
+			end
+			local function publishClient()
+				if not polling then return end
+				local data = buildClientLayout()
+				if not data then return end
+				local ok, body = pcall(function() return http:JSONEncode(data) end)
+				if ok and body and body ~= sent then
+					sent = body
+					pcall(function() bridge:FireServer("layout", body) end)
+				end
+			end
+			local function queuePublish(delaySec)
+				if not polling or queued then return end
+				queued = true
+				task.delay(delaySec or 0.08, function()
+					queued = false
+					publishClient()
+				end)
+			end
+			serverScan = function() queuePublish(0.05) end
+			notifyHandles = function(delaySec) queuePublish(delaySec or 0.08) end
+			scanMenus = serverScan
+			on(bridge.OnClientEvent, function(cmd)
+				if type(cmd) ~= "string" then return end
+				local cov, dw, dh = cmd:match("^mode (%d+) (%d+) (%d+)$")
+				if cov then
+					appMobile = true
+					appTopCover = tonumber(cov) or appTopCover
+					if tonumber(dw) and tonumber(dw) > 0 and tonumber(dh) and tonumber(dh) > 0 then
+						displayArea = Vector2.new(tonumber(dw), tonumber(dh))
+					end
+					if gui.Parent then rescale() end
+					queuePublish(0.05)
+					return
+				end
+				local done, err = pcall(_G.__sdPlay, cmd)
+				if not done then warn("[StudioDroid] client command " .. cmd .. ": " .. tostring(err)) end
+				queuePublish(0.05)
+			end)
+			on(Selection.SelectionChanged, function() queuePublish(0.06) end)
+			if cam() then on(cam():GetPropertyChangedSignal("ViewportSize"), function() queuePublish(0.05) end) end
+			for _, menu in { fileMenu, colorMenu, insertMenu, modeMenu, partMenu, objectMenu, paletteMenu } do
+				if menu then
+					on(menu:GetPropertyChangedSignal("Visible"), function() queuePublish(0.04) end)
+				end
+			end
+			while polling do
+				publishClient()
+				task.wait((gui.Parent and gui.Enabled) and 0.8 or 2.0)
+			end
+		end)
 	end
 elseif plugin then
 	local toolbar = plugin:CreateToolbar("Void Studio")
@@ -3573,10 +4650,19 @@ elseif plugin then
 				end
 				if themeName == "light" or themeName == "dark" then retheme(themeName) end
 				local area = w and Vector2.new(tonumber(w), tonumber(h)) or nil
+				local vw, vh = string.match(result, "\nview (%d+) (%d+)")
+				local view = vw and Vector2.new(tonumber(vw), tonumber(vh)) or nil
+				local viewChanged = view ~= sdEditView
+				sdEditView = view
+				if viewChanged and area and appMobile and mobile then enableEditorTouch() end
 				if mobile ~= appMobile or area ~= appArea or display ~= displayArea or coverChanged then
 					displayArea = display
 					appArea, appMobile = area, mobile
-					update()
+					if testing then
+						if area then enableEditorTouch() end
+					else
+						update()
+					end
 				end
 				warned = false
 			elseif not warned then
@@ -3781,10 +4867,25 @@ elseif plugin then
 						end
 					elseif cmd == "pluginpress" then
 						allowPluginWidgets()
-					elseif cmd == "closepluginui" then
+					elseif cmd == "closepluginui" or cmd:sub(1, 14) == "closepluginui " then
 						if shownWidget then
 							local g = shownWidget
 							pcall(function() g.Enabled = false end)
+						end
+						-- "closepluginui TITLE": the app's x over a plugin's window (Plugins > Manage Plugins, another
+						-- plugin's panel), closed as its own close button does: its DockWidgetPluginGui switched off.
+						-- (Closed through Qtitan instead, studiomenu.dll's "tool close", Manage Plugins hung Studio's
+						-- main thread for good: Studio restored the widget to its main window as it went.)
+						local want = cmd:sub(15):lower():gsub("%s", "")
+						if want ~= "" then
+							for _, g in game:GetService("PluginGuiService"):GetChildren() do
+								pcall(function()
+									if g:IsA("DockWidgetPluginGui") and (g.Title:lower():gsub("%s", "") == want
+										or g.Name:lower():gsub("%s", "") == want) then
+										g.Enabled = false
+									end
+								end)
+							end
 						end
 					elseif cmd == "pluginui" then
 						-- The app switches to the whole Studio window for these (its mobile crop only shows
@@ -3845,10 +4946,11 @@ elseif plugin then
 		local openUntil = 0   -- the app's edits are asked for while a script is open, and a little after
 		local known = setmetatable({}, { __mode = "v" })   -- scripts by id: an edit can arrive after its script closed
 		local function push()
-			if queued then return end
+			if not APP_SCRIPT_EDITOR or queued then return end
 			queued = true
 			task.delay(0.1, function()
 				queued = false
+				if not APP_SCRIPT_EDITOR then return end
 				local s = editing
 				local ok, source = pcall(function() return s and SES:GetEditorSource(s) end)
 				rev += 1

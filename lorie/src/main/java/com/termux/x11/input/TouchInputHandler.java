@@ -191,7 +191,7 @@ public class TouchInputHandler {
         mInjector = injector;
         mActivity = activity;
         if (mDisplayManager == null) {
-            mDisplayManager = (DisplayManager) mActivity.getSystemService(Context.DISPLAY_SERVICE);
+            mDisplayManager = (DisplayManager) mActivity.getApplicationContext().getSystemService(Context.DISPLAY_SERVICE);
             mDisplayRotation = mDisplayManager.getDisplay(Display.DEFAULT_DISPLAY).getRotation() % 4;
             mDisplayManager.registerDisplayListener(mDisplayListener, null);
         }
@@ -1020,6 +1020,9 @@ public class TouchInputHandler {
         return false;
     }
 
+    /** Set by the embedding app: given whether Back went down (true) or up, true when it took Back. */
+    public static volatile java.util.function.Predicate<Boolean> backHook;
+
     public boolean sendKeyEvent(KeyEvent e) {
         if (ignoreGamepadEvents && (e.isFromSource(InputDevice.SOURCE_GAMEPAD) || e.isFromSource(InputDevice.SOURCE_JOYSTICK)))
             return true;
@@ -1070,6 +1073,10 @@ public class TouchInputHandler {
             }
 
             if (e.getScanCode() == KEY_BACK && e.getDevice().getKeyboardType() != KEYBOARD_TYPE_ALPHABETIC || e.getScanCode() == 0) {
+                // The embedding app's own Back first (Void Studio: close a menu, else let go of the selection).
+                java.util.function.Predicate<Boolean> hook = backHook;
+                if (hook != null && hook.test(e.getAction() == KeyEvent.ACTION_DOWN))
+                    return true;
                 backButtonAction.accept(k, e.getAction() == KeyEvent.ACTION_DOWN);
                 return true;
             }

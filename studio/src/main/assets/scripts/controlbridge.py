@@ -284,6 +284,20 @@ for _, c in robloxGui and robloxGui:GetDescendants() or {} do
   add(c.AbsolutePosition.X, c.AbsolutePosition.Y, c.AbsoluteSize.X, c.AbsoluteSize.Y)
  end
 end
+local touchUi = CoreGui:FindFirstChild("StudioDroidTouch")
+if touchUi and touchUi:IsA("ScreenGui") and touchUi.Enabled then
+ for _, c in touchUi:GetDescendants() do
+  if (c:IsA("GuiButton") or c:IsA("ScrollingFrame")) and c.Name ~= "CameraNavigation"
+   and c.AbsoluteSize.X >= 8 and c.AbsoluteSize.Y >= 8 and c.AbsoluteSize.X * c.AbsoluteSize.Y < vs.X * vs.Y * 0.5 then
+   local shown, at = true, c
+   while at and at ~= touchUi do
+    if at:IsA("GuiObject") and not at.Visible then shown = false; break end
+    at = at.Parent
+   end
+   if shown then add(c.AbsolutePosition.X, c.AbsolutePosition.Y, c.AbsoluteSize.X, c.AbsoluteSize.Y) end
+  end
+ end
+end
 local gui = playerGui
 local count = 0
 if gui then
@@ -301,9 +315,10 @@ return table.concat(out, ";")'''
 def panel_call(cmd):
     """Luau for the touch plugin in a play test's DM (StudioDroidTouch _G.__sdPlay)."""
     # (view FX FY FW FH: the part of the Server view's surface the app shows, fill.py server_visible; act:NAME, parts
-    # and insertobject: the app's Home ribbon, on the side on screen)
+    # and insertobject: the app's Home ribbon, on the side on screen; tapat/addselect: Server viewport selection)
     if not re.fullmatch(r'(showui|hideui|parts|insertobject|tab:[a-z]+|tool:[a-z]+|act:[a-z0-9]+( [a-z]+ [-+a-z]+)?'
-                        r'|view( [0-9]+\.[0-9]+){4})', cmd):
+                        r'|view( [0-9]+\.[0-9]+){4}|(tapat|addselect)( [0-9]+(\.[0-9]+)?){2}'
+                        r'|hdrag( [0-9]+(\.[0-9]+)?){2}( -?[0-9]+(\.[0-9]+)?){2} (begin|move|end))', cmd):
         raise ValueError('invalid panel command')
     return 'return _G.__sdPlay and _G.__sdPlay("%s") or "no plugin"' % cmd
 
@@ -370,11 +385,15 @@ class Controls:
         self.cv = threading.Condition(threading.RLock())
         self.mode = 'edit'
         self.layout = {}
+        self.server_layout = {}
         self.session = 'edit-0'
         self.move = [0.0, 0.0]
         self.move_at = 0.0
         self.look_at = 0.0          # the last camera turn from the app (the layout probe waits for it)
         self.move_seq = self.move_sent = 0   # move changes, and the last one the editor poll answered
+        self.server_move_sent = 0
+        self.server_redraw_sent = 0
+        self.server_polled = 0.0    # when the Server plugin last polled /controls/server over HTTP
         self.jump = False
         # The stick finger's viewport position, not the normalized vector: the game's own
         # ThumbstickAction takes a position and its DynamicThumbstick does the dead zone, the
@@ -447,12 +466,15 @@ class Controls:
             # Let go of held keys when the character is no longer the one being moved.
             # A turn or pinch still queued belongs to the side that was on screen.
             self.dx = self.dy = self.zoom = 0.0
+            self.move = [0.0, 0.0]
+            self.move_seq += 1
             if self.view == 'Server':
                 self.jump = False
                 self.native_stop = True
                 if self.wanted:
                     self.wanted = set()
                     self.key_queue.append((self.session, set()))
+            self._report()
             self.cv.notify_all()
 
     def _panels(self):
@@ -492,7 +514,8 @@ class Controls:
             if self.mode == mode:
                 self._configure_touch()
                 return
-            self.mode, self.layout = mode, {}
+            self.mode, self.layout, self.server_layout = mode, {}, {}
+            self.server_polled = 0.0
             self.session = '%s-%d-%d' % (mode, time.time(), self._plays)
             if playing:
                 self._plays += 1
@@ -517,7 +540,11 @@ class Controls:
             self.cv.notify_all()
 
     def publish(self, body):
-        if body.get('mode') != self.mode:
+        is_server = body.get('mode') == 'server'
+        if is_server:
+            if self.mode != 'play':
+                return
+        elif body.get('mode') != self.mode:
             return
         if body.get('session') and body['session'] != self.session:
             return   # An old MCP probe must not publish into the next play client's coordinate space.
@@ -531,22 +558,38 @@ class Controls:
                   'blocks': [numbers(r, 4, 32768) for r in (body.get('blocks') or [])[:128]],
                   # 3D handles (Studio's transform handles and other plugins'): a finger starting on one is the mouse.
                   'grips': [numbers(r, 4, 32768) for r in (body.get('grips') or [])[:96]]}
+        if is_server:
+            layout['server'] = True
+        if self.mode == 'play' and isinstance(body.get('tool'), str) and re.fullmatch(r'[a-z]{0,16}', body['tool']):
+            layout['tool'] = body['tool']   # active transform tool in Play (for hdrag / tool routing)
+        if body.get('menu') is True:
+            layout['menu'] = True
+        if body.get('sel') is True:
+            layout['sel'] = True
         if body.get('rest'):
             layout['rest'] = numbers(body['rest'], 4, 32768)
         if not math.isfinite(layout['scale']):
             raise ValueError('invalid layout scale')
         with self.cv:
-            self.layout = layout
+            if is_server:
+                self.server_layout = layout
+            else:
+                self.layout = layout
             self._report()
             self.cv.notify_all()
+
+    def _active_layout(self):
+        if self.mode == 'play' and self.view == 'Server' and self.server_layout:
+            return self.server_layout
+        return self.layout
 
     def ready(self):
         # Play input is the raw touch stream now; the layout probe is the only MCP work it needs.
         # Gating on the old key/camera channels made a single MCP timeout disable all touch.
-        return bool(self.session and self.layout.get('camera'))
+        return bool(self.session and self._active_layout().get('camera'))
 
     def _report(self):
-        report = json.dumps(dict(self.layout, mode=self.mode, session=self.session,
+        report = json.dumps(dict(self._active_layout(), mode=self.mode, view=self.view, session=self.session,
                                  ready=self.ready(), error=self.error, nativeTouch=self.touch.profile()))
         if report == self.last_report:
             return
@@ -666,6 +709,37 @@ class Controls:
             self.dx = self.dy = self.zoom = 0.0
             return result
 
+    def server(self, wait=0.0):
+        """The play-test Server view's stick/look/zoom since the last call (long poll over HTTP, no MCP needed)."""
+        with self.cv:
+            now = time.monotonic()
+            self.server_polled = now
+            deadline, refresh = now + wait, now + min(wait, MOVE_REFRESH)
+            while True:
+                self._expire()
+                now = time.monotonic()
+                self.server_polled = now
+                active = self.mode == 'play' and self.view == 'Server'
+                held = active and any(self.move)
+                redraw = active and getattr(self, 'redraw_seq', 0) != self.server_redraw_sent
+                pending = active and (self.dx or self.dy or self.zoom or self.move_seq != self.server_move_sent
+                                      or (held and now >= refresh) or redraw)
+                left = deadline - now
+                if pending or left <= 0 or not active:
+                    break
+                if held:
+                    left = min(left, refresh - now, self.move_at + MOVE_EXPIRY - now + 0.01)
+                self.cv.wait(max(0.001, left))
+            self.server_move_sent = self.move_seq
+            self.server_redraw_sent = getattr(self, 'redraw_seq', 0)
+            if self.mode != 'play' or self.view != 'Server':
+                return {'move': [0, 0], 'look': [0, 0], 'zoom': 0}
+            result = {'move': list(self.move), 'look': [self.dx, self.dy], 'zoom': self.zoom}
+            if redraw:
+                result['redraw'] = True
+            self.dx = self.dy = self.zoom = 0.0
+            return result
+
     def _probe(self):
         connection, probes = self.connection(), 0
         while True:
@@ -720,7 +794,8 @@ class Controls:
         while True:
             with self.cv:
                 session = self.session
-                active = self.mode == 'play' and bool(session) and self.view == 'Server'
+                http_server = time.monotonic() - self.server_polled < 5.0
+                active = self.mode == 'play' and bool(session) and self.view == 'Server' and not http_server
                 if active:
                     self._expire()   # a lost release must not keep the camera flying
                     dx, dy, zoom, move = self.dx, self.dy, self.zoom, list(self.move)

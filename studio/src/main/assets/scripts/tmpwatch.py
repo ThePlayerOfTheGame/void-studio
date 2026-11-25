@@ -42,16 +42,25 @@ class TmpWatch:
         self.lock = threading.Lock()
         self.seen = threading.Condition(self.lock)
         self.callbacks = []   # (names, fn): fn() called on the watch thread after one of NAMES changed
+        self.tracked = {PROBE}
+
+    def _want(self, name):
+        if name.endswith('.part') or name.endswith('.tmp'):
+            return False
+        return name.startswith('studio-droid-') or name.startswith('.studio-droid-') or name in self.tracked
 
     def count(self, name):
         """How many times NAME changed (a number to compare; 0 before the first change)."""
         return self.counts.get(name, 0)
 
     def on_change(self, names, fn):
-        self.callbacks.append((frozenset(names), fn))
+        frozen = frozenset(names)
+        self.tracked.update(frozen)
+        self.callbacks.append((frozen, fn))
 
     def wait_for(self, name, have, timeout):
         """Waits (up to TIMEOUT s) until NAME's count is no longer HAVE; returns its count."""
+        self.tracked.add(name)
         end = time.monotonic() + timeout
         with self.seen:
             while self.counts.get(name, 0) == have:
@@ -118,7 +127,11 @@ class TmpWatch:
             if mask & IN_Q_OVERFLOW:
                 overflow = True
             elif name:
-                changed.add(os.fsdecode(name))
+                decoded = os.fsdecode(name)
+                if self._want(decoded):
+                    changed.add(decoded)
+        if not changed and not overflow:
+            return True
         with self.seen:
             if overflow:   # events were lost: everything may have changed
                 changed.update(self.counts)

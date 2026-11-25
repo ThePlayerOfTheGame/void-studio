@@ -218,9 +218,9 @@ static const EGLint ctxattribs[] = {
 // Weird devices without proper EGL_KHR_surfaceless_context support
 // We can not use pbuffer-based surfaces because it will require searching for configs supporting it
 // and I am not sure all devices have configs supporting both pbuffers and regular surfaces simultaneously
-static ANativeWindow* createDefaultWindow(JNIEnv* env) {
+static ANativeWindow* createDefaultWindow(JNIEnv* env, void** outReader) {
     if (__builtin_available(android 24, *)) {
-        AImageReader* reader = nullptr; // Never released, lives as long as the renderer does, same as the window
+        AImageReader* reader = nullptr;
         ANativeWindow* win = nullptr;
         if (AImageReader_new(1, 1, AIMAGE_FORMAT_RGBA_8888, 2, &reader) != AMEDIA_OK) {
             log("Failed to initialise ImageReader");
@@ -233,14 +233,18 @@ static ANativeWindow* createDefaultWindow(JNIEnv* env) {
             if (AImageReader_setImageListener(reader, &listener) != AMEDIA_OK) {
                 log("Failed to set ImageReader listener");
                 AImageReader_delete(reader);
+                reader = nullptr;
             } else if (AImageReader_getWindow(reader, &win) != AMEDIA_OK) {
                 log("Failed to obtain ImageReader native window");
                 AImageReader_delete(reader);
+                reader = nullptr;
             }
         }
 
-        if (win)
+        if (win) {
+            if (outReader) *outReader = reader;
             return win;
+        }
     }
 
     jclass surfaceTextureClass = env->FindClass("android/graphics/SurfaceTexture");
@@ -315,7 +319,7 @@ void* Renderer::initThread() {
     if (ctx == EGL_NO_CONTEXT)
         return printEglError("eglCreateContext failed", __LINE__);
 
-    win = defaultWin = createDefaultWindow(rendererEnv);
+    win = defaultWin = createDefaultWindow(rendererEnv, &defaultReader);
     if (!defaultWin)
         return printEglError("Got no window to keep the context current on", __LINE__);
 
@@ -405,6 +409,9 @@ void Renderer::destroy() {
     pthread_join(thread, nullptr);
     thread = 0;
     ctx = EGL_NO_CONTEXT; // re-passes init()'s `if (ctx) return;` guard for a future re-init
+    pthread_cond_destroy(&stateChangeFinishCond);
+    pthread_mutex_destroy(&stateLock);
+    pthread_spin_destroy(&bufferLock);
 }
 
 int Renderer::getWakeupCondFd() const {
@@ -1453,6 +1460,10 @@ void Renderer::threadLoop() {
     for (auto &rounded : roundedProgram)
         if (rounded.program)
             glDeleteProgram(rounded.program);
+    if (gpuCopyFbo) {
+        glDeleteFramebuffers(1, &gpuCopyFbo);
+        gpuCopyFbo = 0;
+    }
     glDeleteTextures(1, &cursor.id);
     eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     if (sfc != defaultSfc) // defensive; setWindow(nullptr) already reverts this before onDetachedFromWindow runs
@@ -1462,8 +1473,18 @@ void Renderer::threadLoop() {
     // Intentionally not calling eglTerminate(egl_display): the EGLDisplay is a process-wide
     // driver connection, not a per-instance resource.
     ANativeWindow_release(defaultWin);
+    defaultWin = nullptr;
+    if (defaultReader) {
+        if (__builtin_available(android 24, *))
+            AImageReader_delete((AImageReader*) defaultReader);
+        defaultReader = nullptr;
+    }
     munmap(stateCond, sizeof(pthread_cond_t));
     close(stateCondFd);
+    if (rendererEnv) {
+        if (thiz) { rendererEnv->DeleteGlobalRef(thiz); thiz = nullptr; }
+        if (lorieViewClass) { rendererEnv->DeleteGlobalRef(lorieViewClass); lorieViewClass = nullptr; }
+    }
     jvm->DetachCurrentThread();
 }
 
@@ -1496,16 +1517,23 @@ static GLuint createProgram(const char* p_vertex_source, const char* p_fragment_
     vertexShader = loadShader(GL_VERTEX_SHADER, p_vertex_source);
     pixelShader = loadShader(GL_FRAGMENT_SHADER, p_fragment_source);
     if (!pixelShader || !vertexShader) {
+        if (vertexShader) glDeleteShader(vertexShader);
+        if (pixelShader) glDeleteShader(pixelShader);
         return 0;
     }
 
     program = glCreateProgram();
-    if (!program)
+    if (!program) {
+        glDeleteShader(vertexShader);
+        glDeleteShader(pixelShader);
         return 0;
+    }
 
     glAttachShader(program, vertexShader);
     glAttachShader(program, pixelShader);
     glLinkProgram(program);
+    glDeleteShader(vertexShader);
+    glDeleteShader(pixelShader);
     glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
     if (linkStatus == GL_TRUE)
         return program;

@@ -11,17 +11,31 @@ The script installs assets only after the tests pass.
 
 The DLL calls two internal engine routines of the Play Client: the input context getter
 (`getContext(4)`) and the native touch send routine. Studio exports neither, so on load the DLL finds
-them in Studio's `.text`, and adjusts to updates in three steps:
+them in Studio's `.text` **by what they do, not by their bytes**, so a Studio update that only
+recompiles them needs no new DLL (`mt_find_getter`, `mt_find_send` in `protocol.c`, unit-tested on
+the host):
 
-* **Send routine:** its prologue (16 bytes, unchanged from the first validated build through 0.747).
-* **Context getter:** a known prologue (0.746 and earlier, or 0.747's), the match nearest the send
-  routine. If neither is there, the getter is recognised by its shape within 256 KB of the send
-  routine: keeps its type argument (`mov edi,ecx`), compares it with 3, returns one of two static
-  contexts (two `lea rax,[rip+..]`), checks the thread-local init guard (`gs:[0x58]`) and sets up
-  type 3's context. Exactly one match is required; checked against 0.746 and 0.747, where nothing
-  else within 4 MB has that shape.
-* **Provider offsets** inside the context: read out of the send routine's code
-  (`mt_find_context_layout`): 0x1118 in 0.746, 0x1350 in 0.747.
+* **Context getter:** the one function in `.text` that keeps its type argument (`mov edi,ecx`),
+  compares it with 3, returns one of two static contexts (two `lea rax,[rip+..]`), checks the
+  thread-local init guard (`gs:[0x58]`) and sets up type 3's context. Exactly one match is required.
+* **Send routine:** within 1 MB of the getter, the function that keeps a float 4th argument in its
+  home slot (x), takes `this` from `rcx` and first hands `this + 0x400..0x8000` to a helper (it
+  normalises id, state and position), **and** locks the context's touch provider through its weak
+  reference. Every build checked has two routines of the first kind beside the getter; only the
+  touch one holds the provider. Exactly one is required.
+* **Provider offsets** inside the context come out of that same weak-reference lock
+  (`mt_find_context_layout`), whichever registers the compiler chose; the early ring check is
+  optional (0.748 has none, and the provider alone is then the identity).
+
+| Studio | Getter | Send | Provider / weak | Found by role |
+|---|---|---|---|---|
+| 0.745 `version-7062aec9dbe74b14` | 0x146a5c600 | 0x146a62fd0 | 0x1108 / 0x1110 | yes (same as validated) |
+| 0.747 `version-63eb6055af4e4688` | 0x146b8e2d0 | 0x146b94990 | 0x1350 / 0x1358 | yes (same as validated) |
+| 0.748 `version-8d7a1009c17e4ff8` | 0x1468f4090 | 0x1468faa20 | 0x1358 / 0x1360 | yes; tested on a POCO F1 |
+
+0.748 broke the old fixed send prologue (the compiler saved `rbx` first) and dropped the ring
+check. The fixed prologues of 0.746/0.747 remain only as a fallback. The status file says which
+was used (`"foundBy": "role"` or `"signature"`).
 
 Anything not found fails closed: the DLL publishes `unsupported` (status file
 `/tmp/studio-droid-native-touch.status`) and the app keeps single-touch input. It does not patch code,

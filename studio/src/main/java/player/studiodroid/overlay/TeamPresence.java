@@ -52,6 +52,19 @@ final class TeamPresence {
     private static final int SHOWN = 3;   // avatars in the stack; more are "+N"
     private static final Map<Long, Bitmap> HEADSHOTS = new ConcurrentHashMap<>();
     private static final Map<Long, Boolean> ASKED = new ConcurrentHashMap<>();
+
+    static void clearCache() {
+        HEADSHOTS.clear();
+        ASKED.clear();
+    }
+
+    static void detach() {
+        if (popup != null) {
+            try { popup.dismiss(); } catch (Exception ignored) { }
+            popup = null;
+        }
+        stack = null;
+    }
     private static final ExecutorService FETCH = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 

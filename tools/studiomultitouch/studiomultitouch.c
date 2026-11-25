@@ -42,6 +42,7 @@ typedef struct Runtime {
     SendNativeTouch send_touch;
     MTContextLayout layout;
     int layout_found;   /* 0: the layout wasn't recognised in this Studio, the old offsets are guessed */
+    const char *found_by;   /* "role" (mt_find_send) or "signature" (a validated build's prologue) */
     SOCKET listener;
     HANDLE singleton;
     int winsock_ready, blocked_nonce_valid;
@@ -158,58 +159,6 @@ static uintptr_t scan_signature(const unsigned char *data, size_t size,
     return count ? found : 0;
 }
 
-/* When neither prologue above matches (Studio recompiled the getter again), the getter is recognised by
- * what it does instead: a function near the send routine (SHAPE_WINDOW either side) that keeps its type
- * argument (mov edi,ecx), compares it with 3, returns one of two static contexts (two lea rax,[rip+..]),
- * guards their first use with the thread-local init check (mov r64,gs:[0x58]) and sets up type 3's context
- * (mov edx,3). Matched 0.746's and 0.747's getter, and nothing else within 4 MB of send. Exactly one
- * match is required: none or several still fail closed, as calling the wrong function would crash Studio. */
-#define SHAPE_WINDOW 0x40000
-#define SHAPE_MAX_LENGTH 0x180
-
-static size_t count_bytes(const unsigned char *data, size_t size, const unsigned char *bytes, size_t length) {
-    size_t i, count = 0;
-    for (i = 0; i + length <= size; ++i)
-        if (!memcmp(data + i, bytes, length)) ++count;
-    return count;
-}
-
-static int getter_shaped(const unsigned char *f, size_t size) {
-    static const unsigned char keep_type[] = { 0x8b, 0xf9 };
-    static const unsigned char compare_3[] = { 0x83, 0xff, 0x03 };
-    static const unsigned char lea_rax[] = { 0x48, 0x8d, 0x05 };
-    static const unsigned char type_3[] = { 0xba, 0x03, 0x00, 0x00, 0x00 };
-    static const unsigned char tls_tail[] = { 0x25, 0x58, 0x00, 0x00, 0x00 };
-    size_t i;
-    int tls = 0;
-    if (!count_bytes(f, size < 32 ? size : 32, keep_type, sizeof(keep_type))
-        || !count_bytes(f, size, compare_3, sizeof(compare_3))
-        || count_bytes(f, size, lea_rax, sizeof(lea_rax)) != 2
-        || !count_bytes(f, size, type_3, sizeof(type_3))) return 0;
-    for (i = 0; !tls && i + 9 <= size; ++i)
-        tls = f[i] == 0x65 && f[i + 1] == 0x48 && f[i + 2] == 0x8b && !memcmp(f + i + 4, tls_tail, sizeof(tls_tail));
-    return tls;
-}
-
-static uintptr_t find_getter_by_shape(const unsigned char *text, size_t size, uintptr_t send) {
-    static const unsigned char save_rbx[] = { 0x48, 0x89, 0x5c, 0x24, 0x08 };
-    size_t start = send > SHAPE_WINDOW ? send - SHAPE_WINDOW : 1;
-    size_t end = send + SHAPE_WINDOW < size ? send + SHAPE_WINDOW : size;
-    size_t i, j;
-    uintptr_t found = 0;
-    unsigned count = 0;
-    for (i = start; i + sizeof(save_rbx) <= end; ++i) {
-        /* A function start: after int3 padding, saving rbx as both getters do. */
-        if (text[i - 1] != 0xcc || memcmp(text + i, save_rbx, sizeof(save_rbx))) continue;
-        /* Its end: the next int3 padding (the getter's slow path follows its ret). */
-        for (j = i; j + 1 < size && j < i + SHAPE_MAX_LENGTH; ++j)
-            if (text[j] == 0xcc && text[j + 1] == 0xcc) break;
-        if (j >= i + SHAPE_MAX_LENGTH || j + 1 >= size) continue;
-        if (getter_shaped(text + i, j - i)) { found = i; ++count; }
-    }
-    return count == 1 ? found : 0;
-}
-
 static int valid_build(Runtime *r) {
     static const Signature send_signature = {
         SEND_SIGNATURE, NULL, sizeof(SEND_SIGNATURE)
@@ -223,21 +172,32 @@ static int valid_build(Runtime *r) {
     size_t size;
     uintptr_t send, context;
     if (!r->image || !text_section(r, &text, &size)) return 0;
-    send = scan_signature(text, size, &send_signature, 0, 0);
-    if (!send) return 0;
-    /* Two identical context getters exist in this build; the input one is next to the
-     * send routine, so prefer the nearest match rather than the first. */
-    context = 0;
-    for (k = 0; !context && k < sizeof(context_signatures) / sizeof(context_signatures[0]); ++k)
-        context = scan_signature(text, size, &context_signatures[k], send, 1);
-    if (!context) context = find_getter_by_shape(text, size, send);
-    if (!context) return 0;
+    /* By role first: the getter by its shape (anywhere in .text), then the send routine near it by what it does
+     * (mt_find_getter, mt_find_send in protocol.c). Neither depends on a build's exact bytes. */
+    context = mt_find_getter(text, size, size / 2, size);
+    send = context ? mt_find_send(text, size, context, &r->layout) : 0;
+    if (send) {
+        r->layout_found = 1;
+        r->found_by = "role";
+    } else {
+        /* The fixed prologues the earlier builds were validated with. */
+        send = scan_signature(text, size, &send_signature, 0, 0);
+        if (!send) return 0;
+        /* Two identical context getters exist in this build; the input one is next to the
+         * send routine, so prefer the nearest match rather than the first. */
+        context = 0;
+        for (k = 0; !context && k < sizeof(context_signatures) / sizeof(context_signatures[0]); ++k)
+            context = scan_signature(text, size, &context_signatures[k], send, 1);
+        if (!context) context = mt_find_getter(text, size, send, MT_SHAPE_WINDOW);
+        if (!context) return 0;
+        r->layout_found = size - send >= 0x600 && mt_find_context_layout(text + send, 0x600, &r->layout);
+        r->found_by = "signature";
+    }
     /* scan_signature returns an offset within .text, not an RVA. */
     r->get_context = (GetInputContext)(text + context);
     r->send_touch = (SendNativeTouch)(text + send);
     /* The provider's place in the context, read from the send routine itself; the offsets of the
      * first validated build (version-7062aec9dbe74b14) when its shape isn't recognised. */
-    r->layout_found = size - send >= 0x600 && mt_find_context_layout(text + send, 0x600, &r->layout);
     if (!r->layout_found) {
         r->layout.ring = 0xb0;
         r->layout.provider = 0x1108;
@@ -304,11 +264,11 @@ static void publish_status(Runtime *r, int force) {
     length = snprintf(json, sizeof(json),
         "{\"protocol\":1,\"state\":\"%s\",\"pid\":%lu,\"active\":%u,"
         "\"begins\":%" PRIu64 ",\"moves\":%" PRIu64 ",\"ends\":%" PRIu64 ","
-        "\"watchdogReleases\":%" PRIu64 ",\"layout\":\"%s %#x %#x %#x\",\"error\":\"%s\"}\n",
+        "\"watchdogReleases\":%" PRIu64 ",\"layout\":\"%s %#x %#x %#x\",\"foundBy\":\"%s\",\"error\":\"%s\"}\n",
         r->state, (unsigned long)GetCurrentProcessId(), mt_active_count(&r->client.contacts),
         r->begins, r->moves, r->ends, r->watchdog_releases,
         r->layout_found ? "found" : "guessed", (unsigned)r->layout.ring, (unsigned)r->layout.provider,
-        (unsigned)r->layout.weak, r->error);
+        (unsigned)r->layout.weak, r->found_by ? r->found_by : "", r->error);
     if (length < 0 || length >= (int)sizeof(json)) return;
     if (length == r->status_length && !memcmp(json, r->status_json, (size_t)length)) {
         r->status_dirty = 0;

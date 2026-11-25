@@ -33,11 +33,24 @@ public final class StudioControls {
         }
     }
 
+    /** A small control of a plugin (Moon Animator's timeline handles and zoom slider) and its larger invisible touch
+     *  zone, in game coordinates: a finger landing in the zone presses the control's nearest point instead, and its
+     *  drag keeps that offset, so the control follows the finger as if it had landed on it. */
+    public static final class Snap {
+        public final Rect control, zone;
+        public Snap(Rect control, Rect zone) { this.control = control; this.zone = zone; }
+    }
+
     private static final int NONE = 0, MOVE = 1, LOOK = 2, JUMP = 3, RAW = 4, IGNORE = 5, PENDING = 6;
     private static final class Finger {
         int role;
         float startX, startY, x, y;
         boolean moved, held;
+        /** Landed in the editor's camera stick area: a tap there is a click on what is under it, and the finger
+         *  only becomes the stick once it moves (see {@link #begin}). */
+        boolean stickWait;
+        /** A snapped finger's raw contact is this far from the finger (to the control it landed near). */
+        float offX, offY;
         long downAt, beganAt;
     }
     /** A transform tool is active: one finger works the tool (raw), two fingers move the camera. */
@@ -103,6 +116,31 @@ public final class StudioControls {
     private Rect[] grips = new Rect[0];
     /** Updated as the camera moves (unlike {@link #layout}, nothing held is let go). */
     public void grips(Rect[] grips) { this.grips = grips != null ? grips : new Rect[0]; }
+    private Snap[] snaps = new Snap[0];
+    public void snaps(Snap[] snaps) { this.snaps = snaps != null ? snaps : new Snap[0]; }
+
+    /** The control whose zone holds (x, y), the nearest one where zones overlap (then the smaller), or null. */
+    private Snap snapAt(float x, float y) {
+        Snap best = null;
+        double bestDistance = Double.MAX_VALUE, bestArea = Double.MAX_VALUE;
+        for (Snap s : snaps) {
+            if (!s.zone.contains(x, y)) continue;
+            Rect c = s.control;
+            double dx = Math.max(0, Math.max(c.x - x, x - (c.x + c.w))), dy = Math.max(0, Math.max(c.y - y, y - (c.y + c.h)));
+            double distance = Math.hypot(dx, dy), area = (double) c.w * c.h;
+            if (distance < bestDistance || (distance == bestDistance && area < bestArea)) {
+                best = s;
+                bestDistance = distance;
+                bestArea = area;
+            }
+        }
+        return best;
+    }
+
+    /** Where in C a finger at V presses: V kept inside the control, a pixel in from its edges. */
+    private static float inside(float v, float start, float size) {
+        return size <= 2 ? start + size / 2 : Math.max(start + 1, Math.min(start + size - 1, v));
+    }
 
     /** The raw contact is a tool's or a grip's (a second finger then never turns the camera under the drag). */
     private boolean toolRaw;
@@ -139,7 +177,25 @@ public final class StudioControls {
         finger.y = finger.startY = y;
         boolean blocked = false;
         if (protectStickBlocks) for (Rect block : blocks) if (block.contains(x, y)) { blocked = true; break; }
-        if (stick != null && stick.contains(x, y) && !blocked && moveId < 0 && !(rawStick && rawId >= 0)) {
+        Snap snap = rawId < 0 ? snapAt(x, y) : null;
+        if (snap != null) {
+            // Near a small plugin control (before the stick and the blocks: its zone lies over both): that control,
+            // pressed at its nearest point.
+            finger.role = RAW;
+            finger.offX = inside(x, snap.control.x, snap.control.w) - x;
+            finger.offY = inside(y, snap.control.y, snap.control.h) - y;
+        } else if (protectStickBlocks && !rawStick && stick != null && stick.contains(x, y) && !blocked && moveId < 0
+                && !onGrip(x, y)) {
+            // The editor's camera stick covers the lower-left of the view, over parts and plugin buttons. A finger
+            // landing there waits as a camera-area finger: lifted without moving it is a tap (that click, on what
+            // is under it); moved, it becomes the stick, centred where it landed (move()). No hold (shift-click)
+            // there: a thumb resting before it drags is not a selection. A 3D handle there (a grip: Studio's or a plugin's,
+            // Moon Animator's rotate balls) is the handle's, as anywhere in the view, not the stick's.
+            finger.role = LOOK;
+            finger.stickWait = true;
+            finger.downAt = android.os.SystemClock.uptimeMillis();
+        } else if (!(protectStickBlocks && !rawStick)   // (the editor's stick: only through the branch above)
+                && stick != null && stick.contains(x, y) && !blocked && moveId < 0 && !(rawStick && rawId >= 0)) {
             if (rawStick) finger.role = RAW;
             else { finger.role = MOVE; moveId = id; stickTouches++; }
         } else if (jump != null && jump.contains(x, y)) {
@@ -151,7 +207,8 @@ public final class StudioControls {
                 break;
             }
             // (A second finger off the grips still joins a grip's finger: both are then the camera.)
-            if (finger.role == LOOK && (toolMode || onGrip(x, y) || pendingFinger() >= 0 || (rawId >= 0 && toolRaw))) {
+            if (finger.role == LOOK && !finger.stickWait
+                    && (toolMode || onGrip(x, y) || pendingFinger() >= 0 || (rawId >= 0 && toolRaw))) {
                 int pending = pendingFinger();
                 if (pending >= 0) {
                     // Second finger in time: both are the camera; the tool never saw the first.
@@ -174,7 +231,7 @@ public final class StudioControls {
             }
         }
         fingers[id] = finger;
-        if (finger.role == LOOK && !finger.moved && lookFingers() == 1 && rawId < 0) {
+        if (finger.role == LOOK && !finger.stickWait && !finger.moved && lookFingers() == 1 && rawId < 0) {
             final Finger still = finger;
             timer.postDelayed(() -> {
                 if (valid(id) && fingers[id] == still && still.role == LOOK && !still.moved
@@ -186,12 +243,12 @@ public final class StudioControls {
         }
         if (finger.role == RAW) {
             rawId = id;
-            sink.raw(TouchContactState.BEGIN, id, x, y);
+            sink.raw(TouchContactState.BEGIN, id, x + finger.offX, y + finger.offY);
         } else if (finger.role == MOVE) {
             moveStick(x, y);
         }
         span = spread();
-        if (span > 0) for (Finger f : fingers) if (f != null && f.role == LOOK) f.moved = true;
+        if (span > 0) for (Finger f : fingers) if (f != null && f.role == LOOK && !f.stickWait) f.moved = true;
         state();
     }
 
@@ -204,14 +261,23 @@ public final class StudioControls {
                 && (Math.hypot(x - f.startX, y - f.startY) / scale > 6 || held > pendingMs))
             toTool(id, f);
         f.x = x; f.y = y;
+        if (f.stickWait && !f.moved && Math.hypot(x - f.startX, y - f.startY) / scale > 4) {
+            // A meaningful drag from the stick area: the stick, from where the finger landed (never a camera look).
+            f.stickWait = false;
+            if (moveId < 0 && rawId < 0) {
+                f.role = MOVE;
+                moveId = id;
+                stickTouches++;
+            }
+        }
         if (Math.hypot(x - f.startX, y - f.startY) / scale > 4) f.moved = true;
         if (f.role == MOVE) {
             moveStick(x, y);
             state();
         } else if (f.role == RAW) {
             if (android.os.SystemClock.uptimeMillis() - f.beganAt >= PRESS_SETTLE_MS)
-                sink.raw(TouchContactState.UPDATE, id, x, y);
-        } else if (f.role == LOOK) {
+                sink.raw(TouchContactState.UPDATE, id, x + f.offX, y + f.offY);
+        } else if (f.role == LOOK && !f.stickWait) {   // (a stick-area finger still waiting turns nothing)
             float next = spread();
             if (next > 0) {
                 if (span > 0) sink.zoom((float) Math.max(-0.25, Math.min(0.25, Math.log(next / span))));
@@ -224,9 +290,11 @@ public final class StudioControls {
         }
     }
 
+    /** The distance between the two camera fingers of a pinch, or 0. A finger waiting in the stick area is not one:
+     *  with a finger turning the camera, a thumb put on the stick zoomed instead of moving. */
     private float spread() {
         Finger first = null;
-        for (Finger f : fingers) if (f != null && f.role == LOOK) {
+        for (Finger f : fingers) if (f != null && f.role == LOOK && !f.stickWait) {
             if (first == null) first = f;
             else return Math.max(1, (float) Math.hypot(first.x - f.x, first.y - f.y));
         }
@@ -273,11 +341,12 @@ public final class StudioControls {
         if (f.role == MOVE) { moveId = -1; moveX = moveY = 0; }
         if (f.role == RAW) {
             if (f.x != x || f.y != y || android.os.SystemClock.uptimeMillis() - f.beganAt < PRESS_SETTLE_MS)
-                sink.raw(TouchContactState.UPDATE, id, x, y);   // where the finger really lifted
-            sink.raw(TouchContactState.END, id, x, y);
+                sink.raw(TouchContactState.UPDATE, id, x + f.offX, y + f.offY);   // where the finger really lifted
+            sink.raw(TouchContactState.END, id, x + f.offX, y + f.offY);
             rawId = -1;
             toolRaw = false;
-        } else if (f.role == LOOK && !f.moved && !f.held && !cancelled && rawId < 0 && !active2(id)) {
+        } else if (f.role == LOOK && !f.moved && !f.held && !cancelled && rawId < 0 && !active2(id)
+                && !(f.stickWait && android.os.SystemClock.uptimeMillis() - f.downAt > HOLD_MS)) {
             long now = android.os.SystemClock.uptimeMillis();
             if (now - lastTapAt < 350 && Math.hypot(x - lastTapX, y - lastTapY) / scale < 30) {
                 lastTapAt = 0;
@@ -319,7 +388,7 @@ public final class StudioControls {
 
     private int lookFingers() {
         int n = 0;
-        for (Finger f : fingers) if (f != null && f.role == LOOK) n++;
+        for (Finger f : fingers) if (f != null && f.role == LOOK && !f.stickWait) n++;
         return n;
     }
 

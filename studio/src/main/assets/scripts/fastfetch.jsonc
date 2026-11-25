@@ -1,0 +1,22 @@
+// The Void Linux terminal's greeting (TerminalActivity). Sized for a phone: the small logo, and info lines kept
+// short so they don't wrap (a wrapped line pushes the logo's next row down).
+{
+    "logo": { "source": "void_small", "padding": { "left": 0, "right": 4 } },
+    "display": { "pipe": false },
+    "modules": [
+        "title",
+        "separator",
+        "os",
+        "host",
+        // Android kernels have long release strings (6.12.81-android16-6-g4f69fc7b210c-ab16167562): version only.
+        { "type": "command", "key": "Kernel", "text": "uname -r | cut -d- -f1" },
+        "uptime",
+        "packages",
+        "shell",
+        // (No clock speed: "Qualcomm Snapdragon 845 (8) @ 2.80 GHz" wrapped on the phone.)
+        { "type": "cpu", "format": "{name} ({cores-logical})" },
+        "memory",
+        "break",
+        "colors"
+    ]
+}

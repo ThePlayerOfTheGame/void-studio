@@ -230,10 +230,20 @@ public final class TouchVisuals extends View {
     /** The unit startSize and endSize were last sized for. */
     private float sizedUnit = -1;
 
+    /** A plugin's window is up (Plugins > Manage Plugins...): the stick's resting ring is not drawn over it. A finger
+     *  on the stick still shows it. */
+    private boolean restHidden;
+    public void setRestHidden(boolean hidden) {
+        if (hidden == restHidden) return;
+        restHidden = hidden;
+        postInvalidate();   // (asked from the overlay's thread)
+    }
+
     private void drawDynamic(Canvas c) {
         float s = controls.unit(), w = controls.screenWidth(), h = controls.screenHeight();
         float[] rest = controls.stickRest();
         if (rest == null) return;
+        if (restHidden && controls.stickTouch() == null) return;
         track(s, w, h);
         // ResizeThumbstick: the start image rests at the corner, 74 units, the end image 0.8 of 45 on it. Again when
         // the unit changes (DynamicThumbstick resizes on the screen's size too): first drawn while a place was opening,

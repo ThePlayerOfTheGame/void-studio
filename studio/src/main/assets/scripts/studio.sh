@@ -511,7 +511,44 @@ remember_recent() {
     { echo "$u"; grep -vx "$u" "$f" 2>/dev/null; } | head -40 > "$f.part" && mv -f "$f.part" "$f"
 }
 
+# Version folders other than the one Studio starts: superseded by an update (kept until now, as a Studio may have
+# been running from them) or left half-done. Not while an update is running (it holds the lock).
+prune_versions() {
+    local keep versions="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Versions"
+    keep=$(studio_dir)
+    [ -n "$keep" ] || return 0
+    (
+        exec 8>/tmp/studio-droid-update.lock
+        flock -n 8 || exit 0
+        local gone=() n=0
+        for d in "$versions"/version-*/ "$versions"/.partial-*/; do
+            [ -d "$d" ] && [ "${d%/}" != "${keep%/}" ] || continue
+            say "removing Roblox Studio ${d%/}: ${keep%/} replaced it"
+            # Renamed now (instant), deleted behind Studio's start: rm -rf of a 1 GB build through PRoot took 6.4 s
+            # on the POCO F1. Renamed to .partial-*, so a delete cut short is finished on a later start.
+            n=$((n + 1))
+            case "${d%/}" in
+            "$versions"/.partial-gone-*) gone+=("${d%/}") ;;
+            *) mv "${d%/}" "$versions/.partial-gone-$$-$n" && gone+=("$versions/.partial-gone-$$-$n") ;;
+            esac
+        done
+        [ ${#gone[@]} -gt 0 ] && nice -n 10 rm -rf "${gone[@]}" 8>&- &
+    )
+}
+
 case "$1" in
+update-check|update)
+    # The home screen's Roblox Studio update (studioupdate.py): "check" says what is offered, "update" downloads it
+    # and builds it (wires multi-touch into it) before it may start. $2: the app's version, which a failed build is
+    # remembered for. One update at a time.
+    roblox="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+    if [ "$1" = update ]; then
+        exec 8>/tmp/studio-droid-update.lock
+        flock -n 8 || { echo 'RESULT {"state": "busy"}'; exit 0; }
+        exec python3 /opt/studio-droid/scripts/studioupdate.py update "$roblox" "${2:-0}"
+    fi
+    exec python3 /opt/studio-droid/scripts/studioupdate.py check "$roblox" "${2:-0}"
+    ;;
 install)
     # Roblox's installer refuses the ARM64EC Wine ("no longer supports Windows 32-bit devices"): it
     # sees an ARM64 machine. studioinstall.py installs Studio's packages from Roblox's servers itself
@@ -531,18 +568,12 @@ run)
     if [ "${SD_OFFLINE:-0}" = 1 ] || [ -f /root/.studio-droid-offline ]; then
         OFFLINE_MODE=1
     fi
-    # Without Roblox's installer Studio can't update itself: check Roblox's current version in the
-    # background. The installed version starts immediately; the updater builds a hidden version
-    # folder and renames it when complete, so the next launch picks it up. A lock stops duplicates
-    # and /root/.studio-droid-no-update (or offline mode) skips the check entirely.
-    if [ "$OFFLINE_MODE" != 1 ] && [ ! -f /root/.studio-droid-no-update ]; then
-        (
-            exec 8>/tmp/studio-droid-update.lock
-            flock -n 8 || exit 0
-            python3 /opt/studio-droid/scripts/studioinstall.py --update "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox" >/tmp/studio-droid-update.log 2>&1
-        ) &
-    fi
-    mark "update check"
+    # Studio no longer updates itself here: the home screen offers Roblox's new builds, and only one multi-touch
+    # can be wired into becomes the one that starts (studioupdate.py; Studio 0.748, updated in the background as
+    # every launch did before, left Play single-touch). What an update replaced is removed now, before Studio
+    # starts from it, unless an update is running.
+    prune_versions
+    mark "versions"
     dir=$(studio_dir)
     [ -n "$dir" ] || { say "Roblox Studio is not installed yet"; exit 1; }
     cleanup_studio
@@ -554,6 +585,10 @@ run)
         nice -n 10 find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Temp/Roblox/sounds" -type f -mmin +1440 \
             -delete >/dev/null 2>&1 &
     fi
+    # Stale per-process Qt icon PNGs (cache keys reset every Studio launch), old Crashpad dumps, and leftover exports.
+    rm -rf /tmp/studio-droid-icons /tmp/model-*.zip 2>/dev/null || true
+    nice -n 10 find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs/Crashpad" -type f -mtime +3 \
+        -delete >/dev/null 2>&1 &
     # Studio's exe and its large DLLs (Qt, the FBX SDK...: PE32+ files of 2 MB or more), rewritten once per
     # version so Wine maps their code from the file instead of copying it into memory only swap can take
     # (perealign.py; the exe alone, POCO F1: ~250 MB less). A PE with data past its sections is left alone. A

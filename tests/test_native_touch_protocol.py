@@ -88,6 +88,7 @@ class NativeTouchProtocolTests(unittest.TestCase):
             'mt_apply_snapshot': ([C.POINTER(Tracker), C.POINTER(Snapshot), Emit, C.c_void_p],
                                   C.c_int),
             'mt_find_context_layout': ([C.c_char_p, C.c_size_t, C.POINTER(Layout)], C.c_int),
+            'mt_find_send': ([C.c_char_p, C.c_size_t, C.c_size_t, C.POINTER(Layout)], C.c_size_t),
         }
         for name, (arguments, result) in signatures.items():
             function = getattr(cls.lib, name)
@@ -378,6 +379,43 @@ class NativeTouchProtocolTests(unittest.TestCase):
         old = SEND_67C8.replace(b'\x20\x11\x00\x00', b'\x10\x11\x00\x00') \
             .replace(b'\x18\x11\x00\x00', b'\x08\x11\x00\x00')
         self.assertEqual(self.layout(old), (0xb0, 0x1108, 0x1110))
+
+    def test_context_layout_without_a_ring(self):
+        # Studio 0.748: no early cmp qword [this+ring],0; the provider is then the identity.
+        self.assertEqual(self.layout(b'\x90' * 40 + SEND_67C8[25:]), (0, 0x1118, 0x1120))
+
+    def test_context_layout_with_other_registers(self):
+        # this in rdi, the weak reference in rcx: mov rcx,[rdi+w]; test rcx,rcx; mov eax,[rcx+8]; mov rax,[rdi+p]
+        code = SEND_67C8.replace(b'\x48\x83\xbb', b'\x48\x83\xbf').replace(b'\x48\x8b\x93', b'\x48\x8b\x8f') \
+            .replace(b'\x48\x85\xd2', b'\x48\x85\xc9').replace(b'\x8b\x42\x08', b'\x8b\x41\x08') \
+            .replace(b'\x0f\xb1\x4a\x08', b'\x0f\xb1\x49\x08').replace(b'\x48\x8b\x83', b'\x48\x8b\x87')
+        self.assertEqual(self.layout(code), (0xb0, 0x1118, 0x1120))
+
+    @staticmethod
+    def routine(add, body, save_rbx=False):
+        # mov rax,rsp; [mov [rax+18h],rbx]; movss [rax+20h],xmm3; push rbx; sub rsp,..; mov rbx,rcx; add rcx,ADD;
+        # call; then BODY, padded out to the scanned length, and int3 padding.
+        head = b'\x48\x8b\xc4' + (b'\x48\x89\x58\x18' if save_rbx else b'') + b'\xf3\x0f\x11\x58\x20' \
+            + b'\x53\x48\x81\xec\x10\x01\x00\x00\x48\x8b\xd9' + b'\x48\x81\xc1' + struct.pack('<I', add) \
+            + b'\xe8\x00\x00\x00\x00'
+        code = head + body
+        return code + b'\x90' * (0x640 - len(code)) + b'\xcc' * 16
+
+    def test_send_found_by_role_not_bytes(self):
+        # Two routines of the same kind next to the getter (as in every Studio build checked): only the touch one
+        # locks the provider. Its prologue may change (0.748 saved rbx first) without the search noticing.
+        sibling = self.routine(0x1228, b'\x48\x83\xbb\xb0\x00\x00\x00\x00')
+        touch = self.routine(0x1298, SEND_67C8, save_rbx=True)
+        text = b'\xcc' * 64 + sibling + touch
+        out = Layout()
+        found = self.lib.mt_find_send(text, len(text), 64, C.byref(out))
+        self.assertEqual(found, 64 + len(sibling))
+        self.assertEqual((out.ring, out.provider, out.weak), (0xb0, 0x1118, 0x1120))
+
+    def test_send_search_fails_closed_on_two_touch_routines(self):
+        touch = self.routine(0x1298, SEND_67C8)
+        text = b'\xcc' * 64 + touch + touch
+        self.assertEqual(self.lib.mt_find_send(text, len(text), 64, C.byref(Layout())), 0)
 
     def test_no_layout_without_the_provider_read(self):
         self.assertIsNone(self.layout(SEND_67C8[:60]))   # cut before mov rax,[rbx+provider]

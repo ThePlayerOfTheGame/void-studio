@@ -99,6 +99,8 @@ public final class PluginMenus {
 
     // ---- the DLL -------------------------------------------------------------------------------------
 
+    private static final ThreadLocal<byte[]> ASK_BUF = ThreadLocal.withInitial(() -> new byte[8192]);
+
     public static JSONObject ask(String what) {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", PORT), 500);
@@ -107,8 +109,8 @@ public final class PluginMenus {
             out.write((what + "\n").getBytes(StandardCharsets.US_ASCII));
             out.flush();
             InputStream in = s.getInputStream();
-            ByteArrayOutputStream data = new ByteArrayOutputStream();
-            byte[] buf = new byte[16384];
+            ByteArrayOutputStream data = new ByteArrayOutputStream(512);
+            byte[] buf = ASK_BUF.get();
             for (int n; (n = in.read(buf)) > 0; )
                 data.write(buf, 0, n);
             return new JSONObject(data.toString("UTF-8").trim());
@@ -174,6 +176,9 @@ public final class PluginMenus {
         long end = System.currentTimeMillis() + 1500;
         while (menus().length() > 0 && System.currentTimeMillis() < end)
             sleep(60);
+        // Reset lastMenuHwnd once Studio has closed its menu so reopening a persistent QMenu (like Output's
+        // All Messages / All Contexts / ... filter dropdowns, which reuse the same HWND) is detected right away.
+        if (menus().length() == 0) lastMenuHwnd = 0;
     }
 
     private static void closeStudioMenus(MainActivity activity) {
@@ -533,8 +538,25 @@ public final class PluginMenus {
     }
 
     /** A button's icon, as studiomenu.dll (KEY: Qt's cache key) or pluginicons.py (a + asset id, or f + a
-     *  content path) saved it: tmp/studio-droid-icons/KEY.png. */
-    private static final Map<String, Bitmap> icons = new HashMap<>();
+     *  content path) saved it: tmp/studio-droid-icons/KEY.png. Bounded so dead Qt keys never accumulate forever. */
+    private static final android.util.LruCache<String, Bitmap> icons = new android.util.LruCache<String, Bitmap>(4 << 20) {
+        @Override protected int sizeOf(String key, Bitmap b) { return b.getByteCount(); }
+    };
+
+    static void clearCache() {
+        icons.evictAll();
+        themedFiles.clear();
+        themedFilesAt = -1;
+    }
+
+    static void detach() {
+        detachRibbon();
+        dismissPopup();
+        if (watcher != null) {
+            ui.removeCallbacks(watcher);
+            watcher = null;
+        }
+    }
     /** themedIcon's file for each action and theme (null: none installed), valid while Versions/ is unchanged. */
     private static final Map<String, File> themedFiles = new HashMap<>();
     private static long themedFilesAt = -1;
@@ -709,60 +731,11 @@ public final class PluginMenus {
     private static void showMenu(MainActivity activity, View anchor, String title, JSONObject menu, int depth, boolean ours) {
         dismissPopup();
         if (activity.isFinishing()) { busy = false; return; }
-        JSONArray items = menu.optJSONArray("items");
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(activity, 6), 0, dp(activity, 6));
-        if (title != null) {
-            TextView head = text(activity, title, 12, C_DIM);
-            head.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            head.setPadding(dp(activity, 16), dp(activity, 4), dp(activity, 16), dp(activity, 6));
-            list.addView(head);
-        }
         final boolean[] chosen = {false};
-        for (int i = 0; items != null && i < items.length(); i++) {
-            JSONObject item = items.optJSONObject(i);
-            if (item == null) continue;
-            if (item.optBoolean("separator")) {
-                View line = new View(activity);
-                line.setBackgroundColor(C_LINE);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(activity, 1));
-                lp.setMargins(dp(activity, 12), dp(activity, 5), dp(activity, 12), dp(activity, 5));
-                list.addView(line, lp);
-                continue;
-            }
-            boolean enabled = item.optBoolean("enabled", true);
-            String label = clean(item.optString("name"));
-            if (item.has("checked")) label = (item.optBoolean("checked") ? "✓  " : "     ") + label;
-            if (item.optBoolean("submenu")) label = label + "   ›";
-            TextView row = text(activity, label, 14.5f, enabled ? C_TEXT : C_DIM);
-            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            row.setPadding(dp(activity, 16), 0, dp(activity, 24), 0);
-            row.setMinHeight(dp(activity, 44));
-            row.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
-            row.setEnabled(enabled);
-            final JSONObject pick = item;
-            final long hwnd = menu.optLong("hwnd");
-            row.setOnClickListener(v -> {
-                chosen[0] = true;
-                dismissPopup();
-                io.execute(() -> click(hwnd, pick.optJSONArray("rect")));
-                if (pick.optBoolean("submenu")) {
-                    // Studio opens the submenu; show it in turn.
-                    busy = true;
-                    io.execute(() -> {
-                        JSONObject got = waitForMenus(depth + 1, 2000);
-                        JSONArray now = got != null ? got.optJSONArray("menus") : null;
-                        if (now == null) { busy = false; return; }
-                        JSONObject sub = now.optJSONObject(0);
-                        ui.post(() -> showMenu(activity, anchor, clean(pick.optString("name")), sub, now.length(), ours));
-                    });
-                } else {
-                    io.execute(() -> { waitClosed(); busy = false; });
-                }
-            });
-            list.addView(row, new LinearLayout.LayoutParams(-1, -2));
-        }
+        populateMenuRows(activity, list, anchor, title, menu, depth, ours, chosen);
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(list);
         GradientDrawable bg = new GradientDrawable();
@@ -788,7 +761,7 @@ public final class PluginMenus {
             if (!chosen[0]) {
                 // Dismissed: close Studio's menus too (a plugin's ShowAsync returns nil).
                 busy = true;
-                io.execute(() -> { closeAndWait(activity, depth); busy = false; });
+                io.execute(() -> { busy = true; closeAndWait(activity, depth); busy = false; });
             }
         });
         View root = activity.getWindow().getDecorView();
@@ -805,6 +778,110 @@ public final class PluginMenus {
             popup.showAtLocation(root, Gravity.NO_GRAVITY, xy[0], xy[1]);
         } else {
             popup.showAtLocation(root, Gravity.CENTER, 0, 0);
+        }
+    }
+
+    /** Fills (or refreshes in place for stay-open checkbox menus like Output's filter dropdowns) a menu's rows. */
+    private static void populateMenuRows(MainActivity activity, LinearLayout list, View anchor, String title,
+            JSONObject menu, int depth, boolean ours, boolean[] chosen) {
+        list.removeAllViews();
+        JSONArray items = menu.optJSONArray("items");
+        if (title != null) {
+            TextView head = text(activity, title, 12, C_DIM);
+            head.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            head.setPadding(dp(activity, 16), dp(activity, 4), dp(activity, 16), dp(activity, 6));
+            list.addView(head);
+        }
+        final String beforeItems = items != null ? items.toString() : "";
+        final long hwnd = menu.optLong("hwnd");
+        for (int i = 0; items != null && i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            if (item.optBoolean("separator")) {
+                View line = new View(activity);
+                line.setBackgroundColor(C_LINE);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(activity, 1));
+                lp.setMargins(dp(activity, 12), dp(activity, 5), dp(activity, 12), dp(activity, 5));
+                list.addView(line, lp);
+                continue;
+            }
+            boolean enabled = item.optBoolean("enabled", true);
+            String label = clean(item.optString("name"));
+            if (item.has("checked")) label = (item.optBoolean("checked") ? "✓  " : "     ") + label;
+            if (item.optBoolean("submenu")) label = label + "   ›";
+            TextView row = text(activity, label, 14.5f, enabled ? C_TEXT : C_DIM);
+            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            row.setPadding(dp(activity, 16), 0, dp(activity, 24), 0);
+            row.setMinHeight(dp(activity, 44));
+            row.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
+            row.setEnabled(enabled);
+            final JSONObject pick = item;
+            row.setOnClickListener(v -> {
+                if (busy) return;
+                if (!ours && !pick.optBoolean("submenu") && (pick.has("checked") || pick.optBoolean("widget"))) {
+                    // Checkable QWidgetAction menus (Output's All Messages / All Contexts / ...) stay open after
+                    // toggling a checkbox so multiple filters can be toggled in one visit. Refresh checkmarks in
+                    // place if Studio keeps the menu open; dismiss if Studio closed it on click.
+                    busy = true;
+                    io.execute(() -> {
+                        click(hwnd, pick.optJSONArray("rect"));
+                        JSONObject latest = null;
+                        int latestDepth = depth;
+                        long end = System.currentTimeMillis() + 400;
+                        while (true) {
+                            sleep(60);
+                            JSONArray open = menus();
+                            latest = null;
+                            for (int k = 0; k < open.length(); k++) {
+                                JSONObject m = open.optJSONObject(k);
+                                if (m != null && m.optLong("hwnd") == hwnd) {
+                                    latest = m;
+                                    latestDepth = open.length();
+                                    break;
+                                }
+                            }
+                            if (latest == null) {
+                                if (open.length() == 0) lastMenuHwnd = 0;
+                                ui.post(() -> {
+                                    chosen[0] = true;
+                                    dismissPopup();
+                                });
+                                busy = false;
+                                return;
+                            }
+                            JSONArray after = latest.optJSONArray("items");
+                            if ((after != null && !after.toString().equals(beforeItems))
+                                    || System.currentTimeMillis() >= end)
+                                break;
+                        }
+                        final JSONObject updated = latest;
+                        final int nextDepth = latestDepth;
+                        ui.post(() -> {
+                            if (popup != null && popup.isShowing() && !activity.isFinishing())
+                                populateMenuRows(activity, list, anchor, title, updated, nextDepth, ours, chosen);
+                            busy = false;
+                        });
+                    });
+                    return;
+                }
+                chosen[0] = true;
+                dismissPopup();
+                io.execute(() -> click(hwnd, pick.optJSONArray("rect")));
+                if (pick.optBoolean("submenu")) {
+                    // Studio opens the submenu; show it in turn.
+                    busy = true;
+                    io.execute(() -> {
+                        JSONObject got = waitForMenus(depth + 1, 2000);
+                        JSONArray now = got != null ? got.optJSONArray("menus") : null;
+                        if (now == null) { busy = false; return; }
+                        JSONObject sub = now.optJSONObject(0);
+                        ui.post(() -> showMenu(activity, anchor, clean(pick.optString("name")), sub, now.length(), ours));
+                    });
+                } else {
+                    io.execute(() -> { waitClosed(); busy = false; });
+                }
+            });
+            list.addView(row, new LinearLayout.LayoutParams(-1, -2));
         }
     }
 
@@ -831,7 +908,20 @@ public final class PluginMenus {
             snapped = true;
         }
         float[] p = new float[2];
-        if (!view.screenToView(x, y, p)) return null;
+        boolean mapped = false;
+        // Docked Output and the landscape side pane are drawn as separate renderer regions outside the main crop:
+        // map menus opened from them through their region rectangle so the popup opens right at the tapped button.
+        for (int[] region : new int[][] {MobileOverlay.outputInput(), MobileOverlay.paneInput()}) {
+            if (region != null && region[2] > 0 && region[3] > 0 && region[6] > region[4] && region[7] > region[5]
+                    && x >= region[0] - 8 && x <= region[0] + region[2] + 8
+                    && y >= region[1] - 8 && y <= region[1] + region[3] + 8) {
+                p[0] = region[4] + (x - region[0]) * (region[6] - region[4]) / (float) region[2];
+                p[1] = region[5] + (y - region[1]) * (region[7] - region[5]) / (float) region[3];
+                mapped = true;
+                break;
+            }
+        }
+        if (!mapped && !view.screenToView(x, y, p)) return null;
         int[] loc = new int[2];
         view.getLocationOnScreen(loc);
         int px = loc[0] + Math.round(p[0]), py = loc[1] + Math.round(p[1]);
@@ -857,6 +947,11 @@ public final class PluginMenus {
         if (y + h > bottom) y = at[2] != 0 ? Math.min(at[1] - h, bottom - h) : bottom - h;
         if (y < top) y = top;
         return new int[] {x, y};
+    }
+
+    static boolean showing() {
+        PopupWindow p = popup;
+        return p != null && p.isShowing();
     }
 
     private static void dismissPopup() {

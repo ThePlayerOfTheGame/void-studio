@@ -89,6 +89,11 @@ public class PlacesActivity extends Activity {
     private static final android.util.LruCache<String, Bitmap> iconCache = new android.util.LruCache<String, Bitmap>(8 << 20) {
         @Override protected int sizeOf(String key, Bitmap b) { return b.getByteCount(); }
     };
+
+    /** Evict cached place thumbnails when editing in Studio or under Android memory pressure. */
+    public static void clearIconCache() {
+        iconCache.evictAll();
+    }
     /** The search box redraws the page once typing pauses, not on every keystroke. */
     private final Runnable searchDraw = this::draw;
     /** A load or icon fetch can finish after this screen was left; it must not touch the views or the

@@ -23,7 +23,7 @@ from urllib.parse import unquote, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xlib  # noqa: E402
-from controlbridge import Controls  # noqa: E402
+from controlbridge import Controls, panel_call  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
 import pluginicons  # noqa: E402
 from studiolog import LOGS, SIGNIN, StudioLog  # noqa: E402
@@ -158,10 +158,16 @@ def surfaces(tree):
 def tool_surface(w):
     """The Explorer plugin's panel (tool_window_step): a Direct3D surface too, as large as the 3D view or larger.
     Wine keeps it at the top left of the screen (not where its window is), under the window's title bar: the
-    panel's size there. The 3D view is always lower down, below Studio's ribbon."""
+    panel's size there (or zoomed by panel_zoom, or stacked when combined with Properties). The 3D view is
+    always lower down, below Studio's ribbon."""
     size = TOOL_WINDOW['size']
-    return bool(size) and w.y < 60 and abs(w.w - (size[0] - TOOL_CHROME[0])) <= 4 \
-        and abs(w.h - (size[1] - TOOL_CHROME[1])) <= 4
+    if not size or w.y >= 60:
+        return False
+    for sw, sh in {size, panel_window_size('Explorer', size)}:
+        if abs(w.w - (sw - TOOL_CHROME[0])) <= 4 and abs(w.h - (sh - TOOL_CHROME[1])) <= 4:
+            return True
+    # Combined Explorer+Properties or landscape side pane: Explorer sits right under its 24 px floating title bar.
+    return w.y <= 36 and w.w <= max(size[0], 420) and w.h <= (TOOL_WINDOW['row'] or size[1])
 
 
 def uncover(tree, view):
@@ -197,9 +203,10 @@ def view_window(tree):
 
 
 CLIENT_SURFACE = [None]   # the play test's client view, seen while it was the only surface
+EDIT_SURFACE = [None]     # the editor's 3D view seen before Play (never mistaken for the Client's simulated phone)
 
 
-def play_view(tree, client_screen=None, client=True):
+def play_view(tree, client_screen=None, client=True, record=True):
     """A play test's game view. The Client and Server views are both Direct3D surfaces, and after
     switching sides the other side's stays mapped (even over this one): the client's is the surface that
     was alone before the first switch; else the one shaped like the client's screen (its emulated phone);
@@ -208,7 +215,7 @@ def play_view(tree, client_screen=None, client=True):
     if not found:
         return None
     if len(found) == 1:
-        if client:
+        if client and record:
             CLIENT_SURFACE[0] = found[0].id
         return found[0]
     known = [w for w in found if w.id == CLIENT_SURFACE[0]]
@@ -222,6 +229,9 @@ def play_view(tree, client_screen=None, client=True):
         return largest
     want = client_screen[0] / client_screen[1]
     sized = [w for w in found if w.w * w.h >= largest.w * largest.h * 0.2]
+    non_edit = [w for w in sized if EDIT_SURFACE[0] is not None and w.id != EDIT_SURFACE[0]]
+    if non_edit:
+        sized = non_edit
     return min(sized, key=lambda w: (round(abs(w.w / w.h - want), 2), -w.w * w.h))
 
 
@@ -246,7 +256,7 @@ def server_visible(rect, area):
     if cmd != SERVER_VISIBLE[0]:
         SERVER_VISIBLE[0] = cmd
         try:
-            CONTROLS.panel(cmd)
+            play_panel(cmd)
         except ValueError:
             pass   # (an older controlbridge.py: the strips stay laid out over the whole surface)
 
@@ -743,8 +753,29 @@ def hold_ctrl(down):
             CTRL['timer'].start()
 
 
+# The edit view's picture on the X screen (the crop W H while editing the place, no dialog): /mode passes it to the
+# touch plugin as "view W H", which makes its simulated phone that many pixels. Studio's device simulator scales the
+# mouse by the phone's fit into the view, and in a play test's Server view (drawn unsimulated, at full size) it
+# kept doing so: clicks and handle drags landed at about 0.7 times the finger's place. At 1:1 there is nothing to scale.
+EDIT_VIEW = [None]
+
+
+def note_edit_view(text):
+    lines = text.split('\n')
+    if 'page place' not in lines or 'play 0' not in lines:
+        return
+    crop = next((l.split() for l in lines if l.startswith('crop ')), None)
+    if not crop or len(crop) != 5 or not all(v.isdigit() for v in crop[1:]):
+        return   # (no crop, or a dialog's)
+    size = (int(crop[3]), int(crop[4]))
+    if size[0] >= 64 and size[1] >= 64 and size != EDIT_VIEW[0]:
+        EDIT_VIEW[0] = size
+        mode_changed()
+
+
 def report(text):
     """Write the crop file only when it changes (the app reloads on every write)."""
+    note_edit_view(text)
     try:
         with open(CROP) as stream:
             if stream.read() == text:
@@ -970,8 +1001,8 @@ class MobileFit:
         # grow several generations of GPU buffers during the heaviest part of startup.
         # The app supplies Play's correct phone aspect explicitly in the play command.
         if PLAY or TESTING:
-            client = CONTROLS.view == 'Client' and CONTROLS.layout.get('screen')
-            view = play_view(tree, client or None, CONTROLS.view == 'Client')
+            client = CONTROLS.view == 'Client' and (CONTROLS.layout.get('screen') or target)
+            view = play_view(tree, client or None, CONTROLS.view == 'Client', PLAY)
             if view:
                 rect = picture_rect(view, main)
                 if CONTROLS.view == 'Server':
@@ -982,6 +1013,7 @@ class MobileFit:
         if not view:
             report_page(size, 'crop off', page, ui)
             return
+        EDIT_SURFACE[0] = view.id
         if SCRIPT and not PLAY and not TESTING:
             # A script tab is in front: the 3D view is hidden, so the largest surface left is some panel's
             # (the Toolbox's took over the screen: 960x1161 became 1912x540). The app shows the editor;
@@ -1216,12 +1248,57 @@ def plugin_wait(wait, have):
 CAMERA_ZOOM_LOCK = threading.Lock()  # requests are served in parallel (the editor poll waits)
 CONTROLS = Controls()
 
+# The play test server's touch plugin asks for its commands itself (/playcmd, a long poll): the Server view's bars and
+# ribbon then need no Studio MCP, which is not there without the Assistant plugin (offline mode: the ribbon in Server
+# mode did nothing, "Studio MCP integration is not connected"). (time, command) pairs; the client can't make HTTP
+# requests, so its side stays on MCP.
+SERVER_CMDS = []
+SERVER_WAKE = threading.Condition()
+SERVER_POLLED = [0.0]   # when the server's plugin last asked
+
+
+def play_panel(cmd):
+    """A command for the play test's side on screen (controlbridge's checks): the Server's plugin over /playcmd while
+    it is asking (Client commands relayed by the Server plugin via ReplicatedStorage), else over MCP. ValueError for
+    a command the plugin doesn't take."""
+    panel_call(cmd)
+    if CONTROLS.mode == 'play' and time.monotonic() - SERVER_POLLED[0] < 8:
+        wire = cmd if CONTROLS.view == 'Server' else 'client:' + cmd
+        with SERVER_WAKE:
+            SERVER_CMDS.append((time.monotonic(), wire))
+            del SERVER_CMDS[:-16]
+            SERVER_WAKE.notify_all()
+        return
+    CONTROLS.panel(cmd)
+
+
+def server_commands(wait):
+    """The /playcmd long poll: the commands queued for the server's plugin (a few seconds old at most), at once or
+    after WAIT seconds."""
+    end = time.monotonic() + wait
+    with SERVER_WAKE:
+        while True:
+            SERVER_POLLED[0] = time.monotonic()
+            now = time.monotonic()
+            fresh = [c for t, c in SERVER_CMDS if now - t < 10]
+            if fresh or now >= end:
+                SERVER_CMDS.clear()
+                return fresh
+            SERVER_WAKE.wait(min(1.0, end - now))
+
 
 class ModeHandler(BaseHTTPRequestHandler):
     """Loopback display state, plugin commands and accumulated editor-camera input."""
     protocol_version = 'HTTP/1.1'   # responses set Content-Length, so keep-alive is safe
     def do_GET(self):
-        if self.path == '/plugincmd' or self.path.startswith('/plugincmd?'):
+        if self.path == '/playcmd' or self.path.startswith('/playcmd?'):
+            q = parse_qs(self.path[9:]) if '?' in self.path else {}
+            try:
+                wait = max(0.0, min(PLUGIN_WAIT_MAX, float(q.get('wait', ['0'])[0])))
+            except ValueError:
+                wait = 0.0
+            body = '\n'.join(server_commands(wait)).encode()
+        elif self.path == '/plugincmd' or self.path.startswith('/plugincmd?'):
             # "/plugincmd?wait=S&have=T,C": a long poll (the plugin asked four times a second, forever).
             q = parse_qs(self.path[11:]) if '?' in self.path else {}
             try:
@@ -1301,6 +1378,8 @@ class ModeHandler(BaseHTTPRequestHandler):
             while True:
                 seen = MODE_CHANGED[0]
                 text = mode() + '\ntheme ' + theme() + '\n'
+                if EDIT_VIEW[0]:
+                    text += 'view %d %d\n' % EDIT_VIEW[0]
                 if text != have or time.monotonic() >= end:
                     break
                 with MODE_COND:
@@ -1322,7 +1401,7 @@ class ModeHandler(BaseHTTPRequestHandler):
             # keyboard (Studio can't, it only sees the X display).
             request('keyboard ' + self.path.rsplit('/', 1)[1])
             body = b'ok\n'
-        elif self.path.split('?')[0] == '/controls/editor':
+        elif self.path.split('?')[0] in ('/controls/editor', '/controls/server'):
             # ?wait=S: answer as soon as there is input, else after S seconds (long poll). The plugin
             # used to ask 30 times a second even when nothing moved, each request a round trip through
             # Wine's sockets and PRoot.
@@ -1332,7 +1411,8 @@ class ModeHandler(BaseHTTPRequestHandler):
                     wait = max(0.0, min(1.0, float(self.path.split('?wait=', 1)[1])))
                 except ValueError:
                     wait = 0.0
-            body = json.dumps(CONTROLS.editor(wait)).encode()
+            is_server = self.path.split('?')[0] == '/controls/server'
+            body = json.dumps(CONTROLS.server(wait) if is_server else CONTROLS.editor(wait)).encode()
         else:
             self.send_error(404)
             return
@@ -1927,11 +2007,28 @@ def tool_window(w):
         and any(abs(w.w - s[0]) <= 16 and abs(w.h - s[1]) <= 16 for s in {panel_window_size(n, size) for n in TOOL_PANELS})
 
 
+# Written by the app while its Explorer and Properties tabs are combined ("Explorer|Properties": Properties docked
+# under Explorer in Explorer's window, studiomenu.dll "tool combine"). Those two are the app's to place then: parked
+# here, Properties was floated back out of the shared window (and docked into Studio's main window on the way).
+COMBINED_FILE = '/tmp/studio-droid-combined'
+
+
+def combined_panels():
+    try:
+        with open(COMBINED_FILE) as f:
+            return set(f.read().strip().split('|')) - {''}
+    except OSError:
+        return set()
+
+
 def park_tool_windows(size):
     """Explorer and Properties each in a window of its own, in its own place in the panel strip (Studio docks them
     beside the 3D view as it starts). They stay there: the app's tabs only choose which one it shows."""
     try:
+        combined = combined_panels()
         for i, name in enumerate(TOOL_PANELS):
+            if name in combined:
+                continue   # (the app's: one window for both, "tool combine")
             x, y = strip_place(i)
             w, h = panel_window_size(name, size)
             MENUS.ask('tool %s %d %d %d %d %s' % ('lazypark' if name in LAZY_PANELS else 'park', x, y, w, h, name),
@@ -2051,13 +2148,14 @@ def tool_window_step(m, size):
     if want != TOOL_WINDOW['size'] or place != (TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row']):
         TOOL_WINDOW['park_at'] = 0.0
     TOOL_WINDOW['size'] = want
-    if not FLOATER[2] and not PLAY and not TESTING and time.monotonic() - FLOATER[1] > 1.5:
+    away = os.path.exists(AWAY)
+    if not away and not FLOATER[2] and not PLAY and not TESTING and time.monotonic() - FLOATER[1] > 1.5:
         FLOATER[1], FLOATER[2] = time.monotonic(), True
         threading.Thread(target=check_floaters, name='floaters', daemon=True).start()
     # Not before the screen has grown by the strip: placed over Studio's window instead, the panels left a stray
     # window that was taken for a dialog, and with a dialog up the screen never grew.
     room = size[0] - SIDE >= 480
-    if room and not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
+    if not away and room and not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
         TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + 10, True
         threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['size'],),
                          name='tool windows', daemon=True).start()
@@ -2310,7 +2408,8 @@ def dialog_let_go(tree):
 
 def play_side(cmd):
     """A command for the touch plugin of the play test's side on screen (handle_command)."""
-    return cmd in ('showui', 'hideui', 'parts', 'insertobject') or cmd.startswith(('tab:', 'tool:', 'act:'))
+    return cmd in ('showui', 'hideui', 'parts', 'insertobject') \
+        or cmd.startswith(('tab:', 'tool:', 'act:', 'tapat ', 'addselect ', 'hdrag '))
 
 
 def handle_command(tree):
@@ -2321,11 +2420,16 @@ def handle_command(tree):
     if cmd and TESTING and play_side(cmd):
         # In a play test the bars and the Home ribbon act on the side on screen; its plugin is reached over MCP. A
         # panel tab is Studio's own window there too (the app shows it), so that side's plugin stays on its view.
+        # Taken, not read then removed: a newer command written meanwhile (a Server-view drag's "hdrag ... end"
+        # right after its last move) was removed unread, and the part stopped short of the finger.
+        cmd = take_command() or cmd
+        if not play_side(cmd):
+            write_command(cmd)   # (a different kind of command came in meanwhile: left for its own handler)
+            return
         try:
-            CONTROLS.panel('tab:view' if cmd in PANEL_TABS else cmd)
+            play_panel('tab:view' if cmd in PANEL_TABS else cmd)
         except ValueError:
             pass
-        clear_command()
         return
     if not cmd or plugin_command(cmd) or cmd.startswith('viewtab '):   # (tab_commands takes the tabs)
         return   # the touch plugin takes its own commands (it reads them over HTTP)
@@ -2355,11 +2459,13 @@ def handle_command(tree):
     elif cmd in STUDIO_KEYS:
         studio_key(cmd)
     elif cmd in ('client', 'server'):
+        if cmd == 'client' and CONTROLS.view == 'Server':
+            play_panel('hideui')   # tell the Server plugin over /playcmd before switching CONTROLS.view to Client
         CONTROLS.set_view(cmd)
         # The Server view is Studio's editor on the server: it opens with the app's tools and tabs (the app shows
         # them for that side), so the server's touch plugin builds its strips and takes the tools. Sent from here:
         # the app has one command file, and a second command right after "server" would have replaced it.
-        CONTROLS.panel('showui' if cmd == 'server' else 'hideui')
+        play_panel('showui' if cmd == 'server' else 'hideui')
         SERVER_VISIBLE[0] = None   # (each play test's server is a new plugin instance: told again)
         # Studio's own switch, Test > Toggle Client View (the ribbon's "Current: Client/Server"); the app's
         # button alternates with it. (Clicking the Client/Server document tabs by position stopped working
@@ -2527,6 +2633,7 @@ def main():
                 request('keyboard ' + what.decode()[8:])   # a play client's text box (StudioDroidTouch)
             elif what == b'play':
                 PLAY, TESTING = True, True
+                CLIENT_SURFACE[0] = None   # ignore any pre-Play edit surface seen during playstarting
             elif what == b'playstarting':
                 PLAY, TESTING = False, True
                 # The settings tab is hidden in a play test: a Settings dialog in front had no tab to leave it by.

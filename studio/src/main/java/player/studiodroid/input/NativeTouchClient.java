@@ -32,6 +32,8 @@ public final class NativeTouchClient {
         final float[] points;
         final boolean motion;
 
+        private static final float[] EMPTY_POINTS = new float[64];
+
         Frame(int epoch, int mask, float width, float height, float[] points) {
             this(epoch, mask, width, height, points, false);
         }
@@ -39,12 +41,12 @@ public final class NativeTouchClient {
         Frame(int epoch, int mask, float width, float height, float[] points, boolean motion) {
             this.epoch = epoch; this.mask = mask;
             this.width = width; this.height = height;
-            this.points = points.clone();
+            this.points = points == EMPTY_POINTS ? EMPTY_POINTS : points.clone();
             this.motion = motion;
         }
 
         static Frame empty(int epoch, float width, float height) {
-            return new Frame(epoch, 0, Math.max(1, width), Math.max(1, height), new float[64]);
+            return new Frame(epoch, 0, Math.max(1, width), Math.max(1, height), EMPTY_POINTS);
         }
 
         boolean sameLifetime(Frame other) {
@@ -52,10 +54,15 @@ public final class NativeTouchClient {
                     && width == other.width && height == other.height;
         }
 
-        byte[] encode(int sequence) {
-            ByteBuffer bytes = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+        void encodeInto(int sequence, ByteBuffer bytes) {
+            bytes.clear();
             bytes.putInt(MAGIC).putInt(sequence).putInt(epoch).putInt(mask).putFloat(width).putFloat(height);
             for (float point : points) bytes.putFloat(point);
+        }
+
+        byte[] encode(int sequence) {
+            ByteBuffer bytes = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+            encodeInto(sequence, bytes);
             return bytes.array();
         }
     }
@@ -141,14 +148,17 @@ public final class NativeTouchClient {
         if (socket != null) try { socket.close(); } catch (IOException ignored) { }
     }
 
-    private static void response(DataInputStream input, int expected) throws IOException {
-        byte[] bytes = new byte[8]; input.readFully(bytes);
-        ByteBuffer reply = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+    private static void response(DataInputStream input, int expected, byte[] buf, ByteBuffer reply) throws IOException {
+        input.readFully(buf);
+        reply.clear();
         if (reply.getInt() != MAGIC || reply.getInt() != expected)
             throw new IOException("Native touch handshake/sequence mismatch");
     }
 
     private void run() {
+        ByteBuffer packetBuf = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+        byte[] replyBytes = new byte[8];
+        ByteBuffer replyBuf = ByteBuffer.wrap(replyBytes).order(ByteOrder.LITTLE_ENDIAN);
         while (true) {
             Socket transport = null;
             int generation;
@@ -171,7 +181,7 @@ public final class NativeTouchClient {
                 System.arraycopy("SDT1".getBytes(StandardCharsets.US_ASCII), 0, hello, 0, 4);
                 System.arraycopy(nonce.getBytes(StandardCharsets.US_ASCII), 0, hello, 4, 64);
                 transport.getOutputStream().write(hello);
-                response(input, 0);
+                response(input, 0, replyBytes, replyBuf);
                 synchronized (lock) {
                     if (!enabled || generation != configuration) continue;
                     queue.clear(); current = Frame.empty(++epoch, current.width, current.height);
@@ -192,8 +202,9 @@ public final class NativeTouchClient {
                         }
                         frame = queue.isEmpty() ? current : queue.removeFirst();
                     }
-                    transport.getOutputStream().write(frame.encode(++sequence));
-                    response(input, sequence);
+                    frame.encodeInto(++sequence, packetBuf);
+                    transport.getOutputStream().write(packetBuf.array(), 0, PACKET_SIZE);
+                    response(input, sequence, replyBytes, replyBuf);
                     sentAt = System.nanoTime() / 1000000;
                 }
             } catch (IOException | RuntimeException ignored) {

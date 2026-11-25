@@ -127,6 +127,12 @@ static ActionTextFn qt_action_text;
 static ActionBoolFn qt_action_separator, qt_action_enabled, qt_action_checkable, qt_action_checked, qt_action_visible;
 static ActionMenuFn qt_action_menu;
 static ActionTriggerFn qt_action_trigger;
+/* QWidgetAction items (e.g. Output's All Messages / All Contexts / ... filter menus): their QAction::text() is empty
+   and their label + checked state live on the embedded QWidget (QCheckBox / QLabel / custom widget). */
+static ActionMenuFn qt_widget_action_default;             /* QWidgetAction::defaultWidget() const */
+static ActionsFn qt_widget_action_created;                /* QWidgetAction::createdWidgets() const -> QList<QWidget *> */
+static ActionTextFn qt_button_text, qt_label_text;        /* QAbstractButton::text(), QLabel::text() */
+static ActionBoolFn qt_button_checkable, qt_button_checked, qt_widget_enabled;
 /* QMenu::aboutToShow(), the signal: Studio fills its Plugins menu (and each toolbar's) only from it, when the menu
    opens. Emitted here, the menu is filled without being shown. */
 typedef void (*MenuSignalFn)(void *);
@@ -173,6 +179,8 @@ static PanelCaptionFn qtn_caption;
 static PanelActiveFn qtn_active;
 static PanelManagerFn qtn_manager;
 static AddDockWindowFn qtn_add_window;
+/* DockPanelManager::insertDockPanel(panel, area, target): PANEL docked against TARGET, in TARGET's window. */
+static void (*qtn_insert_panel)(void *, void *, int, void *);
 static ScriptGroupFn qtn_script_group;
 static InsertDocumentFn qtn_insert_document;
 static FindChildrenFn qt_find_children;
@@ -549,8 +557,124 @@ static void *deferred_action;
 static int text_taps;
 static POINT click_at;
 
+enum { ROLE_STATICTEXT = 0x29, ROLE_EDITABLETEXT = 0x2A, ROLE_PUSHBUTTON = 0x2B, ROLE_CHECKBOX = 0x2C,
+       ROLE_RADIOBUTTON = 0x2D, ST_INVISIBLE = 17 };
+
+/* Embedded widget of a QWidgetAction (defaultWidget, else its created widget in MENU_WIDGET), or NULL. */
+static void *widget_action_widget(void *action, void *menu_widget)
+{
+    if (!action) return NULL;
+    void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)action)[1]);
+    if (!cast(action, "QWidgetAction")) return NULL;
+    void *w = qt_widget_action_default ? qt_widget_action_default(action) : NULL;
+    if (w) return w;
+    if (qt_widget_action_created && qt_list_null) {
+        ListData *list = (ListData *)qt_list_null;
+        qt_widget_action_created(action, &list);
+        for (int k = list->begin; k < list->end; k++) {
+            void *cw = list->array[k];
+            if (!cw) continue;
+            if (!w) w = cw;
+            if (menu_widget && qt_window_of && qt_window_of(cw) == menu_widget) { w = cw; break; }
+        }
+        list_release(list);
+    }
+    return w;
+}
+
+/* Fallback when an empty-named menu item has no QWidgetAction object: find the child QWidget of MENU_WIDGET
+   whose accessible rectangle contains the center of R. */
+static void *menu_widget_at(void *menu_widget, const int r[4])
+{
+    if (!menu_widget || !qt_find_children || !qt_widget_meta || !qt_null_string || !qt_query) return NULL;
+    int cx = (r[0] + r[2]) / 2, cy = (r[1] + r[3]) / 2;
+    const void *any = qt_null_string;
+    ListData *list = (ListData *)qt_list_null;
+    qt_find_children(menu_widget, &any, qt_widget_meta, &list, 1 /* Qt::FindChildrenRecursively */);
+    void *best = NULL;
+    long best_area = 0;
+    for (int k = list->begin; k < list->end; k++) {
+        void *w = list->array[k];
+        void *wi = qt_query(w);
+        if (!wi) continue;
+        int wr[4] = {0};
+        VCALL(wi, V_RECT, RectFn)(wi, wr);
+        long area = (long)(wr[2] - wr[0] + 1) * (wr[3] - wr[1] + 1);
+        if (area <= 0 || cx < wr[0] || cx > wr[2] || cy < wr[1] || cy > wr[3]) continue;
+        if (!best || area > best_area) { best = w; best_area = area; }
+    }
+    list_release(list);
+    return best;
+}
+
+static void inspect_widget_one(void *o, void **out_name, int *out_checkable, int *out_checked, int *out_enabled)
+{
+    void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)o)[1]);
+    if (cast(o, "QAbstractButton")) {
+        if (qt_button_checkable && qt_button_checkable(o)) {
+            *out_checkable = 1;
+            *out_checked = qt_button_checked && qt_button_checked(o) ? 1 : 0;
+            if (qt_widget_enabled && !qt_widget_enabled(o)) *out_enabled = 0;
+        }
+        if (!*out_name && qt_button_text) {
+            void *t = NULL;
+            qt_button_text(o, &t);
+            const unsigned short *s = qt_utf16(&t);
+            if (s && *s) *out_name = t; else qt_string_dtor(&t);
+        }
+    } else if (cast(o, "QLabel")) {
+        if (!*out_name && qt_label_text) {
+            void *t = NULL;
+            qt_label_text(o, &t);
+            const unsigned short *s = qt_utf16(&t);
+            if (s && *s) *out_name = t; else qt_string_dtor(&t);
+        }
+    }
+    if ((!*out_name || !*out_checkable) && qt_query) {
+        void *wi = qt_query(o);
+        if (wi) {
+            int wrole = VCALL(wi, V_ROLE, RoleFn)(wi);
+            uint64_t wst = 0;
+            VCALL(wi, V_STATE, StateFn)(wi, &wst);
+            if (!*out_checkable && (wrole == ROLE_CHECKBOX || wrole == ROLE_RADIOBUTTON || (wst >> ST_CHECKABLE & 1))) {
+                *out_checkable = 1;
+                *out_checked = (wst >> ST_CHECKED & 1) ? 1 : 0;
+            }
+            if (!*out_name) {
+                void *t = NULL;
+                VCALL(wi, V_TEXT, TextFn)(wi, &t, 0 /* QAccessible::Name */);
+                const unsigned short *s = qt_utf16(&t);
+                if (!s || !*s) {
+                    qt_string_dtor(&t);
+                    t = NULL;
+                    VCALL(wi, V_TEXT, TextFn)(wi, &t, 2 /* QAccessible::Value */);
+                    s = qt_utf16(&t);
+                }
+                if (s && *s) *out_name = t; else qt_string_dtor(&t);
+            }
+        }
+    }
+}
+
+/* Read label, checkable/checked and enabled state from a QWidgetAction's widget (and its child widgets). */
+static void inspect_widget_item(void *widget, void **out_name, int *out_checkable, int *out_checked, int *out_enabled)
+{
+    *out_name = NULL;
+    *out_checkable = 0;
+    *out_checked = 0;
+    *out_enabled = !qt_widget_enabled || qt_widget_enabled(widget) ? 1 : 0;
+    inspect_widget_one(widget, out_name, out_checkable, out_checked, out_enabled);
+    if (!qt_find_children || !qt_widget_meta || !qt_null_string) return;
+    const void *any = qt_null_string;
+    ListData *list = (ListData *)qt_list_null;
+    qt_find_children(widget, &any, qt_widget_meta, &list, 1 /* Qt::FindChildrenRecursively */);
+    for (int k = list->begin; k < list->end && (!*out_name || !*out_checkable); k++)
+        inspect_widget_one(list->array[k], out_name, out_checkable, out_checked, out_enabled);
+    list_release(list);
+}
+
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
-static int emit_item(void *item, int first)
+static int emit_item(void *item, int first, void *menu_widget)
 {
     int role = VCALL(item, V_ROLE, RoleFn)(item);
     if (role != ROLE_MENUITEM && role != ROLE_SEPARATOR) return 0;
@@ -565,12 +689,35 @@ static int emit_item(void *item, int first)
     VCALL(item, V_STATE, StateFn)(item, &state);
     void *name = NULL;   /* QString (one pointer) */
     VCALL(item, V_TEXT, TextFn)(item, &name, 0 /* QAccessible::Name */);
+    int enabled = !(state >> ST_DISABLED & 1);
+    int checkable = (state >> ST_CHECKABLE & 1) != 0;
+    int checked = (state >> ST_CHECKED & 1) != 0;
+    int from_widget = 0;
+    const unsigned short *text = qt_utf16(&name);
+    if (!text || !*text) {
+        void *action = VCALL(item, V_OBJECT, ObjectFn)(item);
+        void *w = widget_action_widget(action, menu_widget);
+        if (!w && menu_widget) w = menu_widget_at(menu_widget, r);
+        if (w) {
+            from_widget = 1;
+            void *wname = NULL;
+            int wcheckable = 0, wchecked = 0, wenabled = 1;
+            inspect_widget_item(w, &wname, &wcheckable, &wchecked, &wenabled);
+            if (wname) {
+                qt_string_dtor(&name);
+                name = wname;
+            }
+            if (wcheckable) { checkable = 1; checked = wchecked; }
+            if (!wenabled) enabled = 0;
+        }
+    }
     emit("{\"name\":");
     emit_utf16(qt_utf16(&name));
     qt_string_dtor(&name);
     emit(",\"rect\":[%d,%d,%d,%d],\"enabled\":%s", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1,
-         state >> ST_DISABLED & 1 ? "false" : "true");
-    if (state >> ST_CHECKABLE & 1) emit(",\"checked\":%s", state >> ST_CHECKED & 1 ? "true" : "false");
+         enabled ? "true" : "false");
+    if (checkable) emit(",\"checked\":%s", checked ? "true" : "false");
+    if (from_widget) emit(",\"widget\":true");
     if (state >> ST_HASPOPUP & 1 || VCALL(item, V_CHILDCOUNT, CountFn)(item) > 0) emit(",\"submenu\":true");
     emit_icon(item);
     emit("}");
@@ -579,10 +726,11 @@ static int emit_item(void *item, int first)
 
 static int emit_children(void *iface)
 {
+    void *menu_widget = VCALL(iface, V_OBJECT, ObjectFn)(iface);
     int n = VCALL(iface, V_CHILDCOUNT, CountFn)(iface), shown = 0;
     for (int i = 0; i < n && i < 500; i++) {
         void *child = VCALL(iface, V_CHILD, ChildFn)(iface, i);
-        if (child) shown += emit_item(child, shown == 0);
+        if (child) shown += emit_item(child, shown == 0, menu_widget);
     }
     return shown;
 }
@@ -591,7 +739,6 @@ static int emit_children(void *iface)
  * A dialog's texts, buttons or checkboxes, in tree order. UI Automation under Wine reads Studio's
  * QMessageBox ("Save changes?") as an empty tree; Qt's own interface has its labels and buttons.
  */
-enum { ROLE_STATICTEXT = 0x29, ROLE_EDITABLETEXT = 0x2A, ROLE_PUSHBUTTON = 0x2B, ROLE_CHECKBOX = 0x2C, ST_INVISIBLE = 17 };
 static int dialog_shown;
 
 static int dialog_items(void *iface, int want, int depth)
@@ -683,11 +830,18 @@ static int main_window_kept(void)
 
 
 
-/* The main window's DockPanelManager: a QObject child of it (Qt's findChildren). */
+static HWND cached_manager_win;
+static void *cached_manager_root;
+static void *cached_manager;
+
+/* The main window's DockPanelManager: a QObject child of it (Qt's findChildren). Cached while main_window and
+ * its QWidget stay the same so floaters/park_tool_windows don't walk Studio's entire QObject tree every second. */
 static void *panel_manager(void)
 {
     void *root = main_window ? qt_find((uintptr_t)main_window) : NULL;
     if (!root || !qtn_manager_meta || !qt_find_children || !qt_list_null || !qt_from_utf8) return NULL;
+    if (cached_manager && main_window == cached_manager_win && root == cached_manager_root && IsWindow(main_window))
+        return cached_manager;
     void *name = NULL;
     qt_from_utf8(&name, "", 0);
     ListData *list = (ListData *)qt_list_null;
@@ -695,6 +849,11 @@ static void *panel_manager(void)
     qt_string_dtor(&name);
     void *manager = list->end > list->begin ? list->array[list->begin] : NULL;
     list_release(list);
+    if (manager) {
+        cached_manager_win = main_window;
+        cached_manager_root = root;
+        cached_manager = manager;
+    }
     return manager;
 }
 
@@ -1041,9 +1200,11 @@ static volatile int hide_menus, hide_suspended;
 #define WM_STUDIOMENU (WM_APP + 0x5d1)
 
 static void hide_all_menus(void);
+static UINT_PTR rehide_timer;
 static VOID CALLBACK rehide(HWND unused, UINT msg, UINT_PTR id, DWORD time)
 {
     KillTimer(NULL, id);
+    if (id == rehide_timer) rehide_timer = 0;
     hide_suspended = 0;
     hide_all_menus();
 }
@@ -1091,11 +1252,13 @@ static void drag(int x, int y, int x2, int y2)
 
 static void post_click(HWND hwnd, int x, int y)
 {
+    /* Translate off-screen coordinates independently of hwnd's current position: on stay-open checkbox menus a rapid
+       second click can arrive while the window is still temporarily on-screen from the previous click (or vice versa). */
+    if (x <= OFF_SCREEN / 2) x -= OFF_SCREEN;
     RECT r;
     if (GetWindowRect(hwnd, &r) && r.left <= OFF_SCREEN / 2) {
         hide_suspended = 1;
         SetWindowPos(hwnd, NULL, r.left - OFF_SCREEN, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        x -= OFF_SCREEN;
     }
     /* Input as from the mouse (Wine queues it like hardware input, with the cursor's position). */
     SetCursorPos(x, y);
@@ -1105,7 +1268,10 @@ static void post_click(HWND hwnd, int x, int y)
     in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
     SendInput(2, in, sizeof(INPUT));
     /* Posted messages come before input: hide again on a timer, after Studio has taken the click. */
-    if (hide_suspended) SetTimer(NULL, 0, 300, rehide);
+    if (hide_suspended) {
+        if (rehide_timer) KillTimer(NULL, rehide_timer);
+        rehide_timer = SetTimer(NULL, 0, 300, rehide);
+    }
 }
 
 static void hide_if_menu(HWND hwnd)
@@ -1752,6 +1918,119 @@ static int cap_install(void)
     return found;
 }
 
+/* ---- Lavapipe queue/query serialization ("lvpsync"): fixes Mesa lavapipe + DXVK main-thread hangs.
+   Mesa lavapipe (libvulkan_lvp.so) uses a single non-thread-safe Gallium llvmpipe_context (device->queue.ctx).
+   lvp_ResetQueryPool, lvp_DestroyQueryPool, and lvp_shader_destroy (vkDestroyPipeline) call into device->queue.ctx
+   without locking against vkQueueSubmit, and lvp_GetQueryPoolResults releases the queue after DeviceWaitIdle before
+   calling get_query_result. Under DXVK, dxvk-cs calls vkResetQueryPool concurrently with dxvk-submit's vkQueueSubmit;
+   two threads enter lp_setup_flush simultaneously on the same llvmpipe setup context, double-queuing one scene
+   (fence count=8/4) and orphaning another (issued=0, count=0/4). When dxvk-cs later resets a query referencing the
+   orphaned fence, llvmpipe_destroy_query blocks forever in lp_fence_wait -> Studio's D3D Frame query times out and
+   Main deadlocks (RBXCRASH-HangDetected).
+   Serializing those winevulkan.dll unix calls with a recursive CRITICAL_SECTION around __wine_unix_call_dispatcher
+   eliminates the race across both x86_64 and ARM64 (FEX/box64) with ~1 ns overhead on all other Vulkan calls,
+   and activates only when running on lavapipe (never on Turnip). */
+typedef LONG (*VkUnixDispatchFn)(uint64_t handle, unsigned int code, void *args);
+static VkUnixDispatchFn orig_vk_dispatcher;
+static CRITICAL_SECTION lvp_queue_cs;
+static uint64_t lvp_lock_bits[64];   /* bitset for unix call codes 0..4095 */
+static volatile LONG lvp_sync_hits;
+static int lvp_sync_done, lvp_sync_hooked, lvp_sync_codes;
+
+static LONG lvp_sync_dispatcher(uint64_t handle, unsigned int code, void *args)
+{
+    if (code < 4096 && (lvp_lock_bits[code >> 6] & (1ULL << (code & 63)))) {
+        EnterCriticalSection(&lvp_queue_cs);
+        InterlockedIncrement(&lvp_sync_hits);
+        LONG status = orig_vk_dispatcher(handle, code, args);
+        LeaveCriticalSection(&lvp_queue_cs);
+        return status;
+    }
+    return orig_vk_dispatcher(handle, code, args);
+}
+
+static int lvp_sync_needed(void)
+{
+    char buf[512] = "";
+    DWORD n = GetEnvironmentVariableA("SD_LVP_SYNC", buf, sizeof buf);
+    if (n > 0 && n < sizeof buf) return buf[0] != '0';
+    n = GetEnvironmentVariableA("VK_ICD_FILENAMES", buf, sizeof buf);
+    return n > 0 && n < sizeof buf && strstr(buf, "lvp_icd") != NULL;
+}
+
+/* Parse a Wine x86_64 unix-call thunk in winevulkan.dll: one `mov $imm32, %edx` (ba <u32>) before the first
+   `call *__wine_unix_call_dispatcher(%rip)` (ff 15 <rel32>) preceding `ret` (c3). */
+static int parse_vk_thunk(const unsigned char *fn, void ***out_slot, unsigned int *out_code)
+{
+    int call_at = -1;
+    for (int i = 0; i + 6 <= 128; i++) {
+        if (fn[i] == 0xc3) break;
+        if (fn[i] == 0xff && fn[i + 1] == 0x15) { call_at = i; break; }
+    }
+    if (call_at < 5) return 0;
+    int32_t rel = 0;
+    memcpy(&rel, fn + call_at + 2, 4);
+    void **slot = (void **)(fn + call_at + 6 + (intptr_t)rel);
+    int found = 0;
+    unsigned int code = 0;
+    for (int i = 0; i + 5 <= call_at; i++) {
+        if (fn[i] == 0xba) {
+            uint32_t imm = 0;
+            memcpy(&imm, fn + i + 1, 4);
+            if (imm < 4096) { code = imm; found++; }
+        }
+    }
+    if (found != 1) return 0;
+    *out_slot = slot;
+    *out_code = code;
+    return 1;
+}
+
+static int lvp_sync_install(void)
+{
+    if (lvp_sync_done) return lvp_sync_hooked;
+    if (!lvp_sync_needed()) { lvp_sync_done = 1; return 0; }
+    HMODULE vk = GetModuleHandleW(L"winevulkan.dll");
+    if (!vk) return 0;   /* retry lazily once DXVK loads winevulkan.dll */
+    static const char *const targets[] = {
+        "vkQueueSubmit", "vkQueueSubmit2", "vkQueuePresentKHR", "vkQueueWaitIdle", "vkDeviceWaitIdle",
+        "vkResetQueryPool", "vkDestroyQueryPool", "vkGetQueryPoolResults", "vkDestroyPipeline"
+    };
+    void **common_slot = NULL;
+    uint64_t bits[64] = {0};
+    int count = 0, got_submit = 0, got_reset = 0;
+    for (size_t i = 0; i < sizeof targets / sizeof *targets; i++) {
+        const unsigned char *fn = (const unsigned char *)(void *)GetProcAddress(vk, targets[i]);
+        void **slot = NULL;
+        unsigned int code = 0;
+        if (!fn || !parse_vk_thunk(fn, &slot, &code)) continue;
+        if (!common_slot) common_slot = slot;
+        else if (slot != common_slot) { lvp_sync_done = 1; return 0; }
+        bits[code >> 6] |= 1ULL << (code & 63);
+        count++;
+        if (i == 0) got_submit = 1;
+        if (i == 5) got_reset = 1;
+    }
+    if (!common_slot || !*common_slot || !got_submit || !got_reset) {
+        if (common_slot && !*common_slot) return 0;   /* dispatcher not populated yet */
+        lvp_sync_done = 1;
+        return 0;
+    }
+    InitializeCriticalSection(&lvp_queue_cs);
+    memcpy(lvp_lock_bits, bits, sizeof lvp_lock_bits);
+    orig_vk_dispatcher = (VkUnixDispatchFn)*common_slot;
+    MemoryBarrier();
+    DWORD old = 0;
+    if (VirtualProtect(common_slot, sizeof *common_slot, PAGE_READWRITE, &old)) {
+        InterlockedExchangePointer((volatile PVOID *)common_slot, (void *)lvp_sync_dispatcher);
+        VirtualProtect(common_slot, sizeof *common_slot, old, &old);
+        lvp_sync_hooked = 1;
+        lvp_sync_codes = count;
+    }
+    lvp_sync_done = 1;
+    return lvp_sync_hooked;
+}
+
 /* Commands that need no list of Studio's windows (only main_window, a window they are given, or none). */
 static int needs_windows(const char *cmd)
 {
@@ -2015,12 +2294,10 @@ static void run(const char *cmd)
         unsigned long long id = 0;
         void *root = sscanf(cmd + 8, "%llu", &id) == 1 && qt_find ? qt_find((uintptr_t)id) : NULL;
         emit("{\"objects\":[");
-        if (root && qt_find_children && qt_object_meta && qt_class_name) {
-            void *name = NULL;
-            qt_from_utf8(&name, "", 0);
+        if (root && qt_find_children && qt_object_meta && qt_class_name && qt_null_string) {
+            const void *any = qt_null_string;
             struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
-            qt_find_children(root, &name, qt_object_meta, &list, 1);
-            qt_string_dtor(&name);
+            qt_find_children(root, &any, qt_object_meta, &list, 1);
             int shown = 0;
             for (int k = list->begin; k < list->end && shown < 400; k++) {
                 void *o = list->array[k];
@@ -2151,7 +2428,7 @@ static void run(const char *cmd)
              tool bar H NAME         its own title bar at least H pixels tall, its text larger to match (dragged
                                      with a finger); dragged, it no longer docks into the main window
            NAME is the caption's start: Properties is "Properties - Part "Baseplate"" with a selection. */
-        char op[8] = {0}, name[128] = {0};
+        char op[8] = {0}, name[128] = {0}, lower_name[128] = {0};
         int x = 0, y = 0, w = 0, h = 0, n = 0, lazy = 0;
         int fresh = !strncmp(cmd + 5, "float ", 6);   /* a plugin's panel: Studio closes it with the plugin */
         if (!strncmp(cmd + 5, "show ", 5) || fresh) {
@@ -2169,6 +2446,25 @@ static void run(const char *cmd)
         } else if (!strncmp(cmd + 5, "park ", 5)) {
             n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "park");
+        } else if (!strncmp(cmd + 5, "combine ", 8)) {
+            /* tool combine X Y W H TOP|BOTTOM: BOTTOM docked under TOP in TOP's window (Studio's own split, as a
+               panel dropped on another's lower edge), that window then X, Y, W x H. The app's Explorer over
+               Properties, both in the one window it shows. */
+            n = sscanf(cmd + 13, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
+            char *bar = n ? strchr(name, '|') : NULL;
+            if (bar) {
+                *bar = 0;
+                snprintf(lower_name, sizeof lower_name, "%s", bar + 1);
+            } else {
+                n = 0;
+            }
+            strcpy(op, "combine");
+        } else if (!strncmp(cmd + 5, "size ", 5)) {
+            n = sscanf(cmd + 10, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
+            strcpy(op, "size");
+        } else if (!strncmp(cmd + 5, "split ", 6)) {
+            n = sscanf(cmd + 11, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
+            strcpy(op, "split");
         } else if (!strncmp(cmd + 5, "lazypark ", 9)) {
             n = sscanf(cmd + 14, "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "park");
@@ -2234,7 +2530,117 @@ static void run(const char *cmd)
             emit("{\"ok\":true,\"lazy\":\"%s\"}\n", closing ? "closed" : "skipped");
             return;
         }
-        if (!strcmp(op, "close")) {   /* tool close NAME: closed, as its window's close button does */
+        if (!strcmp(op, "combine")) {
+            void *lower = NULL;
+            for (int i = 0; i < count && !lower; i++)
+                if (panels[i] != panel && caption_starts(panels[i], lower_name)) lower = panels[i];
+            if (!lower || !qtn_insert_panel) {
+                emit("{\"ok\":false,\"combined\":false}\n");
+                return;
+            }
+            /* TOP's window keeps the place and size fill.py made it at (taller than the app's panel size by the tools
+               row it covers): resized to X, Y, W x H here, it left a black band under the panels. (X, Y, W, H are only
+               used when TOP had no window of its own: docked, it is floated there first.) */
+            void *top = qtn_top_window(panel);
+            if (!top || docked) {
+                int rect[4] = {x, y, x + w - 1, y + h - 1};
+                qtn_add_window(manager, panel, rect);
+                top = qtn_top_window(panel);
+                if (top && qt_set_geometry) qt_set_geometry(top, rect);
+            }
+            /* Docked under it once (asked again, the same window is only raised). */
+            if (top && qtn_top_window(lower) != top)
+                qtn_insert_panel(manager, lower, 8 /* Qtitan::BottomDockPanelArea */, panel);
+            top = qtn_top_window(panel);
+            /* As large as fill.py made BOTTOM's own window (Properties': the room's shape, the tools row's band
+               included); TOP's own was made smaller (Explorer 317 x 554 beside Properties' 364 x 635 on the emulator),
+               and shown in the room that left a black band under the panels. */
+            /* W x H: the app's, the room's shape (it corrects H from the panels' answer, which leaves out the
+               window's title bar and edges: as large as TOP's own, Explorer was smaller than the room, a black band
+               under the panels). */
+            int top_slot = panel_slot(panel);
+            if (top && qt_set_geometry && w > 100 && h > 100) {
+                int rect[4] = {x, y, x + w - 1, y + h - 1};
+                qt_set_geometry(top, rect);
+                /* (fill.py remakes it its own size once the app lets go of it: made for another size) */
+                if (top_slot >= 0) made_size[top_slot][0] = w, made_size[top_slot][1] = h;
+            }
+            /* Back at X, Y from wherever "tool hide" put it (Win32 only: Qt still thinks it is at X, Y, so the
+               geometry alone left it 28000 px off the screen), as "tool show" does with TOP's frame offset. */
+            HWND placed = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
+            if (placed && top_slot >= 0 && frame_off[top_slot].x > -10000)
+                SetWindowPos(placed, HWND_TOP, x + frame_off[top_slot].x, y + frame_off[top_slot].y, 0, 0,
+                             SWP_NOSIZE | SWP_NOACTIVATE);
+            else if (placed)
+                SetWindowPos(placed, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            /* BOTTOM's title bar ("Properties - Part ...", its x) put away BEFORE repainting: the app's thin handle
+               over the splitter is what moves and separates them, and hiding after RedrawWindow briefly painted a
+               stale duplicate Filter Properties bar on the first frame. */
+            void *lower_bar = qtn_title_bar ? qtn_title_bar(lower) : NULL;
+            if (lower_bar && qt_hide) qt_hide(lower_bar);
+            if (top && qt_show) qt_show(top);
+            if (top && qt_raise) qt_raise(top);
+            HWND combined = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
+            if (combined) RedrawWindow(combined, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            /* What the app shows: from TOP's panel down to BOTTOM's (the splitter between them included). */
+            int a[4], b[4];
+            int both = top && qtn_top_window(lower) == top && panel_rect(panel, a) && panel_rect(lower, b);
+            int left = a[0] < b[0] ? a[0] : b[0], up = a[1] < b[1] ? a[1] : b[1];
+            int right = a[0] + a[2] > b[0] + b[2] ? a[0] + a[2] : b[0] + b[2];
+            int down = a[1] + a[3] > b[1] + b[3] ? a[1] + a[3] : b[1] + b[3];
+            if (both)   /* (and each panel's: the splitter is between TOP's bottom and BOTTOM's top) */
+                emit("{\"ok\":true,\"combined\":true,\"rect\":[%d,%d,%d,%d],\"top\":[%d,%d,%d,%d],"
+                     "\"bottom\":[%d,%d,%d,%d]}\n", left, up, right - left, down - up,
+                     a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+            else
+                emit("{\"ok\":false,\"combined\":%s}\n", top && qtn_top_window(lower) == top ? "true" : "false");
+            return;
+        } else if (!strcmp(op, "size")) {
+            /* tool size X Y W H NAME: NAME's own window made W x H at X, Y (the app's landscape side pane: tall and
+               narrow, where fill.py made it the room's shape). Recorded as made for that size, so fill.py's next park
+               makes it its own size again once the app lets go of it. */
+            int slot = panel_slot(panel);
+            if (docked && w > 100 && h > 100) {
+                /* Docked into the main window (Qtitan put it back there when the other panel left their shared
+                   window): its own window again first. */
+                int rect[4] = {x, y, x + w - 1, y + h - 1};
+                qtn_add_window(manager, panel, rect);
+            }
+            void *top = qtn_top_window(panel);
+            ok = top && top != main_widget && qt_set_geometry && w > 100 && h > 100;
+            if (ok) {
+                int rect[4] = {x, y, x + w - 1, y + h - 1};
+                qt_set_geometry(top, rect);
+                HWND placed = qt_win_id ? (HWND)qt_win_id(top) : NULL;
+                if (placed && slot >= 0 && frame_off[slot].x > -10000)
+                    SetWindowPos(placed, HWND_TOP, x + frame_off[slot].x, y + frame_off[slot].y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE);
+                if (slot >= 0) made_size[slot][0] = w, made_size[slot][1] = h;
+                if (qt_show) qt_show(top);
+                if (qt_raise) qt_raise(top);
+                if (placed) {
+                    SetWindowPos(placed, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    RedrawWindow(placed, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                }
+            }
+        } else if (!strcmp(op, "split")) {
+            /* tool split X Y W H NAME: NAME out of the window it shares (tool combine), in a window of its own at X, Y,
+               W x H: its place in the panel strip again. */
+            ok = w > 100 && h > 100;
+            if (ok) {
+                int rect[4] = {x, y, x + w - 1, y + h - 1};
+                qtn_add_window(manager, panel, rect);
+                void *top = qtn_top_window(panel);
+                if (top && qt_set_geometry) qt_set_geometry(top, rect);
+                if (top && qt_show) qt_show(top);
+            }
+        } else if (!strcmp(op, "docking") || !strcmp(op, "nodock")) {
+            /* tool docking NAME / tool nodock NAME: Qtitan's docking by dragging on or off for the whole manager
+               ("tool bar" turns it off while the app floats panels). On, a panel dragged by its title bar shows Qtitan's
+               dock markers: how the app's own Explorer/Properties combining was matched to them. */
+            if (qtn_set_allow_docking) qtn_set_allow_docking(manager, op[0] == 'd' && op[1] == 'o' && op[2] == 'c');
+            ok = qtn_set_allow_docking != NULL;
+        } else if (!strcmp(op, "close")) {   /* tool close NAME: closed, as its window's close button does */
             if (qtn_close_panel) qtn_close_panel(manager, panel);
             ok = qtn_close_panel != NULL;
         } else if (!strcmp(op, "move")) {
@@ -3250,6 +3656,15 @@ static int popup_up(void)
 
 static int request(const char *cmd)
 {
+    if (!lvp_sync_done) lvp_sync_install();
+    if (!strcmp(cmd, "lvpsync")) {
+        outlen = 0;
+        out[0] = 0;
+        emit("{\"needed\":%s,\"hooked\":%s,\"codes\":%d,\"hits\":%ld}\n",
+             lvp_sync_needed() ? "true" : "false", lvp_sync_hooked ? "true" : "false",
+             lvp_sync_codes, (long)lvp_sync_hits);
+        return 1;
+    }
     windows_fresh = 0;
     if (!main_window_kept()) find_windows();
     if (!main_window) return 0;
@@ -3313,6 +3728,14 @@ static int resolve(void)
     qt_action_visible = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isVisible@QAction@@QEBA_NXZ");
     qt_action_menu = (ActionMenuFn)(void *)GetProcAddress(widgets, "?menu@QAction@@QEBAPEAVQMenu@@XZ");
     qt_action_trigger = (ActionTriggerFn)(void *)GetProcAddress(widgets, "?trigger@QAction@@QEAAXXZ");
+    qt_widget_action_default = (ActionMenuFn)(void *)GetProcAddress(widgets, "?defaultWidget@QWidgetAction@@QEBAPEAVQWidget@@XZ");
+    qt_widget_action_created = (ActionsFn)(void *)GetProcAddress(widgets,
+        "?createdWidgets@QWidgetAction@@IEBA?AV?$QList@PEAVQWidget@@@@XZ");
+    qt_button_text = (ActionTextFn)(void *)GetProcAddress(widgets, "?text@QAbstractButton@@QEBA?AVQString@@XZ");
+    qt_button_checkable = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isCheckable@QAbstractButton@@QEBA_NXZ");
+    qt_button_checked = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isChecked@QAbstractButton@@QEBA_NXZ");
+    qt_label_text = (ActionTextFn)(void *)GetProcAddress(widgets, "?text@QLabel@@QEBA?AVQString@@XZ");
+    qt_widget_enabled = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isEnabled@QWidget@@QEBA_NXZ");
     qt_menu_about_to_show = (MenuSignalFn)(void *)GetProcAddress(widgets, "?aboutToShow@QMenu@@QEAAXXZ");
     qt_menu_popup = (MenuPopupFn)(void *)GetProcAddress(widgets, "?popup@QMenu@@QEAAXAEBVQPoint@@PEAVQAction@@@Z");
     qt_icon_null = (IconNullFn)(void *)GetProcAddress(gui, "?isNull@QIcon@@QEBA_NXZ");
@@ -3330,6 +3753,8 @@ static int resolve(void)
         qtn_manager = (PanelManagerFn)(void *)GetProcAddress(docking, "?dockManager@DockPanelBase@Qtitan@@QEBAPEAVDockPanelManager@2@XZ");
         qtn_add_window = (AddDockWindowFn)(void *)GetProcAddress(docking,
             "?addDockWindow@DockPanelManager@Qtitan@@QEAAPEAVDockWindow@2@PEAVDockPanelBase@2@AEBVQRect@@@Z");
+        qtn_insert_panel = (void (*)(void *, void *, int, void *))(void *)GetProcAddress(docking,
+            "?insertDockPanel@DockPanelManager@Qtitan@@QEAAXPEAVDockWidgetPanel@2@W4DockPanelArea@2@PEAVDockPanelBase@2@@Z");
         qtn_script_group = (ScriptGroupFn)(void *)GetProcAddress(docking,
             "?setScriptDockGroupFromPanel@DockPanelManager@Qtitan@@QEAAXPEAVDockDocumentPanel@2@_N@Z");
         qtn_insert_document = (InsertDocumentFn)(void *)GetProcAddress(docking,
@@ -3434,6 +3859,7 @@ static DWORD WINAPI serve(LPVOID unused)
     WSADATA wsa;
     done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (WSAStartup(MAKEWORD(2, 2), &wsa) || !resolve() || !done_event) return 1;
+    lvp_sync_install();
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in at = {0};
     at.sin_family = AF_INET;

@@ -24,6 +24,12 @@ public final class StudioLook {
 
     private StudioLook() {}
 
+    /** Release StartPage screenshots/icons while Studio is actively editing or under memory pressure. */
+    public static synchronized void clearCache() {
+        images.clear();
+        version = null;
+    }
+
     /** The newest installed Studio version folder, or null. */
     private static synchronized File version(Context ctx) {
         if (version != null && version.isDirectory()) return version;

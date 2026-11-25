@@ -101,6 +101,8 @@ public class MainActivity extends AppCompatActivity {
     public static java.util.function.IntConsumer imeHeightHook;
     /** Told when the activity comes to the front (true) or leaves it (false). */
     public static java.util.function.Consumer<Boolean> foregroundHook;
+    /** Told when the activity is destroyed so the host overlay can clear static view/activity references. */
+    public static java.util.function.Consumer<MainActivity> destroyHook;
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent event) {
@@ -485,6 +487,9 @@ public class MainActivity extends AppCompatActivity {
         handler.removeCallbacks(connectTimeout);
         handler.removeCallbacks(screenIdleTimeoutCheck);
         handler.removeCallbacks(serverWatchdog);
+        handler.removeCallbacks(preferencesChangedRunner);
+        if (destroyHook != null)
+            destroyHook.accept(this);
         if (mInputHandler != null)
             mInputHandler.onDestroy();
         instances.values().removeIf(ref -> ref.get() == this);
@@ -835,12 +840,14 @@ public class MainActivity extends AppCompatActivity {
         handler.postDelayed(connectRetry, 250);
     }
 
+    private final Runnable preferencesChangedRunner = this::onPreferencesChangedCallback;
+
     void onPreferencesChanged(String key) {
         if ("additionalKbdVisible".equals(key))
             return;
 
-        handler.removeCallbacks(this::onPreferencesChangedCallback);
-        handler.postDelayed(this::onPreferencesChangedCallback, 100);
+        handler.removeCallbacks(preferencesChangedRunner);
+        handler.postDelayed(preferencesChangedRunner, 100);
     }
 
     @SuppressLint("UnsafeIntentLaunch")
@@ -1294,6 +1301,8 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public void onBackPressed() {
+        java.util.function.Predicate<Boolean> hook = TouchInputHandler.backHook;
+        if (hook != null) hook.test(false);
     }
 
     private static float getSystemDimenFloat(String name, float fallback) {

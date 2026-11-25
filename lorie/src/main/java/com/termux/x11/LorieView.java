@@ -506,6 +506,21 @@ public class LorieView extends SurfaceView implements InputStub {
         updateViewport();
     }
 
+    /** Room reserved at the right the same way: Void Studio's side pane (Explorer and Properties beside the 3D view,
+     * the phone on its side). The pane is drawn there as a region; the picture is fitted to what is left. */
+    private int extraRightInset;
+
+    public void setExtraRightInset(int right) {
+        if (extraRightInset == right)
+            return;
+        extraRightInset = right;
+        updateViewport();
+    }
+
+    public int getExtraRightInset() {
+        return extraRightInset;
+    }
+
     public void setContentInsets(int left, int top, int right, int bottom) {
         if (contentInsets.left == left && contentInsets.top == top && contentInsets.right == right && contentInsets.bottom == bottom)
             return;
@@ -522,7 +537,7 @@ public class LorieView extends SurfaceView implements InputStub {
         Rect insets = dimensionsFrozen ? NO_INSETS : contentInsets;
         int extraTop = dimensionsFrozen ? 0 : extraTopInset;
         int availableLeft = insets.left, availableTop = insets.top + extraTop;
-        int availableW = Math.max(0, surfaceW - insets.left - insets.right);
+        int availableW = Math.max(0, surfaceW - insets.left - insets.right - (dimensionsFrozen ? 0 : extraRightInset));
         int extra = dimensionsFrozen ? 0 : extraBottomInset;
         int availableH = Math.max(0, surfaceH - insets.top - insets.bottom - extra - extraTop);
 
@@ -712,7 +727,9 @@ public class LorieView extends SurfaceView implements InputStub {
         outAttrs.actionLabel = "↵";
         // Note that IME_ACTION_NONE cannot be used as that makes it impossible to input newlines using the on-screen
         // keyboard on Android TV (see https://github.com/termux/termux-app/issues/221).
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        // (No extract UI either: on its side, some keyboards still covered the whole screen with their own text box,
+        // the field being typed into and the view hidden behind it.)
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
         return mConnection;
     }
 
@@ -737,8 +754,8 @@ public class LorieView extends SurfaceView implements InputStub {
     }
 
     @FastNative private native long nativeInit();
-    @FastNative private native void nativeDestroy(long ptr);
-    @FastNative private native void surfaceChanged(long ptr, Surface surface);
+    private native void nativeDestroy(long ptr);
+    private native void surfaceChanged(long ptr, Surface surface);
     @FastNative private native void setFiltering(long ptr, int filtering);
     @FastNative private native void setClipboardSyncEnabled(long ptr, boolean enabled, boolean ignored);
     @FastNative private native void sendClipboardAnnounce(long ptr);

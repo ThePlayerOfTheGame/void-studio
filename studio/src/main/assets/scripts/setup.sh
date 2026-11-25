@@ -75,7 +75,7 @@ packages)
     say "updating the minimal Void runtime"
     xbps-install -Syu
     say "installing Void system libraries"
-    extra="python3 curl xz xdotool xwininfo xdpyinfo bsdtar ca-certificates dejavu-fonts-ttf $AUDIO"
+    extra="python3 curl xz xdotool xwininfo xdpyinfo bsdtar ca-certificates dejavu-fonts-ttf fastfetch $AUDIO"
     if [ "$SD_ARCH" = x86_64 ]; then
         extra="$extra mesa-vulkan-lavapipe"
         printf 'repository=https://repo-default.voidlinux.org/current/multilib\n' > /etc/xbps.d/10-repository-multilib.conf

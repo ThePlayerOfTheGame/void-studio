@@ -62,7 +62,8 @@ export SteamGameId=robloxstudio
 # 6 GB more, below).
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS---in-process-gpu --disable-gpu --disable-gpu-compositing --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess}"
 # Wine's touch-keyboard helper tabtip.exe held 85-140 MB for nothing: the phone's own keyboard is used.
-WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d"
+# winemenubuilder.exe spawns background menu/icon sync processes unnecessary on Android.
+WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d;winemenubuilder.exe=d"
 # Where setup put Microsoft's Fixed Version WebView2 (on ARM, where its usual 32-bit installer
 # cannot run): WebView2's loader uses this folder instead of an installed runtime.
 for d in "$WINEPREFIX"/drive_c/webview2/*/msedgewebview2.exe; do
@@ -79,7 +80,11 @@ done
 # syncInterval=0 with tearFree makes DXVK choose MAILBOX, so every frame is finished before it shows.
 # maxFrameLatency=1: one queued frame instead of DXVK's default three, so the slow emulated CPU
 # never gets ahead of the GPU with frames (and their memory) waiting, and input lags less.
-DXVK_CONFIG="dxvk.tearFree=True;dxgi.syncInterval=0;dxgi.maxFrameLatency=1"
+# trackPipelineLifetime + enableMemoryDefrag reclaim unused Vulkan pipelines and compact memory slabs across
+# long sessions (place switches and Play/Stop cycles). DXVK logs disabled by default to avoid PRoot write overhead.
+DXVK_CONFIG="dxvk.tearFree=True;dxgi.syncInterval=0;dxgi.maxFrameLatency=1;dxvk.trackPipelineLifetime=True;dxvk.enableMemoryDefrag=True"
+export DXVK_LOG_LEVEL=${DXVK_LOG_LEVEL:-none} DXVK_LOG_PATH=${DXVK_LOG_PATH:-none}
+export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-128M}
 # Turnip (kgsl) drives the GPU; else Mesa's lavapipe draws on the CPU (see the Vulkan section below).
 turnip=0
 [ -f /opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json ] && [ -e /dev/kgsl-3d0 ] && turnip=1
@@ -90,6 +95,7 @@ if [ "${SD_LOW_MEMORY:-0}" = 1 ]; then
     threads=1
     [ "$turnip" = 1 ] && threads=2
     DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=$threads;dxgi.maxDeviceMemory=1024;dxgi.maxSharedMemory=512"
+    export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
 elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # Under 6 GB (less than the POCO F1). A 3 GB Galaxy A20 filled its RAM and all 2 GB of swap at
     # the sign-in screen and Android killed Studio, so everything that can give memory back does:
@@ -116,8 +122,12 @@ elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
 fi
 # lavapipe on any phone: no graphics pipeline libraries (the reason is above: its heap keeps every shader's
-# compiled code twice). Untested on Turnip, which keeps them.
+# compiled code twice) and cap software rasterizer threads to bound per-thread LLVM JIT & tile buffers.
+# SD_LVP_SYNC=1 tells studiomenu.dll to serialize lavapipe's non-thread-safe queue/query-pool calls
+# (vkQueueSubmit / vkResetQueryPool / vkDestroyQueryPool / vkGetQueryPoolResults / vkDestroyPipeline),
+# preventing Mesa lavapipe's lp_setup_flush race that leaves an unissued lp_fence and deadlocks dxvk-cs.
 if [ "$turnip" = 0 ]; then
+    export LP_NUM_THREADS=${LP_NUM_THREADS:-4} SD_LVP_SYNC=${SD_LVP_SYNC:-1}
     case "$DXVK_CONFIG" in
         *enableGraphicsPipelineLibrary*) ;;
         *) DXVK_CONFIG="$DXVK_CONFIG;dxvk.enableGraphicsPipelineLibrary=False" ;;
@@ -253,10 +263,13 @@ export STUDIOWIN
 STUDIODIALOG=${STUDIOWIN%studiowin*}studiodialog${STUDIOWIN##*studiowin}
 export STUDIODIALOG WINE
 
-# Newest installed Studio (it updates itself into a new Versions/version-<hash> folder).
+# Newest installed Studio (updates land in a new Versions/version-<hash> folder). Not one still pending: a downloaded
+# update studioupdate.py hasn't checked yet (multi-touch wired into it) is never started.
 studio_dir() {
     ls -td "$WINEPREFIX"/drive_c/users/$USER/AppData/Local/Roblox/Versions/version-*/ 2>/dev/null |
-        while read -r d; do [ -f "$d/RobloxStudioBeta.exe" ] && { echo "$d"; break; }; done
+        while read -r d; do
+            [ -f "$d/RobloxStudioBeta.exe" ] && [ ! -e "$d/.studio-droid-pending" ] && { echo "$d"; break; }
+        done
 }
 
 say() { echo "[studio-droid] $*"; }

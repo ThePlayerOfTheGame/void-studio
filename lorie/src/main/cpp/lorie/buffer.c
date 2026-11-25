@@ -433,15 +433,18 @@ __LIBC_HIDDEN__ void LorieBuffer_recvHandleFromUnixSocket(int socketFd, LorieBuf
     if (socketFd < 0)
         return;
 
-    // Reset process-specific data;
-    buffer.refcount = 0;
+    if (read(socketFd, &buffer, sizeof(buffer)) != (ssize_t)sizeof(buffer)) {
+        if (outBuffer)
+            *outBuffer = NULL;
+        return;
+    }
+    // Reset process-specific data after reading the wire struct (the X server's refcount/fd belong to that process).
+    buffer.refcount = 1;
     buffer.fd = -1;
-    __sync_fetch_and_add(&buffer.refcount, 1); // refcount is the first object in the struct
-
-    read(socketFd, &buffer, sizeof(buffer));
     buffer.image = NULL; // Only for process-local use
     buffer.locked = false;
     buffer.lockedData = NULL;
+    size_t mappedSize = 0;
     if (buffer.desc.type == LORIEBUFFER_FD) {
         size_t size = buffer.desc.stride * buffer.desc.height * sizeof(uint32_t);
         buffer.fd = ancil_recv_fd(socketFd);
@@ -458,6 +461,7 @@ __LIBC_HIDDEN__ void LorieBuffer_recvHandleFromUnixSocket(int socketFd, LorieBuf
                 *outBuffer = NULL;
             return;
         }
+        mappedSize = size;
     } else if (buffer.desc.type == LORIEBUFFER_AHARDWAREBUFFER) {
         if (__builtin_available(android 26, *))
             AHardwareBuffer_recvHandleFromUnixSocket(socketFd, &buffer.desc.buffer);
@@ -469,6 +473,8 @@ __LIBC_HIDDEN__ void LorieBuffer_recvHandleFromUnixSocket(int socketFd, LorieBuf
         ret = calloc(1, sizeof(buffer));
 #pragma clang diagnostic pop
     if (!ret) {
+        if (mappedSize && buffer.desc.data)
+            munmap(buffer.desc.data, mappedSize);
         if (buffer.fd >= 0)
             close(buffer.fd);
         if (buffer.desc.buffer) {
@@ -476,7 +482,7 @@ __LIBC_HIDDEN__ void LorieBuffer_recvHandleFromUnixSocket(int socketFd, LorieBuf
                 AHardwareBuffer_release(buffer.desc.buffer);
         }
         if (outBuffer)
-            outBuffer = NULL;
+            *outBuffer = NULL;
         return;
     }
 

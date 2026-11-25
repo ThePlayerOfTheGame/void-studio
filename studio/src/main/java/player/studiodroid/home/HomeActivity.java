@@ -157,6 +157,15 @@ public class HomeActivity extends Activity {
             box.addView(warn, warnLp);
         }
 
+        // A Roblox Studio update, when Roblox has one: offered, downloaded and built here (studioupdate.py).
+        updateCard = new LinearLayout(this);
+        updateCard.setOrientation(LinearLayout.VERTICAL);
+        updateCard.setPadding(dp(16), dp(14), dp(16), dp(16));
+        updateCard.setVisibility(View.GONE);
+        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(-1, -2);
+        updateLp.topMargin = dp(24);
+        box.addView(updateCard, updateLp);
+
         // Status: what is happening and how far along, as plain text under the name (no box), with a
         // slim bar while something is in progress.
         LinearLayout statusBlock = new LinearLayout(this);
@@ -306,23 +315,24 @@ public class HomeActivity extends Activity {
         place(button(label, kind, l), kind);
     }
 
-    /** A KIND 1 action with a square terminal button on its right: the Void Linux shell (TerminalActivity). */
-    private void actionWithTerminal(String label, View.OnClickListener l) {
+    /** An action of KIND with a square terminal button on its right: the Void Linux shell (TerminalActivity). */
+    private void actionWithTerminal(String label, int kind, View.OnClickListener l) {
         LinearLayout row = new LinearLayout(this);
-        row.addView(button(label, 1, l), new LinearLayout.LayoutParams(0, -1, 1));
+        row.addView(button(label, kind, l), new LinearLayout.LayoutParams(0, -1, 1));
         ImageView terminal = new ImageView(this);
         terminal.setImageResource(R.drawable.ic_terminal);
         terminal.setColorFilter(LIGHT);
         terminal.setScaleType(ImageView.ScaleType.CENTER);
-        terminal.setBackground(pill(1));
+        terminal.setBackground(pill(kind == 0 ? 1 : kind));
         terminal.setClickable(true);
         terminal.setFocusable(true);
         terminal.setContentDescription("Void Linux terminal");
-        terminal.setOnClickListener(v -> startActivity(new Intent(this, TerminalActivity.class)));
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(54), -1);
+        terminal.setOnClickListener(v -> startActivity(new Intent(this, TerminalActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP)));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(kind == 0 ? 60 : 54), -1);
         tlp.leftMargin = dp(10);
         row.addView(terminal, tlp);
-        place(row, 1);
+        place(row, kind);
     }
 
     private TextView button(String label, int kind, View.OnClickListener l) {
@@ -496,6 +506,7 @@ public class HomeActivity extends Activity {
             status.setText(!ready ? "Welcome" : !installed ? "Void Linux is ready" : running ? "Roblox Studio is running" : "Ready to create");
             stepLine.setText(!ready ? "Set up the Void Linux runtime to get started."
                     : !installed ? "Next: install Roblox Studio from Roblox's servers."
+                    : running ? "Return to Studio or open the terminal."
                     : "Open Studio to edit your places.");
             fraction = !ready ? 0 : !installed ? (float) (total - 1) / total : 1;
             detail.setText("");
@@ -519,11 +530,14 @@ public class HomeActivity extends Activity {
             } else if (!installed) {
                 action("Install Roblox Studio", 0, v -> service(RuntimeService.ACTION_SETUP));
                 action("Repair Void Linux runtime", 2, v -> service(RuntimeService.ACTION_SETUP_RUNTIME));
+            } else if (running) {
+                // Back in the Studio display comes here with Studio still running (MobileOverlay.goHome):
+                // the display is one tap away (or Recents), closing it is a separate, confirmed choice.
+                actionWithTerminal("Return to Studio", 0, v -> openDisplay());
+                action("Close Roblox Studio", 3, v -> confirmCloseStudio());
             } else {
                 action("Open Studio", 0, v -> openMobile());
-                actionWithTerminal("Desktop mode", v -> openDesktop());
-                if (running)
-                    action("Close Roblox Studio", 3, v -> { service(RuntimeService.ACTION_CLOSE); refresh(); });
+                actionWithTerminal("Desktop mode", 1, v -> openDesktop());
                 action("Repair Void Linux runtime", 2, v -> service(RuntimeService.ACTION_SETUP_RUNTIME));
             }
         }
@@ -638,6 +652,15 @@ public class HomeActivity extends Activity {
                 .show();
     }
 
+    private void confirmCloseStudio() {
+        new AlertDialog.Builder(this)
+                .setTitle("Close Roblox Studio?")
+                .setMessage("Studio is asked to close; if it does not respond it is stopped. Unsaved changes may be lost.")
+                .setPositiveButton("Close Studio", (dialog, which) -> { service(RuntimeService.ACTION_CLOSE); refresh(); })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     private void requestBatteryExemption() {
         try {
             startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -659,6 +682,197 @@ public class HomeActivity extends Activity {
         }
     }
 
+    // ---- Roblox Studio updates -------------------------------------------------------------------------------
+
+    /** Where a Studio build Void Studio can't wire multi-touch into sends people: the project's releases.
+     *  TODO: the GitHub repository's address once it exists. */
+    static final String GITHUB_URL = "https://github.com/";
+    private static final long UPDATE_CHECK_EVERY = 30 * 60_000L;
+
+    /** The update's state, kept across this screen being made again (a theme change) while it downloads. */
+    private static final class Update {
+        static volatile String state = "idle";   // idle checking available updating building updated failed error
+        static volatile String installedName = "", latestName = "", reason = "", progress = "";
+        static volatile float fraction = -1;
+        static volatile long checkedAt;
+        static volatile boolean dismissed;
+    }
+
+    private LinearLayout updateCard;
+    private String updateCardKey = "";
+
+    private String appVersion() {
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return info.versionName + "-" + info.getLongVersionCode();
+        } catch (Exception e) {
+            return "0";
+        }
+    }
+
+    /** "0.749.0.7491234" → "0.749" (what Studio's own About shows first). */
+    private static String shortVersion(String name) {
+        if (name == null || name.isEmpty()) return "the new version";
+        String[] parts = name.split("\\.");
+        return parts.length >= 2 ? parts[0] + "." + parts[1] : name;
+    }
+
+    /** Asks Roblox for its current Studio build (studio.sh update-check) at most every UPDATE_CHECK_EVERY. */
+    private void maybeCheckForUpdate() {
+        long now = System.currentTimeMillis();
+        String state = Update.state;
+        if (state.equals("checking") || state.equals("updating") || state.equals("building")) return;
+        if (now - Update.checkedAt < UPDATE_CHECK_EVERY) return;
+        if (!RuntimeService.ready(this) || !RuntimeService.studioInstalled(Runtime.rootfs(this)) || RuntimeService.busy())
+            return;
+        Update.checkedAt = now;
+        Update.state = "checking";
+        String version = appVersion();
+        new Thread(() -> runUpdateScript("update-check", version), "studio update check").start();
+    }
+
+    private void startUpdate() {
+        Update.state = "updating";
+        Update.progress = "";
+        Update.fraction = -1;
+        Update.dismissed = false;
+        showUpdateCard();
+        String version = appVersion();
+        new Thread(() -> runUpdateScript("update", version), "studio update").start();
+    }
+
+    /** Runs studio.sh COMMAND and follows its lines: download progress, the build, then its RESULT. */
+    private void runUpdateScript(String command, String version) {
+        String before = Update.state;
+        org.json.JSONObject result = null;
+        try {
+            // The scripts of this app build in the rootfs first (they are refreshed as Studio starts, and the home
+            // screen checks before that: just after an app update the old studio.sh had no update command).
+            RuntimeService.installAssets(getApplicationContext(), Runtime.rootfs(this));
+            Process p = Runtime.script(getApplicationContext(), false, "studio.sh", command, version).start();
+            java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
+            Pattern mb = Pattern.compile("(\\d+) / (\\d+) MB");
+            for (String line; (line = in.readLine()) != null; ) {
+                Matcher m = mb.matcher(line);
+                if (m.find()) {
+                    long done = Long.parseLong(m.group(1)), total = Math.max(1, Long.parseLong(m.group(2)));
+                    Update.fraction = Math.min(1f, done / (float) total);
+                    Update.progress = done + " / " + total + " MB";
+                } else if (line.contains("building:")) {
+                    Update.state = "building";
+                    Update.fraction = -1;
+                } else if (line.startsWith("RESULT ")) {
+                    result = new org.json.JSONObject(line.substring(7));
+                }
+                handler.post(this::showUpdateCard);
+            }
+            p.waitFor();
+        } catch (Exception e) {
+            Update.reason = String.valueOf(e.getMessage());
+        }
+        String state = result != null ? result.optString("state", "error") : "error";
+        if (result != null) {
+            Update.installedName = result.optString("installedName", Update.installedName);
+            Update.latestName = result.optString("latestName", Update.latestName);
+            Update.reason = result.optString("reason", result.optString("error", ""));
+        }
+        if (command.equals("update-check")) {
+            // A failed check (no network, Roblox down) is no news: nothing is shown.
+            Update.state = state.equals("available") || state.equals("failed") ? state : "idle";
+        } else {
+            Update.state = state.equals("updated") || state.equals("failed") ? state
+                    : state.equals("current") ? "idle" : "error";
+            if (state.equals("busy")) Update.state = before;
+        }
+        handler.post(this::showUpdateCard);
+    }
+
+    /** The update card for the state: hidden when there's nothing to say. */
+    private void showUpdateCard() {
+        if (updateCard == null) return;
+        String state = Update.state;
+        String key = state + "|" + Update.progress + "|" + Update.latestName + "|" + Update.reason + "|" + Update.dismissed;
+        if (key.equals(updateCardKey)) return;
+        updateCardKey = key;
+        updateCard.removeAllViews();
+        boolean show = !Update.dismissed && !state.equals("idle") && !state.equals("checking");
+        updateCard.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        boolean bad = state.equals("failed") || state.equals("error");
+        updateCard.setBackground(rounded(CARD, dp(16), bad ? DANGER : CARD_EDGE));
+        String have = shortVersion(Update.installedName), next = shortVersion(Update.latestName);
+        String title, body;
+        switch (state) {
+            case "available":
+                title = "Roblox Studio update";
+                body = "Roblox Studio " + next + " is out (you have " + have + "). Void Studio builds it first: if"
+                        + " multi-touch can't be wired into it, you stay on " + have + ".";
+                break;
+            case "updating":
+                title = "Downloading Roblox Studio " + next;
+                body = Update.progress.isEmpty() ? "Starting the download…" : Update.progress
+                        + ". Studio " + have + " keeps working meanwhile.";
+                break;
+            case "building":
+                title = "Building Roblox Studio " + next;
+                body = "Wiring multi-touch into the new build…";
+                break;
+            case "updated":
+                title = "Roblox Studio updated";
+                body = "Now on " + shortVersion(Update.installedName) + ". It starts the next time you open Studio.";
+                break;
+            case "failed":
+                title = "Build failed";
+                body = "Roblox Studio " + next + " changed too much for Void Studio to wire up multi-touch, so it"
+                        + " wasn't installed. You're still on " + have + ", which keeps working. Wait for a Void"
+                        + " Studio update.";
+                break;
+            default:
+                title = "Update didn't finish";
+                body = Update.reason.isEmpty() ? "Something went wrong. Studio " + have + " is unchanged."
+                        : Update.reason + ". Studio " + have + " is unchanged.";
+        }
+        updateCard.addView(text(title, 16, bad ? DANGER : TEXT, true));
+        TextView why = text(body, 13, DIM, false);
+        why.setPadding(0, dp(4), 0, 0);
+        updateCard.addView(why);
+        if (state.equals("updating") && Update.fraction >= 0) {
+            FrameLayout track = new FrameLayout(this);
+            track.setBackground(rounded(TRACK, dp(3), 0));
+            View fill = new View(this);
+            fill.setBackground(rounded(GREEN, dp(3), 0));
+            track.addView(fill, new FrameLayout.LayoutParams(0, -1));
+            track.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                ViewGroup.LayoutParams lp = fill.getLayoutParams();
+                int w = Math.round((r - l) * Update.fraction);
+                if (lp.width != w) { lp.width = w; fill.setLayoutParams(lp); }
+            });
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, dp(6));
+            tlp.topMargin = dp(12);
+            updateCard.addView(track, tlp);
+        }
+        TextView button = null;
+        if (state.equals("available")) button = button("Update", 0, v -> startUpdate());
+        else if (state.equals("failed")) button = button("Check GitHub for a Void Studio update", 1, v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL)));
+            } catch (ActivityNotFoundException ignored) {
+            }
+        });
+        else if (state.equals("error")) button = button("Try again", 1, v -> startUpdate());
+        else if (state.equals("updated")) button = button("OK", 2, v -> {
+            Update.dismissed = true;
+            showUpdateCard();
+        });
+        if (button != null) {
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, dp(state.equals("updated") ? 44 : 50));
+            blp.topMargin = dp(12);
+            updateCard.addView(button, blp);
+        }
+        if (state.equals("updating") || state.equals("building"))
+            MobileOverlay.keepAwake(this, 60_000);   // a download the user is watching
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -670,6 +884,8 @@ public class HomeActivity extends Activity {
             startForegroundService(new Intent(this, XServerService.class));
         resetSplash();
         handler.post(tick);
+        showUpdateCard();
+        maybeCheckForUpdate();
     }
 
     @Override

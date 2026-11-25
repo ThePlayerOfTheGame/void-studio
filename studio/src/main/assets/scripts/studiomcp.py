@@ -58,9 +58,18 @@ class StudioMCP:
                     self.proc.stdin.close()
                     self.proc.wait(timeout=2)
                 except (OSError, subprocess.TimeoutExpired):
-                    self.proc.terminate()
+                    try:
+                        self.proc.terminate()
+                        self.proc.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            self.proc.kill()
+                            self.proc.wait(timeout=1)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
                 self.proc = None
                 self.studio_id = None
+                self.buffer = b''
 
     def alive(self):
         return bool(self.proc and self.proc.poll() is None and self.studio_pid

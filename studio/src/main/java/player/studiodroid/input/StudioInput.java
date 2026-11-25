@@ -71,6 +71,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         }
     });
     private boolean enabled, play, sendingStates, sendingCamera;
+    /** Whether the latest touch began inside docked Output (lets Output lift above the IME for Filter...). */
+    private static volatile boolean lastTapOutput;
+    public static boolean lastTapWasOutput() { return lastTapOutput; }
     /** Null until the view has been told which touch→mouse mode it should use. */
     private Boolean touchEmulation;
     /** Play routing: stick goes to keys; jump and camera share the one real touch contact. */
@@ -102,6 +105,22 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     };
 
     private boolean client = true;
+
+    /** The Server view with Select, Move, Scale or Rotate on (its layout's "tool"): a finger starting on a grip (a
+     *  handle or the selection) is dragged by the plugin ("hdrag"), not as Studio's mouse. Studio reads the mouse there
+     *  through the device simulator's scale while the view itself is drawn unscaled, so its own dragger took the handle
+     *  away from the finger (and a press on a handle deselected). */
+    private volatile boolean serverDrag;
+    private static final java.util.Set<String> SERVER_DRAG_TOOLS =
+            new java.util.HashSet<>(java.util.Arrays.asList("select", "move", "scale", "rotate"));
+    /** Moves go out at most every HDRAG_MS; the last one held back follows when the finger stops. */
+    private static final long HDRAG_MS = 33;
+    private StudioControls.Rect[] gripRects = new StudioControls.Rect[0];
+    private int hdragId = -1;
+    private float hdragX0, hdragY0, hdragX, hdragY;
+    private long hdragSentAt;
+    private boolean hdragPending;
+    private final Runnable hdragTrail = this::sendHeldDrag;
 
     /** {@code client}: a play test's Client view is on screen (the Server view has no jump button). */
     /** A script is open in Studio's editor (on screen instead of the 3D view): touches edit text. */
@@ -155,6 +174,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     public void setPluginPanel(int[] area, int bar) {
         pluginArea = area;
         pluginBar = bar;
+        if (visuals != null) visuals.setRestHidden(area != null);
     }
 
     private boolean onPlugin(float[] p) {
@@ -170,16 +190,37 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         if (script != scriptOpen) { cancel(); script = scriptOpen; scriptGesture = NONE; }
         owner = new WeakReference<>(activity);
         try {
-            // The Server view reuses the Client's layout: the hidden client's GUI isn't laid out for
-            // the screen, so its stick (and its resting ring) came out somewhere else.
-            if (!play) clientProfile = null;
-            else if (client) clientProfile = text;
-            else if (clientProfile != null) text = clientProfile;
             JSONObject data = new JSONObject(text);
+            boolean serverLayout = data.optBoolean("server");
+            // The Server view publishes its own layout ("server": true) over HTTP (works offline too, with real
+            // Server menus and 3D handle grips). Keep clientProfile only as a fallback when no Server layout is up,
+            // and never apply a stale Server profile while switching back to Client.
+            if (!play) {
+                clientProfile = null;
+            } else if (client) {
+                if (serverLayout) {
+                    if (clientProfile != null) {
+                        text = clientProfile;
+                        data = new JSONObject(text);
+                        serverLayout = false;
+                    } else if (!panelTab) {
+                        cancel(); nativeTouch.configure(false, ""); nativeToken = "";
+                        enabled = false; showVisuals(activity, false); emulatePointer(activity, true); return;
+                    }
+                } else if (data.optBoolean("ready")) {
+                    clientProfile = text;
+                }
+            } else if (!serverLayout && !data.optBoolean("ready") && clientProfile != null) {
+                text = clientProfile;
+                data = new JSONObject(text);
+            }
             // Other plugins' 3D handles ("grips") move with the camera: applied apart, so a new set never lays the
             // controls out again (that lets go of every finger, the camera's too).
             JSONArray gripList = (JSONArray) data.remove("grips");
-            String key = gripList == null ? text : data.toString();
+            // Small plugin controls' invisible touch zones (Moon Animator's timeline handles): applied apart too, as
+            // they move with every pan and zoom of the timeline.
+            JSONArray snapList = (JSONArray) data.remove("snaps");
+            String key = gripList == null && snapList == null ? text : data.toString();
             boolean ready = allowed && nextCrop != null && data.optBoolean("ready")
                     && data.optString("mode").equals(play ? "play" : "edit");
             // Edit with only panels on screen (Explorer, Properties...): the layout is "not ready" because
@@ -199,27 +240,33 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             // does the Client view while Move, Scale or Rotate is picked (their handles need the mouse).
             boolean game = play && client && !tool && !panels;
             if (!profile.equals(key) || client != this.client || game != this.play || panels != panelLayout) {
-                JSONArray screen = data.getJSONArray("screen");
+                JSONArray screen = data.optJSONArray("screen");
+                float nextW = screen != null && screen.length() >= 2 ? (float) screen.getDouble(0) : Math.max(1, nextCrop[2]);
+                float nextH = screen != null && screen.length() >= 2 ? (float) screen.getDouble(1) : Math.max(1, nextCrop[3]);
+                if (screen == null && !panels) throw new JSONException("missing screen");
+                String nextSession = data.optString("session", "");
                 // Hit regions (including a handle's tooltip) can change during an edit drag too.
                 // Keep its finger until UP unless its coordinate space or input route really changes.
                 if (game != this.play || client != this.client || panels != panelLayout
-                        || !session.equals(data.getString("session"))
-                        || width != (float) screen.getDouble(0) || height != (float) screen.getDouble(1))
+                        || !session.equals(nextSession)
+                        || width != nextW || height != nextH)
                     cancel();
                 panelLayout = panels;
                 this.client = client;
-                session = data.getString("session");
-                width = (float) screen.getDouble(0); height = (float) screen.getDouble(1);
+                session = nextSession;
+                width = nextW; height = nextH;
                 JSONArray list = data.optJSONArray("blocks");
                 StudioControls.Rect[] blocks = new StudioControls.Rect[list == null ? 0 : list.length()];
                 for (int i = 0; i < blocks.length; i++) blocks[i] = rect(list.getJSONArray(i));
                 if (panels) blocks = new StudioControls.Rect[] {new StudioControls.Rect(0, 0, width, height)};
-                // The Server view shows none of the game's buttons (the layout is the client's), nor does the Client
-                // view while a tool is picked: nothing to tap.
-                else if (play && !game) blocks = new StudioControls.Rect[0];
-                StudioControls.Rect stick = rect(data.getJSONArray("stick"));
+                // Without a Server layout, the Server view reuses the client's layout (its game buttons are not
+                // visible on Server), and the Client view with a tool hides game buttons too (except open touch menus).
+                else if (play && !game && !serverLayout && !data.optBoolean("menu")) blocks = new StudioControls.Rect[0];
+                JSONArray stickArr = data.optJSONArray("stick");
+                StudioControls.Rect stick = stickArr != null ? rect(stickArr) : new StudioControls.Rect(0, 0, 0, 0);
+                if (stickArr == null && !panels) throw new JSONException("missing stick");
                 stickRect = stick;
-                if (!game && !panels && stick.w > 0 && stick.h > 0) {
+                if (!game && !panels && !serverLayout && stick.w > 0 && stick.h > 0) {
                     // The Luau pad is only the small resting icon, not the dynamic stick's touch region.
                     // Accept a comfortable lower-left area while keeping the ring and sensitivity unchanged.
                     float top = Math.min(stick.y, height * 0.65f);
@@ -234,7 +281,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 // so the single finger Wine passes on stays free for the game's GUI buttons.
                 // Without the game's thumbstick the stick rectangle is a region (Roblox's dynamic stick).
                 // Server view: the stick flies the camera and there is nothing to jump.
-                controls.layout(stick, game || !play ? rect(data.getJSONArray("jump")) : null, blocks,
+                StudioControls.Rect jump = data.has("jump") ? rect(data.getJSONArray("jump")) : null;
+                controls.layout(stick, game || !play ? jump : null, blocks,
                         (float) data.optDouble("scale", 1), dynamic);
                 controls.protectStickBlocks(!game);
                 controls.screen(width, height);
@@ -247,13 +295,25 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             StudioControls.Rect[] grips = new StudioControls.Rect[game || panels || gripList == null ? 0 : gripList.length()];
             for (int i = 0; i < grips.length; i++) grips[i] = rect(gripList.getJSONArray(i));
             controls.grips(grips);
+            gripRects = grips;
+            serverDrag = play && !client && serverLayout && SERVER_DRAG_TOOLS.contains(data.optString("tool"));
+            if (!serverDrag && play && client && data.has("tool"))
+                serverDrag = SERVER_DRAG_TOOLS.contains(data.optString("tool"));
+            StudioControls.Snap[] snaps = new StudioControls.Snap[game || panels || snapList == null ? 0 : snapList.length()];
+            for (int i = 0; i < snaps.length; i++) {
+                JSONArray a = snapList.getJSONArray(i);
+                snaps[i] = new StudioControls.Snap(
+                        new StudioControls.Rect((float) a.getDouble(0), (float) a.getDouble(1), (float) a.getDouble(2), (float) a.getDouble(3)),
+                        new StudioControls.Rect((float) a.getDouble(4), (float) a.getDouble(5), (float) a.getDouble(6), (float) a.getDouble(7)));
+            }
+            controls.snaps(snaps);
             if (crop != null && !java.util.Arrays.equals(crop, nextCrop)) cancel();
             crop = nextCrop.clone();
             this.play = game;
             // Box Select takes whole-viewport one-finger drags (two fingers turn and zoom the camera).
-            // Move, Scale and Rotate keep one-finger camera drags off their 3D handles (grips) in the editor;
-            // in a play test no grips are reported, so their handles still use full tool mode there.
-            controls.toolMode((boxSelect || (play && tool)) && !panels);
+            // Move, Scale and Rotate keep one-finger camera drags off their 3D handles (grips) in both the editor
+            // and the Server view (when Server reports its own grips); legacy play fallback keeps full tool mode.
+            controls.toolMode((boxSelect || (play && tool && !serverLayout)) && !panels);
             // A play test (the Server view's tools): Studio draws far fewer frames, so the tools' presses wait
             // longer for it to see the pointer over a handle.
             controls.slowStudio(play);
@@ -266,9 +326,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             nativeToken = nextToken;
             nativeTouch.configure(!nativeToken.isEmpty(), nativeToken);
             // The game's own PlayerModule draws its thumbstick/jump button; firing its InputActions
-            // keeps those textures and animations, so the app adds no second control layer. The editor's
-            // stick has no game behind it, so the app draws it.
-            showVisuals(activity, !game && !panels);
+            // keeps those textures and animations, so the app adds no second control layer (even when a
+            // transform tool is active on Play Client, avoiding a double thumbstick). The editor's and
+            // Server view's fly stick has no game behind it, so the app draws it.
+            showVisuals(activity, !game && !panels && !(play && client));
             // A game must receive exactly one stream per finger. Pointer emulation adds a second,
             // mouse-derived contact for the same touch, which Studio never releases.
             emulatePointer(activity, !game);
@@ -295,22 +356,32 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         if (!(view.getParent() instanceof android.view.ViewGroup)) return;
         android.view.ViewGroup parent = (android.view.ViewGroup) view.getParent();
         visualsView = view;
-        if (show && visuals == null) {
+        if (show && (visuals == null || visuals.getContext() != activity)) {
+            if (visuals != null && visuals.getParent() instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) visuals.getParent()).removeView(visuals);
             Rect viewport = new Rect();
             RectF source = new RectF();
+            float[] lastMap = new float[15];
+            lastMap[0] = Float.NaN;
             visuals = new TouchVisuals(activity, controls, (x, y, out) -> {
                 // Game coordinates -> X screen (crop) -> this view (the renderer's source/viewport).
-                // Called ~40 times a frame while the stick animates: no allocations.
+                // Called ~40 times a frame while the stick animates: zero allocations on the steady path.
                 float sx = crop[0] + x * crop[2] / width, sy = crop[1] + y * crop[3] / height;
                 visualsView.getInputViewport(viewport);
                 visualsView.getInputSourceRect(source);
                 out[0] = viewport.left + (sx - source.left) * viewport.width() / Math.max(1f, source.width());
                 out[1] = viewport.top + (sy - source.top) * viewport.height() / Math.max(1f, source.height());
-                String note = width + "x" + height + " unit " + controls.unit() + " crop " + java.util.Arrays.toString(crop)
-                        + " source " + source + " viewport " + viewport;
-                if (!note.equals(lastMapNote)) {
-                    lastMapNote = note;
-                    Log.i("StudioDroid", "stick map " + note);
+                float u = controls.unit();
+                if (lastMap[0] != width || lastMap[1] != height || lastMap[2] != u
+                        || lastMap[3] != crop[0] || lastMap[4] != crop[1] || lastMap[5] != crop[2] || lastMap[6] != crop[3]
+                        || lastMap[7] != source.left || lastMap[8] != source.top || lastMap[9] != source.right || lastMap[10] != source.bottom
+                        || lastMap[11] != viewport.left || lastMap[12] != viewport.top || lastMap[13] != viewport.right || lastMap[14] != viewport.bottom) {
+                    lastMap[0] = width; lastMap[1] = height; lastMap[2] = u;
+                    lastMap[3] = crop[0]; lastMap[4] = crop[1]; lastMap[5] = crop[2]; lastMap[6] = crop[3];
+                    lastMap[7] = source.left; lastMap[8] = source.top; lastMap[9] = source.right; lastMap[10] = source.bottom;
+                    lastMap[11] = viewport.left; lastMap[12] = viewport.top; lastMap[13] = viewport.right; lastMap[14] = viewport.bottom;
+                    Log.i("StudioDroid", "stick map " + width + "x" + height + " unit " + u + " crop "
+                            + java.util.Arrays.toString(crop) + " source " + source + " viewport " + viewport);
                 }
             });
         }
@@ -341,10 +412,31 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         // Studio's own dialog drawn over the place: its taps, and nothing else (as behind a modal dialog).
         if (player.studiodroid.overlay.DialogTaps.active()) return player.studiodroid.overlay.DialogTaps.onTouch(activity, event);
         if (carry) { carryTouch(activity, event); return true; }
-        if (!enabled || crop == null) return false;
         owner = new WeakReference<>(activity);
         LorieView view = activity.getLorieView();
         int action = event.getActionMasked();
+        // Check docked Output and landscape side pane BEFORE `!enabled || crop == null`: in Offline Play mode
+        // Studio MCP isn't connected (`ready == false`, so `enabled == false`), yet taps and scrolls on the
+        // Output region still must map into Output's floating window instead of falling through to the 3D view.
+        if (action == MotionEvent.ACTION_DOWN) {
+            int[] out = player.studiodroid.overlay.MobileOverlay.outputInput();
+            boolean onOut = out != null && event.getX() >= out[4] && event.getX() < out[6]
+                    && event.getY() >= out[5] && event.getY() < out[7];
+            int[] pane = !play && !onOut ? player.studiodroid.overlay.MobileOverlay.paneInput() : null;
+            boolean onPane = pane != null && event.getX() >= pane[4] && event.getX() < pane[6]
+                    && event.getY() >= pane[5] && event.getY() < pane[7];
+            if (onOut || onPane || paneMap != null) handler.removeCallbacks(fling);
+            lastTapOutput = onOut;
+            paneMap = onOut ? out : onPane ? pane : null;
+            paneGesture = onOut || onPane;
+            paneLuau = onPane && player.studiodroid.overlay.MobileOverlay.paneLuauAt(toX(event.getX(), event.getY())[1]);
+        }
+        if (paneGesture) {
+            scriptTouch(activity, event, view, action);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) paneGesture = false;
+            return true;
+        }
+        if (!enabled || crop == null) return false;
         if (action == MotionEvent.ACTION_CANCEL) { cancel(); return true; }
         if (play) {
             playTouch(event, view, action);
@@ -355,6 +447,13 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             pluginGesture = !script && onPlugin(p);
             int[] a = pluginArea;
             pluginDrag = pluginGesture && a != null && p[1] < a[1] + pluginBar;
+            // Qtitan's own close button at the title bar's right end: closed the app's way instead (closed through
+            // Qtitan, Manage Plugins hung Studio's main thread: MobileOverlay.closePluginPanel).
+            if (pluginDrag && p[0] > a[0] + a[2] - 2 * pluginBar) {
+                pluginDrag = pluginGesture = false;
+                player.studiodroid.overlay.MobileOverlay.closePluginFromTitleBar(activity);
+                return true;
+            }
             if (pluginDrag) {   // pressed on its title bar: Qtitan drags the window with the mouse
                 view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                 view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
@@ -419,7 +518,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private final Runnable fling = new Runnable() {
         @Override public void run() {
             MainActivity activity = owner.get();
-            if (activity == null || Math.abs(flingVelocity) < 40 * activity.getResources().getDisplayMetrics().density) return;
+            if (activity == null || Math.abs(flingVelocity) < 40 * activity.getResources().getDisplayMetrics().density) {
+                if (!paneGesture) paneMap = null;   // (a pane fling over: the crop's mapping again)
+                return;
+            }
             long now = android.os.SystemClock.uptimeMillis();
             float dt = Math.min(50, now - flingLast) / 1000f;
             flingLast = now;
@@ -465,7 +567,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         float xPerPx = Math.abs(b[1] - a[1]) / 100f;
         float step = xPerPx > 0 ? LINE_X / xPerPx : 40 * activity.getResources().getDisplayMetrics().density;
         view.sendMouseEvent(a[0], a[1], InputStub.BUTTON_UNDEFINED, false, false);
-        if (xPerPx > 0 && MobileOverlay.luauPanelTab()) {
+        if (xPerPx > 0 && (paneMap != null ? paneLuau : MobileOverlay.luauPanelTab())) {
             luauWheel(Math.round(a[0]), Math.round(a[1]), dy * xPerPx);
             return;
         }
@@ -497,7 +599,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     /** View coordinates to X screen coordinates (through the crop). */
     private String lastMapNote;
 
+    /** A gesture on the side pane (MobileOverlay.paneInput: {srcX, srcY, srcW, srcH, left, top, right, bottom}): its
+     *  touches mapped into the pane's window, not through the crop, until it and its fling are over. */
+    private int[] paneMap;
+    private boolean paneGesture, paneLuau;
+
     private float[] toX(float x, float y) {
+        int[] m = paneMap;
+        if (m != null && m[6] > m[4] && m[7] > m[5])
+            return new float[] {m[0] + (x - m[4]) * m[2] / (float) (m[6] - m[4]), m[1] + (y - m[5]) * m[3] / (float) (m[7] - m[5])};
         MainActivity activity = owner.get();
         if (activity == null) return new float[] {x, y};
         float[] g = point(activity.getLorieView(), x, y);
@@ -523,7 +633,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             case MotionEvent.ACTION_POINTER_DOWN:
                 handler.removeCallbacks(scriptHold);
                 if (scriptGesture == SELECT) releaseSelect(view, event.getX(0), event.getY(0));
-                if (pluginGesture) {   // a plugin's panel has no text size: the gesture is dropped
+                // A plugin's panel, a panel tab (Explorer, Properties, Output) or the side pane has no text size here:
+                // Ctrl+wheel is the script editor's. The gesture is dropped there.
+                if (pluginGesture || paneGesture || !keyboardOnTap) {
                     scriptGesture = NONE;
                 } else if (scriptGesture != PINCH) {
                     scriptGesture = PINCH;
@@ -549,7 +661,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                     // An asset held and dragged in the Toolbox (or Asset Manager) tab: on into the place, the button
                     // still down, so Studio's own drag and drop puts it where the finger lets go.
-                    if (!pluginGesture && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > 48 * activity.getResources().getDisplayMetrics().density
+                    if (!pluginGesture && !paneGesture && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > 48 * activity.getResources().getDisplayMetrics().density
                             && MobileOverlay.carryDragOut(activity)) {
                         carry = true;
                         scriptGesture = NONE;
@@ -923,8 +1035,29 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         moveX = moveY = 0;
         stickActive = false;
         holdKeys(java.util.Collections.emptySet());
+        if (hdragId >= 0) {
+            MainActivity activity = owner.get();
+            if (activity != null) sendDrag(activity, hdragX, hdragY, "end");
+            endDrag();
+        }
         handler.removeCallbacks(heartbeat);
         if (visuals != null) visuals.invalidate();
+    }
+
+    /** Release views and Activity-scoped objects when MainActivity is destroyed. */
+    public void detach() {
+        cancel();
+        handler.removeCallbacks(fling);
+        handler.removeCallbacks(scriptHold);
+        handler.removeCallbacks(hideZoomLabel);
+        if (scrollVelocity != null) {
+            scrollVelocity.recycle();
+            scrollVelocity = null;
+        }
+        visuals = null;
+        visualsView = null;
+        zoomLabel = null;
+        owner.clear();
     }
 
     @Override public void state(float x, float y, boolean jump, boolean active,
@@ -950,10 +1083,60 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     }
 
     @Override public void raw(int action, int id, float x, float y) {
+        if (pluginDrag(action, id, x, y)) return;
         int px = Math.round(crop[0] + x * crop[2] / width), py = Math.round(crop[1] + y * crop[3] / height);
         if (action == TouchContactState.BEGIN) raw.begin(id, px, py);
         else if (action == TouchContactState.UPDATE) raw.move(id, px, py);
         else if (action == TouchContactState.END) raw.end(id, px, py);
+    }
+
+    /** A Server-view drag (serverDrag): its contact as "hdrag X0 Y0 X Y begin|move|end" for the plugin. */
+    private synchronized boolean pluginDrag(int action, int id, float x, float y) {
+        MainActivity activity = owner.get();
+        if (action == TouchContactState.BEGIN) {
+            if (hdragId >= 0 && id != hdragId) return false;   // a second finger: the camera's, as before
+            endDrag();   // (the same contact beginning again: its end was lost)
+            if (!serverDrag || activity == null) return false;
+            boolean on = false;
+            for (StudioControls.Rect g : gripRects) if (g.contains(x, y)) { on = true; break; }
+            if (!on) return false;
+            hdragId = id; hdragX0 = x; hdragY0 = y; hdragX = x; hdragY = y;
+            sendDrag(activity, x, y, "begin");
+            return true;
+        }
+        if (id != hdragId) return false;
+        hdragX = x; hdragY = y;
+        if (activity == null) { endDrag(); return true; }
+        if (action == TouchContactState.END) {
+            sendDrag(activity, x, y, "end");
+            endDrag();
+        } else if (android.os.SystemClock.uptimeMillis() - hdragSentAt >= HDRAG_MS) {
+            sendDrag(activity, x, y, "move");
+        } else if (!hdragPending) {
+            hdragPending = true;
+            handler.postDelayed(hdragTrail, HDRAG_MS);
+        }
+        return true;
+    }
+
+    private void endDrag() {
+        hdragId = -1;
+        hdragPending = false;
+        handler.removeCallbacks(hdragTrail);
+    }
+
+    private synchronized void sendHeldDrag() {
+        if (!hdragPending || hdragId < 0) return;
+        MainActivity activity = owner.get();
+        if (activity != null) sendDrag(activity, hdragX, hdragY, "move");
+    }
+
+    private void sendDrag(MainActivity activity, float x, float y, String phase) {
+        hdragSentAt = android.os.SystemClock.uptimeMillis();
+        hdragPending = false;
+        handler.removeCallbacks(hdragTrail);
+        MobileOverlay.sendCommand(activity, String.format(java.util.Locale.ROOT, "hdrag %.1f %.1f %.1f %.1f %s",
+                Math.max(0, hdragX0), Math.max(0, hdragY0), x, y, phase));
     }
 
     @Override public void hover(float x, float y) {
