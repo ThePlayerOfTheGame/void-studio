@@ -759,6 +759,12 @@ public final class MobileOverlay {
             controls.cancel();
             view.setCodeInput(false);
             view.setCursorHidden(false);
+            view.setRegions(null);
+            view.setRegionCornerRadius(0);
+            view.setDim(255);
+            view.setExtraTopInset(0);
+            view.setExtraBottomInset(0);
+            view.setExtraRightInset(0);
             view.setCrop(0, 0, 0, 0, new android.graphics.Rect());
             setResolution(activity, null);
             if (touchDirect) {
@@ -1628,7 +1634,7 @@ public final class MobileOverlay {
         // The extra-keys bar sits below the picture instead of over it, so the picture is what can be seen.
         // Only changed values are written: a write re-lays the view out, which calls this again.
         SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(activity);
-        String orientation = signingIn ? "portrait" : enabled ? "auto" : desktopOrientation(activity);
+        String orientation = signingIn ? "portrait" : enabled ? "auto" : "landscape";
         if (!orientation.equals(prefs.getString("forceOrientation", "")) || !prefs.getBoolean("adjustHeightForEK", false))
             prefs.edit().putString("forceOrientation", orientation).putBoolean("adjustHeightForEK", true).apply();
         // The size the 3D view must have: the view minus the bars over it (the extra-keys bar).
