@@ -266,15 +266,18 @@ public class HomeActivity extends Activity {
         logScroll.setVisibility(View.GONE);
         box.addView(logScroll, new LinearLayout.LayoutParams(-1, 0));
 
-        // Layered root: 1D's deep void radial glow + dot-matrix halo behind a transparent ScrollView.
+        // Layered root: 1D's deep void radial glow + dot-matrix halo behind a transparent ScrollView,
+        // anchored directly to `mark` so it stays centered on the logo as it moves or scrolls.
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
-        ambientBg = new AmbientVoidBackground(this, builtDark);
+        ambientBg = new AmbientVoidBackground(this, builtDark, mark);
         root.addView(ambientBg, new FrameLayout.LayoutParams(-1, -1));
         page = new ScrollView(this);
         page.setBackgroundColor(Color.TRANSPARENT);
         page.setFillViewport(true);
         page.addView(box, new FrameLayout.LayoutParams(-1, -1));
+        page.setOnScrollChangeListener((v, sx, sy, osx, osy) -> ambientBg.invalidate());
+        mark.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> ambientBg.invalidate());
         root.addView(page, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
 
@@ -689,7 +692,11 @@ public class HomeActivity extends Activity {
             lp.height = (int) a.getAnimatedValue();
             logBox.setLayoutParams(lp);
             logBox.setAlpha(Math.min(1f, lp.height / (float) dp(120)));
-            if (open) page.post(() -> page.scrollTo(0, box.getHeight()));
+            if (ambientBg != null) ambientBg.invalidate();
+            if (open) page.post(() -> {
+                page.scrollTo(0, box.getHeight());
+                if (ambientBg != null) ambientBg.invalidate();
+            });
         });
         logSlide.addListener(new android.animation.AnimatorListenerAdapter() {
             private boolean cancelled;
@@ -1021,17 +1028,29 @@ public class HomeActivity extends Activity {
         super.onPause();
     }
 
-    /** 1D ambient background: soft radial emerald glow + subtle dot-matrix halo behind the centered Void mark. */
+    /** 1D ambient background: smooth Gaussian-eased radial emerald glow + radial dot-matrix halo, centered directly
+     *  on the Void logo mark and tracking it smoothly as the layout shifts or scrolls (e.g. when details open). */
     private static final class AmbientVoidBackground extends View {
         private final boolean dark;
-        private final android.graphics.Paint glowPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final View anchor;
+        private final android.graphics.Paint glowPaint = new android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG | android.graphics.Paint.DITHER_FLAG);
         private final android.graphics.Paint dotPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private int lastW, lastH;
+        private final android.graphics.Matrix shaderMatrix = new android.graphics.Matrix();
+        private final int[] anchorLoc = new int[2], selfLoc = new int[2];
+        private android.graphics.RadialGradient glowShader;
+        private float shaderRadius;
 
-        AmbientVoidBackground(android.content.Context ctx, boolean dark) {
+        AmbientVoidBackground(android.content.Context ctx, boolean dark, View anchor) {
             super(ctx);
             this.dark = dark;
+            this.anchor = anchor;
             dotPaint.setColor(GREEN);
+        }
+
+        private static float smoothstep(float edge0, float edge1, float x) {
+            float t = Math.max(0f, Math.min(1f, (x - edge0) / (edge1 - edge0)));
+            return t * t * (3f - 2f * t);
         }
 
         @Override
@@ -1041,34 +1060,50 @@ public class HomeActivity extends Activity {
             float d = getResources().getDisplayMetrics().density;
             float cx = w * 0.5f;
             float cy = Math.min(h * 0.31f, 260 * d);
-            float radius = Math.min(w * 0.62f, 220 * d);
-            if (w != lastW || h != lastH) {
-                lastW = w;
-                lastH = h;
-                int center = dark ? 0x4d478061 : 0x24478061;
-                int mid = dark ? 0x10478061 : 0x08478061;
-                glowPaint.setShader(new android.graphics.RadialGradient(
-                        cx, cy, radius,
-                        new int[] {center, mid, 0x00478061},
-                        new float[] {0f, 0.62f, 1f},
-                        android.graphics.Shader.TileMode.CLAMP));
+            if (anchor != null && anchor.getWidth() > 0 && anchor.getHeight() > 0) {
+                anchor.getLocationInWindow(anchorLoc);
+                getLocationInWindow(selfLoc);
+                cx = anchorLoc[0] - selfLoc[0] + anchor.getWidth() * 0.5f;
+                cy = anchorLoc[1] - selfLoc[1] + anchor.getHeight() * 0.5f;
             }
+            float radius = Math.min(w * 0.78f, 270 * d);
+            if (glowShader == null || Math.abs(radius - shaderRadius) > 1f) {
+                shaderRadius = radius;
+                // Smooth multi-stop Gaussian-like falloff (no visible ring seam or banding).
+                float peak = dark ? 0.30f : 0.14f;
+                float[] stops = {0f, 0.16f, 0.34f, 0.54f, 0.74f, 0.90f, 1f};
+                float[] curve = {1f, 0.82f, 0.52f, 0.25f, 0.09f, 0.02f, 0f};
+                int[] colors = new int[stops.length];
+                for (int i = 0; i < stops.length; i++) {
+                    int a = Math.round(peak * curve[i] * 255f);
+                    colors[i] = (a << 24) | (GREEN & 0x00ffffff);
+                }
+                glowShader = new android.graphics.RadialGradient(
+                        0f, 0f, radius, colors, stops, android.graphics.Shader.TileMode.CLAMP);
+                glowPaint.setShader(glowShader);
+            }
+            shaderMatrix.setTranslate(cx, cy);
+            glowShader.setLocalMatrix(shaderMatrix);
             canvas.drawCircle(cx, cy, radius, glowPaint);
 
-            // Subtle radial dot-matrix halo around the Void mark (1D style).
+            // Subtle radial dot-matrix halo centered on the logo, with smooth inner & outer feathering.
             float step = 22f * d;
-            float minR = 36f * d, maxR = 148f * d;
+            float innerFadeStart = 28f * d, innerFadeEnd = 52f * d;
+            float outerFadeStart = 88f * d, outerFadeEnd = 156f * d;
             float dotR = 1.45f * d;
-            int maxAlpha = dark ? 115 : 64;
-            int count = (int) Math.ceil(maxR / step);
+            int maxAlpha = dark ? 110 : 62;
+            int count = (int) Math.ceil(outerFadeEnd / step);
             for (int row = -count; row <= count; row++) {
                 float dy = row * step;
                 for (int col = -count; col <= count; col++) {
                     float dx = col * step;
                     float dist = (float) Math.hypot(dx, dy);
-                    if (dist <= minR || dist >= maxR) continue;
-                    float fade = 1f - (dist - minR) / (maxR - minR);
-                    dotPaint.setAlpha(Math.max(8, Math.round(fade * fade * maxAlpha)));
+                    if (dist <= innerFadeStart || dist >= outerFadeEnd) continue;
+                    float alphaFactor = smoothstep(innerFadeStart, innerFadeEnd, dist)
+                            * (1f - smoothstep(outerFadeStart, outerFadeEnd, dist));
+                    int alpha = Math.round(alphaFactor * maxAlpha);
+                    if (alpha < 4) continue;
+                    dotPaint.setAlpha(alpha);
                     canvas.drawCircle(cx + dx, cy + dy, dotR, dotPaint);
                 }
             }
