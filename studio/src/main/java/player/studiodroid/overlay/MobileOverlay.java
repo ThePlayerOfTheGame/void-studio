@@ -1098,6 +1098,7 @@ public final class MobileOverlay {
         // The combined window is made the room's shape: its panels' answer is checked against it below.
         float[] room = pair ? panelRoom(activity) : null;
         float roomShape = room != null && room[2] > room[0] ? (room[3] - room[1]) / (room[2] - room[0]) : 0;
+        final boolean pluginDock = "animation".equals(chromeTab) || "accessory".equals(chromeTab);
         TOOL_WINDOWS.execute(() -> {
             int[] next = null;
             // (Where it already is: made there by fill.py. This only checks it is up, and puts it back if not.)
@@ -1106,7 +1107,11 @@ public final class MobileOverlay {
                 syncCombinedFlag();
             }
             int askH = pair && combinedH > 100 ? combinedH : size[1];
-            org.json.JSONObject r = PluginMenus.ask((pair ? "tool combine " : "tool show ") + x + " " + y + " " + size[0]
+            // The Animation Editor and Accessory Fitting Tool are plugin dock widgets that Studio docks into the main
+            // window when their action opens them: "tool show" left the Accessory Fitting Tool docked there (the tab
+            // showed the place); "tool float", the DLL's plugin-panel variant, floats it (emulator, 2026-11-25).
+            org.json.JSONObject r = PluginMenus.ask((pair ? "tool combine " : pluginDock ? "tool float " : "tool show ")
+                    + x + " " + y + " " + size[0]
                     + " " + askH + " " + want);
             // Combined: the window's height corrected until the two panels have the room's shape (the answer leaves
             // out its title bar and edges; a few rounds, Qt lays the window out between them).
@@ -1940,6 +1945,7 @@ public final class MobileOverlay {
         view.setClearColor(0);
         // The app's own script editor over Studio's (or a switch back to it over Studio's, when that is used).
         boolean scriptShown = scriptOpen && !isPanelTab(chromeTab) && dialogCrop == null && !playReady;
+        view.setCodeInput(scriptShown);
         boolean nativeEditor = APP_SCRIPT_EDITOR && scriptShown && ScriptEditor.wanted(activity);
         Rect scriptArea = null;
         FrameLayout root = chromeRoot(activity);
@@ -2818,12 +2824,13 @@ public final class MobileOverlay {
     public static boolean luauPanelTab() {
         String tab = chromeTab;
         return "toolbox".equals(tab) || "assets".equals(tab) || "assistant".equals(tab) || "comments".equals(tab)
-                || "explorer".equals(tab);
+                || "explorer".equals(tab) || "animation".equals(tab) || "accessory".equals(tab);
     }
 
     private static boolean isPanelTab(String tab) {
         return "explorer".equals(tab) || "properties".equals(tab) || "output".equals(tab)
-                || "assistant".equals(tab) || "comments".equals(tab) || "toolbox".equals(tab) || "assets".equals(tab);
+                || "assistant".equals(tab) || "comments".equals(tab) || "toolbox".equals(tab) || "assets".equals(tab)
+                || "animation".equals(tab) || "accessory".equals(tab);
     }
 
     /** A panel's caption in Studio and its place in the panel strip (fill.py TOOL_PANELS). */
@@ -2834,6 +2841,8 @@ public final class MobileOverlay {
         if ("comments".equals(tab)) return "Comments";
         if ("toolbox".equals(tab)) return "Toolbox";
         if ("assets".equals(tab)) return "Asset Manager";
+        if ("animation".equals(tab)) return "Animation Editor";
+        if ("accessory".equals(tab)) return "Accessory Fitting Tool";
         return "Output";
     }
 
@@ -3095,6 +3104,8 @@ public final class MobileOverlay {
         if ("comments".equals(tab)) return 4;
         if ("toolbox".equals(tab)) return 5;
         if ("assets".equals(tab)) return 6;
+        if ("animation".equals(tab)) return 7;
+        if ("accessory".equals(tab)) return 8;
         return 2;
     }
 
@@ -5165,6 +5176,74 @@ public final class MobileOverlay {
         else if ("comments".equals(tab)) openStudioPanel("comments", "Comments");
         else if ("toolbox".equals(tab)) openStudioPanel("toolbox", "Toolbox");
         else if ("assets".equals(tab)) openStudioPanel("asset manager", "Asset Manager");
+        else if ("animation".equals(tab)) openAnimationEditor();
+        else if ("accessory".equals(tab)) openStudioAction("layeredClothingEditorAction", "Accessory Fitting Tool");
+    }
+
+    /** Studio's Animation Editor (its Clip Editor, Avatar > Animation Editor on a desktop): the built-in
+     *  AnimationClipEditor plugin's panel, opened with Studio's own action. The plugin loads lazily: the first press
+     *  of a session left the action checked and no panel (emulator, 2026-11-25), and pressed off and on again its
+     *  panel came up. So if it does not appear, it is pressed twice more. */
+    private static void openAnimationEditor() {
+        TOOL_WINDOWS.execute(() -> {
+            String name = "Animation Editor";
+            if (!pressStudioAction("animationEditorAction")) return;
+            if (waitPanel(name, 5000)) return;
+            // Pressed off, the plugin makes its panel (closed); pressed on again ~2 s later, it shows it. Off and on at
+            // once left it checked and still without a panel (emulator, 2026-11-25).
+            org.json.JSONObject r = PluginMenus.ask("qchecked animationEditorAction");
+            if (r != null && r.optBoolean("checked")) {
+                PluginMenus.ask("qaction animationEditorAction");
+                try {
+                    Thread.sleep(2500);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+            PluginMenus.ask("qaction animationEditorAction");
+            waitPanel(name, 12000);
+        });
+    }
+
+    /** Studio's panel NAME opened with its checkable action ACTION (an objectName), unless it is open. */
+    private static void openStudioAction(String action, String name) {
+        TOOL_WINDOWS.execute(() -> {
+            if (pressStudioAction(action)) waitPanel(name, 12000);
+        });
+    }
+
+    /** Studio's checkable action ACTION pressed if it is not checked (its panel not open): true when pressed. */
+    private static boolean pressStudioAction(String action) {
+        org.json.JSONObject r = PluginMenus.ask("qactions " + action);
+        org.json.JSONArray found = r != null ? r.optJSONArray("found") : null;
+        for (int i = 0; found != null && i < found.length(); i++) {
+            org.json.JSONObject a = found.optJSONObject(i);
+            if (a == null || !action.equals(a.optString("name"))) continue;
+            if (a.optBoolean("checked")) return false;
+            PluginMenus.ask("qaction " + action);
+            return true;
+        }
+        return false;
+    }
+
+    /** Upload: Studio's "Save to Roblox..." for the selection, its accessory uploader (the Toolbox's Asset
+     *  Configuration: an Accessory made with the Accessory Fitting Tool goes up as an avatar item, a model as a
+     *  model). Online only; Studio dims the action with nothing selected. */
+    private static void uploadSelection(MainActivity activity) {
+        if (Runtime.offlineMode(activity)) {
+            android.widget.Toast.makeText(activity, "Uploading to Roblox needs Online mode (Places > Go Online).",
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        TOOL_WINDOWS.execute(() -> {
+            org.json.JSONObject r = PluginMenus.ask("qactions publishSelectionToRobloxAction");
+            org.json.JSONArray found = r != null ? r.optJSONArray("found") : null;
+            boolean pressed = found != null && found.length() > 0
+                    && PluginMenus.ask("qaction publishSelectionToRobloxAction") != null;
+            if (!pressed)
+                activity.runOnUiThread(() -> android.widget.Toast.makeText(activity,
+                        "Select the accessory (or model) to upload first.", android.widget.Toast.LENGTH_LONG).show());
+        });
     }
 
     /** One of Studio's panels opened, unless it is open: Studio makes it with its checkable View action, the one whose
@@ -5210,18 +5289,19 @@ public final class MobileOverlay {
 
     /** Waits (on TOOL_WINDOWS) until Studio's panel NAME is up (studiomenu.dll finds it shown; "tool move 0 0" moves
      *  nothing), MS at most. */
-    private static void waitPanel(String name, long ms) {
+    private static boolean waitPanel(String name, long ms) {
         long end = android.os.SystemClock.uptimeMillis() + ms;
         while (android.os.SystemClock.uptimeMillis() < end) {
             org.json.JSONObject r = PluginMenus.ask("tool move 0 0 " + name);
             // (Its rectangle: shown, floating or docked, wherever Studio put it.)
-            if (r != null && r.optJSONArray("rect") != null) return;
+            if (r != null && r.optJSONArray("rect") != null) return true;
             try {
                 Thread.sleep(300);
             } catch (InterruptedException e) {
-                return;
+                return false;
             }
         }
+        return false;
     }
 
     private static void ribbonCell(MainActivity activity, LinearLayout row, String icon, String label, String key,
@@ -5334,6 +5414,11 @@ public final class MobileOverlay {
         ribbonLine(activity, row);
         ribbonAct(activity, row, "rig", "R15 Rig", "rig15");
         ribbonAct(activity, row, "rig", "R6 Rig", "rig6");
+        // Studio's Avatar tools: the Animation Editor and Accessory Fitting Tool as panel tabs (lit while open), and
+        // Upload, Studio's "Save to Roblox..." for the selected accessory.
+        ribbonCell(activity, row, "animation", "Animation", "panel:animation", v -> onPanelButton(activity, "animation"));
+        ribbonCell(activity, row, "accessory", "Accessory", "panel:accessory", v -> onPanelButton(activity, "accessory"));
+        ribbonCell(activity, row, "upload", "Upload", "upload", v -> uploadSelection(activity));
         ribbonLine(activity, row);
         // Studio's AI Assistant, opened as a panel tab (lit while it is open); kept at the far end of the ribbon.
         ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onPanelButton(activity, "assistant"));
@@ -5665,6 +5750,9 @@ public final class MobileOverlay {
             case "comments": path = "WidgetIcons/Dark/Large/AnnotationsLarge"; break;
             case "toolbox": path = "WidgetIcons/Dark/Large/Toolbox"; break;
             case "assets": path = "WidgetIcons/Dark/Large/AssetManager"; break;
+            case "animation": path = "Ribbon/Dark/Large/AnimationEditor"; break;
+            case "accessory": path = "Ribbon/Dark/Large/AccessoryFittingTool"; break;
+            case "upload": path = "InsertableObjects/Dark/Standard/PublishService"; break;
             default:
                 path = "WidgetIcons/Dark/Standard/" + Character.toUpperCase(name.charAt(0)) + name.substring(1);
         }

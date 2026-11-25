@@ -722,6 +722,13 @@ public class LorieView extends SurfaceView implements InputStub {
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
         if (activity.prefs.enforceCharBasedInput.get())
             outAttrs.inputType = InputType.TYPE_NULL;
+        else if (codeInput)
+            // Studio's script editor: no autocorrect ("end" became "ended") and no composing. A composed word is
+            // typed into Studio as it is guessed and erased with Backspace on every change, and Studio's
+            // autocomplete and auto-closed "end" took those keys, so lines came out mangled. Keyboards honour
+            // VISIBLE_PASSWORD (as Termux uses) where NO_SUGGESTIONS alone is only a hint Gboard ignores.
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
         else
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_NORMAL;
         outAttrs.actionLabel = "↵";
@@ -731,6 +738,17 @@ public class LorieView extends SurfaceView implements InputStub {
         // the field being typed into and the view hidden behind it.)
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
         return mConnection;
+    }
+
+    private boolean codeInput;
+
+    /** Code is being typed (a script is in front): the keyboard without suggestions or composing, see
+     *  {@link #onCreateInputConnection}. The keyboard is restarted when this changes. UI thread. */
+    public void setCodeInput(boolean on) {
+        if (codeInput == on)
+            return;
+        codeInput = on;
+        mIMM.restartInput(this);
     }
 
     /**

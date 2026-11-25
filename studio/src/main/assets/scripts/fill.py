@@ -1601,7 +1601,8 @@ MENU_WAIT = [0.0]
 # A panel's tab (Explorer, Properties, Output) is what the app shows; and the popups up beside it, which it shows
 # too (Explorer's Insert Object list opens to the left of its "+", out of the panel's window).
 PANEL_TAB = [False]
-PANEL_TABS = ('tab:explorer', 'tab:properties', 'tab:output', 'tab:assistant', 'tab:comments', 'tab:toolbox', 'tab:assets')
+PANEL_TABS = ('tab:explorer', 'tab:properties', 'tab:output', 'tab:assistant', 'tab:comments', 'tab:toolbox', 'tab:assets',
+              'tab:animation', 'tab:accessory')
 POPUPS = [[]]
 # Taps in a popup that put the focus in a text field (the Insert Object list's "Search object"), as the DLL counts
 # them: each brings up Android's keyboard, which goes again with the popup. [count seen, keyboard shown]
@@ -1848,10 +1849,45 @@ def dock_script_window():
         SCRIPT_WINDOW['busy'] = False
 
 
+def place_back():
+    """The last script closed: any document left out of Studio's window docked back. Studio moved the place itself
+    into the closed script's floating window in the panel strip (emulator, 2026-11-25: "QA House.rbxl" at the
+    strip's script place), and the app was left showing Studio's window with no document in it, for good. Studio
+    reshuffles its documents a moment after the close, so this looks a few times."""
+    try:
+        for _ in range(4):
+            time.sleep(1.0)
+            if SCRIPT or not no_open_scripts():
+                return
+            panels = (MENUS.ask('docpanels', timeout=6) or {}).get('panels') or []
+            loose = [p.get('caption') for p in panels if p.get('caption') and (p.get('rect') or [0, 0, 0, 0])[2] > 0
+                     and (MENUS.ask('docfloat ' + p['caption'], timeout=6) or {}).get('floating')]
+            if loose:
+                log_timing('place back: %s docked again' % ', '.join(loose))
+                MENUS.ask('dockscript', timeout=6)
+                SCRIPT_WINDOW['rect'] = None
+                return
+    finally:
+        SCRIPT_WINDOW['busy'] = False
+
+
+def no_open_scripts():
+    """The touch plugin's last "tabs" report lists no script."""
+    try:
+        return not json.loads(TABS or '[]')
+    except ValueError:
+        return False
+
+
 def script_window_step(m, size):
     if time.monotonic() - SCRIPT_WINDOW['place_at'] < 3:
         return
     mobile = bool(m and m[0] == 'mobile' and SIDE)
+    if mobile and SCRIPT_WINDOW['dock'] and not SCRIPT and not SCRIPT_WINDOW['busy'] and not PLAY and not TESTING \
+            and no_open_scripts():
+        SCRIPT_WINDOW['dock'], SCRIPT_WINDOW['busy'] = False, True
+        threading.Thread(target=place_back, name='place back', daemon=True).start()
+        return
     if SCRIPT_WINDOW['rect'] and not mobile and not SCRIPT_WINDOW['busy']:
         # Out of mobile mode: the script back in Studio's window. (In mobile mode it stays in its place in the
         # panel strip with no script in front: nothing of the 3D view is under it, and going back to it is
@@ -1887,12 +1923,13 @@ def script_window(w):
 
 
 # The app's panel tabs: Studio's own dock panels, by caption (Comments: Studio's notes pinned in a published place).
-TOOL_PANELS = ('Explorer', 'Properties', 'Output', 'Assistant', 'Comments', 'Toolbox', 'Asset Manager')
+TOOL_PANELS = ('Explorer', 'Properties', 'Output', 'Assistant', 'Comments', 'Toolbox', 'Asset Manager',
+               'Animation Editor', 'Accessory Fitting Tool')
 # Panels made in the strip only once the app has shown them (studiomenu.dll "tool lazypark"); until then Studio's own
 # open one is closed. Floated at every start with the rest, the Toolbox made its Creator Store web view: a WebView2
 # browser that took ~1.4 GB and swapped the POCO F1 for a minute as the place appeared (2026-11-21), and each of these
 # docked beside the 3D view on its way out, narrowing it. The app's tabs open them with Studio's own actions.
-LAZY_PANELS = ('Assistant', 'Comments', 'Toolbox', 'Asset Manager')
+LAZY_PANELS = ('Assistant', 'Comments', 'Toolbox', 'Asset Manager', 'Animation Editor', 'Accessory Fitting Tool')
 TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'row': 0, 'k': None, 'busy': False, 'park_at': 0.0}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
 TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measured), title bar included
