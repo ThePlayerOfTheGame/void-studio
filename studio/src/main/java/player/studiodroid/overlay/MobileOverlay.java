@@ -5991,17 +5991,31 @@ public final class MobileOverlay {
 
 
 
-    /** A custom X screen size (mobile mode), or the view's own size (null). */
+    /** A custom X screen size (mobile mode), or scaled desktop mode (null) targeting ~720 px height so
+     *  desktop Studio's UI scales up cleanly for mouse and keyboard use on high-DPI phone screens. */
     private static void setResolution(Context ctx, String size) {
         SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(ctx);
-        String mode = size != null ? "custom" : "native";
-        if (mode.equals(prefs.getString("displayResolutionMode", "native"))
-                && (size == null || size.equals(prefs.getString("displayResolutionCustom", ""))))
+        if (size != null) {
+            if ("custom".equals(prefs.getString("displayResolutionMode", "native"))
+                    && size.equals(prefs.getString("displayResolutionCustom", "")))
+                return;
+            prefs.edit()
+                    .putString("displayResolutionMode", "custom")
+                    .putString("displayResolutionCustom", size)
+                    .putBoolean("adjustResolution", false)
+                    .apply();
             return;
-        SharedPreferences.Editor e = prefs.edit().putString("displayResolutionMode", mode);
-        if (size != null)
-            e.putString("displayResolutionCustom", size).putBoolean("adjustResolution", false);
-        e.apply();
+        }
+        android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+        int scale = Math.round(Math.max(130, Math.min(220, Math.round(shortSide * 100f / 720f))) / 10f) * 10;
+        if ("scaled".equals(prefs.getString("displayResolutionMode", "native"))
+                && prefs.getInt("displayScale", 100) == scale)
+            return;
+        prefs.edit()
+                .putString("displayResolutionMode", "scaled")
+                .putInt("displayScale", scale)
+                .apply();
     }
 
     /** Desktop mode's orientation, landscape unless the user rotated it (remembered). */
@@ -6047,19 +6061,8 @@ public final class MobileOverlay {
                 attach(activity, root);
             }));
         } else {
-            Button rotate = button(activity, desktopOrientation(activity).equals("portrait") ? "Landscape" : "Portrait", null);
-            rotate.setOnClickListener(v -> {
-                String next = desktopOrientation(activity).equals("portrait") ? "landscape" : "portrait";
-                activity.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit()
-                        .putString("desktopOrientation", next).apply();
-                rotate.setText(next.equals("portrait") ? "Landscape" : "Portrait");
-                applyMode(activity);    // Termux:X11 rotates the display; fill.py fits the existing window
-            });
-            pill.addView(rotate);
-            pill.addView(button(activity, "Mobile", v -> {
-                enabled = true;
-                attach(activity, root);
-            }));
+            // Desktop mode stays clean with no floating overlay buttons (Back returns to Home).
+            return;
         }
         root.addView(pill, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
         pill.setElevation(1000f);
