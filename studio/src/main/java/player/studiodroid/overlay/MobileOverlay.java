@@ -2836,6 +2836,14 @@ public final class MobileOverlay {
                 || "explorer".equals(tab) || "animation".equals(tab) || "accessory".equals(tab);
     }
 
+    /** Whether X point Y on the current panel tab is inside Explorer (including the upper half when Explorer and
+     *  Properties are combined into one window). */
+    public static boolean explorerAt(float y) {
+        if (pairTab(chromeTab) && combinedTop != null && combinedBottom != null)
+            return y < splitPoint(combinedTop, combinedBottom);
+        return "explorer".equals(chromeTab);
+    }
+
     private static boolean isPanelTab(String tab) {
         return "explorer".equals(tab) || "properties".equals(tab) || "output".equals(tab)
                 || "assistant".equals(tab) || "comments".equals(tab) || "toolbox".equals(tab) || "assets".equals(tab)

@@ -18,9 +18,11 @@ public final class StudioControls {
         void doubleTap(float x, float y);
         /** A single tap on the camera area, just before its click (the editor unselects a tapped selection). */
         default void tap(float x, float y) {}
-        /** A camera-area finger held still for {@link #HOLD_MS} (the editor adds the part under it to the selection,
-         *  as a shift-click). Its lift is then no tap and no click. */
+        /** A camera-area finger held still for {@link #HOLD_MS} (haptic cue; lifting without moving invokes
+         *  {@link #holdRelease}, dragging orbits the camera instead). Its lift is then no tap and no click. */
         default void hold(float x, float y) {}
+        /** A held camera-area finger lifted without moving: opens the 3D viewport's right-click context menu. */
+        default void holdRelease(float x, float y) {}
         /** The pointer to where a tool's or grip's finger landed, no button (a handle lights up under it first). */
         default void hover(float x, float y) {}
     }
@@ -345,6 +347,8 @@ public final class StudioControls {
             sink.raw(TouchContactState.END, id, x + f.offX, y + f.offY);
             rawId = -1;
             toolRaw = false;
+        } else if (f.role == LOOK && !f.moved && f.held && !cancelled && rawId < 0 && !active2(id)) {
+            sink.holdRelease(x, y);
         } else if (f.role == LOOK && !f.moved && !f.held && !cancelled && rawId < 0 && !active2(id)
                 && !(f.stickWait && android.os.SystemClock.uptimeMillis() - f.downAt > HOLD_MS)) {
             long now = android.os.SystemClock.uptimeMillis();

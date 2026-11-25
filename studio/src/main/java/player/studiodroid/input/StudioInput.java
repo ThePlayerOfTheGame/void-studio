@@ -430,12 +430,14 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             paneMap = onOut ? out : onPane ? pane : null;
             paneGesture = onOut || onPane;
             paneLuau = onPane && player.studiodroid.overlay.MobileOverlay.paneLuauAt(toX(event.getX(), event.getY())[1]);
+            if (onOut || (onPane && !paneLuau)) explorerActive = false;
         }
         if (paneGesture) {
             scriptTouch(activity, event, view, action);
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) paneGesture = false;
             return true;
         }
+        if (action == MotionEvent.ACTION_DOWN) explorerActive = false;
         if (!enabled || crop == null) return false;
         if (action == MotionEvent.ACTION_CANCEL) { cancel(); return true; }
         if (play) {
@@ -503,7 +505,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     // A tap places the caret (a click) and brings up the keyboard; one finger dragging scrolls; a press held
     // still selects (the button stays down while the finger moves); two fingers pinching change the text size
     // the way Studio does on the desktop, Ctrl + mouse wheel. Studio's own editor and its autocomplete do the rest.
-    private static final int NONE = 0, TAP = 1, SCROLL = 2, SELECT = 3, PINCH = 4;
+    private static final int NONE = 0, TAP = 1, SCROLL = 2, SELECT = 3, PINCH = 4, RIGHT_HOLD = 5;
     private int scriptGesture = NONE;
     private float scriptDownX, scriptDownY, scriptLastY, scriptSpan;
     /**
@@ -587,14 +589,41 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private final Runnable hideZoomLabel = () -> { if (zoomLabel != null) zoomLabel.setVisibility(android.view.View.GONE); };
     private final Runnable scriptHold = () -> {
         if (scriptGesture != TAP) return;
-        scriptGesture = SELECT;
         MainActivity activity = owner.get();
         if (activity == null) return;
         float[] p = toX(scriptDownX, scriptDownY);
         LorieView v = activity.getLorieView();
+        // Explorer (tab or landscape side pane): hold & lift opens the right-click context menu, while hold & drag
+        // presses BUTTON_LEFT on first movement so drag-and-drop reparenting continues to work seamlessly.
+        boolean onExplorer = this.paneMap != null ? this.paneLuau
+                : (!pluginGesture && !keyboardOnTap && MobileOverlay.explorerAt(p[1]));
+        if (onExplorer) {
+            scriptGesture = RIGHT_HOLD;
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            return;
+        }
+        scriptGesture = SELECT;
         v.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
         v.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
     };
+
+    /** True once Explorer's floating window has been activated by a touch (reset when another region is touched). */
+    private boolean explorerActive;
+
+    /** Sends a right-click at X screen coordinates (X, Y): hovers first so Roblox's Luau Explorer / 3D viewport
+     *  registers the item under the cursor, optionally left-clicks to activate an unfocused floating Explorer window,
+     *  then presses and releases BUTTON_RIGHT so Studio opens its context menu (which PluginMenus surfaces natively). */
+    private void rightClick(LorieView view, float x, float y, boolean activateFirst) {
+        view.sendMouseEvent(x, y, InputStub.BUTTON_UNDEFINED, false, false);
+        if (activateFirst) {
+            view.sendMouseEvent(x, y, InputStub.BUTTON_LEFT, true, false);
+            view.sendMouseEvent(x, y, InputStub.BUTTON_LEFT, false, false);
+        }
+        handler.postDelayed(() -> {
+            view.sendMouseEvent(x, y, InputStub.BUTTON_RIGHT, true, false);
+            handler.postDelayed(() -> view.sendMouseEvent(x, y, InputStub.BUTTON_RIGHT, false, false), 60);
+        }, activateFirst ? 120 : 60);
+    }
 
     /** View coordinates to X screen coordinates (through the crop). */
     private String lastMapNote;
@@ -656,6 +685,14 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 } else if (scriptGesture == TAP && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
                     handler.removeCallbacks(scriptHold);
                     scriptGesture = SCROLL;
+                } else if (scriptGesture == RIGHT_HOLD && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
+                    // Dragged after holding in Explorer: switch to left-button drag-and-drop reparenting.
+                    scriptGesture = SELECT;
+                    float[] start = toX(scriptDownX, scriptDownY);
+                    view.sendMouseEvent(start[0], start[1], InputStub.BUTTON_UNDEFINED, false, false);
+                    view.sendMouseEvent(start[0], start[1], InputStub.BUTTON_LEFT, true, false);
+                    float[] p = toX(event.getX(), event.getY());
+                    view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                 } else if (scriptGesture == SELECT) {
                     float[] p = toX(event.getX(), event.getY());
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
@@ -676,6 +713,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 handler.removeCallbacks(scriptHold);
                 if (scriptGesture == TAP) {
                     float[] p = toX(event.getX(), event.getY());
+                    boolean onExplorer = this.paneMap != null ? this.paneLuau
+                            : (!pluginGesture && !keyboardOnTap && MobileOverlay.explorerAt(p[1]));
+                    if (onExplorer) explorerActive = true;
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
@@ -699,6 +739,11 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                         // focus on a text field, as Studio reports it (TextFieldKeyboard).
                         TextFieldKeyboard.checkAfterTap(activity, 150);
                     }
+                } else if (scriptGesture == RIGHT_HOLD) {
+                    float[] p = toX(scriptDownX, scriptDownY);
+                    boolean activate = !explorerActive;
+                    explorerActive = true;
+                    rightClick(view, p[0], p[1], activate);
                 } else if (scriptGesture == SELECT) {
                     releaseSelect(view, event.getX(), event.getY());
                 } else if (scriptGesture == PINCH) {
@@ -1160,11 +1205,18 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     }
 
     @Override public void hold(float x, float y) {
-        // Edit: a finger held still on a part adds it to the selection (or takes it out), as a shift-click.
+        // Edit: haptic cue once held for HOLD_MS; lifting without moving opens the 3D viewport's right-click menu
+        // (holdRelease), while dragging continues to orbit the camera.
         MainActivity activity = owner.get();
         if (play || activity == null || activity.isDestroyed()) return;
         activity.getLorieView().performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-        MobileOverlay.sendCommand(activity, String.format(java.util.Locale.ROOT, "addselect %.1f %.1f", x, y));
+    }
+
+    @Override public void holdRelease(float x, float y) {
+        MainActivity activity = owner.get();
+        if (play || activity == null || activity.isDestroyed() || crop == null) return;
+        float px = crop[0] + x * crop[2] / width, py = crop[1] + y * crop[3] / height;
+        rightClick(activity.getLorieView(), px, py, false);
     }
 
     private void queueState(String body) {
