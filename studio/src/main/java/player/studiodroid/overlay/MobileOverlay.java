@@ -1162,6 +1162,14 @@ public final class MobileOverlay {
                 // And its place asked once more a moment later: a panel Studio has just made is put in the strip by
                 // fill.py's park right after the first answer (11 px higher on the POCO F1), and the crop kept the
                 // old rectangle, a black band under the panel until another tab was chosen.
+                if (crop != null && pair && !splitCentered && combinedTop != null && combinedBottom != null) {
+                    centerCombinedSplitter(activity, crop, combinedTop, combinedBottom, () -> {
+                        if (java.util.Objects.equals(key, toolWanted)) {
+                            toolWanted = "recheck " + key;
+                            syncToolWindow(activity);
+                        }
+                    });
+                }
                 if (crop != null && toolRechecked.add(key)) handler.postDelayed(() -> {
                     if (java.util.Objects.equals(key, toolWanted)) {
                         toolWanted = "recheck " + key;
@@ -2970,6 +2978,7 @@ public final class MobileOverlay {
         toolWanted = null;
         if (combinedMade) {
             combinedMade = false;
+            splitCentered = false;
             syncCombinedFlag();
             int[] size = toolSize;
             if (size != null) {
@@ -2994,6 +3003,8 @@ public final class MobileOverlay {
 
     /** Explorer's and Properties' panels in their shared window (X pixels, the last "tool combine" answer). */
     private static volatile int[] combinedTop, combinedBottom;
+    /** Whether Qtitan's default ~35/65 Explorer/Properties split has been centered to 50/50 for this combine. */
+    private static boolean splitCentered;
     private static SplitHandle splitHandle;
     /** The splitter's X position a handle drag began at, and the X screen's scale of the room (X pixels per phone
      *  pixel down the room). */
@@ -3088,6 +3099,27 @@ public final class MobileOverlay {
         });
     }
 
+    /** Drags Qtitan's splitter once to a 50/50 split when Explorer and Properties are first combined (Qtitan's
+     *  default gives Explorer ~35% and Properties ~65% because Properties has a taller preferred height). */
+    private static void centerCombinedSplitter(MainActivity activity, int[] rect, int[] top, int[] bottom, Runnable recheck) {
+        splitCentered = true;
+        LorieView view = activity.getLorieView();
+        if (view == null || rect == null || top == null || bottom == null || rect[3] < 160) return;
+        float curY = splitPoint(top, bottom);
+        float midY = rect[1] + rect[3] / 2f;
+        if (Math.abs(curY - midY) <= 12f) return;
+        float midX = rect[0] + rect[2] / 2f;
+        view.sendMouseEvent(midX, curY, InputStub.BUTTON_UNDEFINED, false, false);
+        view.sendMouseEvent(midX, curY, InputStub.BUTTON_LEFT, true, false);
+        handler.postDelayed(() -> {
+            view.sendMouseEvent(midX, midY, InputStub.BUTTON_UNDEFINED, false, false);
+            handler.postDelayed(() -> {
+                view.sendMouseEvent(midX, midY, InputStub.BUTTON_LEFT, false, false);
+                handler.postDelayed(recheck, 250);
+            }, 50);
+        }, 50);
+    }
+
     /** The handle dragged: Studio's splitter pressed with the mouse, moved with the finger, let go (its new place asked
      *  for after). */
     private static void splitDrag(MainActivity activity, boolean down, float dy, boolean up) {
@@ -3098,6 +3130,7 @@ public final class MobileOverlay {
         android.graphics.RectF src = view.getInputSourceRect();
         if (vp.height() <= 0 || src.height() <= 0) return;
         if (down) {
+            splitCentered = true;
             splitDragX = crop[0] + crop[2] / 2f;
             splitDragY = splitPoint(a, b);
             splitScale = src.height() / Math.max(1f, vp.height());
@@ -3874,6 +3907,7 @@ public final class MobileOverlay {
             } else {
                 if (paneCombinedMade) {   // (one of them moved out: Properties out of the shared window first)
                     paneCombinedMade = false;
+                    splitCentered = false;
                     int place = panelPlace("properties"), rows = size.length > 5 ? size[5] : 1;
                     int px = size[2] + place / rows * size[3], py = 4 + place % rows * (size.length > 4 ? size[4] : 0);
                     PluginMenus.ask("tool split " + px + " " + py + " " + size[0] + " " + size[1] + " " + panelName("properties"));
@@ -3893,6 +3927,13 @@ public final class MobileOverlay {
                     paneWanted = null;
                     handler.postDelayed(() -> updatePane(activity), 1000);
                     return;
+                }
+                if (both && !splitCentered && paneTopRect != null && paneBottomRect != null) {
+                    centerCombinedSplitter(activity, got, paneTopRect, paneBottomRect, () -> {
+                        paneWanted = null;
+                        paneRechecked.clear();
+                        updatePane(activity);
+                    });
                 }
                 placePaneRegion(activity, room);
                 applyCrop(activity);
@@ -3969,6 +4010,7 @@ public final class MobileOverlay {
         Rect dst = paneDst;
         if (view == null || src == null || dst == null || a == null || b == null || dst.height() <= 0) return;
         if (down) {
+            splitCentered = true;
             paneDragX = src[0] + src[2] / 2f;
             paneDragY = splitPoint(a, b);
             paneDragScale = src[3] / (float) dst.height();
