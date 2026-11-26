@@ -59,12 +59,19 @@ public final class PluginMenus {
     /** The touch plugin's toolbar (StudioDroidTouch.luau CreateToolbar), left out of the Plugins tab. */
     private static final String TOUCH_TOOLBAR = "Void Studio";
     /** Classic dark or light (MobileOverlay.applyTheme sets them before the bars are built). */
-    private static int C_BAR = 0xff353535, C_MENU = 0xff2b2b2b, C_TEXT = 0xffe5e5e5, C_DIM = 0xff7a7a7a,
+    private static int C_BAR = 0xff353535, C_MENU = 0xff202227, C_MENU_BORDER = 0xff363942,
+            C_MENU_SEP = 0xff2e3139, C_MENU_TEXT = 0xffeceef2, C_MENU_DIM = 0xff6b707a,
+            C_MENU_RIPPLE = 0x26ffffff, C_TEXT = 0xffe5e5e5, C_DIM = 0xff7a7a7a,
             C_LINE = 0xff444444, C_CHIP = 0xff404040, C_RIPPLE = 0x33ffffff;
 
     static void applyTheme(boolean dark) {
         C_BAR = dark ? 0xff353535 : 0xfff3f3f3;
-        C_MENU = dark ? 0xff2b2b2b : 0xffffffff;
+        C_MENU = dark ? 0xff202227 : 0xffffffff;
+        C_MENU_BORDER = dark ? 0xff363942 : 0xffd0d4dc;
+        C_MENU_SEP = dark ? 0xff2e3139 : 0xffe6e8ed;
+        C_MENU_TEXT = dark ? 0xffeceef2 : 0xff191b1f;
+        C_MENU_DIM = dark ? 0xff6b707a : 0xff8e949f;
+        C_MENU_RIPPLE = dark ? 0x26ffffff : 0x18000000;
         C_TEXT = dark ? 0xffe5e5e5 : 0xff1b1b1b;
         C_DIM = dark ? 0xff7a7a7a : 0xff8a8a8a;
         C_LINE = dark ? 0xff444444 : 0xffd6d6d6;
@@ -741,21 +748,21 @@ public final class PluginMenus {
         scroll.addView(list);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(C_MENU);
-        bg.setCornerRadius(dp(activity, 6));
-        bg.setStroke(dp(activity, 1), C_LINE);
+        bg.setCornerRadius(dp(activity, 8));
+        bg.setStroke(dp(activity, 1), C_MENU_BORDER);
         scroll.setBackground(bg);
         scroll.setClipToOutline(true);
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
-        int width = Math.min(dp(activity, 280), screenW - dp(activity, 24));
+        int width = Math.min(dp(activity, 268), screenW - dp(activity, 24));
         int[] at = anchor == null ? place(activity, menu, depth) : null;
         if (at != null) {
             // A Studio-proportioned context menu, as wide as its items (with icons and shortcuts), not a sheet.
             scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            width = Math.min(width, Math.max(dp(activity, 172), scroll.getMeasuredWidth()));
+            width = Math.min(width, Math.max(dp(activity, 168), scroll.getMeasuredWidth()));
         }
         popup = new PopupWindow(scroll, width, ViewGroup.LayoutParams.WRAP_CONTENT, true);
-        popup.setElevation(dp(activity, 8));
+        popup.setElevation(dp(activity, 10));
         popup.setOutsideTouchable(true);
         popup.setBackgroundDrawable(new ColorDrawable(0));
         popup.setOnDismissListener(() -> {
@@ -802,12 +809,12 @@ public final class PluginMenus {
         list.removeAllViews();
         JSONArray items = menu.optJSONArray("items");
         if (title != null) {
-            TextView head = text(activity, title, 11.5f, C_DIM);
+            TextView head = text(activity, title, 11f, C_MENU_DIM);
             head.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
             head.setPadding(dp(activity, 12), dp(activity, 4), dp(activity, 12), dp(activity, 4));
             list.addView(head);
             View headLine = new View(activity);
-            headLine.setBackgroundColor(C_LINE);
+            headLine.setBackgroundColor(C_MENU_SEP);
             LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, dp(activity, 1));
             hlp.setMargins(dp(activity, 8), dp(activity, 2), dp(activity, 8), dp(activity, 4));
             list.addView(headLine, hlp);
@@ -835,13 +842,14 @@ public final class PluginMenus {
             }
             String[] parts = splitLabelAndShortcut(item.optString("name"));
             String label = parts[0];
-            String shortcut = parts[1];
+            String shortcut = clean(item.optString("shortcut", ""));
+            if (shortcut.isEmpty()) shortcut = parts[1];
             if (label.isEmpty()) continue;
             if (pendingSep) {
                 View line = new View(activity);
-                line.setBackgroundColor(C_LINE);
+                line.setBackgroundColor(C_MENU_SEP);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(activity, 1));
-                lp.setMargins(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 4));
+                lp.setMargins(dp(activity, 8), dp(activity, 3), dp(activity, 8), dp(activity, 3));
                 list.addView(line, lp);
                 pendingSep = false;
             }
@@ -854,41 +862,44 @@ public final class PluginMenus {
             LinearLayout row = new LinearLayout(activity);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(activity, hasGutter ? 8 : 12), dp(activity, 4), dp(activity, 12), dp(activity, 4));
-            row.setMinimumHeight(dp(activity, 36));
-            row.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
+            row.setPadding(dp(activity, hasGutter ? 6 : 8), dp(activity, 3), dp(activity, 8), dp(activity, 3));
+            row.setMinimumHeight(dp(activity, 30));
+            GradientDrawable mask = new GradientDrawable();
+            mask.setColor(0xffffffff);
+            mask.setCornerRadius(dp(activity, 4));
+            row.setBackground(new RippleDrawable(ColorStateList.valueOf(C_MENU_RIPPLE), null, mask));
             row.setEnabled(enabled);
 
             if (hasGutter) {
                 FrameLayout slot = new FrameLayout(activity);
-                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(activity, 20), dp(activity, 20));
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(activity, 18), dp(activity, 18));
                 slp.setMarginEnd(dp(activity, 8));
                 if (checked) {
-                    TextView tick = text(activity, "✓", 13f, enabled ? C_TEXT : C_DIM);
+                    TextView tick = text(activity, "✓", 12f, enabled ? C_MENU_TEXT : C_MENU_DIM);
                     slot.addView(tick, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
                 } else if (bmp != null) {
                     ImageView iv = new ImageView(activity);
                     iv.setImageBitmap(bmp);
                     iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                    iv.setAlpha(enabled ? 1f : 0.4f);
-                    slot.addView(iv, new FrameLayout.LayoutParams(dp(activity, 16), dp(activity, 16), Gravity.CENTER));
+                    iv.setAlpha(enabled ? 1f : 0.38f);
+                    slot.addView(iv, new FrameLayout.LayoutParams(dp(activity, 14), dp(activity, 14), Gravity.CENTER));
                 }
                 row.addView(slot, slp);
             }
 
-            TextView labelView = text(activity, label, 13f, enabled ? C_TEXT : C_DIM);
+            TextView labelView = text(activity, label, 12.5f, enabled ? C_MENU_TEXT : C_MENU_DIM);
             labelView.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
             labelView.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(labelView, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             if (submenu) {
-                TextView chev = text(activity, "›", 15f, C_DIM);
-                chev.setPadding(dp(activity, 12), 0, 0, 0);
+                TextView chev = text(activity, "›", 14f, C_MENU_DIM);
+                chev.setPadding(dp(activity, 10), 0, 0, 0);
                 row.addView(chev, new LinearLayout.LayoutParams(-2, -2));
             } else if (!shortcut.isEmpty()) {
-                TextView sc = text(activity, shortcut, 11.5f, C_DIM);
-                sc.setPadding(dp(activity, 16), 0, 0, 0);
+                TextView sc = text(activity, shortcut, 11f, C_MENU_DIM);
+                sc.setPadding(dp(activity, 14), 0, 0, 0);
                 row.addView(sc, new LinearLayout.LayoutParams(-2, -2));
             }
 
@@ -958,7 +969,9 @@ public final class PluginMenus {
                     io.execute(() -> { waitClosed(); busy = false; });
                 }
             });
-            list.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.setMargins(dp(activity, 4), 0, dp(activity, 4), 0);
+            list.addView(row, rlp);
         }
     }
 

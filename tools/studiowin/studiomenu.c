@@ -127,6 +127,13 @@ static ActionTextFn qt_action_text;
 static ActionBoolFn qt_action_separator, qt_action_enabled, qt_action_checkable, qt_action_checked, qt_action_visible;
 static ActionMenuFn qt_action_menu;
 static ActionTriggerFn qt_action_trigger;
+typedef void *(*MenuActionGeomFn)(const void *, int *, void *);     /* QMenu::actionGeometry(QAction *) const -> QRect */
+typedef void *(*ActionShortcutFn)(const void *, void *);            /* QAction::shortcut() const -> QKeySequence */
+typedef void *(*KeySeqToStringFn)(const void *, void *, int);       /* QKeySequence::toString(SequenceFormat) const -> QString */
+static MenuActionGeomFn qt_menu_action_geom;
+static ActionShortcutFn qt_action_shortcut;
+static KeySeqToStringFn qt_keyseq_tostring;
+static DtorFn qt_keyseq_dtor;
 /* QWidgetAction items (e.g. Output's All Messages / All Contexts / ... filter menus): their QAction::text() is empty
    and their label + checked state live on the embedded QWidget (QCheckBox / QLabel / custom widget). */
 static ActionMenuFn qt_widget_action_default;             /* QWidgetAction::defaultWidget() const */
@@ -674,12 +681,24 @@ static void inspect_widget_item(void *widget, void **out_name, int *out_checkabl
 }
 
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
-static int emit_item(void *item, int first, void *menu_widget)
+static int emit_item(void *item, int first, void *menu_widget, const RECT *menu_rect)
 {
     int role = VCALL(item, V_ROLE, RoleFn)(item);
     if (role != ROLE_MENUITEM && role != ROLE_SEPARATOR) return 0;
-    int r[4] = {0};   /* QRect: x1, y1, x2, y2 (inclusive) */
+    void *action = VCALL(item, V_OBJECT, ObjectFn)(item);
+    if (action && qt_action_visible && !qt_action_visible(action)) return 0;
+    int r[4] = {0, 0, -1, -1};   /* QRect: x1, y1, x2, y2 (inclusive) */
     VCALL(item, V_RECT, RectFn)(item, r);
+    if ((r[2] < r[0] || r[3] < r[1]) && menu_widget && menu_rect && action && qt_menu_action_geom) {
+        int gr[4] = {0, 0, -1, -1};
+        qt_menu_action_geom(menu_widget, gr, action);
+        if (gr[2] >= gr[0] && gr[3] >= gr[1]) {
+            r[0] = (int)menu_rect->left + gr[0];
+            r[1] = (int)menu_rect->top + gr[1];
+            r[2] = (int)menu_rect->left + gr[2];
+            r[3] = (int)menu_rect->top + gr[3];
+        }
+    }
     if (!first) emit(",");
     if (role == ROLE_SEPARATOR) {
         emit("{\"separator\":true,\"rect\":[%d,%d,%d,%d]}", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1);
@@ -695,7 +714,6 @@ static int emit_item(void *item, int first, void *menu_widget)
     int from_widget = 0;
     const unsigned short *text = qt_utf16(&name);
     if (!text || !*text) {
-        void *action = VCALL(item, V_OBJECT, ObjectFn)(item);
         void *w = widget_action_widget(action, menu_widget);
         if (!w && menu_widget) w = menu_widget_at(menu_widget, r);
         if (w) {
@@ -719,18 +737,31 @@ static int emit_item(void *item, int first, void *menu_widget)
     if (checkable) emit(",\"checked\":%s", checked ? "true" : "false");
     if (from_widget) emit(",\"widget\":true");
     if (state >> ST_HASPOPUP & 1 || VCALL(item, V_CHILDCOUNT, CountFn)(item) > 0) emit(",\"submenu\":true");
+    if (action && qt_action_shortcut && qt_keyseq_tostring && qt_keyseq_dtor) {
+        void *ks[2] = {0};
+        qt_action_shortcut(action, ks);
+        void *sc = NULL;
+        qt_keyseq_tostring(ks, &sc, 0 /* QKeySequence::NativeText */);
+        const unsigned short *sct = qt_utf16(&sc);
+        if (sct && *sct) {
+            emit(",\"shortcut\":");
+            emit_utf16(sct);
+        }
+        qt_string_dtor(&sc);
+        qt_keyseq_dtor(ks);
+    }
     emit_icon(item);
     emit("}");
     return 1;
 }
 
-static int emit_children(void *iface)
+static int emit_children(void *iface, const RECT *menu_rect)
 {
     void *menu_widget = VCALL(iface, V_OBJECT, ObjectFn)(iface);
     int n = VCALL(iface, V_CHILDCOUNT, CountFn)(iface), shown = 0;
     for (int i = 0; i < n && i < 500; i++) {
         void *child = VCALL(iface, V_CHILD, ChildFn)(iface, i);
-        if (child) shown += emit_item(child, shown == 0, menu_widget);
+        if (child) shown += emit_item(child, shown == 0, menu_widget, menu_rect);
     }
     return shown;
 }
@@ -2075,7 +2106,7 @@ static void run(const char *cmd)
             GetWindowRect(windows[i], &r);
             emit("%s{\"hwnd\":%llu,\"rect\":[%ld,%ld,%ld,%ld],\"items\":[", shown ? "," : "",
                  (unsigned long long)(uintptr_t)windows[i], r.left, r.top, r.right - r.left, r.bottom - r.top);
-            emit_children(iface);
+            emit_children(iface, &r);
             emit("]}");
             shown++;
         }
@@ -2085,7 +2116,7 @@ static void run(const char *cmd)
     } else if (!strcmp(cmd, "menubar")) {
         void *root = main_window ? iface_of(main_window) : NULL, *bar = root ? find_menubar(root) : NULL;
         emit("{\"items\":[");
-        if (bar) emit_children(bar);
+        if (bar) emit_children(bar, NULL);
         emit("]}\n");
     } else if (!strncmp(cmd, "click ", 6)) {
         unsigned long long hwnd = 0;
@@ -3728,6 +3759,10 @@ static int resolve(void)
     qt_action_visible = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isVisible@QAction@@QEBA_NXZ");
     qt_action_menu = (ActionMenuFn)(void *)GetProcAddress(widgets, "?menu@QAction@@QEBAPEAVQMenu@@XZ");
     qt_action_trigger = (ActionTriggerFn)(void *)GetProcAddress(widgets, "?trigger@QAction@@QEAAXXZ");
+    qt_menu_action_geom = (MenuActionGeomFn)(void *)GetProcAddress(widgets, "?actionGeometry@QMenu@@QEBA?AVQRect@@PEAVQAction@@@Z");
+    qt_action_shortcut = (ActionShortcutFn)(void *)GetProcAddress(widgets, "?shortcut@QAction@@QEBA?AVQKeySequence@@XZ");
+    qt_keyseq_tostring = (KeySeqToStringFn)(void *)GetProcAddress(gui, "?toString@QKeySequence@@QEBA?AVQString@@W4SequenceFormat@1@@Z");
+    qt_keyseq_dtor = (DtorFn)(void *)GetProcAddress(gui, "??1QKeySequence@@QEAA@XZ");
     qt_widget_action_default = (ActionMenuFn)(void *)GetProcAddress(widgets, "?defaultWidget@QWidgetAction@@QEBAPEAVQWidget@@XZ");
     qt_widget_action_created = (ActionsFn)(void *)GetProcAddress(widgets,
         "?createdWidgets@QWidgetAction@@IEBA?AV?$QList@PEAVQWidget@@@@XZ");
