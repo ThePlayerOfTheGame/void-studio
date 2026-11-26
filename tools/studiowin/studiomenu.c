@@ -555,11 +555,16 @@ static void *deferred_action;
    Counted in "popups": the app brings up Android's keyboard. */
 #define DEFERRED_CLICK 0x5d4
 /* With no X11 compositor, dragging or hiding a floating window over Studio's main window leaves a black trail
-   where the window was. Coalesced repaint of main_window (~30 Hz while dragging + one final settle paint). */
+   where the window was. Invalidate only the previously-covered rect asynchronously (no RDW_UPDATENOW / RDW_ERASE
+   that would block the UI thread), plus one lightweight settle invalidate once dragging stops. */
 #define DEFERRED_REDRAW 0x5d5
 static int redraw_queued, in_redraw;
 static DWORD last_redraw_at;
 static UINT_PTR redraw_settle_timer;
+static HWND last_drag_hwnd;
+static RECT last_drag_rect;
+static int has_dirty_rect;
+static RECT dirty_rect;
 static int text_taps;
 static POINT click_at;
 
@@ -1553,12 +1558,20 @@ static void hide_if_panel_window(HWND hwnd)
         keep_away(hwnd, &r);
 }
 
-static void redraw_main_now(void)
+static void redraw_main_now(int full)
 {
     if (in_redraw || !main_window || !IsWindowVisible(main_window)) return;
     in_redraw = 1;
     last_redraw_at = GetTickCount();
-    RedrawWindow(main_window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    if (!full && has_dirty_rect) {
+        RECT client = dirty_rect;
+        has_dirty_rect = 0;
+        MapWindowPoints(NULL, main_window, (POINT *)&client, 2);
+        RedrawWindow(main_window, &client, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    } else {
+        has_dirty_rect = 0;
+        RedrawWindow(main_window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
     in_redraw = 0;
 }
 
@@ -1569,17 +1582,27 @@ static void CALLBACK redraw_settle_tick(HWND unused, UINT msg, UINT_PTR id, DWOR
         KillTimer(NULL, redraw_settle_timer);
         redraw_settle_timer = 0;
     }
-    redraw_main_now();
+    last_drag_hwnd = NULL;
+    redraw_main_now(1);
 }
 
-static void schedule_drag_redraw(HWND hwnd)
+static void schedule_drag_redraw(HWND hwnd, int hiding)
 {
     if (in_redraw || in_run || !main_window || !hwnd || hwnd == main_window) return;
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
     RECT r;
     if (!GetWindowRect(hwnd, &r) || r.right <= 0 || r.left >= 4000) return;
-    redraw_settle_timer = SetTimer(NULL, redraw_settle_timer, 100, redraw_settle_tick);
-    if (!redraw_queued && GetTickCount() - last_redraw_at >= 33) {
+    RECT add = (hwnd == last_drag_hwnd && !hiding) ? last_drag_rect : r;
+    if (has_dirty_rect) UnionRect(&dirty_rect, &dirty_rect, &add);
+    else { dirty_rect = add; has_dirty_rect = 1; }
+    if (hiding) {
+        last_drag_hwnd = NULL;
+    } else {
+        last_drag_hwnd = hwnd;
+        last_drag_rect = r;
+    }
+    redraw_settle_timer = SetTimer(NULL, redraw_settle_timer, 150, redraw_settle_tick);
+    if (!redraw_queued && GetTickCount() - last_redraw_at >= 100) {
         redraw_queued = 1;
         PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_REDRAW);
     }
@@ -1596,9 +1619,9 @@ static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
         moved(m->hwnd);
         WINDOWPOS *p = (WINDOWPOS *)m->lParam;
         if (p && (!(p->flags & SWP_NOMOVE) || !(p->flags & SWP_NOSIZE) || (p->flags & SWP_HIDEWINDOW)))
-            schedule_drag_redraw(m->hwnd);
+            schedule_drag_redraw(m->hwnd, (p->flags & SWP_HIDEWINDOW) != 0);
     } else if (code == HC_ACTION && m->message == WM_SHOWWINDOW && !m->wParam) {
-        schedule_drag_redraw(m->hwnd);
+        schedule_drag_redraw(m->hwnd, 1);
     }
     return CallNextHookEx(window_hook, code, wp, lp);
 }
@@ -3676,7 +3699,7 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
         if (action && qt_action_trigger) qt_action_trigger(action);
     } else if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_REDRAW) {
         redraw_queued = 0;
-        redraw_main_now();
+        redraw_main_now(0);
     }
     return CallNextHookEx(hook, code, wp, lp);
 }
