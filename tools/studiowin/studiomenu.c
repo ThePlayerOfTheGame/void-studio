@@ -555,16 +555,10 @@ static void *deferred_action;
    Counted in "popups": the app brings up Android's keyboard. */
 #define DEFERRED_CLICK 0x5d4
 /* With no X11 compositor, dragging or hiding a floating window over Studio's main window leaves a black trail
-   where the window was. Invalidate only the previously-covered rect asynchronously (no RDW_UPDATENOW / RDW_ERASE
-   that would block the UI thread), plus one lightweight settle invalidate once dragging stops. */
+   where the window was. Record movement with a single flag (zero overhead during drag) and invalidate main_window
+   once when the drag ends (WM_EXITSIZEMOVE / WM_LBUTTONUP) or a floating window hides. */
 #define DEFERRED_REDRAW 0x5d5
-static int redraw_queued, in_redraw;
-static DWORD last_redraw_at;
-static UINT_PTR redraw_settle_timer;
-static HWND last_drag_hwnd;
-static RECT last_drag_rect;
-static int has_dirty_rect;
-static RECT dirty_rect;
+static int drag_dirty, redraw_queued, in_redraw;
 static int text_taps;
 static POINT click_at;
 
@@ -1558,54 +1552,11 @@ static void hide_if_panel_window(HWND hwnd)
         keep_away(hwnd, &r);
 }
 
-static void redraw_main_now(int full)
+static void request_settle_redraw(void)
 {
-    if (in_redraw || !main_window || !IsWindowVisible(main_window)) return;
-    in_redraw = 1;
-    last_redraw_at = GetTickCount();
-    if (!full && has_dirty_rect) {
-        RECT client = dirty_rect;
-        has_dirty_rect = 0;
-        MapWindowPoints(NULL, main_window, (POINT *)&client, 2);
-        RedrawWindow(main_window, &client, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
-    } else {
-        has_dirty_rect = 0;
-        RedrawWindow(main_window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
-    }
-    in_redraw = 0;
-}
-
-static void CALLBACK redraw_settle_tick(HWND unused, UINT msg, UINT_PTR id, DWORD time)
-{
-    (void)unused; (void)msg; (void)id; (void)time;
-    if (redraw_settle_timer) {
-        KillTimer(NULL, redraw_settle_timer);
-        redraw_settle_timer = 0;
-    }
-    last_drag_hwnd = NULL;
-    redraw_main_now(1);
-}
-
-static void schedule_drag_redraw(HWND hwnd, int hiding)
-{
-    if (in_redraw || in_run || !main_window || !hwnd || hwnd == main_window) return;
-    if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
-    RECT r;
-    if (!GetWindowRect(hwnd, &r) || r.right <= 0 || r.left >= 4000) return;
-    RECT add = (hwnd == last_drag_hwnd && !hiding) ? last_drag_rect : r;
-    if (has_dirty_rect) UnionRect(&dirty_rect, &dirty_rect, &add);
-    else { dirty_rect = add; has_dirty_rect = 1; }
-    if (hiding) {
-        last_drag_hwnd = NULL;
-    } else {
-        last_drag_hwnd = hwnd;
-        last_drag_rect = r;
-    }
-    redraw_settle_timer = SetTimer(NULL, redraw_settle_timer, 150, redraw_settle_tick);
-    if (!redraw_queued && GetTickCount() - last_redraw_at >= 100) {
-        redraw_queued = 1;
-        PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_REDRAW);
-    }
+    if (in_redraw || in_run || redraw_queued || !main_window) return;
+    redraw_queued = 1;
+    PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_REDRAW);
 }
 
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
@@ -1617,11 +1568,16 @@ static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
         hide_if_panel_window(m->hwnd);
     } else if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGED) {
         moved(m->hwnd);
-        WINDOWPOS *p = (WINDOWPOS *)m->lParam;
-        if (p && (!(p->flags & SWP_NOMOVE) || !(p->flags & SWP_NOSIZE) || (p->flags & SWP_HIDEWINDOW)))
-            schedule_drag_redraw(m->hwnd, (p->flags & SWP_HIDEWINDOW) != 0);
-    } else if (code == HC_ACTION && m->message == WM_SHOWWINDOW && !m->wParam) {
-        schedule_drag_redraw(m->hwnd, 1);
+        if (!in_run && main_window && m->hwnd != main_window) {
+            WINDOWPOS *p = (WINDOWPOS *)m->lParam;
+            if (p && (p->flags & SWP_HIDEWINDOW)) request_settle_redraw();
+            else if (p && (!(p->flags & SWP_NOMOVE) || !(p->flags & SWP_NOSIZE))) drag_dirty = 1;
+        }
+    } else if (code == HC_ACTION && !in_run && main_window && m->hwnd != main_window) {
+        if (m->message == WM_EXITSIZEMOVE || (m->message == WM_SHOWWINDOW && !m->wParam)) {
+            drag_dirty = 0;
+            request_settle_redraw();
+        }
     }
     return CallNextHookEx(window_hook, code, wp, lp);
 }
@@ -3671,9 +3627,14 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
             && ((MSG *)lp)->message == WM_PAINT && !popup_painted)
         popup_painted = popup_ticks + 1;
     MSG *msg = (MSG *)lp;
-    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_LBUTTONUP && hide_menus && main_window
-            && is_popup(GetAncestor(msg->hwnd, GA_ROOT)))
-        click_at = msg->pt, PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_CLICK);
+    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_LBUTTONUP) {
+        if (drag_dirty) {
+            drag_dirty = 0;
+            request_settle_redraw();
+        }
+        if (hide_menus && main_window && is_popup(GetAncestor(msg->hwnd, GA_ROOT)))
+            click_at = msg->pt, PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_CLICK);
+    }
     if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_CLICK) {
         void *focus = qt_focus ? qt_focus() : NULL;
         void *iface = focus ? qt_query(focus) : NULL;
@@ -3699,7 +3660,11 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
         if (action && qt_action_trigger) qt_action_trigger(action);
     } else if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_REDRAW) {
         redraw_queued = 0;
-        redraw_main_now(0);
+        if (!in_redraw && main_window && IsWindowVisible(main_window)) {
+            in_redraw = 1;
+            RedrawWindow(main_window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            in_redraw = 0;
+        }
     }
     return CallNextHookEx(hook, code, wp, lp);
 }
