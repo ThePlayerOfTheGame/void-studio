@@ -415,6 +415,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         owner = new WeakReference<>(activity);
         LorieView view = activity.getLorieView();
         int action = event.getActionMasked();
+        if (event.getPointerCount() == 1 && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP)) {
+            lastRawX = Math.round(event.getRawX());
+            lastRawY = Math.round(event.getRawY());
+        }
         // Check docked Output and landscape side pane BEFORE `!enabled || crop == null`: in Offline Play mode
         // Studio MCP isn't connected (`ready == false`, so `enabled == false`), yet taps and scrolls on the
         // Output region still must map into Output's floating window instead of falling through to the 3D view.
@@ -609,11 +613,14 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
 
     /** True once Explorer's floating window has been activated by a touch (reset when another region is touched). */
     private boolean explorerActive;
+    /** Exact Android screen coordinates of the latest single-finger down/up for anchoring context menus. */
+    private int lastRawX, lastRawY;
 
     /** Sends a right-click at X screen coordinates (X, Y): hovers first so Roblox's Luau Explorer / 3D viewport
      *  registers the item under the cursor, optionally left-clicks to activate an unfocused floating Explorer window,
      *  then presses and releases BUTTON_RIGHT so Studio opens its context menu (which PluginMenus surfaces natively). */
     private void rightClick(LorieView view, float x, float y, boolean activateFirst) {
+        PluginMenus.recordRightClick(lastRawX, lastRawY);
         view.sendMouseEvent(x, y, InputStub.BUTTON_UNDEFINED, false, false);
         if (activateFirst) {
             view.sendMouseEvent(x, y, InputStub.BUTTON_LEFT, true, false);

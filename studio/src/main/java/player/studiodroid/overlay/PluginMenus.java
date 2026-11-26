@@ -129,6 +129,15 @@ public final class PluginMenus {
 
     /** Studio's cursor (X screen) as of the last read: where a context menu opens. */
     private static volatile int[] lastCursor;
+    /** Exact Android screen coordinates where the user triggered a touch right-click (used to anchor depth-1 menus). */
+    private static volatile int rightClickX, rightClickY;
+    private static volatile long rightClickAt;
+
+    public static void recordRightClick(int screenX, int screenY) {
+        rightClickX = screenX;
+        rightClickY = screenY;
+        rightClickAt = android.os.SystemClock.uptimeMillis();
+    }
 
     /** Open popup menus, topmost first (empty if none or the DLL is not up). */
     private static JSONArray menus() {
@@ -775,16 +784,19 @@ public final class PluginMenus {
         View root = activity.getWindow().getDecorView();
         int maxHeight = activity.getResources().getDisplayMetrics().heightPixels * 3 / 4;
         scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST));
-        int height = Math.min(scroll.getMeasuredHeight(), maxHeight);
-        if (scroll.getMeasuredHeight() >= maxHeight) popup.setHeight(maxHeight);
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int naturalH = scroll.getMeasuredHeight();
         if (anchor != null && anchor.isAttachedToWindow()) {
+            if (naturalH > maxHeight) popup.setHeight(maxHeight);
             popup.showAsDropDown(anchor, 0, dp(activity, 4));
         } else if (at != null) {
-            int[] xy = fit(activity, root, at, width, height);
+            int[] xyh = fit(activity, root, at, width, naturalH, maxHeight);
+            if (xyh[2] < naturalH) popup.setHeight(xyh[2]);
             popup.setClippingEnabled(false);   // placed already, fully on the screen
-            popup.showAtLocation(root, Gravity.NO_GRAVITY, xy[0], xy[1]);
+            if (android.os.Build.VERSION.SDK_INT >= 29) popup.setIsLaidOutInScreen(true);
+            popup.showAtLocation(root, Gravity.NO_GRAVITY, xyh[0], xyh[1]);
         } else {
+            if (naturalH > maxHeight) popup.setHeight(maxHeight);
             popup.showAtLocation(root, Gravity.CENTER, 0, 0);
         }
     }
@@ -994,6 +1006,10 @@ public final class PluginMenus {
      * not at the cursor) opens where Studio drew it, beside its parent. snapped: opened at the cursor.
      */
     private static int[] place(MainActivity activity, JSONObject menu, int depth) {
+        if (depth <= 1 && android.os.SystemClock.uptimeMillis() - rightClickAt < 1500) {
+            rightClickAt = 0;
+            return new int[] {rightClickX, rightClickY, 1};
+        }
         JSONArray rect = menu.optJSONArray("rect");
         LorieView view = activity.getLorieView();
         if (rect == null || rect.length() < 4 || view == null) return null;
@@ -1032,23 +1048,42 @@ public final class PluginMenus {
     }
 
     /**
-     * Qt's own rule for a context menu (QMenuPrivate::popup in Studio's Qt5Widgets.dll, read with REA): the
-     * corner at the point; past the right edge it moves left until it fits, never past the left edge; past
-     * the bottom it opens above the cursor (or moves up when it was not opened at the cursor), never above
-     * the top. Here the edges are the phone's visible screen, so a menu over a panel that is half off the
-     * screen is still shown whole.
+     * Places the popup directly at {@code at} (the right-click point), returning {@code {x, y, height}}.
+     * Opens below the point if it fits, above if it fits above, or caps the scrollable height to whichever
+     * side has more room so tall menus (like the 3D viewport menu) stay anchored right at the right-click
+     * instead of jumping to the top of the screen.
      */
-    private static int[] fit(MainActivity activity, View root, int[] at, int w, int h) {
+    private static int[] fit(MainActivity activity, View root, int[] at, int w, int naturalH, int maxHeight) {
         android.graphics.Rect screen = new android.graphics.Rect();
         root.getWindowVisibleDisplayFrame(screen);
         int m = dp(activity, 4);
         int left = screen.left + m, top = screen.top + m, right = screen.right - m, bottom = screen.bottom - m;
-        int x = at[0], y = at[1];
-        if (x + w > right) x = right - w;
-        if (x < left) x = left;
-        if (y + h > bottom) y = at[2] != 0 ? Math.min(at[1] - h, bottom - h) : bottom - h;
+        int x;
+        if (at[0] + w <= right) {
+            x = at[0];
+        } else if (at[0] - w >= left) {
+            x = at[0] - w;
+        } else {
+            x = Math.max(left, Math.min(at[0], right - w));
+        }
+        int spaceBelow = Math.max(0, bottom - at[1]);
+        int spaceAbove = Math.max(0, at[1] - top);
+        int y, h;
+        if (naturalH <= spaceBelow) {
+            h = naturalH;
+            y = at[1];
+        } else if (at[2] != 0 && naturalH <= spaceAbove) {
+            h = naturalH;
+            y = at[1] - h;
+        } else if (spaceBelow >= spaceAbove || at[2] == 0) {
+            h = Math.min(Math.min(naturalH, maxHeight), Math.max(dp(activity, 200), spaceBelow));
+            y = Math.min(at[1], bottom - h);
+        } else {
+            h = Math.min(Math.min(naturalH, maxHeight), Math.max(dp(activity, 200), spaceAbove));
+            y = Math.max(top, at[1] - h);
+        }
         if (y < top) y = top;
-        return new int[] {x, y};
+        return new int[] {x, y, h};
     }
 
     static boolean showing() {
