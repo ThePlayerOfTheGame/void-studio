@@ -16,6 +16,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -733,28 +734,28 @@ public final class PluginMenus {
         if (activity.isFinishing()) { busy = false; return; }
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(0, dp(activity, 6), 0, dp(activity, 6));
+        list.setPadding(0, dp(activity, 4), 0, dp(activity, 4));
         final boolean[] chosen = {false};
         populateMenuRows(activity, list, anchor, title, menu, depth, ours, chosen);
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(list);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(C_MENU);
-        bg.setCornerRadius(dp(activity, 10));
+        bg.setCornerRadius(dp(activity, 6));
         bg.setStroke(dp(activity, 1), C_LINE);
         scroll.setBackground(bg);
         scroll.setClipToOutline(true);
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
-        int width = Math.min(dp(activity, 300), screenW - dp(activity, 24));
+        int width = Math.min(dp(activity, 280), screenW - dp(activity, 24));
         int[] at = anchor == null ? place(activity, menu, depth) : null;
         if (at != null) {
-            // A small menu over the plugin, as wide as its items (Studio's menus are), not a sheet.
+            // A Studio-proportioned context menu, as wide as its items (with icons and shortcuts), not a sheet.
             scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            width = Math.min(width, Math.max(dp(activity, 160), scroll.getMeasuredWidth()));
+            width = Math.min(width, Math.max(dp(activity, 172), scroll.getMeasuredWidth()));
         }
         popup = new PopupWindow(scroll, width, ViewGroup.LayoutParams.WRAP_CONTENT, true);
-        popup.setElevation(dp(activity, 12));
+        popup.setElevation(dp(activity, 8));
         popup.setOutsideTouchable(true);
         popup.setBackgroundDrawable(new ColorDrawable(0));
         popup.setOnDismissListener(() -> {
@@ -765,13 +766,13 @@ public final class PluginMenus {
             }
         });
         View root = activity.getWindow().getDecorView();
-        int maxHeight = activity.getResources().getDisplayMetrics().heightPixels * 2 / 3;
+        int maxHeight = activity.getResources().getDisplayMetrics().heightPixels * 3 / 4;
         scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST));
         int height = Math.min(scroll.getMeasuredHeight(), maxHeight);
         if (scroll.getMeasuredHeight() >= maxHeight) popup.setHeight(maxHeight);
         if (anchor != null && anchor.isAttachedToWindow()) {
-            popup.showAsDropDown(anchor, 0, dp(activity, 6));
+            popup.showAsDropDown(anchor, 0, dp(activity, 4));
         } else if (at != null) {
             int[] xy = fit(activity, root, at, width, height);
             popup.setClippingEnabled(false);   // placed already, fully on the screen
@@ -781,40 +782,116 @@ public final class PluginMenus {
         }
     }
 
+    /** True if a menu item has a non-empty Studio geometry (filters out hidden 0x0 QActions). */
+    private static boolean hasVisibleRect(JSONObject item) {
+        JSONArray rect = item.optJSONArray("rect");
+        return rect == null || rect.length() < 4 || (rect.optInt(2) > 0 && rect.optInt(3) > 0);
+    }
+
+    /** Splits Qt's "Label\tShortcut" menu text into {label, shortcut}. */
+    private static String[] splitLabelAndShortcut(String raw) {
+        if (raw == null) return new String[]{"", ""};
+        int tab = raw.indexOf('\t');
+        if (tab < 0) return new String[]{clean(raw), ""};
+        return new String[]{clean(raw.substring(0, tab)), clean(raw.substring(tab + 1))};
+    }
+
     /** Fills (or refreshes in place for stay-open checkbox menus like Output's filter dropdowns) a menu's rows. */
     private static void populateMenuRows(MainActivity activity, LinearLayout list, View anchor, String title,
             JSONObject menu, int depth, boolean ours, boolean[] chosen) {
         list.removeAllViews();
         JSONArray items = menu.optJSONArray("items");
         if (title != null) {
-            TextView head = text(activity, title, 12, C_DIM);
+            TextView head = text(activity, title, 11.5f, C_DIM);
             head.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            head.setPadding(dp(activity, 16), dp(activity, 4), dp(activity, 16), dp(activity, 6));
+            head.setPadding(dp(activity, 12), dp(activity, 4), dp(activity, 12), dp(activity, 4));
             list.addView(head);
+            View headLine = new View(activity);
+            headLine.setBackgroundColor(C_LINE);
+            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, dp(activity, 1));
+            hlp.setMargins(dp(activity, 8), dp(activity, 2), dp(activity, 8), dp(activity, 4));
+            list.addView(headLine, hlp);
+        }
+        // Check if any visible item carries a checkmark or an icon so labels align in a clean column.
+        boolean hasGutter = false;
+        for (int i = 0; items != null && i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null || item.optBoolean("separator") || !hasVisibleRect(item)) continue;
+            if (item.has("checked") || icon(activity, item.optString("icon", null)) != null) {
+                hasGutter = true;
+                break;
+            }
         }
         final String beforeItems = items != null ? items.toString() : "";
         final long hwnd = menu.optLong("hwnd");
+        boolean hasRows = false;
+        boolean pendingSep = false;
         for (int i = 0; items != null && i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
-            if (item == null) continue;
+            if (item == null || !hasVisibleRect(item)) continue;
             if (item.optBoolean("separator")) {
+                if (hasRows) pendingSep = true;
+                continue;
+            }
+            String[] parts = splitLabelAndShortcut(item.optString("name"));
+            String label = parts[0];
+            String shortcut = parts[1];
+            if (label.isEmpty()) continue;
+            if (pendingSep) {
                 View line = new View(activity);
                 line.setBackgroundColor(C_LINE);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(activity, 1));
-                lp.setMargins(dp(activity, 12), dp(activity, 5), dp(activity, 12), dp(activity, 5));
+                lp.setMargins(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 4));
                 list.addView(line, lp);
-                continue;
+                pendingSep = false;
             }
+            hasRows = true;
             boolean enabled = item.optBoolean("enabled", true);
-            String label = clean(item.optString("name"));
-            if (item.has("checked")) label = (item.optBoolean("checked") ? "✓  " : "     ") + label;
-            if (item.optBoolean("submenu")) label = label + "   ›";
-            TextView row = text(activity, label, 14.5f, enabled ? C_TEXT : C_DIM);
-            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            row.setPadding(dp(activity, 16), 0, dp(activity, 24), 0);
-            row.setMinHeight(dp(activity, 44));
+            boolean checked = item.optBoolean("checked", false);
+            boolean submenu = item.optBoolean("submenu", false);
+            Bitmap bmp = checked ? null : icon(activity, item.optString("icon", null));
+
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(activity, hasGutter ? 8 : 12), dp(activity, 4), dp(activity, 12), dp(activity, 4));
+            row.setMinimumHeight(dp(activity, 36));
             row.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), null, new ColorDrawable(0xffffffff)));
             row.setEnabled(enabled);
+
+            if (hasGutter) {
+                FrameLayout slot = new FrameLayout(activity);
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(activity, 20), dp(activity, 20));
+                slp.setMarginEnd(dp(activity, 8));
+                if (checked) {
+                    TextView tick = text(activity, "✓", 13f, enabled ? C_TEXT : C_DIM);
+                    slot.addView(tick, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+                } else if (bmp != null) {
+                    ImageView iv = new ImageView(activity);
+                    iv.setImageBitmap(bmp);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    iv.setAlpha(enabled ? 1f : 0.4f);
+                    slot.addView(iv, new FrameLayout.LayoutParams(dp(activity, 16), dp(activity, 16), Gravity.CENTER));
+                }
+                row.addView(slot, slp);
+            }
+
+            TextView labelView = text(activity, label, 13f, enabled ? C_TEXT : C_DIM);
+            labelView.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            labelView.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(labelView, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (submenu) {
+                TextView chev = text(activity, "›", 15f, C_DIM);
+                chev.setPadding(dp(activity, 12), 0, 0, 0);
+                row.addView(chev, new LinearLayout.LayoutParams(-2, -2));
+            } else if (!shortcut.isEmpty()) {
+                TextView sc = text(activity, shortcut, 11.5f, C_DIM);
+                sc.setPadding(dp(activity, 16), 0, 0, 0);
+                row.addView(sc, new LinearLayout.LayoutParams(-2, -2));
+            }
+
             final JSONObject pick = item;
             row.setOnClickListener(v -> {
                 if (busy) return;
@@ -875,7 +952,7 @@ public final class PluginMenus {
                         JSONArray now = got != null ? got.optJSONArray("menus") : null;
                         if (now == null) { busy = false; return; }
                         JSONObject sub = now.optJSONObject(0);
-                        ui.post(() -> showMenu(activity, anchor, clean(pick.optString("name")), sub, now.length(), ours));
+                        ui.post(() -> showMenu(activity, anchor, splitLabelAndShortcut(pick.optString("name"))[0], sub, now.length(), ours));
                     });
                 } else {
                     io.execute(() -> { waitClosed(); busy = false; });
