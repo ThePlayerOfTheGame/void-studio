@@ -2580,6 +2580,10 @@ def main_wait(timeout, waited, seen):
             MAIN_WAKE.wait(left)
 
 
+_COMPOSITE_CLS = getattr(xlib, 'CompositeRedirect', None)
+COMPOSITE = _COMPOSITE_CLS() if _COMPOSITE_CLS else None
+
+
 def main():
     global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI, TABS
     seen = time.monotonic()
@@ -2627,6 +2631,8 @@ def main():
         m = mode().split()
         if not m or m[0] not in ('desktop', 'mobile'):
             continue
+        if COMPOSITE:
+            COMPOSITE.set(m[0] == 'desktop')
         TREE_AT[0] = time.monotonic()
         tree = display().tree()
         size, win = screen(), main_window(tree)

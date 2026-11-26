@@ -554,11 +554,6 @@ static void *deferred_action;
    focus (the list's "Search object"; it has the focus from the first, so a click elsewhere in the list is not)?
    Counted in "popups": the app brings up Android's keyboard. */
 #define DEFERRED_CLICK 0x5d4
-/* With no X11 compositor, dragging or hiding a floating window over Studio's main window leaves a black trail
-   where the window was. Record movement with a single flag (zero overhead during drag) and invalidate main_window
-   once when the drag ends (WM_EXITSIZEMOVE / WM_LBUTTONUP) or a floating window hides. */
-#define DEFERRED_REDRAW 0x5d5
-static int drag_dirty, redraw_queued, in_redraw;
 static int text_taps;
 static POINT click_at;
 
@@ -1552,13 +1547,6 @@ static void hide_if_panel_window(HWND hwnd)
         keep_away(hwnd, &r);
 }
 
-static void request_settle_redraw(void)
-{
-    if (in_redraw || in_run || redraw_queued || !main_window) return;
-    redraw_queued = 1;
-    PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_REDRAW);
-}
-
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
 {
     CWPRETSTRUCT *m = (CWPRETSTRUCT *)lp;
@@ -1568,16 +1556,6 @@ static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
         hide_if_panel_window(m->hwnd);
     } else if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGED) {
         moved(m->hwnd);
-        if (!in_run && main_window && m->hwnd != main_window) {
-            WINDOWPOS *p = (WINDOWPOS *)m->lParam;
-            if (p && (p->flags & SWP_HIDEWINDOW)) request_settle_redraw();
-            else if (p && (!(p->flags & SWP_NOMOVE) || !(p->flags & SWP_NOSIZE))) drag_dirty = 1;
-        }
-    } else if (code == HC_ACTION && !in_run && main_window && m->hwnd != main_window) {
-        if (m->message == WM_EXITSIZEMOVE || (m->message == WM_SHOWWINDOW && !m->wParam)) {
-            drag_dirty = 0;
-            request_settle_redraw();
-        }
     }
     return CallNextHookEx(window_hook, code, wp, lp);
 }
@@ -3627,14 +3605,9 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
             && ((MSG *)lp)->message == WM_PAINT && !popup_painted)
         popup_painted = popup_ticks + 1;
     MSG *msg = (MSG *)lp;
-    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_LBUTTONUP) {
-        if (drag_dirty) {
-            drag_dirty = 0;
-            request_settle_redraw();
-        }
-        if (hide_menus && main_window && is_popup(GetAncestor(msg->hwnd, GA_ROOT)))
-            click_at = msg->pt, PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_CLICK);
-    }
+    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_LBUTTONUP && hide_menus && main_window
+            && is_popup(GetAncestor(msg->hwnd, GA_ROOT)))
+        click_at = msg->pt, PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_CLICK);
     if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_CLICK) {
         void *focus = qt_focus ? qt_focus() : NULL;
         void *iface = focus ? qt_query(focus) : NULL;
@@ -3658,13 +3631,6 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
         void *action = deferred_action;
         deferred_action = NULL;
         if (action && qt_action_trigger) qt_action_trigger(action);
-    } else if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_REDRAW) {
-        redraw_queued = 0;
-        if (!in_redraw && main_window && IsWindowVisible(main_window)) {
-            in_redraw = 1;
-            RedrawWindow(main_window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
-            in_redraw = 0;
-        }
     }
     return CallNextHookEx(hook, code, wp, lp);
 }

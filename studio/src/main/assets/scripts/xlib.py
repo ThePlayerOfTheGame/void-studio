@@ -6,6 +6,8 @@ connection, kept open, starts none.
 """
 import ctypes
 import os
+import socket
+import struct
 
 os.environ.setdefault('DISPLAY', ':0')
 X = ctypes.CDLL('libX11.so.6')
@@ -315,3 +317,100 @@ class Display:
     def raise_(self, win):
         X.XRaiseWindow(self.d, win)
         X.XFlush(self.d)
+
+
+class CompositeRedirect:
+    """Enables Xorg CompositeRedirectAutomatic on the root window's subwindows via raw X11 wire protocol (no
+    libXcomposite dependency). Each top-level window gets an offscreen backing pixmap composited by Xorg itself,
+    so dragging floating windows in Desktop mode leaves zero black trails and generates zero Expose storms."""
+
+    def __init__(self):
+        self._sock = None
+        self._active = False
+
+    def set(self, enable):
+        if enable == self._active:
+            return
+        if not enable:
+            self.close()
+            return
+        self._active = self._open()
+
+    def close(self):
+        s, self._sock, self._active = self._sock, None, False
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _recv_exact(sock, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise OSError('short read')
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _open(self):
+        disp = os.environ.get('DISPLAY', ':0').split(':')[1].split('.')[0] if ':' in os.environ.get('DISPLAY', ':0') else '0'
+        candidates = [os.path.join('/tmp/.X11-unix', 'X' + disp)]
+        tmp = os.environ.get('TMPDIR')
+        if tmp:
+            candidates.insert(0, os.path.join(tmp, '.X11-unix', 'X' + disp))
+        sock = None
+        for path in candidates:
+            if not os.path.exists(path):
+                continue
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(2.0)
+                s.connect(path)
+                sock = s
+                break
+            except OSError:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        if sock is None:
+            return False
+        try:
+            # 1. X11 little-endian connection setup (Xlorie runs with -ac, no auth needed)
+            sock.sendall(struct.pack('<BxHHHHxx', ord('l'), 11, 0, 0, 0))
+            hdr = self._recv_exact(sock, 8)
+            if hdr[0] != 1:
+                raise OSError('X11 setup refused')
+            extra = struct.unpack_from('<H', hdr, 6)[0]
+            body = self._recv_exact(sock, extra * 4)
+            vendor_len = struct.unpack_from('<H', body, 16)[0]
+            num_formats = body[21]
+            screens_off = 32 + ((vendor_len + 3) & ~3) + num_formats * 8
+            root = struct.unpack_from('<I', body, screens_off)[0]
+            # 2. QueryExtension("Composite")
+            sock.sendall(struct.pack('<BBHHxx', 98, 0, 5, 9) + b'Composite\x00\x00\x00')
+            rep = self._recv_exact(sock, 32)
+            if rep[0] != 1 or not rep[8]:
+                raise OSError('Composite extension unavailable')
+            major = rep[9]
+            # 3. CompositeQueryVersion(0, 4)
+            sock.sendall(struct.pack('<BBHII', major, 0, 3, 0, 4))
+            rep = self._recv_exact(sock, 32)
+            if rep[0] != 1:
+                raise OSError('CompositeQueryVersion failed')
+            # 4. CompositeRedirectSubwindows(root, CompositeRedirectAutomatic = 0) + GetInputFocus sync
+            sock.sendall(struct.pack('<BBHIBxxx', major, 2, 3, root, 0) + struct.pack('<BBH', 43, 0, 1))
+            rep = self._recv_exact(sock, 32)
+            if rep[0] != 1:
+                raise OSError('CompositeRedirectSubwindows failed')
+            sock.settimeout(None)
+            self._sock = sock
+            return True
+        except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return False
