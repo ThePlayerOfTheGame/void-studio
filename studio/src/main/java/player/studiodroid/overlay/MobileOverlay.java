@@ -2979,6 +2979,7 @@ public final class MobileOverlay {
         if (combinedMade) {
             combinedMade = false;
             splitCentered = false;
+            splitCenterAttempts = 0;
             syncCombinedFlag();
             int[] size = toolSize;
             if (size != null) {
@@ -3005,6 +3006,7 @@ public final class MobileOverlay {
     private static volatile int[] combinedTop, combinedBottom;
     /** Whether Qtitan's default ~35/65 Explorer/Properties split has been centered to 50/50 for this combine. */
     private static boolean splitCentered;
+    private static int splitCenterAttempts;
     private static SplitHandle splitHandle;
     /** The splitter's X position a handle drag began at, and the X screen's scale of the room (X pixels per phone
      *  pixel down the room). */
@@ -3100,24 +3102,44 @@ public final class MobileOverlay {
     }
 
     /** Drags Qtitan's splitter once to a 50/50 split when Explorer and Properties are first combined (Qtitan's
-     *  default gives Explorer ~35% and Properties ~65% because Properties has a taller preferred height). */
+     *  default gives Explorer ~35-39% and Properties ~61-65% because Properties has a taller preferred height).
+     *  Hovers first and moves in steps so Qtitan's splitter widget reliably grabs and tracks the drag. */
     private static void centerCombinedSplitter(MainActivity activity, int[] rect, int[] top, int[] bottom, Runnable recheck) {
-        splitCentered = true;
         LorieView view = activity.getLorieView();
         if (view == null || rect == null || top == null || bottom == null || rect[3] < 160) return;
         float curY = splitPoint(top, bottom);
         float midY = rect[1] + rect[3] / 2f;
-        if (Math.abs(curY - midY) <= 12f) return;
+        if (Math.abs(curY - midY) <= 14f) {
+            splitCentered = true;
+            return;
+        }
+        if (splitCenterAttempts >= 2) {
+            splitCentered = true;
+            return;
+        }
+        splitCenterAttempts++;
+        splitCentered = true;   // prevent concurrent attempts while this drag is in flight
         float midX = rect[0] + rect[2] / 2f;
-        view.sendMouseEvent(midX, curY, InputStub.BUTTON_UNDEFINED, false, false);
-        view.sendMouseEvent(midX, curY, InputStub.BUTTON_LEFT, true, false);
         handler.postDelayed(() -> {
-            view.sendMouseEvent(midX, midY, InputStub.BUTTON_UNDEFINED, false, false);
+            if (activity.isDestroyed()) return;
+            view.sendMouseEvent(midX, curY, InputStub.BUTTON_UNDEFINED, false, false);
             handler.postDelayed(() -> {
-                view.sendMouseEvent(midX, midY, InputStub.BUTTON_LEFT, false, false);
-                handler.postDelayed(recheck, 250);
-            }, 50);
-        }, 50);
+                view.sendMouseEvent(midX, curY, InputStub.BUTTON_LEFT, true, false);
+                int steps = 4;
+                for (int i = 1; i <= steps; i++) {
+                    final float sy = curY + (midY - curY) * (i / (float) steps);
+                    handler.postDelayed(() -> view.sendMouseEvent(midX, sy, InputStub.BUTTON_UNDEFINED, false, false),
+                            50L + i * 40L);
+                }
+                handler.postDelayed(() -> {
+                    view.sendMouseEvent(midX, midY, InputStub.BUTTON_LEFT, false, false);
+                    handler.postDelayed(() -> {
+                        if (splitCenterAttempts < 2) splitCentered = false;   // allow 1 retry if Qtitan ignored it
+                        recheck.run();
+                    }, 280);
+                }, 50L + steps * 40L + 60L);
+            }, 80);
+        }, 350);
     }
 
     /** The handle dragged: Studio's splitter pressed with the mouse, moved with the finger, let go (its new place asked
@@ -3908,6 +3930,7 @@ public final class MobileOverlay {
                 if (paneCombinedMade) {   // (one of them moved out: Properties out of the shared window first)
                     paneCombinedMade = false;
                     splitCentered = false;
+                    splitCenterAttempts = 0;
                     int place = panelPlace("properties"), rows = size.length > 5 ? size[5] : 1;
                     int px = size[2] + place / rows * size[3], py = 4 + place % rows * (size.length > 4 ? size[4] : 0);
                     PluginMenus.ask("tool split " + px + " " + py + " " + size[0] + " " + size[1] + " " + panelName("properties"));
