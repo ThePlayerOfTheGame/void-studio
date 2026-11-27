@@ -2179,33 +2179,271 @@ function ribbonAct(name)
 			Selection:Set({ rig })
 		end)
 	elseif name == "material" then
-		-- Studio's Material dropdown as a grid of names (no scrolling: every one a finger-sized cell).
+		-- Studio's Material picker: search bar, grid/list toggle, Recents/Applied/Custom/Default filter chips,
+		-- and a 3-column grid of real 3D Roblox ViewportFrame material spheres.
 		local menu = root:FindFirstChild("MaterialMenu")
 		if not menu then
-			menu = make("Frame", { Name = "MaterialMenu", Visible = false, ZIndex = 40, AutomaticSize = Enum.AutomaticSize.Y,
-				Size = UDim2.fromOffset(318, 0), Parent = root }, { corner(10), padding(8, 8, 8, 8) })
-			bg(menu, "bg2")
-			stroke("stroke").Parent = menu
-			make("UIGridLayout", { CellSize = UDim2.fromOffset(98, 34), CellPadding = UDim2.fromOffset(4, 4),
+			local ALL_MATERIALS = {
+				"CorrodedMetal", "SmoothPlastic", "Plastic", "Snow", "Brick", "Cobblestone",
+				"Concrete", "DiamondPlate", "Fabric", "Foil", "Glass", "Granite",
+				"Grass", "Ice", "Marble", "Metal", "Neon", "Pebble",
+				"Sand", "Slate", "Wood", "WoodPlanks", "ForceField", "Asphalt",
+				"Basalt", "CrackedLava", "Glacier", "Ground", "LeafyGrass", "Limestone",
+				"Mud", "Rock",
+			}
+			local recentMats = {}
+			local activeFilter = "Default"
+			local listMode = false
+			local searchQuery = ""
+			local matService = game:GetService("MaterialService")
+
+			menu = make("Frame", { Name = "MaterialMenu", Visible = false, ZIndex = 40,
+				Size = UDim2.fromOffset(440, 560), BackgroundColor3 = Color3.fromRGB(31, 33, 38),
+				Parent = root }, { corner(12), padding(14, 14, 14, 14) })
+			make("UIStroke", { Color = Color3.fromRGB(58, 62, 72), Thickness = 1.5, Parent = menu })
+			make("UIListLayout", { FillDirection = Enum.FillDirection.Vertical, Padding = UDim.new(0, 10),
 				SortOrder = Enum.SortOrder.LayoutOrder, Parent = menu })
-			for k, m in { "Plastic", "SmoothPlastic", "Neon", "Wood", "WoodPlanks", "Marble", "Slate", "Concrete", "Granite",
-				"Brick", "Pebble", "Cobblestone", "Metal", "DiamondPlate", "CorrodedMetal", "Foil", "Grass", "Sand",
-				"Fabric", "Ice", "Glass", "ForceField", "Basalt", "Rock" } do
-				local b = make("TextButton", { AutoButtonColor = false, Text = "", LayoutOrder = k, ZIndex = 41, Parent = menu },
-					{ corner(6) })
-				bg(b, "bg3")
-				local l = text({ text = (m:gsub("(%l)(%u)", "%1 %2")), size = 13, color = "text", frame = UDim2.fromScale(1, 1) })
-				l.TextXAlignment, l.TextTruncate, l.ZIndex, l.Parent = Enum.TextXAlignment.Center, Enum.TextTruncate.AtEnd, 42, b
-				onTap(b, function()
+
+			-- Row 1: Search bar + Grid/List toggle
+			local topRow = make("Frame", { LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 44),
+				BackgroundTransparency = 1, ZIndex = 41, Parent = menu })
+			local searchWrap = make("Frame", { Size = UDim2.new(1, -52, 1, 0),
+				BackgroundColor3 = Color3.fromRGB(22, 24, 28), ZIndex = 42, Parent = topRow }, { corner(8) })
+			local searchStroke = make("UIStroke", { Color = Color3.fromRGB(68, 72, 84), Thickness = 1.5, Parent = searchWrap })
+			local mag = text({ text = "Q", size = 18, color = "text2", frame = UDim2.fromOffset(36, 44) })
+			mag.Text = "\u{1F50D}"
+			mag.TextSize = 16
+			mag.TextXAlignment, mag.ZIndex, mag.Parent = Enum.TextXAlignment.Center, 43, searchWrap
+			local searchBox = make("TextBox", {
+				Position = UDim2.fromOffset(36, 0), Size = UDim2.new(1, -44, 1, 0),
+				BackgroundTransparency = 1, ClearTextOnFocus = false, Text = "",
+				PlaceholderText = "Search Materials", PlaceholderColor3 = Color3.fromRGB(140, 145, 158),
+				TextColor3 = Color3.fromRGB(242, 244, 248), TextSize = 18, Font = Enum.Font.SourceSans,
+				TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 43, Parent = searchWrap,
+			})
+			searchBox.Focused:Connect(function()
+				searchStroke.Color = Color3.fromRGB(59, 108, 255)
+				searchStroke.Thickness = 2
+			end)
+			searchBox.FocusLost:Connect(function()
+				searchStroke.Color = Color3.fromRGB(68, 72, 84)
+				searchStroke.Thickness = 1.5
+			end)
+			local modeBtn = make("TextButton", { AutoButtonColor = false, Text = "≡",
+				Position = UDim2.new(1, -44, 0, 0), Size = UDim2.fromOffset(44, 44),
+				BackgroundColor3 = Color3.fromRGB(38, 40, 48), TextColor3 = Color3.fromRGB(228, 232, 240),
+				TextSize = 24, Font = Enum.Font.SourceSansBold, ZIndex = 42, Parent = topRow }, { corner(8) })
+
+			-- Row 2: Filter chips (Recents, Applied, Custom, Default)
+			local chipRow = make("Frame", { LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 36),
+				BackgroundTransparency = 1, ZIndex = 41, Parent = menu })
+			make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+				SortOrder = Enum.SortOrder.LayoutOrder, Parent = chipRow })
+			local chipBtns = {}
+			local FILTERS = { "Recents", "Applied", "Custom", "Default" }
+
+			-- Row 3: Scrollable material grid / list
+			local scroll = make("ScrollingFrame", { LayoutOrder = 3, Size = UDim2.new(1, 0, 1, -152),
+				BackgroundTransparency = 1, BorderSizePixel = 0, CanvasSize = UDim2.new(),
+				AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 5,
+				ScrollBarImageColor3 = Color3.fromRGB(100, 106, 120), ZIndex = 41, Parent = menu })
+			local gridLayout = make("UIGridLayout", { CellSize = UDim2.fromOffset(124, 124),
+				CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroll })
+			local emptyLbl = text({ text = "No matching materials", size = 17, color = "text2",
+				frame = UDim2.new(1, 0, 0, 60) })
+			emptyLbl.TextXAlignment, emptyLbl.Visible, emptyLbl.ZIndex, emptyLbl.Parent =
+				Enum.TextXAlignment.Center, false, 42, scroll
+
+			-- Row 4: Footer action bar (Material Manager)
+			local footRow = make("Frame", { LayoutOrder = 4, Size = UDim2.new(1, 0, 0, 42),
+				BackgroundTransparency = 1, ZIndex = 41, Parent = menu })
+			local mgrBtn = make("TextButton", { AutoButtonColor = false, Text = "Material Manager",
+				Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(28, 30, 35),
+				TextColor3 = Color3.fromRGB(235, 238, 245), TextSize = 17, Font = Enum.Font.SourceSansSemibold,
+				ZIndex = 42, Parent = footRow }, { corner(8) })
+			make("UIStroke", { Color = Color3.fromRGB(64, 68, 78), Thickness = 1.5, Parent = mgrBtn })
+			onTap(mgrBtn, function()
+				menu.Visible = false
+				Selection:Set({ matService })
+				say("MaterialService selected")
+			end)
+
+			-- Shared sphere camera + cached card pool keyed by "Material|Variant"
+			local sphereCards = {}
+			local function makeSphereCard(matName, variantName)
+				local key = matName .. "|" .. (variantName or "")
+				if sphereCards[key] then return sphereCards[key] end
+				local displayName = variantName and variantName ~= "" and variantName
+					or (matName:gsub("(%l)(%u)", "%1 %2"))
+				local card = make("TextButton", { AutoButtonColor = false, Text = "",
+					BackgroundColor3 = Color3.fromRGB(24, 26, 31), ZIndex = 42, Visible = false,
+					Parent = scroll }, { corner(8) })
+				local cardStroke = make("UIStroke", { Color = Color3.fromRGB(48, 51, 60), Thickness = 1, Parent = card })
+				local vp = make("ViewportFrame", { Size = UDim2.new(1, -12, 1, -12),
+					Position = UDim2.fromOffset(6, 6), BackgroundTransparency = 1,
+					Ambient = Color3.fromRGB(168, 172, 182), LightColor = Color3.fromRGB(255, 255, 255),
+					LightDirection = Vector3.new(-1, -1.2, -1), ZIndex = 43, Parent = card })
+				local ball = Instance.new("Part")
+				ball.Shape = Enum.PartType.Ball
+				ball.Size = Vector3.new(10, 10, 10)
+				ball.Position = Vector3.zero
+				ball.Color = Color3.fromRGB(220, 222, 228)
+				ball.Anchored = true
+				pcall(function() ball.Material = Enum.Material[matName] end)
+				if variantName and variantName ~= "" then
+					pcall(function() ball.MaterialVariant = variantName end)
+				end
+				ball.Parent = vp
+				local cam = Instance.new("Camera")
+				cam.FieldOfView = 44
+				cam.CFrame = CFrame.lookAt(Vector3.new(0, 0, 13.4), Vector3.zero)
+				cam.Parent = vp
+				vp.CurrentCamera = cam
+
+				local nameLbl = text({ text = displayName, size = 17, color = "text",
+					frame = UDim2.new(1, -68, 1, 0) })
+				nameLbl.Position = UDim2.fromOffset(60, 0)
+				nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+				nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+				nameLbl.Visible = false
+				nameLbl.ZIndex = 43
+				nameLbl.Parent = card
+
+				onTap(card, function()
 					menu.Visible = false
 					local list = parts()
 					if #list == 0 then say("Select a part first"); return end
-					record("Material", function() for _, p in list do p.Material = Enum.Material[m] end end)
+					record("Material", function()
+						for _, p in list do
+							p.Material = Enum.Material[matName]
+							p.MaterialVariant = variantName or ""
+						end
+					end)
+					-- Push to front of Recents
+					for idx = #recentMats, 1, -1 do
+						if recentMats[idx].mat == matName and recentMats[idx].variant == (variantName or "") then
+							table.remove(recentMats, idx)
+						end
+					end
+					table.insert(recentMats, 1, { mat = matName, variant = variantName or "" })
+					if #recentMats > 18 then table.remove(recentMats) end
+				end)
+
+				local entry = { card = card, stroke = cardStroke, vp = vp, lbl = nameLbl,
+					mat = matName, variant = variantName or "", display = displayName }
+				sphereCards[key] = entry
+				return entry
+			end
+
+			local function refreshMaterialGrid()
+				for _, f in FILTERS do
+					local cb = chipBtns[f]
+					if cb then
+						local on = (f == activeFilter)
+						cb.BackgroundColor3 = on and Color3.fromRGB(62, 66, 78) or Color3.fromRGB(38, 40, 48)
+						cb.TextColor3 = on and Color3.fromRGB(245, 247, 252) or Color3.fromRGB(178, 182, 194)
+					end
+				end
+				modeBtn.Text = listMode and "⊞" or "≡"
+				gridLayout.CellSize = listMode and UDim2.new(1, -10, 0, 54) or UDim2.fromOffset(124, 124)
+				gridLayout.CellPadding = listMode and UDim2.fromOffset(0, 6) or UDim2.fromOffset(8, 8)
+
+				-- Hide all pooled cards first
+				for _, entry in sphereCards do entry.card.Visible = false end
+
+				-- Gather items for the active filter
+				local items = {}
+				if activeFilter == "Recents" then
+					for _, r in recentMats do table.insert(items, r) end
+				elseif activeFilter == "Applied" then
+					local seen = {}
+					local source = parts()
+					if #source == 0 then
+						for _, d in workspace:GetDescendants() do
+							if d:IsA("BasePart") then table.insert(source, d) end
+							if #source >= 200 then break end
+						end
+					end
+					for _, p in source do
+						local k = p.Material.Name .. "|" .. p.MaterialVariant
+						if not seen[k] then
+							seen[k] = true
+							table.insert(items, { mat = p.Material.Name, variant = p.MaterialVariant })
+						end
+					end
+				elseif activeFilter == "Custom" then
+					for _, d in matService:GetDescendants() do
+						if d:IsA("MaterialVariant") then
+							table.insert(items, { mat = d.BaseMaterial.Name, variant = d.Name })
+						end
+					end
+				else
+					for _, m in ALL_MATERIALS do
+						table.insert(items, { mat = m, variant = "" })
+					end
+				end
+
+				-- Highlight current selection's material if any
+				local selList = parts()
+				local selMat = #selList > 0 and selList[1].Material.Name or nil
+				local selVar = #selList > 0 and selList[1].MaterialVariant or ""
+
+				local q = string.lower(searchQuery)
+				local shownCount = 0
+				for idx, it in items do
+					local entry = makeSphereCard(it.mat, it.variant)
+					local match = (q == "") or (string.find(string.lower(entry.display), q, 1, true) ~= nil)
+						or (string.find(string.lower(entry.mat), q, 1, true) ~= nil)
+					if match then
+						shownCount += 1
+						entry.card.LayoutOrder = shownCount
+						entry.card.Visible = true
+						local isCurrent = (selMat ~= nil and entry.mat == selMat and entry.variant == selVar)
+						entry.stroke.Color = isCurrent and Color3.fromRGB(59, 108, 255) or Color3.fromRGB(48, 51, 60)
+						entry.stroke.Thickness = isCurrent and 1.8 or 1
+						if listMode then
+							entry.vp.Size = UDim2.fromOffset(44, 44)
+							entry.vp.Position = UDim2.fromOffset(8, 5)
+							entry.lbl.Visible = true
+						else
+							entry.vp.Size = UDim2.new(1, -14, 1, -14)
+							entry.vp.Position = UDim2.fromOffset(7, 7)
+							entry.lbl.Visible = false
+						end
+					end
+				end
+				emptyLbl.Visible = (shownCount == 0)
+				scroll.CanvasPosition = Vector2.zero
+			end
+
+			for idx, f in FILTERS do
+				local cb = make("TextButton", { AutoButtonColor = false, Text = f, LayoutOrder = idx,
+					AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 36),
+					TextSize = 16, Font = Enum.Font.SourceSansSemibold, ZIndex = 42, Parent = chipRow },
+					{ corner(8), padding(0, 14, 0, 14) })
+				chipBtns[f] = cb
+				onTap(cb, function()
+					activeFilter = f
+					refreshMaterialGrid()
 				end)
 			end
+			onTap(modeBtn, function()
+				listMode = not listMode
+				refreshMaterialGrid()
+			end)
+			searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+				searchQuery = searchBox.Text
+				refreshMaterialGrid()
+			end)
+			menu:GetPropertyChangedSignal("Visible"):Connect(function()
+				if menu.Visible then refreshMaterialGrid() end
+			end)
 			if registerMenu then registerMenu(menu) end   -- (outside taps and the other menus close it)
 		end
 		showMenu(menu)
+		if menu.Visible then
+			menu.Position = UDim2.fromOffset(menu.Position.X.Offset, math.max(menu.Position.Y.Offset, 56))
+		end
 	end
 end
 openPalette = function()
