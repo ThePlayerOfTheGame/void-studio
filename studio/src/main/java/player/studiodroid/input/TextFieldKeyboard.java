@@ -4,7 +4,9 @@ import android.content.Context;
 import android.view.inputmethod.InputMethodManager;
 import com.termux.x11.LorieView;
 import com.termux.x11.MainActivity;
+import org.json.JSONArray;
 import org.json.JSONObject;
+import player.studiodroid.overlay.MobileOverlay;
 import player.studiodroid.overlay.PluginMenus;
 
 /** Android's keyboard for Studio's text fields: after a tap, studiomenu.dll's "imfocus" tells whether the focus is
@@ -37,10 +39,14 @@ public final class TextFieldKeyboard {
             // after the tap (the tap left the focus as it was).
             long start = android.os.SystemClock.uptimeMillis() - delayMs;
             int enabled, first = -2;
+            int[] rect = null;
             while (true) {
                 JSONObject answer = PluginMenus.ask("imfocus");
                 enabled = answer != null ? answer.optInt("enabled", -1) : -1;
                 if (enabled < 0) return;   // an older studiomenu.dll, or not loaded: leave the keyboard alone
+                JSONArray r = answer.optJSONArray("rect");
+                if (r != null && r.length() == 4 && r.optInt(2) > 0 && r.optInt(3) > 0)
+                    rect = new int[] {r.optInt(0), r.optInt(1), r.optInt(2), r.optInt(3)};
                 if (first == -2) first = enabled;
                 if (enabled != first || android.os.SystemClock.uptimeMillis() - start >= SETTLE_MS) break;
                 synchronized (lock) {
@@ -55,6 +61,7 @@ public final class TextFieldKeyboard {
             android.util.Log.i("StudioDroid", "text field check: enabled " + enabled + " after "
                     + (android.os.SystemClock.uptimeMillis() - start) + " ms");
             final int found = enabled;
+            final int[] focusRect = rect;
             activity.runOnUiThread(() -> {
                 synchronized (lock) {
                     if (mine != generation) return;   // another tap came since
@@ -64,10 +71,12 @@ public final class TextFieldKeyboard {
                 InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
                 if (view == null || imm == null) return;
                 if (found == 1) {
+                    MobileOverlay.setImeFocusRect(activity, focusRect);
                     view.requestFocus();
                     imm.showSoftInput(view, 0);
                     shownByUs = true;
                 } else if (shownByUs) {
+                    MobileOverlay.setImeFocusRect(activity, null);
                     imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
                     shownByUs = false;
                 }

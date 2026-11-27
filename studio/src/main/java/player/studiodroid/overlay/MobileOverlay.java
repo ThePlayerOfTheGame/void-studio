@@ -248,6 +248,14 @@ public final class MobileOverlay {
             return null;
         }
     }
+    /** X11 screen rect {x, y, w, h} of the focused text widget reported by studiomenu.dll "imfocus", or null. */
+    private static volatile int[] imeFocusRect;
+
+    public static void setImeFocusRect(MainActivity activity, int[] rect) {
+        imeFocusRect = rect;
+        if (activity != null && enabled) applyCrop(activity);
+    }
+
     /** Where Android's keyboard begins, in the LorieView's coordinates (its bottom when there is none). */
     private static int imeVisibleBottom(MainActivity activity, LorieView view) {
         int ime = 0;
@@ -2054,12 +2062,52 @@ public final class MobileOverlay {
                 lastPanelCropNote = cropNote;
                 Log.i(TAG, "panel crop " + cropNote + " k " + k);
             }
-            // Android's keyboard up (a text field in the panel tapped, TextFieldKeyboard): the panel's bottom part,
-            // at the same size, ending just above it, as a chat app scrolls up, so the field typed in stays in
-            // sight. Its top goes under the bars meanwhile.
+            // Android's keyboard up (a text field in the panel tapped, TextFieldKeyboard): keep the focused part of
+            // the panel above the keyboard. On the combined Explorer+Properties tab, focus on Explorer (top) or
+            // Properties (bottom) depending on where the input focus actually is instead of always scrolling to the
+            // bottom (which pushed Properties up and hid Explorer when renaming or searching in Explorer).
             int cut = Math.max(0, area.top + strip + h - imeVisibleBottom(activity, view));
             cut = Math.min(cut, Math.max(0, h - dp(activity, 48)));
-            view.setCrop(panelWindow[0], panelWindow[1] + Math.round(cut / k), panelWindow[2], Math.round((h - cut) / k),
+            int visSrcH = Math.round((h - cut) / k);
+            int maxShift = Math.round(cut / k);
+            int srcY = panelWindow[1] + maxShift;   // default: bottom-aligned (e.g. Assistant chat box at bottom)
+            if (cut > 0) {
+                int[] fr = imeFocusRect;
+                boolean isPair = pairTab(chromeTab) && combinedTop != null && combinedBottom != null;
+                if (isPair) {
+                    float splitY = splitPoint(combinedTop, combinedBottom);
+                    if (fr != null && fr.length == 4 && fr[3] > 0) {
+                        float focusMidY = fr[1] + fr[3] / 2f;
+                        if (focusMidY < splitY) {
+                            // Input focus is in Explorer (top pane): keep Explorer anchored at the top, only
+                            // scrolling down if the focused widget itself sits below the visible band above IME.
+                            int target = panelWindow[1];
+                            int pad = Math.min(24, visSrcH / 6);
+                            if (fr[1] + fr[3] + pad > target + visSrcH && fr[3] < visSrcH)
+                                target = fr[1] + fr[3] + pad - visSrcH;
+                            srcY = Math.max(panelWindow[1], Math.min(panelWindow[1] + maxShift, target));
+                        } else {
+                            // Input focus is in Properties (bottom pane): show Properties starting from its top
+                            // (or scrolled just enough so the focused field sits comfortably above the keyboard).
+                            int target = combinedBottom[1];
+                            int pad = Math.min(24, visSrcH / 6);
+                            if (fr[1] + fr[3] + pad > target + visSrcH && fr[3] < visSrcH)
+                                target = fr[1] + fr[3] + pad - visSrcH;
+                            else if (fr[1] < target)
+                                target = fr[1];
+                            srcY = Math.max(panelWindow[1], Math.min(panelWindow[1] + maxShift, target));
+                        }
+                    } else if ("explorer".equals(chromeTab)) {
+                        srcY = panelWindow[1];
+                    }
+                } else if (fr != null && fr.length == 4 && fr[3] > 0 && fr[3] < visSrcH
+                        && fr[1] >= panelWindow[1] - 8 && fr[1] + fr[3] <= panelWindow[1] + panelWindow[3] + 8) {
+                    // Single-panel tab (e.g. standalone Explorer Search or Properties Filter at top): keep the
+                    // focused field in sight instead of scrolling it under the top bar.
+                    if (fr[1] < srcY) srcY = Math.max(panelWindow[1], fr[1] - Math.min(24, visSrcH / 6));
+                }
+            }
+            view.setCrop(panelWindow[0], srcY, panelWindow[2], visSrcH,
                     new Rect(area.left, area.top + strip, area.left + w, area.top + strip + h - cut));
         } else if (editor != null && dialogCrop == null && !playReady) {
             // The script editor, whole and as wide as the screen (text is never trimmed off the sides like the

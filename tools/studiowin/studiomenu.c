@@ -2323,8 +2323,24 @@ static void run(const char *cmd)
             variant_dtor(var);
             query_dtor(ev);
         }
-        emit("{\"hwnd\":%llu,\"wclass\":\"%s\",\"qclass\":\"%s\",\"enabled\":%d}\n", (unsigned long long)(uintptr_t)f, cls,
-             meta && qt_class_name ? qt_class_name(meta) : "", enabled);
+        int fr[4] = {0, 0, -1, -1};
+        if (obj && qt_query) {
+            void *iface = qt_query(obj);
+            if (iface) VCALL(iface, V_RECT, RectFn)(iface, fr);
+        }
+        if ((fr[2] < fr[0] || fr[3] < fr[1]) && f) {
+            RECT wr;
+            if (GetWindowRect(f, &wr)) {
+                fr[0] = wr.left; fr[1] = wr.top; fr[2] = wr.right - 1; fr[3] = wr.bottom - 1;
+            }
+        }
+        if (fr[2] >= fr[0] && fr[3] >= fr[1])
+            emit("{\"hwnd\":%llu,\"wclass\":\"%s\",\"qclass\":\"%s\",\"enabled\":%d,\"rect\":[%d,%d,%d,%d]}\n",
+                 (unsigned long long)(uintptr_t)f, cls, meta && qt_class_name ? qt_class_name(meta) : "", enabled,
+                 fr[0], fr[1], fr[2] - fr[0] + 1, fr[3] - fr[1] + 1);
+        else
+            emit("{\"hwnd\":%llu,\"wclass\":\"%s\",\"qclass\":\"%s\",\"enabled\":%d}\n",
+                 (unsigned long long)(uintptr_t)f, cls, meta && qt_class_name ? qt_class_name(meta) : "", enabled);
     } else if (!strcmp(cmd, "wins")) {
         /* Debugging: every visible top-level window of Studio's: Win32 style, extended style, class, rectangle, Qt
            class, accessibility role, and whether it counts as a popup for "read"/"popups" (popup_candidate). */
