@@ -680,16 +680,26 @@ static void inspect_widget_item(void *widget, void **out_name, int *out_checkabl
     list_release(list);
 }
 
+/* Safe QObject::qt_metacast check (vtable slot 1 in Qt 5 MSVC x64). */
+static void *qt_metacast_obj(void *obj, const char *cls)
+{
+    if (!obj) return NULL;
+    void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)obj)[1]);
+    return cast(obj, cls);
+}
+
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
 static int emit_item(void *item, int first, void *menu_widget, const RECT *menu_rect)
 {
     int role = VCALL(item, V_ROLE, RoleFn)(item);
     if (role != ROLE_MENUITEM && role != ROLE_SEPARATOR) return 0;
-    void *action = VCALL(item, V_OBJECT, ObjectFn)(item);
+    void *raw_obj = VCALL(item, V_OBJECT, ObjectFn)(item);
+    void *action = qt_metacast_obj(raw_obj, "QAction");
     if (action && qt_action_visible && !qt_action_visible(action)) return 0;
     int r[4] = {0, 0, -1, -1};   /* QRect: x1, y1, x2, y2 (inclusive) */
     VCALL(item, V_RECT, RectFn)(item, r);
-    if ((r[2] < r[0] || r[3] < r[1]) && menu_widget && menu_rect && action && qt_menu_action_geom) {
+    if ((r[2] < r[0] || r[3] < r[1]) && menu_widget && menu_rect && action && qt_menu_action_geom
+            && qt_metacast_obj(menu_widget, "QMenu")) {
         int gr[4] = {0, 0, -1, -1};
         qt_menu_action_geom(menu_widget, gr, action);
         if (gr[2] >= gr[0] && gr[3] >= gr[1]) {
@@ -1289,7 +1299,7 @@ static void post_click(HWND hwnd, int x, int y)
     RECT r;
     if (GetWindowRect(hwnd, &r) && r.left <= OFF_SCREEN / 2) {
         hide_suspended = 1;
-        SetWindowPos(hwnd, NULL, r.left - OFF_SCREEN, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, r.left - OFF_SCREEN, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
     /* Input as from the mouse (Wine queues it like hardware input, with the cursor's position). */
     SetCursorPos(x, y);
@@ -1301,7 +1311,7 @@ static void post_click(HWND hwnd, int x, int y)
     /* Posted messages come before input: hide again on a timer, after Studio has taken the click. */
     if (hide_suspended) {
         if (rehide_timer) KillTimer(NULL, rehide_timer);
-        rehide_timer = SetTimer(NULL, 0, 300, rehide);
+        rehide_timer = SetTimer(NULL, 0, 250, rehide);
     }
 }
 
@@ -1347,7 +1357,8 @@ static void hide_all_menus(void)
 }
 
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp);
-static HHOOK window_hook;
+static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp);
+static HHOOK window_hook, window_pre_hook;
 /* A request that floats or places panels is running (the windows shown meanwhile are the app's own doing). */
 static volatile int in_run;
 
@@ -1472,6 +1483,9 @@ static int popup_place(RECT p, LONG *ox, LONG *oy)
 {
     RECT main;
     if (!main_window || !GetWindowRect(main_window, &main)) return 0;
+    /* Only snap into a right-strip panel when the popup originated near/inside the strip, not inside
+       main_window's 3D viewport (otherwise Insert Object from the 3D viewport gets teleported off-crop). */
+    if (p.left < main.right - 20) return 0;
     nstrip_panels = 0;
     strip_from = main.right - 8;
     EnumWindows(collect_strip_panel, 0);
@@ -1578,6 +1592,35 @@ static void hide_if_panel_window(HWND hwnd)
         keep_away(hwnd, &r);
 }
 
+/* Pre-hook on WM_WINDOWPOSCHANGING: shifts QMenu windows off-screen BEFORE Wine maps/paints them on X11,
+   eliminating visible native menu flashes and blocking Qt from moving a hidden menu back on-screen. */
+static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
+{
+    CWPSTRUCT *m = (CWPSTRUCT *)lp;
+    if (code == HC_ACTION && hide_menus && !hide_suspended && m->message == WM_WINDOWPOSCHANGING) {
+        WINDOWPOS *p = (WINDOWPOS *)m->lParam;
+        if (p && ((!(p->flags & SWP_NOMOVE) && p->x > OFF_SCREEN / 2) || (p->flags & SWP_SHOWWINDOW))) {
+            LONG style = GetWindowLongW(m->hwnd, GWL_STYLE);
+            if ((style & WS_POPUP) && (style & WS_CAPTION) != WS_CAPTION) {
+                void *iface = iface_of(m->hwnd);
+                if (iface && VCALL(iface, V_ROLE, RoleFn)(iface) == ROLE_POPUPMENU) {
+                    if (!(p->flags & SWP_NOMOVE)) {
+                        p->x += OFF_SCREEN;
+                    } else {
+                        RECT r;
+                        if (GetWindowRect(m->hwnd, &r) && r.left > OFF_SCREEN / 2) {
+                            p->x = OFF_SCREEN + r.left;
+                            p->y = r.top;
+                            p->flags &= ~SWP_NOMOVE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return CallNextHookEx(window_pre_hook, code, wp, lp);
+}
+
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
 {
     CWPRETSTRUCT *m = (CWPRETSTRUCT *)lp;
@@ -1586,6 +1629,9 @@ static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
         hide_if_menu(m->hwnd);
         hide_if_panel_window(m->hwnd);
     } else if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGED) {
+        WINDOWPOS *p = (WINDOWPOS *)m->lParam;
+        if (hide_menus && !hide_suspended && p && !(p->flags & SWP_NOMOVE) && p->x > OFF_SCREEN / 2)
+            hide_if_menu(m->hwnd);
         moved(m->hwnd);
     }
     return CallNextHookEx(window_hook, code, wp, lp);
@@ -3582,12 +3628,8 @@ static void run(const char *cmd)
         if (dark && !monitor_off) monitor_power(0);
         emit("{\"ok\":%s,\"monitor\":%s}\n", qt_set_app_state ? "true" : "false", monitor_sent ? "true" : "false");
     } else if (!strncmp(cmd, "hide ", 5)) {
-        /* (Already on, the WH_CALLWNDPROCRET hook moves each menu as it is shown: nothing to look for again.) */
-        int was = hide_menus;
         hide_menus = cmd[5] == '1';
-        if (hide_menus && !was)
-            for (int i = 0; i < nwindows; i++)
-                if (windows[i] != main_window) hide_if_menu(windows[i]);
+        if (hide_menus) hide_all_menus();
         emit("{\"ok\":true}\n");
     } else if (!strncmp(cmd, "assistsize ", 11)) {
         /* The Assistant's Settings dialog made W x H instead of its fixed 720 x 480 (0: off). The hook is installed
@@ -3722,6 +3764,8 @@ static int request(const char *cmd)
         if (!hook) return 0;
         if (window_hook) UnhookWindowsHookEx(window_hook);
         window_hook = SetWindowsHookExW(WH_CALLWNDPROCRET, on_window, NULL, ui);
+        if (window_pre_hook) UnhookWindowsHookEx(window_pre_hook);
+        window_pre_hook = SetWindowsHookExW(WH_CALLWNDPROC, on_window_pre, NULL, ui);
     }
     snprintf(pending, sizeof pending, "%s", cmd);
     ResetEvent(done_event);

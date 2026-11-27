@@ -1,5 +1,6 @@
 package player.studiodroid.overlay;
 
+import player.studiodroid.input.TextFieldKeyboard;
 import player.studiodroid.runtime.RuntimeService;
 import player.studiodroid.runtime.XServerService;
 import player.studiodroid.runtime.Runtime;
@@ -132,11 +133,17 @@ public final class PluginMenus {
     /** Exact Android screen coordinates where the user triggered a touch right-click (used to anchor depth-1 menus). */
     private static volatile int rightClickX, rightClickY;
     private static volatile long rightClickAt;
+    /** Screen rect {x, y, w, h} of the most recently shown popup (anchors depth >= 2 submenus beside their parent). */
+    private static int[] lastPopupRect;
 
     public static void recordRightClick(int screenX, int screenY) {
         rightClickX = screenX;
         rightClickY = screenY;
         rightClickAt = android.os.SystemClock.uptimeMillis();
+    }
+
+    public static void clearRightClick() {
+        rightClickAt = 0;
     }
 
     /** Open popup menus, topmost first (empty if none or the DLL is not up). */
@@ -630,6 +637,10 @@ public final class PluginMenus {
     /** The activity/theme rebuilt the shared chrome; do not retain its old views or icon watcher. */
     static void detachRibbon() {
         barShown = false;
+        busy = false;
+        lastMenuHwnd = 0;
+        hiddenFor = -1;
+        lastPopupRect = null;
         chips = ribbonGroups = null;
         if (iconWatch != null) ui.removeCallbacks(iconWatch);
         iconWatch = null;
@@ -747,7 +758,8 @@ public final class PluginMenus {
      */
     private static void showMenu(MainActivity activity, View anchor, String title, JSONObject menu, int depth, boolean ours) {
         dismissPopup();
-        if (activity.isFinishing()) { busy = false; return; }
+        busy = false;
+        if (activity.isFinishing()) return;
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(activity, 4), 0, dp(activity, 4));
@@ -792,10 +804,12 @@ public final class PluginMenus {
         } else if (at != null) {
             int[] xyh = fit(activity, root, at, width, naturalH, maxHeight);
             if (xyh[2] < naturalH) popup.setHeight(xyh[2]);
+            lastPopupRect = new int[] {xyh[0], xyh[1], width, xyh[2]};
             popup.setClippingEnabled(false);   // placed already, fully on the screen
             if (android.os.Build.VERSION.SDK_INT >= 29) popup.setIsLaidOutInScreen(true);
             popup.showAtLocation(root, Gravity.NO_GRAVITY, xyh[0], xyh[1]);
         } else {
+            lastPopupRect = null;
             if (naturalH > maxHeight) popup.setHeight(maxHeight);
             popup.showAtLocation(root, Gravity.CENTER, 0, 0);
         }
@@ -978,21 +992,46 @@ public final class PluginMenus {
                     });
                     return;
                 }
+                final String chosenLabel = label;
+                busy = true;
                 chosen[0] = true;
                 dismissPopup();
+                if (!ours && "Insert Object...".equals(chosenLabel) && MobileOverlay.onViewTab()) {
+                    // Studio's ObjectInsertionContainerWidget is a frameless popup that opens outside the 3D viewport
+                    // crop; route 3D-viewport Insert Object... to Void Studio's touch-native Insert Object picker.
+                    io.execute(() -> {
+                        closeAndWait(activity, depth);
+                        busy = false;
+                        ui.post(() -> MobileOverlay.sendCommand(activity, "insertobject"));
+                    });
+                    return;
+                }
                 io.execute(() -> click(hwnd, pick.optJSONArray("rect")));
                 if (pick.optBoolean("submenu")) {
                     // Studio opens the submenu; show it in turn.
-                    busy = true;
                     io.execute(() -> {
                         JSONObject got = waitForMenus(depth + 1, 2000);
                         JSONArray now = got != null ? got.optJSONArray("menus") : null;
-                        if (now == null) { busy = false; return; }
+                        if (now == null || now.length() == 0) {
+                            closeAndWait(activity, depth);
+                            busy = false;
+                            return;
+                        }
                         JSONObject sub = now.optJSONObject(0);
-                        ui.post(() -> showMenu(activity, anchor, splitLabelAndShortcut(pick.optString("name"))[0], sub, now.length(), ours));
+                        for (int k = 0; k < now.length(); k++) {
+                            JSONObject cand = now.optJSONObject(k);
+                            if (cand != null && cand.optLong("hwnd") != hwnd) { sub = cand; break; }
+                        }
+                        final JSONObject next = sub;
+                        final int nextDepth = now.length();
+                        ui.post(() -> showMenu(activity, anchor, chosenLabel, next, nextDepth, ours));
                     });
                 } else {
-                    io.execute(() -> { waitClosed(); busy = false; });
+                    io.execute(() -> {
+                        waitClosed();
+                        busy = false;
+                        ui.post(() -> TextFieldKeyboard.checkAfterTap(activity, 250));
+                    });
                 }
             });
             list.addView(row, new LinearLayout.LayoutParams(-1, -2));
@@ -1009,6 +1048,11 @@ public final class PluginMenus {
         if (depth <= 1 && android.os.SystemClock.uptimeMillis() - rightClickAt < 1500) {
             rightClickAt = 0;
             return new int[] {rightClickX, rightClickY, 1};
+        }
+        if (depth >= 2 && lastPopupRect != null) {
+            // Anchor submenus neatly relative to their parent popup rather than Studio's off-crop coordinates
+            // (which could jump over the top ribbon or fall back to Gravity.CENTER).
+            return new int[] {lastPopupRect[0] + dp(activity, 14), lastPopupRect[1] + dp(activity, 24), 0};
         }
         JSONArray rect = menu.optJSONArray("rect");
         LorieView view = activity.getLorieView();
@@ -1069,17 +1113,21 @@ public final class PluginMenus {
         int spaceBelow = Math.max(0, bottom - at[1]);
         int spaceAbove = Math.max(0, at[1] - top);
         int y, h;
+        int availTotal = Math.max(dp(activity, 80), bottom - top);
+        int cap = Math.min(maxHeight, availTotal);
         if (naturalH <= spaceBelow) {
-            h = naturalH;
+            h = Math.min(naturalH, cap);
             y = at[1];
         } else if (at[2] != 0 && naturalH <= spaceAbove) {
-            h = naturalH;
+            h = Math.min(naturalH, cap);
             y = at[1] - h;
         } else if (spaceBelow >= spaceAbove || at[2] == 0) {
-            h = Math.min(Math.min(naturalH, maxHeight), Math.max(dp(activity, 200), spaceBelow));
+            h = Math.min(Math.min(naturalH, cap), Math.max(dp(activity, 200), spaceBelow));
+            h = Math.min(h, availTotal);
             y = Math.min(at[1], bottom - h);
         } else {
-            h = Math.min(Math.min(naturalH, maxHeight), Math.max(dp(activity, 200), spaceAbove));
+            h = Math.min(Math.min(naturalH, cap), Math.max(dp(activity, 200), spaceAbove));
+            h = Math.min(h, availTotal);
             y = Math.max(top, at[1] - h);
         }
         if (y < top) y = top;
@@ -1118,7 +1166,7 @@ public final class PluginMenus {
                 // backlog delayed every other request to the DLL).
                 boolean told = hiddenFor == RuntimeService.studioStarts()
                         && android.os.SystemClock.uptimeMillis() - hiddenAt < HIDE_REFRESH_MS;
-                if (ticks++ % 12 == 0 && !told && hiding.compareAndSet(false, true))
+                if (ticks++ % 3 == 0 && !told && hiding.compareAndSet(false, true))
                     io.execute(() -> { try { hideMenus(); } finally { hiding.set(false); } });
                 // fill.py clicking an item of Studio's own File menu (the touch layout's File > Export...) is
                 // not a menu to show: it opens and closes by itself.

@@ -416,6 +416,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         LorieView view = activity.getLorieView();
         int action = event.getActionMasked();
         if (event.getPointerCount() == 1 && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP)) {
+            if (action == MotionEvent.ACTION_DOWN) PluginMenus.clearRightClick();
             lastRawX = Math.round(event.getRawX());
             lastRawY = Math.round(event.getRawY());
         }

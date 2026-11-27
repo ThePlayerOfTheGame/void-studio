@@ -284,6 +284,9 @@ public final class MobileOverlay {
         openPanels.add("output");
         combinedMade = false;
         combinedH = 0;
+        splitCentered = false;
+        splitCenterAttempts = 0;
+        splitCenterGen++;
         outputDockMade = false;
         outputSrc = null;
         outputDst = null;
@@ -3004,9 +3007,13 @@ public final class MobileOverlay {
 
     /** Explorer's and Properties' panels in their shared window (X pixels, the last "tool combine" answer). */
     private static volatile int[] combinedTop, combinedBottom;
+    /** Whether the user is currently on the 3D viewport ("view") tab rather than a full-screen panel tab. */
+    static boolean onViewTab() { return "view".equals(chromeTab); }
+
     /** Whether Qtitan's default ~35/65 Explorer/Properties split has been centered to 50/50 for this combine. */
-    private static boolean splitCentered;
-    private static int splitCenterAttempts;
+    private static volatile boolean splitCentered;
+    private static volatile int splitCenterAttempts;
+    private static volatile int splitCenterGen;
     private static SplitHandle splitHandle;
     /** The splitter's X position a handle drag began at, and the X screen's scale of the room (X pixels per phone
      *  pixel down the room). */
@@ -3119,21 +3126,29 @@ public final class MobileOverlay {
         }
         splitCenterAttempts++;
         splitCentered = true;   // prevent concurrent attempts while this drag is in flight
+        final int gen = ++splitCenterGen;
         float midX = rect[0] + rect[2] / 2f;
         handler.postDelayed(() -> {
-            if (activity.isDestroyed()) return;
+            if (gen != splitCenterGen || activity.isDestroyed() || !combinedMade
+                    || PluginMenus.showing() || DialogTaps.active()) return;
             view.sendMouseEvent(midX, curY, InputStub.BUTTON_UNDEFINED, false, false);
             handler.postDelayed(() -> {
+                if (gen != splitCenterGen || activity.isDestroyed() || !combinedMade
+                        || PluginMenus.showing() || DialogTaps.active()) return;
                 view.sendMouseEvent(midX, curY, InputStub.BUTTON_LEFT, true, false);
                 int steps = 4;
                 for (int i = 1; i <= steps; i++) {
                     final float sy = curY + (midY - curY) * (i / (float) steps);
-                    handler.postDelayed(() -> view.sendMouseEvent(midX, sy, InputStub.BUTTON_UNDEFINED, false, false),
-                            50L + i * 40L);
+                    handler.postDelayed(() -> {
+                        if (gen == splitCenterGen && !activity.isDestroyed() && combinedMade)
+                            view.sendMouseEvent(midX, sy, InputStub.BUTTON_UNDEFINED, false, false);
+                    }, 50L + i * 40L);
                 }
                 handler.postDelayed(() -> {
+                    if (gen != splitCenterGen || activity.isDestroyed()) return;
                     view.sendMouseEvent(midX, midY, InputStub.BUTTON_LEFT, false, false);
                     handler.postDelayed(() -> {
+                        if (gen != splitCenterGen || activity.isDestroyed()) return;
                         if (splitCenterAttempts < 2) splitCentered = false;   // allow 1 retry if Qtitan ignored it
                         recheck.run();
                     }, 280);
@@ -3153,6 +3168,7 @@ public final class MobileOverlay {
         if (vp.height() <= 0 || src.height() <= 0) return;
         if (down) {
             splitCentered = true;
+            splitCenterGen++;
             splitDragX = crop[0] + crop[2] / 2f;
             splitDragY = splitPoint(a, b);
             splitScale = src.height() / Math.max(1f, vp.height());

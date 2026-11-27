@@ -329,6 +329,16 @@ class CompositeRedirect:
         self._active = False
 
     def set(self, enable):
+        if enable and self._active and self._sock is not None:
+            # Verify the X11 socket is still alive in case Xlorie restarted.
+            try:
+                data = self._sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                if not data:
+                    self.close()
+            except BlockingIOError:
+                return
+            except OSError:
+                self.close()
         if enable == self._active:
             return
         if not enable:
