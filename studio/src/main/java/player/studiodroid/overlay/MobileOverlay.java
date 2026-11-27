@@ -338,9 +338,9 @@ public final class MobileOverlay {
      * select it), and close it again when it is the one shown; so do the tabs' close buttons. */
     private static final java.util.LinkedHashSet<String> openPanels = new java.util.LinkedHashSet<>();
     /** Ribbon tabs in the top bar: shown inline on wide/tablet screens (>= 600 dp), or collapsed into a compact
-     *  dropdown switcher on phones so additional tabs can be added without crowding the title bar. */
-    private static final String[] RIBBON_TABS = {"home", "plugins"};
-    private static final String[] RIBBON_TAB_LABELS = {"Home", "Plugins"};
+     *  dropdown switcher on phones so all categories stay accessible without crowding the title bar. */
+    private static final String[] RIBBON_TABS = {"home", "avatar", "script", "model", "plugins"};
+    private static final String[] RIBBON_TAB_LABELS = {"Home", "Avatar", "Script", "Model", "Plugins"};
     private static final TextView[] ribbonTabViews = new TextView[RIBBON_TABS.length];
     private static TextView ribbonTabPicker;
     private static android.widget.PopupWindow ribbonTabPopup;
@@ -5636,15 +5636,8 @@ public final class MobileOverlay {
         row.addView(line, lp);
     }
 
-    /** The Home ribbon, ordered to match Roblox Studio's Next Gen Home bar:
-     *  Tools & Snap | Insert (Part, +, Edit Script) | Appearance & Model (Material, Color, Group, Lock, Anchor, ...) |
-     *  Panels (Explorer, Properties, Toolbox, Assets, Output, Comments, Zoom To) | Avatar & AI. */
-    private static void buildRibbon(MainActivity activity) {
-        ribbonCells.clear();
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(dp(activity, 4), dp(activity, 3), dp(activity, 4), dp(activity, 3));
-        // 1. Transform Tools & Snap (Select/Move/Scale/Rotate toggle + Snap grid)
+    /** Adds the Tools (bottom transform row toggle) and Snap grid cells shared across Home, Avatar, and Model. */
+    private static void addTransformAndSnap(MainActivity activity, LinearLayout row) {
         ribbonCell(activity, row, "wrench", "Tools", "toolsrow", v -> toggleBottomTools(activity));
         View snap = barCell(activity, "snap", snapSummary(), false, v -> {
             if (playStarting && !playReady) return;   // (Server mode: its own snap)
@@ -5656,59 +5649,105 @@ public final class MobileOverlay {
         snapLp.setMargins(dp(activity, 2), 0, dp(activity, 2), 0);
         row.addView(snap, snapLp);
         ribbonCells.add(new Object[] {snap, "snap"});
-        ribbonLine(activity, row);
-        // 2. Insert (Part, Insert Object +, contextual Edit Script)
-        ribbonAct(activity, row, "new", "Part", "parts");
+    }
+
+    /** Adds the "+" Insert Object cell to the active ribbon row. */
+    private static void addInsertCell(MainActivity activity, LinearLayout row) {
         View insert = insertCell(activity, true);
         LinearLayout.LayoutParams insertLp = new LinearLayout.LayoutParams(dp(activity, 62), -1);
         insertLp.setMargins(dp(activity, 2), 0, dp(activity, 2), 0);
         row.addView(insert, insertLp);
         ribbonCells.add(new Object[] {insert, "insert"});
-        // Contextual Open Script button: shown whenever a single LuaSourceContainer is selected.
+    }
+
+    /** Adds the Edit Script button (contextual on Home, always visible on Script). */
+    private static void addEditScriptCell(MainActivity activity, LinearLayout row, boolean alwaysShow) {
         ribbonCell(activity, row, "script", "Edit", "openscript", v -> {
             if (playReady || playStarting) return;
             if (!"view".equals(chromeTab)) selectTab(activity, "view");
             sendCommand(activity, "openselscript");
         });
-        row.getChildAt(row.getChildCount() - 1).setVisibility(selScript && !playReady && !playStarting ? View.VISIBLE : View.GONE);
-        ribbonLine(activity, row);
-        // 3. Appearance & Model (Material, Color, Group, Ungroup, Lock, Anchor)
-        ribbonAct(activity, row, "material", "Material", "material");
-        ribbonAct(activity, row, "color", "Color", "color");
-        ribbonAct(activity, row, "group", "Group", "group");
-        ribbonAct(activity, row, "ungroup", "Ungroup", "ungroup");
-        ribbonAct(activity, row, "lock", "Lock", "lock");
-        ribbonAct(activity, row, "anchor", "Anchor", "anchor");
-        ribbonLine(activity, row);
-        // 4. Panels (Explorer, Properties, Toolbox, Assets, Output, Comments, Zoom To)
-        ribbonCell(activity, row, "explorer", "Explorer", "panel:explorer", v -> onPanelButton(activity, "explorer"));
-        ribbonCell(activity, row, "properties", "Properties", "panel:properties", v -> onPanelButton(activity, "properties"));
-        ribbonCell(activity, row, "toolbox", "Toolbox", "panel:toolbox", v -> onPanelButton(activity, "toolbox"));
-        ribbonCell(activity, row, "assets", "Assets", "panel:assets", v -> onPanelButton(activity, "assets"));
-        ribbonCell(activity, row, "output", "Output", "panel:output", v -> onPanelButton(activity, "output"));
-        ribbonCell(activity, row, "comments", "Comments", "panel:comments", v -> onPanelButton(activity, "comments"));
-        ribbonCell(activity, row, "zoom", "Zoom To", "zoom", v -> zoomTo(activity));
-        chromeZoom = row.getChildAt(row.getChildCount() - 1);
-        ribbonLine(activity, row);
-        // 5. Edit & Solid Modeling (Duplicate, Delete, Union, Negate, Separate)
-        ribbonAct(activity, row, "duplicate", "Duplicate", "duplicate");
-        ribbonAct(activity, row, "delete", "Delete", "delete");
-        ribbonAct(activity, row, "union", "Union", "union");
-        ribbonAct(activity, row, "negate", "Negate", "negate");
-        ribbonAct(activity, row, "separate", "Separate", "separate");
-        ribbonLine(activity, row);
-        // 6. Avatar & AI
-        ribbonAct(activity, row, "rig", "R15 Rig", "rig15");
-        ribbonAct(activity, row, "rig", "R6 Rig", "rig6");
-        ribbonCell(activity, row, "animation", "Animation", "panel:animation", v -> onPanelButton(activity, "animation"));
-        ribbonCell(activity, row, "accessory", "Accessory", "panel:accessory", v -> onPanelButton(activity, "accessory"));
-        ribbonCell(activity, row, "upload", "Upload", "upload", v -> uploadSelection(activity));
-        ribbonLine(activity, row);
-        ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onPanelButton(activity, "assistant"));
+        View cell = row.getChildAt(row.getChildCount() - 1);
+        if (!alwaysShow)
+            cell.setVisibility(selScript && !playReady && !playStarting ? View.VISIBLE : View.GONE);
+    }
+
+    /** Builds the active ribbon tab (Home, Avatar, Script, or Model), separating buttons into their
+     *  respective Roblox Studio Next Gen tab categories. */
+    private static void buildRibbon(MainActivity activity) {
+        ribbonCells.clear();
+        chromeZoom = null;
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(activity, 4), dp(activity, 3), dp(activity, 4), dp(activity, 3));
+        String tab = ribbonTab != null ? ribbonTab : "home";
+        if ("avatar".equals(tab)) {
+            addTransformAndSnap(activity, row);
+            ribbonLine(activity, row);
+            ribbonAct(activity, row, "rig", "R15 Rig", "rig15");
+            ribbonAct(activity, row, "rig", "R6 Rig", "rig6");
+            ribbonLine(activity, row);
+            ribbonCell(activity, row, "animation", "Animation", "panel:animation", v -> onPanelButton(activity, "animation"));
+            ribbonCell(activity, row, "accessory", "Accessory", "panel:accessory", v -> onPanelButton(activity, "accessory"));
+            ribbonCell(activity, row, "upload", "Upload", "upload", v -> uploadSelection(activity));
+        } else if ("script".equals(tab)) {
+            addEditScriptCell(activity, row, true);
+            addInsertCell(activity, row);
+            ribbonLine(activity, row);
+            ribbonCell(activity, row, "output", "Output", "panel:output", v -> onPanelButton(activity, "output"));
+            ribbonCell(activity, row, "explorer", "Explorer", "panel:explorer", v -> onPanelButton(activity, "explorer"));
+            ribbonCell(activity, row, "properties", "Properties", "panel:properties", v -> onPanelButton(activity, "properties"));
+            ribbonLine(activity, row);
+            ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onPanelButton(activity, "assistant"));
+        } else if ("model".equals(tab)) {
+            addTransformAndSnap(activity, row);
+            ribbonLine(activity, row);
+            ribbonAct(activity, row, "new", "Part", "parts");
+            addInsertCell(activity, row);
+            ribbonLine(activity, row);
+            ribbonAct(activity, row, "material", "Material", "material");
+            ribbonAct(activity, row, "color", "Color", "color");
+            ribbonAct(activity, row, "group", "Group", "group");
+            ribbonAct(activity, row, "ungroup", "Ungroup", "ungroup");
+            ribbonAct(activity, row, "lock", "Lock", "lock");
+            ribbonAct(activity, row, "anchor", "Anchor", "anchor");
+            ribbonLine(activity, row);
+            ribbonAct(activity, row, "duplicate", "Duplicate", "duplicate");
+            ribbonAct(activity, row, "delete", "Delete", "delete");
+            ribbonLine(activity, row);
+            ribbonAct(activity, row, "union", "Union", "union");
+            ribbonAct(activity, row, "negate", "Negate", "negate");
+            ribbonAct(activity, row, "separate", "Separate", "separate");
+        } else {
+            // Home: Transform & Snap | Insert | Appearance & Model | Panels | AI
+            addTransformAndSnap(activity, row);
+            ribbonLine(activity, row);
+            ribbonAct(activity, row, "new", "Part", "parts");
+            addInsertCell(activity, row);
+            addEditScriptCell(activity, row, false);
+            ribbonLine(activity, row);
+            ribbonAct(activity, row, "material", "Material", "material");
+            ribbonAct(activity, row, "color", "Color", "color");
+            ribbonAct(activity, row, "group", "Group", "group");
+            ribbonAct(activity, row, "ungroup", "Ungroup", "ungroup");
+            ribbonAct(activity, row, "lock", "Lock", "lock");
+            ribbonAct(activity, row, "anchor", "Anchor", "anchor");
+            ribbonLine(activity, row);
+            ribbonCell(activity, row, "explorer", "Explorer", "panel:explorer", v -> onPanelButton(activity, "explorer"));
+            ribbonCell(activity, row, "properties", "Properties", "panel:properties", v -> onPanelButton(activity, "properties"));
+            ribbonCell(activity, row, "toolbox", "Toolbox", "panel:toolbox", v -> onPanelButton(activity, "toolbox"));
+            ribbonCell(activity, row, "assets", "Assets", "panel:assets", v -> onPanelButton(activity, "assets"));
+            ribbonCell(activity, row, "output", "Output", "panel:output", v -> onPanelButton(activity, "output"));
+            ribbonCell(activity, row, "comments", "Comments", "panel:comments", v -> onPanelButton(activity, "comments"));
+            ribbonCell(activity, row, "zoom", "Zoom To", "zoom", v -> zoomTo(activity));
+            chromeZoom = row.getChildAt(row.getChildCount() - 1);
+            ribbonLine(activity, row);
+            ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onPanelButton(activity, "assistant"));
+        }
         chromeRibbon.removeAllViews();
         chromeRibbon.addView(row, new FrameLayout.LayoutParams(-2, -1));
         chromeRibbon.scrollTo(0, 0);
-        ribbonBuilt = "home";
+        ribbonBuilt = tab;
         updateNameAndSnap();
     }
 
@@ -6140,7 +6179,7 @@ public final class MobileOverlay {
         chromeSnapRow.setVisibility(shown && !plugins && snapMode ? View.VISIBLE : View.GONE);
         if (plugins) PluginMenus.showRibbon(activity, chromePluginsRibbon);
         else PluginMenus.hideRibbon(activity, chromePluginsRibbon);
-        if (shown && !plugins && !"home".equals(ribbonBuilt))
+        if (shown && !plugins && !ribbonTab.equals(ribbonBuilt))
             buildRibbon(activity);
         chromeNameBar.setVisibility(nameDp() > 0 ? View.VISIBLE : View.GONE);
         // The arrow points the way the ribbon goes when tapped: up to fold it, down to bring it back.
@@ -6168,8 +6207,14 @@ public final class MobileOverlay {
             } else if ("upload".equals(key)) {
                 cell.setAlpha(test ? C_DISABLED : 1f);
             } else if ("openscript".equals(key)) {
-                int want = selScript && !test ? View.VISIBLE : View.GONE;
-                if (cell.getVisibility() != want) cell.setVisibility(want);
+                if ("script".equals(ribbonTab)) {
+                    if (cell.getVisibility() != View.VISIBLE) cell.setVisibility(View.VISIBLE);
+                    cell.setAlpha(selScript && !test ? 1f : C_DISABLED);
+                } else {
+                    int want = selScript && !test ? View.VISIBLE : View.GONE;
+                    if (cell.getVisibility() != want) cell.setVisibility(want);
+                    cell.setAlpha(1f);
+                }
             } else if ("play".equals(key)) {
                 ((ImageView) cell.getChildAt(0)).setImageBitmap(studioIcon(activity, test && !chromePaused ? "pause" : "playbig"));
                 ((TextView) cell.getChildAt(1)).setText(test && !chromePaused ? "Pause" : test ? "Resume" : "Play");
