@@ -337,10 +337,13 @@ public final class MobileOverlay {
     /** Explorer, Properties and Output as tabs of the top strip, in the order opened: their buttons open one (and
      * select it), and close it again when it is the one shown; so do the tabs' close buttons. */
     private static final java.util.LinkedHashSet<String> openPanels = new java.util.LinkedHashSet<>();
-    /** Two tabs in the same row as File, the place title and quick actions. Both use the same inline ribbon;
-     * tapping the selected tab folds its buttons away and gives that space back to the view. */
+    /** Ribbon tabs in the top bar: shown inline on wide/tablet screens (>= 600 dp), or collapsed into a compact
+     *  dropdown switcher on phones so additional tabs can be added without crowding the title bar. */
     private static final String[] RIBBON_TABS = {"home", "plugins"};
+    private static final String[] RIBBON_TAB_LABELS = {"Home", "Plugins"};
     private static final TextView[] ribbonTabViews = new TextView[RIBBON_TABS.length];
+    private static TextView ribbonTabPicker;
+    private static android.widget.PopupWindow ribbonTabPopup;
     private static String ribbonTab = "home", ribbonBuilt;
     /** The Home ribbon's Tools button (a wrench) opens Select, Move, Scale and Rotate in a row above the bottom
      * tabs: shown, its room is reserved at the picture's bottom (LorieView's extra bottom inset). */
@@ -3156,15 +3159,14 @@ public final class MobileOverlay {
         });
     }
 
-    /** Drags Qtitan's splitter once to a 50/50 split when Explorer and Properties are first combined (Qtitan's
-     *  default gives Explorer ~35-39% and Properties ~61-65% because Properties has a taller preferred height).
-     *  Hovers first and moves in steps so Qtitan's splitter widget reliably grabs and tracks the drag. */
+    /** Drags Qtitan's splitter once to the preferred ~52.5/47.5 Explorer/Properties split when first combined
+     *  (matches the user's preferred ratio and keeps Explorer's Suggested Filters dropdown clear of Filter Properties). */
     private static void centerCombinedSplitter(MainActivity activity, int[] rect, int[] top, int[] bottom, Runnable recheck) {
         LorieView view = activity.getLorieView();
         if (view == null || rect == null || top == null || bottom == null || rect[3] < 160) return;
         float curY = splitPoint(top, bottom);
-        float midY = rect[1] + rect[3] / 2f;
-        if (Math.abs(curY - midY) <= 14f) {
+        float midY = rect[1] + rect[3] * 0.525f;
+        if (Math.abs(curY - midY) <= 8f) {
             splitCentered = true;
             return;
         }
@@ -4666,16 +4668,33 @@ public final class MobileOverlay {
         file.setOnLongClickListener(v -> { toggleMoreSheet(activity); return true; });
         bar.addView(file);
 
-        // Studio's ribbon tabs; the open one's buttons are under this row (tapping it again folds them away).
-        for (int i = 0; i < RIBBON_TABS.length; i++) {
-            final String tab = RIBBON_TABS[i];
-            TextView t = classicText(activity, tab.toUpperCase(java.util.Locale.ROOT), 12, C_TAB_TEXT);
-            t.setSingleLine(true);
-            t.setPadding(dp(activity, 10), 0, dp(activity, 10), 0);
-            t.setContentDescription(tab + " tab");
-            t.setOnClickListener(v -> onRibbonTab(activity, tab));
-            ribbonTabViews[i] = t;
-            bar.addView(t, new LinearLayout.LayoutParams(-2, -1));
+        // Studio's ribbon tabs: inline on wide/tablet screens (>= 600 dp), or a single dropdown switcher on phones
+        // so the top bar stays uncluttered and ready for additional tabs (Avatar, UI, Script, Model, ...).
+        float widthDp = activity.getResources().getDisplayMetrics().widthPixels
+                / activity.getResources().getDisplayMetrics().density;
+        boolean inlineTabs = widthDp >= 600f;
+        if (inlineTabs) {
+            ribbonTabPicker = null;
+            for (int i = 0; i < RIBBON_TABS.length; i++) {
+                final String tab = RIBBON_TABS[i];
+                TextView t = classicText(activity, tab.toUpperCase(java.util.Locale.ROOT), 12, C_TAB_TEXT);
+                t.setSingleLine(true);
+                t.setPadding(dp(activity, 10), 0, dp(activity, 10), 0);
+                t.setContentDescription(tab + " tab");
+                t.setOnClickListener(v -> onRibbonTab(activity, tab));
+                ribbonTabViews[i] = t;
+                bar.addView(t, new LinearLayout.LayoutParams(-2, -1));
+            }
+        } else {
+            for (int i = 0; i < ribbonTabViews.length; i++) ribbonTabViews[i] = null;
+            TextView picker = classicText(activity, ribbonTabLabel(ribbonTab).toUpperCase(java.util.Locale.ROOT) + " ▾",
+                    12, C_TAB_TEXT);
+            picker.setSingleLine(true);
+            picker.setPadding(dp(activity, 10), 0, dp(activity, 8), 0);
+            picker.setContentDescription("Ribbon tabs");
+            picker.setOnClickListener(v -> showRibbonTabMenu(activity, v));
+            ribbonTabPicker = picker;
+            bar.addView(picker, new LinearLayout.LayoutParams(-2, -1));
         }
         // The place's name in the gap between the tabs and the quick-access buttons, as Studio's title bar has it
         // (refreshChrome); cut short with "…" when the row is full.
@@ -5220,6 +5239,83 @@ public final class MobileOverlay {
         return dp(activity, TOP_DP + nameDp()) + (ribbonShown() ? dp(activity, TOOLS_DP) : 0);
     }
 
+    private static String ribbonTabLabel(String tab) {
+        for (int i = 0; i < RIBBON_TABS.length; i++)
+            if (RIBBON_TABS[i].equals(tab)) return RIBBON_TAB_LABELS[i];
+        return tab;
+    }
+
+    /** Compact dropdown switcher for ribbon tabs on phone-width screens (styled to match Studio's native QMenu). */
+    private static void showRibbonTabMenu(MainActivity activity, View anchor) {
+        if (playStarting && !playReady) return;
+        if (ribbonTabPopup != null && ribbonTabPopup.isShowing()) {
+            ribbonTabPopup.dismiss();
+            ribbonTabPopup = null;
+            return;
+        }
+        boolean dark = StudioTheme.dark(activity);
+        int bgCol = dark ? 0xff272930 : 0xffffffff;
+        int borderCol = dark ? 0xff1a1b20 : 0xffc8ccd4;
+        int textCol = dark ? 0xfff7f7f8 : 0xff191b1f;
+        int dimCol = dark ? 0xff6a6f81 : 0xff8e949f;
+        int rippleCol = dark ? 0x28ffffff : 0x18000000;
+
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, dp(activity, 4), 0, dp(activity, 4));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(bgCol);
+        bg.setCornerRadius(dp(activity, 2));
+        bg.setStroke(dp(activity, 1), borderCol);
+        list.setBackground(bg);
+
+        android.widget.PopupWindow pop = new android.widget.PopupWindow(list, dp(activity, 152),
+                ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        pop.setElevation(dp(activity, 8));
+        pop.setOutsideTouchable(true);
+        pop.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
+        pop.setOnDismissListener(() -> { if (ribbonTabPopup == pop) ribbonTabPopup = null; });
+
+        for (int i = 0; i < RIBBON_TABS.length; i++) {
+            final String tab = RIBBON_TABS[i];
+            boolean selected = tab.equals(ribbonTab);
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(activity, 10), dp(activity, 4), dp(activity, 12), dp(activity, 4));
+            row.setMinimumHeight(dp(activity, 34));
+            row.setBackground(new RippleDrawable(ColorStateList.valueOf(rippleCol), null,
+                    new android.graphics.drawable.ColorDrawable(0xffffffff)));
+            TextView check = classicText(activity, selected ? "✓" : "", 12, textCol);
+            check.setGravity(Gravity.CENTER);
+            row.addView(check, new LinearLayout.LayoutParams(dp(activity, 18), -2));
+            TextView label = classicText(activity, RIBBON_TAB_LABELS[i], 12.5f, selected ? textCol : dimCol);
+            label.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            label.setPadding(dp(activity, 6), 0, 0, 0);
+            row.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
+            row.setOnClickListener(v -> {
+                pop.dismiss();
+                if (!tab.equals(ribbonTab) || !ribbonShown()) {
+                    ribbonTab = tab;
+                    if (playReady && chromeClient) {
+                        toolsShown = true;
+                        if (!playBarsShown) {
+                            playBarsShown = true;
+                            sendCommand(activity, "showui");
+                        }
+                    } else {
+                        toolsShown = true;
+                    }
+                    updateChrome(activity);
+                    applyCrop(activity);
+                }
+            });
+            list.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        }
+        ribbonTabPopup = pop;
+        pop.showAsDropDown(anchor, 0, dp(activity, 2));
+    }
+
     /** Home and Plugins select the ribbon's content; tapping the open tab folds the ribbon away (the arrow does too).
      *  In Play Client mode, tapping Home or Plugins unfolds the play bars directly (and tapping the open tab folds them). */
     private static void onRibbonTab(MainActivity activity, String tab) {
@@ -5540,12 +5636,16 @@ public final class MobileOverlay {
         row.addView(line, lp);
     }
 
-    /** The merged Tools tab: the former Home, Model and Avatar actions, each present only once. */
+    /** The Home ribbon, ordered to match Roblox Studio's Next Gen Home bar:
+     *  Tools & Snap | Insert (Part, +, Edit Script) | Appearance & Model (Material, Color, Group, Lock, Anchor, ...) |
+     *  Panels (Explorer, Properties, Toolbox, Assets, Output, Comments, Zoom To) | Avatar & AI. */
     private static void buildRibbon(MainActivity activity) {
         ribbonCells.clear();
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(dp(activity, 4), dp(activity, 3), dp(activity, 4), dp(activity, 3));
+        // 1. Transform Tools & Snap (Select/Move/Scale/Rotate toggle + Snap grid)
+        ribbonCell(activity, row, "wrench", "Tools", "toolsrow", v -> toggleBottomTools(activity));
         View snap = barCell(activity, "snap", snapSummary(), false, v -> {
             if (playStarting && !playReady) return;   // (Server mode: its own snap)
             snapMode = true;
@@ -5556,25 +5656,15 @@ public final class MobileOverlay {
         snapLp.setMargins(dp(activity, 2), 0, dp(activity, 2), 0);
         row.addView(snap, snapLp);
         ribbonCells.add(new Object[] {snap, "snap"});
-        // The wrench: Select, Move, Scale and Rotate's row at the bottom, shown or put away.
-        ribbonCell(activity, row, "wrench", "Tools", "toolsrow", v -> toggleBottomTools(activity));
         ribbonLine(activity, row);
-        // Explorer, Properties, Output, Zoom To and Insert: the bottom bar's, moved here (2026-11-21) so the bottom
-        // keeps only the tools' row and the view gets that bar's height. Each panel button is lit while it is open.
-        for (int i = 0; i < TABS.length; i++) {
-            final String tab = TABS[i];
-            if ("view".equals(tab)) continue;   // (the place's tab of the top strip is the 3D view)
-            ribbonCell(activity, row, tab, TAB_LABELS[i], "panel:" + tab, v -> onPanelButton(activity, tab));
-        }
-        ribbonCell(activity, row, "zoom", "Zoom To", "zoom", v -> zoomTo(activity));
-        chromeZoom = row.getChildAt(row.getChildCount() - 1);
+        // 2. Insert (Part, Insert Object +, contextual Edit Script)
+        ribbonAct(activity, row, "new", "Part", "parts");
         View insert = insertCell(activity, true);
         LinearLayout.LayoutParams insertLp = new LinearLayout.LayoutParams(dp(activity, 62), -1);
         insertLp.setMargins(dp(activity, 2), 0, dp(activity, 2), 0);
         row.addView(insert, insertLp);
         ribbonCells.add(new Object[] {insert, "insert"});
-        // Contextual Open Script button: shown whenever a single LuaSourceContainer is selected (mobile disables
-        // double-click, so tapping a script in Explorer selects or renames it instead of opening it).
+        // Contextual Open Script button: shown whenever a single LuaSourceContainer is selected.
         ribbonCell(activity, row, "script", "Edit", "openscript", v -> {
             if (playReady || playStarting) return;
             if (!"view".equals(chromeTab)) selectTab(activity, "view");
@@ -5582,37 +5672,38 @@ public final class MobileOverlay {
         });
         row.getChildAt(row.getChildCount() - 1).setVisibility(selScript && !playReady && !playStarting ? View.VISIBLE : View.GONE);
         ribbonLine(activity, row);
-        ribbonAct(activity, row, "new", "Part", "parts");
+        // 3. Appearance & Model (Material, Color, Group, Ungroup, Lock, Anchor)
         ribbonAct(activity, row, "material", "Material", "material");
         ribbonAct(activity, row, "color", "Color", "color");
-        ribbonLine(activity, row);
-        ribbonAct(activity, row, "duplicate", "Duplicate", "duplicate");
-        ribbonAct(activity, row, "delete", "Delete", "delete");
-        ribbonLine(activity, row);
         ribbonAct(activity, row, "group", "Group", "group");
         ribbonAct(activity, row, "ungroup", "Ungroup", "ungroup");
         ribbonAct(activity, row, "lock", "Lock", "lock");
         ribbonAct(activity, row, "anchor", "Anchor", "anchor");
         ribbonLine(activity, row);
+        // 4. Panels (Explorer, Properties, Toolbox, Assets, Output, Comments, Zoom To)
+        ribbonCell(activity, row, "explorer", "Explorer", "panel:explorer", v -> onPanelButton(activity, "explorer"));
+        ribbonCell(activity, row, "properties", "Properties", "panel:properties", v -> onPanelButton(activity, "properties"));
+        ribbonCell(activity, row, "toolbox", "Toolbox", "panel:toolbox", v -> onPanelButton(activity, "toolbox"));
+        ribbonCell(activity, row, "assets", "Assets", "panel:assets", v -> onPanelButton(activity, "assets"));
+        ribbonCell(activity, row, "output", "Output", "panel:output", v -> onPanelButton(activity, "output"));
+        ribbonCell(activity, row, "comments", "Comments", "panel:comments", v -> onPanelButton(activity, "comments"));
+        ribbonCell(activity, row, "zoom", "Zoom To", "zoom", v -> zoomTo(activity));
+        chromeZoom = row.getChildAt(row.getChildCount() - 1);
+        ribbonLine(activity, row);
+        // 5. Edit & Solid Modeling (Duplicate, Delete, Union, Negate, Separate)
+        ribbonAct(activity, row, "duplicate", "Duplicate", "duplicate");
+        ribbonAct(activity, row, "delete", "Delete", "delete");
         ribbonAct(activity, row, "union", "Union", "union");
         ribbonAct(activity, row, "negate", "Negate", "negate");
         ribbonAct(activity, row, "separate", "Separate", "separate");
         ribbonLine(activity, row);
-        // Studio's Toolbox and Asset Manager, each a panel tab like Explorer (lit while open), and in a published place
-        // its Comments (notes pinned in the place, which collaborators see and answer; Team Create's chat was retired).
-        ribbonCell(activity, row, "toolbox", "Toolbox", "panel:toolbox", v -> onPanelButton(activity, "toolbox"));
-        ribbonCell(activity, row, "assets", "Assets", "panel:assets", v -> onPanelButton(activity, "assets"));
-        ribbonCell(activity, row, "comments", "Comments", "panel:comments", v -> onPanelButton(activity, "comments"));
-        ribbonLine(activity, row);
+        // 6. Avatar & AI
         ribbonAct(activity, row, "rig", "R15 Rig", "rig15");
         ribbonAct(activity, row, "rig", "R6 Rig", "rig6");
-        // Studio's Avatar tools: the Animation Editor and Accessory Fitting Tool as panel tabs (lit while open), and
-        // Upload, Studio's "Save to Roblox..." for the selected accessory.
         ribbonCell(activity, row, "animation", "Animation", "panel:animation", v -> onPanelButton(activity, "animation"));
         ribbonCell(activity, row, "accessory", "Accessory", "panel:accessory", v -> onPanelButton(activity, "accessory"));
         ribbonCell(activity, row, "upload", "Upload", "upload", v -> uploadSelection(activity));
         ribbonLine(activity, row);
-        // Studio's AI Assistant, opened as a panel tab (lit while it is open); kept at the far end of the ribbon.
         ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onPanelButton(activity, "assistant"));
         chromeRibbon.removeAllViews();
         chromeRibbon.addView(row, new FrameLayout.LayoutParams(-2, -1));
@@ -6023,14 +6114,25 @@ public final class MobileOverlay {
         boolean view = bars && "view".equals(chromeTab);
         // Room in the row for Stop and Client/Server: Redo, unavailable in a test anyway, steps aside.
         chromeRedo.setVisibility(test ? View.GONE : View.VISIBLE);
-        for (int i = 0; i < RIBBON_TABS.length; i++) {
-            boolean on = shown && RIBBON_TABS[i].equals(ribbonTab);
-            if (restyle(ribbonTabViews[i], on)) {
-                ribbonTabViews[i].setTextColor(on ? C_TAB_TEXT_SELECTED : C_TAB_TEXT);
-                ribbonTabViews[i].setBackground(on ? tabMarker(C_TAB_SELECTED, activity)
+        if (ribbonTabPicker != null) {
+            ribbonTabPicker.setText(ribbonTabLabel(ribbonTab).toUpperCase(java.util.Locale.ROOT) + " ▾");
+            if (restyle(ribbonTabPicker, shown)) {
+                ribbonTabPicker.setTextColor(shown ? C_TAB_TEXT_SELECTED : C_TAB_TEXT);
+                ribbonTabPicker.setBackground(shown ? tabMarker(C_TAB_SELECTED, activity)
                         : new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
             }
-            ribbonTabViews[i].setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
+            ribbonTabPicker.setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
+        } else {
+            for (int i = 0; i < RIBBON_TABS.length; i++) {
+                if (ribbonTabViews[i] == null) continue;
+                boolean on = shown && RIBBON_TABS[i].equals(ribbonTab);
+                if (restyle(ribbonTabViews[i], on)) {
+                    ribbonTabViews[i].setTextColor(on ? C_TAB_TEXT_SELECTED : C_TAB_TEXT);
+                    ribbonTabViews[i].setBackground(on ? tabMarker(C_TAB_SELECTED, activity)
+                            : new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
+                }
+                ribbonTabViews[i].setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
+            }
         }
         boolean plugins = shown && "plugins".equals(ribbonTab);
         if (!shown || plugins) snapMode = false;

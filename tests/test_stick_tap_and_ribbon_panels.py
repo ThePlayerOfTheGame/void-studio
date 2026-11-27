@@ -50,7 +50,9 @@ class SnapZoneTests(unittest.TestCase):
 
 class RibbonPanelsTests(unittest.TestCase):
     def test_panels_zoom_and_insert_are_in_the_home_ribbon(self):
-        self.assertIn('ribbonCell(activity, row, tab, TAB_LABELS[i], "panel:" + tab, v -> onPanelButton(activity, tab));', OVERLAY)
+        self.assertIn('ribbonCell(activity, row, "explorer", "Explorer", "panel:explorer", v -> onPanelButton(activity, "explorer"));', OVERLAY)
+        self.assertIn('ribbonCell(activity, row, "properties", "Properties", "panel:properties", v -> onPanelButton(activity, "properties"));', OVERLAY)
+        self.assertIn('ribbonCell(activity, row, "output", "Output", "panel:output", v -> onPanelButton(activity, "output"));', OVERLAY)
         self.assertIn('ribbonCell(activity, row, "zoom", "Zoom To", "zoom", v -> zoomTo(activity));', OVERLAY)
         self.assertIn('View insert = insertCell(activity, true);', OVERLAY)
 
