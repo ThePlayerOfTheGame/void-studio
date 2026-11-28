@@ -500,7 +500,10 @@ public final class MobileOverlay {
 
     /** UNTIL_EXIT: user intentionally closed Studio (File > Close: go straight to the picker once Studio exits).
      *  Otherwise keep watching even after a mobile-mode place has loaded so an unexpected exit (e.g. Android OOM
-     *  kill 137) prompts to reopen or return to Places instead of leaving a black display behind. */
+     *  kill 137) prompts to reopen or return to Places instead of leaving a black display behind.
+     *  An exit the app asked for (RuntimeService.closedOnPurpose: Home's Close Studio, Repair Void, an account switch)
+     *  is never reported as a crash. And nothing is done while this screen is behind another one: it opened Places
+     *  over Home after Home's Close Studio (and over the repair's progress), so it waits until it is in front again. */
     private static void startStudioWatch(MainActivity activity, boolean untilExit) {
         stopStudioWatch();
         if (signingIn)
@@ -509,8 +512,12 @@ public final class MobileOverlay {
             if (activity.isFinishing() || activity.isDestroyed() || signingIn)
                 return;
             if (!RuntimeService.studioRunning() && !RuntimeService.placePending() && !RuntimeService.studioStarting()) {
+                if (!activity.getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    handler.postDelayed(studioWatch, 2000);   // (acted on once the user is back here)
+                    return;
+                }
                 studioWatch = null;
-                if (!untilExit && enabled) {
+                if (!untilExit && enabled && !RuntimeService.closedOnPurpose()) {
                     int rc = RuntimeService.lastStudioExitCode(activity);
                     if (rc != 0) {
                         showStudioStoppedDialog(activity, rc);
@@ -557,7 +564,10 @@ public final class MobileOverlay {
                 activity.startForegroundService(new Intent(activity, RuntimeService.class)
                         .setAction(RuntimeService.ACTION_OPEN)
                         .putExtra("target", target));
-                startStudioWatch(activity);
+                // As the place picker opens one: this screen again (onNewIntent -> attach), which puts up the
+                // "Opening…" cover and starts the watch; called directly, the dead place's picture stayed up.
+                activity.startActivity(new Intent(activity, MainActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
         }
         b.show();
@@ -736,6 +746,8 @@ public final class MobileOverlay {
 
     private static long lastScriptBackAt;
     private static volatile boolean inputMenuOpen, inputHasSel;
+    /** A Terrain Editor brush is active (the touch plugin's layout says "terrain": true). */
+    private static volatile boolean terrainBrush;
     private static long menuHintUntil;
 
     /** The phone's Back while editing or testing: More sheet, Snap steppers, open panel tabs, open touch menus, and
@@ -937,7 +949,10 @@ public final class MobileOverlay {
             PluginMenus.startWatching(activity);
         else
             PluginMenus.stopWatching();
-        if (!enabled || opening != null)
+        // (Also while a loaded place's Studio runs: coming back from Home re-attaches, and stopping the watch here
+        // left an OOM kill after that on a black screen.)
+        if (!enabled || opening != null || RuntimeService.studioRunning() || RuntimeService.studioStarting()
+                || RuntimeService.placePending())
             startStudioWatch(activity);
         else
             stopStudioWatch();
@@ -2486,7 +2501,11 @@ public final class MobileOverlay {
             // A panel's tab takes the script editor's gestures (a drag scrolls) in a play test too: as one mouse
             // contact there, Properties could not be scrolled.
             boolean hasTool = chromeTool != null && (!"select".equals(chromeTool) || (playReady && chromeClient));
-            boolean boxSelect = "box".equals(chromeTool);
+            // A Terrain Editor brush (the plugin's "terrain": true) takes whole-viewport one-finger drags as Box Select
+            // does (the stroke), and two fingers turn and zoom the camera.
+            terrainBrush = input != null && !playReady
+                    && (input.contains("\"terrain\":true") || input.contains("\"terrain\": true"));
+            boolean boxSelect = "box".equals(chromeTool) || terrainBrush;
             controls.configure(activity, input, inputCrop, base && (camera || panels || editing || panelShown), playReady, chromeClient,
                     hasTool, boxSelect, panels, (editing && !playReady) || tabShown);
             controls.setPluginPanel(pluginPanel != null && !playReady && !tabShown ? pluginCrop : null, pluginBarPx);
@@ -4873,12 +4892,41 @@ public final class MobileOverlay {
         return outputGroupedPref;
     }
 
+    /** The band's height (a fraction of the area under the bars) for the panel in front of it: each its own, so the
+     *  Terrain Editor and the Animation Editor can be tall while Output stays a few lines (one shared height meant
+     *  dragging the divider each time the band's tab changed). Output keeps the "outputDockFrac" it always had. */
+    private static final java.util.Map<String, Float> dockFracs = new java.util.HashMap<>();
+
+    private static String dockFracKey(String panel) {
+        return panel == null || "output".equals(panel) ? "outputDockFrac" : "dockFrac_" + panel;
+    }
+
     private static float outputFrac(Context ctx) {
-        if (outputDockFrac == null) {
-            float saved = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getFloat("outputDockFrac", 0.30f);
-            outputDockFrac = Math.max(0.18f, Math.min(0.62f, saved));
+        String panel = dockShown(ctx);
+        if (panel == null || "output".equals(panel)) {
+            if (outputDockFrac == null) {
+                float saved = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getFloat("outputDockFrac", 0.30f);
+                outputDockFrac = Math.max(0.18f, Math.min(0.62f, saved));
+            }
+            return outputDockFrac;
         }
-        return outputDockFrac;
+        Float frac = dockFracs.get(panel);
+        if (frac == null) {
+            // The editors start taller than Output: the Terrain Editor's tools and brush settings, the Animation
+            // Editor's tracks, in sight without dragging the divider first.
+            float saved = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getFloat(dockFracKey(panel), 0.42f);
+            frac = Math.max(0.18f, Math.min(0.62f, saved));
+            dockFracs.put(panel, frac);
+        }
+        return frac;
+    }
+
+    private static void setOutputFrac(Context ctx, float frac, boolean persist) {
+        String panel = dockShown(ctx);
+        if (panel == null || "output".equals(panel)) outputDockFrac = frac;
+        else dockFracs.put(panel, frac);
+        if (persist)
+            ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putFloat(dockFracKey(panel), frac).apply();
     }
 
     /** The band under the viewport is in use (Output grouped there, the Animation Editor or the Accessory Fitting
@@ -5089,6 +5137,12 @@ public final class MobileOverlay {
             w0 = Math.max(260, Math.min(slotW, Math.round(outArea.width() / (density * 0.98f))));
         } else if ("animation".equals(panel)) {
             w0 = Math.min(slotW, 660);
+        } else if ("terrain".equals(panel)) {
+            // As wide as the phone shows ~2.2x (the size the user picked, 2026-11-28), whatever the split: from the tool
+            // size it followed the 3D view's height, and a taller band made the editor narrower, its text larger and
+            // its tool grid one column fewer.
+            float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
+            w0 = Math.max(260, Math.min(slotW, Math.round(outArea.width() / (density * 0.85f))));
         } else {
             boolean scaledEditor = dockOnly(panel) || "terrain".equals(panel);
             w0 = Math.max(260, Math.min(slotW, scaledEditor ? Math.round(size[0] * dockWidth(panel)) : size[0]));
@@ -5244,10 +5298,9 @@ public final class MobileOverlay {
             return;
         }
         float next = Math.max(0.18f, Math.min(0.62f, outputDragStartFrac - dy / outputDragAreaH));
-        outputDockFrac = next;
+        setOutputFrac(activity, next, up);
         if (up) {
             outputDragging = false;
-            activity.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putFloat("outputDockFrac", next).apply();
             outputWanted = null;
             outputRechecked.clear();
             applyMode(activity);
@@ -5397,6 +5450,23 @@ public final class MobileOverlay {
             out[p++] = dst.left; out[p++] = r2y + drawR2H; out[p++] = dst.width(); out[p++] = r2h - drawR2H;
         }
         return out;
+    }
+
+    /** For StudioInput: where to middle-click in the 3D view (X screen pixels) before a tap on the Terrain Editor
+     *  (ON_BAND: in the band under the place, else the landscape side pane), or null when there is no need.
+     *  Once one of its tools has been turned off, the Terrain Editor turns none on again (its button lights, Studio
+     *  keeps the Select tool, no brush) until the 3D view has had a mouse press: on a desktop the mouse goes back to
+     *  the view in between, a finger never does. A middle click there selects, draws and turns nothing (emulator
+     *  0.746, 2026-11-28: off, middle click, on = the brush again; off, on = nothing, even with focus moved to another
+     *  of Studio's windows). Not while a brush is up: switching tools works then, and its strokes are left clicks. */
+    public static int[] terrainPrimePoint(boolean onBand) {
+        MainActivity activity = themeActivity;
+        int[] v = lastViewportCrop;
+        if (activity == null || v == null || v[2] < 40 || v[3] < 40 || terrainBrush || playReady || playStarting)
+            return null;
+        boolean terrain = onBand ? "terrain".equals(dockShown(activity))
+                : "terrain".equals(paneTab) && paneOn(activity);
+        return terrain ? new int[] {v[0] + v[2] / 2, v[1] + v[3] / 5} : null;
     }
 
     public static int[] outputInput() {

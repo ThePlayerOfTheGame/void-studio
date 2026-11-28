@@ -45,6 +45,34 @@ local NAME = "StudioDroidTouch"
 -- A play test's client or server. The layout is built here too, but only shows when the app asks
 -- (its bars' Tools/tabs in Play): the tools then work on this side of the test.
 local PLAY_DM = not RunService:IsEdit()
+-- The app's requests ("ui", "tabs [...]", "script", "pluginui NAME"...): sent to fill.py over HTTP from the edit
+-- DataModel, one at a time and in order, so they stay out of the user's Output (each one was a "[StudioDroid] ..."
+-- line there). Printed instead, for studiolog.py to read from Studio's log, when fill.py can't be reached (and for
+-- 10 s after, so a dead bridge costs no timeouts) and in a play test, whose client can't make HTTP requests.
+local signalQueue, signalSending, signalPrintUntil = {}, false, 0
+function signal(msg)
+	if PLAY_DM or os.clock() < signalPrintUntil then
+		print("[StudioDroid] " .. msg)
+		return
+	end
+	table.insert(signalQueue, msg)
+	if signalSending then return end
+	signalSending = true
+	task.spawn(function()
+		local http = game:GetService("HttpService")
+		while #signalQueue > 0 do
+			local m = table.remove(signalQueue, 1)
+			local ok = os.clock() >= signalPrintUntil and pcall(function()
+				http:PostAsync("http://127.0.0.1:8791/plugin/signal", m, Enum.HttpContentType.TextPlain, false)
+			end)
+			if not ok then
+				signalPrintUntil = os.clock() + 10
+				print("[StudioDroid] " .. m)
+			end
+		end
+		signalSending = false
+	end)
+end
 
 -- The editor's 3D quality, capped from inside Studio. studiosettings.py lowers EditQualityLevel in the
 -- settings file before Studio starts, but Studio 0.747 no longer keeps it there (a POCO F1 ran at 21,
@@ -818,7 +846,7 @@ local chev = icon("down", 14, "dim")
 chev.LayoutOrder, chev.Parent = 2, place
 -- The place name opens the app's place picker (another place, a new one); without the app, it says where this is.
 onTap(place, function()
-	if fullScreen() then print("[StudioDroid] places") else
+	if fullScreen() then signal("places") else
 		say(game.Name .. (game.PlaceId ~= 0 and ("  ·  place " .. game.PlaceId) or "  ·  not published"), "info")
 	end
 end)
@@ -924,7 +952,7 @@ function play(area)
 	while configuringEditorTouch do task.wait(0.1) end
 	testing = true
 	configuringEditorTouch = true
-	print("[StudioDroid] playstarting")
+	signal("playstarting")
 	drawPlay()
 	-- The test runs the game full-screen: the editor's camera controls must not sit on top of it.
 	if hideCameraControls then hideCameraControls() end
@@ -953,7 +981,7 @@ function play(area)
 		pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
 	end
 	testing = false
-	print("[StudioDroid] playend")
+	signal("playend")
 	drawPlay()
 	editorTouchAttempted, editorDeviceName = false, nil
 	enableEditorTouch()
@@ -987,6 +1015,15 @@ handlesUp = false
 -- Studio's comment cursor is on (the app's Comments tab, through fill.py's "commentcursor"): the Comments plugin takes the next click
 -- in the view, which the camera surface (a full-view button) would swallow, so it is put away until the cursor is off.
 commentCursor = false
+-- A Terrain Editor brush (Draw, Sculpt, Smooth, Flatten, Paint) is active: Studio shows its brush (CoreGui.BrushVisual,
+-- 0.746). One finger is then the brush's (the app routes it as a tool's, two fingers turn and zoom the camera), so the
+-- camera surface steps aside: it took the press, and a stroke turned the camera instead of drawing (2026-11-28).
+terrainBrush = false
+-- The camera surface (one-finger camera drags over the 3D view) is up: camera navigation (no tool picked), and nothing
+-- else wants the view's mouse.
+function surfaceWanted(tool)
+	return appMobile and tool == nil and not testing and not handlesUp and not commentCursor and not terrainBrush
+end
 function selectTool(name, absolute)
 	if name == "none" then name = nil end
 	-- Android sends the desired state, while the plugin's own buttons toggle on a repeated tap.
@@ -1004,7 +1041,7 @@ function selectTool(name, absolute)
 	end
 	currentTool = name
 	dragPartsCache = nil
-	if cameraSurface then cameraSurface.Visible = appMobile and name == nil and not testing and not handlesUp and not commentCursor end
+	if cameraSurface then cameraSurface.Visible = surfaceWanted(name) end
 	for n, b in toolButtons do setOn(b, n == name, "padLine") end
 	if notifyHandles then notifyHandles() end
 end
@@ -1094,7 +1131,7 @@ do
 		if c.Name == "ToolboxTemporaryInsertModel" and RunService:IsEdit() and not testing then
 			insertBegan = os.clock() - 1   -- (a Tool came in just before its temporary model)
 			-- The app shows the place: the insert's questions, and then what it put in, are there.
-			print("[StudioDroid] inserting")
+			signal("inserting")
 		end
 	end)
 	on(Selection.SelectionChanged, function()
@@ -1124,7 +1161,7 @@ do
 			for _, o in list do shown[o] = true end
 			notice("insert", "success", "Inserted", summarize(list), nil, last, list)
 			-- The app shows the place (a Toolbox tap leaves the Toolbox tab up, over the notice and the insert).
-			print("[StudioDroid] inserted")
+			signal("inserted")
 		end)
 	end)
 	end
@@ -1242,7 +1279,7 @@ function fileAction(action, message)
 		-- Studio's own File items can open a panel (Open Configs, the glTF exporter's options): let it stay
 		-- up as the app's plugin screen instead of hiding it as a stray docked panel.
 		if (action:sub(1, 5) == "menu " or action:sub(1, 7) == "export ") and allowPluginWidgets then allowPluginWidgets() end
-		print("[StudioDroid] " .. action)
+		signal(action)
 	end
 	if message then say(message, "info") end
 end
@@ -1348,7 +1385,7 @@ function fileMenuItems()
 			if #Selection:Get() == 0 then say("Select what to export first", "info")
 			else
 				if allowPluginWidgets then allowPluginWidgets() end
-				print("[StudioDroid] export " .. item)
+				signal("export " .. item)
 			end
 		end)
 	end
@@ -1385,7 +1422,7 @@ function fileMenuItems()
 	local function forSelection(label, action)
 		fileItem(label, function()
 			if #Selection:Get() == 0 then say("Select what to " .. label:lower() .. " first", "info")
-			else print("[StudioDroid] qaction " .. action) end
+			else signal("qaction " .. action) end
 		end)
 	end
 	forSelection("Save Selection to Roblox", "publishSelectionToRobloxAction")
@@ -2744,6 +2781,25 @@ on(cameraSurface.InputChanged, function(input)
 		c.Focus += step
 	end
 end)
+if not PLAY_DM then
+	local function terrainCheck()
+		local on = CoreGui:FindFirstChild("BrushVisual") ~= nil
+		if on == terrainBrush then return end
+		terrainBrush = on
+		if on then cameraDrag = nil end
+		cameraSurface.Visible = surfaceWanted(currentTool)
+		if notifyHandles then notifyHandles(0.03, false) end
+	end
+	on(CoreGui.ChildAdded, function(c) if c.Name == "BrushVisual" then task.defer(terrainCheck) end end)
+	on(CoreGui.ChildRemoved, function(c) if c.Name == "BrushVisual" then task.defer(terrainCheck) end end)
+	-- (And now and then: the brush's folder could be named after it was put in CoreGui.)
+	task.spawn(function()
+		while alive do
+			terrainCheck()
+			task.wait(1)
+		end
+	end)
+end
 on(UIS.InputEnded, function(input)
 	if cameraDrag and (input == cameraDrag.input or
 		(not cameraDrag.input and input.UserInputType == Enum.UserInputType.MouseButton1)) then cameraDrag = nil end
@@ -3269,6 +3325,7 @@ function editLayout(prev)
 		local layout = table.clone(prev)
 		layout.grips = active and handleGrips(vs) or {}
 		layout.snaps = active and touchSnaps(vs) or {}
+		layout.terrain = active and terrainBrush
 		return layout
 	end
 	local blocks = {}
@@ -3300,7 +3357,7 @@ function editLayout(prev)
 	return { mode = "edit", screen = { vs.X, vs.Y }, camera = active, scale = scaler.Scale,
 		stick = stick.Visible and not menuOpen and rect(stick) or { 0, 0, 0, 0 }, jump = { 0, 0, 0, 0 },
 		blocks = blocks, grips = grips, snaps = active and touchSnaps(vs) or {},
-		menu = menuOpen, sel = #Selection:Get() > 0 }
+		menu = menuOpen, sel = #Selection:Get() > 0, terrain = active and terrainBrush }
 end
 if not PLAY_DM then task.spawn(function()
 	local http = game:GetService("HttpService")
@@ -3322,7 +3379,7 @@ if not PLAY_DM then task.spawn(function()
 		lastHandleSig = #layout.grips > 0 and handlesState() or nil
 		if (#layout.grips > 0) ~= handlesUp then
 			handlesUp = #layout.grips > 0
-			cameraSurface.Visible = appMobile and currentTool == nil and not testing and not handlesUp and not commentCursor
+			cameraSurface.Visible = surfaceWanted(currentTool)
 			if handlesUp then cameraDrag = nil end
 		end
 		local body = http:JSONEncode(layout)
@@ -3494,7 +3551,7 @@ function setTab()
 	if drawSelection then drawSelection() end
 	drawTabs("view")
 	cameraDrag = nil
-	cameraSurface.Visible = appMobile and currentTool == nil and not testing and not handlesUp and not commentCursor
+	cameraSurface.Visible = surfaceWanted(currentTool)
 	stick.Visible = appMobile and not testing
 	releaseStick()
 	camPad.Visible = true
@@ -3530,7 +3587,7 @@ function relayout()
 	stick.Position = UDim2.fromOffset(left + 16, bottom - 16 - 88)
 	cameraSurface.Position = UDim2.fromOffset(left, top)
 	cameraSurface.Size = UDim2.fromOffset(w - left, math.max(0, bottom - top))
-	cameraSurface.Visible = appMobile and currentTool == nil and not testing and not handlesUp and not commentCursor
+	cameraSurface.Visible = surfaceWanted(currentTool)
 	-- View controls live in the top bar; keep the remaining overlays limited to selection feedback and toast.
 	toolPill.AnchorPoint, toolPill.Position = Vector2.zero, UDim2.fromOffset(0, 0)
 	-- Top left, not over the thumbstick: the selection's name and its Duplicate/Delete actions.
@@ -3874,7 +3931,7 @@ function mount()
 	-- before the touch layout is drawn, and Studio's desktop UI must not flash in between.
 	-- (Not from a test's DMs: the helper reads "ui" as the editor being back.)
 	task.delay(0.3, function()
-		if gui.Parent and not PLAY_DM then print("[StudioDroid] ui") end
+		if gui.Parent and not PLAY_DM then signal("ui") end
 	end)
 end
 
@@ -4801,7 +4858,7 @@ elseif plugin then
 		scaleWidget(g, true, function()
 			if shownWidget ~= g then return end
 			local title = g.Title ~= "" and g.Title or g.Name
-			print("[StudioDroid] pluginui " .. title:gsub("[\r\n]", " "))
+			signal("pluginui " .. title:gsub("[\r\n]", " "))
 		end)
 	end
 	local function hideWidget(g)
@@ -4816,7 +4873,7 @@ elseif plugin then
 		on(g:GetPropertyChangedSignal("Enabled"), function()
 			if g == shownWidget and not g.Enabled then
 				shownWidget = nil
-				print("[StudioDroid] pluginui0")
+				signal("pluginui0")
 			end
 			hideWidget(g)
 		end)
@@ -4867,7 +4924,7 @@ elseif plugin then
 		if show and not gui.Parent then mount()
 		elseif not show and gui.Parent then
 			gui.Parent = nil
-			print("[StudioDroid] ui0")
+			signal("ui0")
 		end
 		-- The app draws the bars around the picture in mobile mode (Studio's tabs and transform tools), so
 		-- this layout keeps only its panels and the View overlays.
@@ -5088,7 +5145,7 @@ elseif plugin then
 			if ok and cursorOn ~= commentCursor then
 				commentCursor = cursorOn
 				if cameraSurface then
-					cameraSurface.Visible = appMobile and currentTool == nil and not testing and not handlesUp and not commentCursor
+					cameraSurface.Visible = surfaceWanted(currentTool)
 				end
 			end
 			local textMode = ok and tonumber(body:match("\ntextsize (%d)")) or nil
@@ -5206,7 +5263,7 @@ elseif plugin then
 	-- A script open in Studio's editor: the app shows the editor instead of the 3D view (fill.py follows
 	-- these lines in Studio's log).
 	local function reportScript()
-		print("[StudioDroid] " .. (StudioService.ActiveScript and "script" or "noscript"))
+		signal((StudioService.ActiveScript and "script" or "noscript"))
 	end
 	on(StudioService:GetPropertyChangedSignal("ActiveScript"), reportScript)
 	if StudioService.ActiveScript then reportScript() end
@@ -5279,7 +5336,7 @@ elseif plugin then
 			local text = http:JSONEncode(list)
 			if text ~= lastTabs then
 				lastTabs = text
-				print("[StudioDroid] tabs " .. text)
+				signal("tabs " .. text)
 			end
 		end
 		local function tabsChanged() task.defer(reportTabs) end

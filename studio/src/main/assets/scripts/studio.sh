@@ -804,13 +804,20 @@ close)
     $WINE "$STUDIOWIN" close
     exit 0
     ;;
+stop)
+    # Studio did not close when asked (its save prompt, which nobody sees from Home, or a hang): the whole Wine
+    # session ends. Killing only the app's process for "run" left RobloxStudioBeta.exe running (1+ GB) while the
+    # app said Studio was closed (emulator, 2026-11-28).
+    $WINESERVER -k 2>/dev/null
+    exit 0
+    ;;
 align)
     # Mobile mode: put Studio's 3D view under the touch editor's view box.
     # Args: box x y w h and the overlay's size, in Android pixels (scaled here to X pixels).
     exec python3 /opt/studio-droid/scripts/align.py "${@:2}"
     ;;
 *)
-    echo "usage: studio.sh install | run [file|link] | link URI | align X Y W H VIEW_W VIEW_H" >&2
+    echo "usage: studio.sh install | run [file|link] | link URI | close | stop | align X Y W H VIEW_W VIEW_H" >&2
     exit 2
     ;;
 esac

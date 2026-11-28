@@ -19,6 +19,16 @@ def studio_log(path):
         return False
 
 
+# One of the touch plugin's requests (after "[StudioDroid] " in the log, or posted to fill.py's /plugin/signal).
+SIGNAL = rb'((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export|tabs|qaction) [^\r\n]+|\w+)'
+
+
+def plugin_signal(text):
+    """A request the plugin posted (/plugin/signal) as the log reader returns it, or None when it is not one."""
+    m = re.fullmatch(SIGNAL, text.strip())
+    return m.group(1) if m else None
+
+
 class StudioLog:
     """Requests the touch plugin prints ("[StudioDroid] places"): Studio writes its output to its log."""
     def __init__(self):
@@ -59,7 +69,7 @@ class StudioLog:
         self.pos += len(data)
         # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
         # File > NAME through Studio's menu ("menu NAME", "export NAME") carries the item's name.
-        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export|tabs|qaction) [^\r\n]+|\w+)', data)
+        events = re.findall(rb'\[StudioDroid\] ' + SIGNAL, data)
         # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
         # auth code arriving). Studio's page turns white from here until the app leaves it.
         if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):

@@ -842,8 +842,19 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                         // Luau panels (Toolbox, Asset Manager, Comments, Explorer, Terrain Editor) drop short
                         // hover+down+up bursts when Studio runs at 8-10 FPS; pace press and release across a frame.
                         final float cx = p[0], cy = p[1];
-                        handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_LEFT, true, false), 10);
-                        handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_LEFT, false, false), 95);
+                        // The Terrain Editor turns a tool back on only after a press in the 3D view: a middle click
+                        // there first (MobileOverlay.terrainPrimePoint), then the tap.
+                        final int[] prime = paneGesture ? MobileOverlay.terrainPrimePoint(lastTapOutput) : null;
+                        long at = 10;
+                        if (prime != null) {
+                            view.sendMouseEvent(prime[0], prime[1], InputStub.BUTTON_UNDEFINED, false, false);
+                            handler.postDelayed(() -> view.sendMouseEvent(prime[0], prime[1], InputStub.BUTTON_MIDDLE, true, false), 30);
+                            handler.postDelayed(() -> view.sendMouseEvent(prime[0], prime[1], InputStub.BUTTON_MIDDLE, false, false), 90);
+                            handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_UNDEFINED, false, false), 130);
+                            at = 170;
+                        }
+                        handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_LEFT, true, false), at);
+                        handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_LEFT, false, false), at + 85);
                         // A panel's tab (Properties, Explorer, Assistant...): the keyboard only when the tap put the
                         // focus on a text field, as Studio reports it (TextFieldKeyboard).
                         TextFieldKeyboard.checkAfterTap(activity, 220);

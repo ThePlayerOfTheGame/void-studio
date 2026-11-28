@@ -83,6 +83,16 @@ public class RuntimeService extends Service {
         return lastTarget;
     }
 
+    /** When the app last asked Studio to close (Home's Close Studio, Repair Void, an account switch, Studio Settings'
+     *  apply, File > Close), uptime ms; 0 since Studio last started. */
+    private static volatile long closeRequestedAt;
+
+    /** Studio's last exit was asked for (within 2 minutes of the request), not a crash or Android's OOM kill. */
+    public static boolean closedOnPurpose() {
+        long at = closeRequestedAt;
+        return at != 0 && android.os.SystemClock.uptimeMillis() - at < 120_000;
+    }
+
     /** Exit code of the last RobloxStudioBeta.exe run (written by studio.sh), or -1 if unknown. */
     public static int lastStudioExitCode(Context ctx) {
         File f = new File(XServerService.tmpDir(ctx), "studio-droid-exit");
@@ -173,8 +183,7 @@ public class RuntimeService extends Service {
                         Log.i(TAG, "closed the current Studio session before opening " + target);
                     } else {
                         Log.w(TAG, "Studio did not close cleanly; terminating the old session before opening " + target);
-                        running.destroyForcibly();
-                        running.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+                        stopSession(running);
                     }
                     synchronized (RuntimeService.class) {
                         if (studio == running)
@@ -204,10 +213,8 @@ public class RuntimeService extends Service {
                         .redirectOutput(Runtime.logFile(this, "close")).start();
                 if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
                     closer.destroyForcibly();
-                if (!running.waitFor(35, java.util.concurrent.TimeUnit.SECONDS)) {
-                    running.destroyForcibly();
-                    running.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
-                }
+                if (!running.waitFor(35, java.util.concurrent.TimeUnit.SECONDS))
+                    stopSession(running);
             } catch (IOException | InterruptedException e) {
                 Log.e(TAG, "cannot close Studio", e);
             }
@@ -216,6 +223,20 @@ public class RuntimeService extends Service {
                     studio = null;
             }
         }, "close Studio").start();
+    }
+
+    /** Studio did not close when asked: its Wine session ended (studio.sh stop), then the launcher's process. Killing
+     *  only that process left RobloxStudioBeta.exe running behind PRoot (its save prompt up, 1+ GB) while the app
+     *  said Studio was closed (emulator, 2026-11-28). */
+    private void stopSession(Process running) throws IOException, InterruptedException {
+        Process stopper = Runtime.script(this, false, "studio.sh", "stop")
+                .redirectOutput(Runtime.logFile(this, "close")).start();
+        if (!stopper.waitFor(15, java.util.concurrent.TimeUnit.SECONDS))
+            stopper.destroyForcibly();
+        if (!running.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
+            running.destroyForcibly();
+            running.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+        }
     }
 
     /** Request Studio's own close, without a timeout that could discard unsaved changes or ignore Cancel. */
@@ -273,10 +294,13 @@ public class RuntimeService extends Service {
         }
         else if (ACTION_LINK.equals(action))
             passLink(intent.getStringExtra("uri"));
-        else if (ACTION_CLOSE.equals(action))
+        else if (ACTION_CLOSE.equals(action)) {
+            closeRequestedAt = android.os.SystemClock.uptimeMillis();
             closeStudio();
-        else if (ACTION_CLOSE_PLACE.equals(action))
+        } else if (ACTION_CLOSE_PLACE.equals(action)) {
+            closeRequestedAt = android.os.SystemClock.uptimeMillis();
             closePlace();
+        }
         else if (ACTION_OPEN.equals(action))
             open(intent.getStringExtra("target"));
         return START_NOT_STICKY;
@@ -455,6 +479,7 @@ public class RuntimeService extends Service {
             return;
         if (arg != null && !arg.isEmpty())
             lastTarget = arg;
+        closeRequestedAt = 0;
         Log.i(TAG, "starting Studio with " + (arg == null ? "no place" : arg));
         startForegroundService(new Intent(this, XServerService.class));
         try {

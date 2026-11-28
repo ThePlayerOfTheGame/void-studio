@@ -566,6 +566,8 @@ class Controls:
             layout['menu'] = True
         if body.get('sel') is True:
             layout['sel'] = True
+        if body.get('terrain') is True:
+            layout['terrain'] = True   # a Terrain Editor brush is active: one finger draws, two turn the camera
         if body.get('rest'):
             layout['rest'] = numbers(body['rest'], 4, 32768)
         if not math.isfinite(layout['scale']):

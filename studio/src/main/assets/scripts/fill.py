@@ -26,7 +26,11 @@ import xlib  # noqa: E402
 from controlbridge import Controls, panel_call  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
 import pluginicons  # noqa: E402
-from studiolog import LOGS, SIGNIN, StudioLog  # noqa: E402
+from studiolog import LOGS, SIGNIN, StudioLog, plugin_signal  # noqa: E402
+import collections  # noqa: E402
+# The touch plugin's requests posted to /plugin/signal (instead of printed into Studio's Output, where the log reader
+# found them): taken by the main loop with the log's own, in the order they came.
+PLUGIN_SIGNALS = collections.deque(maxlen=256)
 from studiodialogs import LARGE_DIALOG, DialogMirror, dialog_crop, placed  # noqa: E402
 from webview2 import start_reaper  # noqa: E402
 from appcommands import COMMAND, request, read_command, take_command, write_command, clear_command, plugin_command  # noqa: E402
@@ -1465,6 +1469,23 @@ class ModeHandler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if self.path == '/plugin/signal':
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 65536:
+                    raise ValueError('invalid length')
+                what = plugin_signal(self.rfile.read(length))
+                if what is None:
+                    raise ValueError('not a request')
+            except (OSError, ValueError):
+                self.send_error(400)
+                return
+            PLUGIN_SIGNALS.append(what)
+            MAIN_WAKE.set()
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path == '/editor/tracklist':
             # The Animation Editor's picture while the app's band holds it ("x y w h"), or empty once it doesn't:
             # its track list widened so its name and "..." menu show (tracklist.py).
@@ -2833,6 +2854,8 @@ def main():
         if not size or not win:
             continue
         events = log.poll()
+        while PLUGIN_SIGNALS:
+            events.append(PLUGIN_SIGNALS.popleft())
         if log.path != log_path:
             log_path, ui = log.path, False
             PANEL_TAB[0] = False   # a new Studio: no panel tab of the last one's (its popups were asked every second)
