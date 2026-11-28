@@ -7,6 +7,7 @@ import player.studiodroid.runtime.RuntimeService;
 import player.studiodroid.ui.StudioTheme;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -173,21 +174,26 @@ public class ExperienceSettingsActivity extends Activity {
         load();
     }
 
+    private void returnToStudio() {
+        startActivity(new android.content.Intent(this, com.termux.x11.MainActivity.class)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        finish();
+    }
+
     @Override
     public void onBackPressed() {
         if (dirty() && !saving) {
-            PopupMenu ask = new PopupMenu(this, title);
-            ask.getMenu().add(0, 1, 0, "Save changes");
-            ask.getMenu().add(0, 2, 1, "Discard changes");
-            ask.setOnMenuItemClickListener(m -> {
-                if (m.getItemId() == 1) save();
-                else finish();
-                return true;
-            });
-            ask.show();
+            new AlertDialog.Builder(this)
+                    .setTitle("Unsaved changes")
+                    .setMessage("Save your changes before leaving?")
+                    .setPositiveButton("Save", (d, w) -> save(true))
+                    .setNegativeButton("Discard", (d, w) -> returnToStudio())
+                    .setNeutralButton("Cancel", null)
+                    .show();
             return;
         }
-        finish();
+        returnToStudio();
     }
 
     @Override
@@ -235,6 +241,10 @@ public class ExperienceSettingsActivity extends Activity {
     }
 
     private void save() {
+        save(false);
+    }
+
+    private void save(boolean finishAfter) {
         if (saving || edited == null)
             return;
         JSONObject changes = changes();
@@ -277,10 +287,15 @@ public class ExperienceSettingsActivity extends Activity {
                 } catch (JSONException e) {
                     problem = "Couldn't save. Check the connection and try again.";
                 }
-                if (problem == null)
+                if (problem == null) {
                     Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show();
-                else
+                    if (finishAfter) {
+                        finish();
+                        return;
+                    }
+                } else {
                     Toast.makeText(this, problem, Toast.LENGTH_LONG).show();
+                }
                 draw();
             });
         });
@@ -307,7 +322,9 @@ public class ExperienceSettingsActivity extends Activity {
     }
 
     private static boolean same(Object a, Object b) {
-        if (a == null || a == JSONObject.NULL) return b == null || b == JSONObject.NULL;
+        boolean aEmpty = a == null || a == JSONObject.NULL || "".equals(a);
+        boolean bEmpty = b == null || b == JSONObject.NULL || "".equals(b);
+        if (aEmpty || bEmpty) return aEmpty && bEmpty;
         if (a instanceof Number && b instanceof Number) return ((Number) a).doubleValue() == ((Number) b).doubleValue();
         return Objects.equals(String.valueOf(a), String.valueOf(b));
     }
@@ -355,7 +372,8 @@ public class ExperienceSettingsActivity extends Activity {
             body.addView(note("Loading the experience settings…", DIM));
             return;
         }
-        title.setText(edited.optString("name", "Experience Settings"));
+        String expName = edited.optString("name", "").trim();
+        title.setText(expName.isEmpty() || "null".equals(expName) ? "Experience Settings" : edited.optString("name"));
         switch (tab) {
             case "audience": drawAudience(); break;
             case "avatar": drawAvatar(); break;
@@ -386,10 +404,11 @@ public class ExperienceSettingsActivity extends Activity {
     }
 
     private void drawSave() {
-        boolean can = edited != null && !saving;
+        boolean can = edited != null && !saving && dirty();
         save.setText(saving ? "Saving…" : "Save");
         save.setEnabled(can);
-        save.setTextColor(can ? TEXT : DIM);
+        save.setAlpha(can || saving ? 1f : 0.6f);
+        save.setTextColor(can ? Color.WHITE : DIM);
         save.setBackground(round(can ? ACCENT : RAISE, px(8), 0));
     }
 
@@ -505,6 +524,10 @@ public class ExperienceSettingsActivity extends Activity {
             edited.put(key, value);
         } catch (JSONException ignored) {
         }
+        if ("name".equals(key)) {
+            String n = value == null ? "" : String.valueOf(value).trim();
+            title.setText(n.isEmpty() || "null".equals(n) ? "Experience Settings" : String.valueOf(value));
+        }
         drawSave();
     }
 
@@ -599,7 +622,7 @@ public class ExperienceSettingsActivity extends Activity {
         String now = edited.optString(key);
         for (int i = 0; i < values.length; i++) {
             boolean on = values[i].equals(now);
-            TextView b = text(labels[i], 13.5f, on ? TEXT : TEXT2, on);
+            TextView b = text(labels[i], 13.5f, on ? Color.WHITE : TEXT2, on);
             b.setGravity(Gravity.CENTER);
             b.setBackground(on ? round(ACCENT, px(6), 0) : pressable());
             String value = values[i];
@@ -667,7 +690,7 @@ public class ExperienceSettingsActivity extends Activity {
     }
 
     private TextView button(String s, boolean primary) {
-        TextView b = text(s, 15, TEXT, true);
+        TextView b = text(s, 15, primary ? Color.WHITE : TEXT, true);
         b.setGravity(Gravity.CENTER);
         b.setBackground(round(primary ? ACCENT : RAISE, px(10), 0));
         return b;

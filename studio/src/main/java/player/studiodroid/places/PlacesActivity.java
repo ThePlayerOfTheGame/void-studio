@@ -144,16 +144,30 @@ public class PlacesActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        active = true;
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        StudioTheme.syncPending(this);
         // The theme or offline mode was changed elsewhere (File menu / Studio Settings) while behind.
         if (builtDark != StudioTheme.dark(this) || offlineMode != Runtime.offlineMode(this))
             recreate();
     }
 
     @Override
+    protected void onStop() {
+        active = false;
+        super.onStop();
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        StudioTheme.syncPending(this);
         applyTheme();
         active = true;
         offlineMode = Runtime.offlineMode(this);
@@ -185,10 +199,9 @@ public class PlacesActivity extends Activity {
         subtitle = text(offlineMode ? "Offline mode  •  Local files" : "", 12, TEXT2, false);
         subtitle.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         subtitle.setPadding(0, 0, px(12), 0);
-        // The account: switch between the accounts Studio is signed in with, or toggle offline mode when offline.
+        // The account: switch between the accounts Studio is signed in with.
         subtitle.setOnClickListener(v -> {
-            if (offlineMode) toggleOfflineMode(false);
-            else showAccounts(v);
+            if (!offlineMode) showAccounts(v);
         });
         fileBar.addView(subtitle, new LinearLayout.LayoutParams(-2, -1));
         root.addView(fileBar, new LinearLayout.LayoutParams(-1, px(32)));
@@ -316,6 +329,9 @@ public class PlacesActivity extends Activity {
         Log.i(TAG, "places: back, studio running " + RuntimeService.studioRunning() + ", at home " + MobileOverlay.atHome);
         if (!RuntimeService.studioRunning() || (MobileOverlay.atHome && MobileOverlay.opening == null))
             startActivity(new Intent(this, HomeActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        else
+            startActivity(new Intent(this, com.termux.x11.MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         finish();
     }
 
@@ -801,7 +817,7 @@ public class PlacesActivity extends Activity {
             signIn.setText("Sign in to Roblox");
             signIn.setAllCaps(false);
             signIn.setTextSize(16);
-            signIn.setTextColor(TEXT);
+            signIn.setTextColor(Color.WHITE);
             signIn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             signIn.setBackground(round(ACCENT, px(10), 0));
             signIn.setOnClickListener(v -> {
@@ -1005,7 +1021,7 @@ public class PlacesActivity extends Activity {
             if (offlineMode) {
                 List<JSONObject> templates = filtered(data == null ? null : data.optJSONArray("templates"));
                 if (!templates.isEmpty() && search.getText().length() == 0) {
-                    list.addView(heading("Cached Templates", null, () -> goTo("templates")));
+                    list.addView(heading("Templates", null, () -> goTo("templates")));
                     list.addView(cardRow(templates, true));
                 }
             }
@@ -1132,15 +1148,15 @@ public class PlacesActivity extends Activity {
         FrameLayout plus = new FrameLayout(this);
         plus.setBackground(round(ACCENT, px(12), 0));
         if (StudioLook.icon(this, "Standard/Plus") != null) {
-            ImageView p = iconView("Standard/Plus", 14, TEXT);
+            ImageView p = iconView("Standard/Plus", 14, Color.WHITE);
             plus.addView(p, new FrameLayout.LayoutParams(px(14), px(14), Gravity.CENTER));
         } else {
-            TextView p = text("+", 17, TEXT, true);
+            TextView p = text("+", 17, Color.WHITE, true);
             p.setGravity(Gravity.CENTER);
             plus.addView(p, new FrameLayout.LayoutParams(-1, -1));
         }
         create.addView(plus, new LinearLayout.LayoutParams(px(24), px(24)));
-        TextView label = text(offlineMode ? "New Local File" : "New Experience", 15, TEXT, true);
+        TextView label = text(offlineMode ? "New File" : "New Experience", 15, TEXT, true);
         label.setPadding(px(14), 0, 0, 0);
         create.addView(label);
         create.setOnClickListener(v -> { showDrawer(false); createPlace(v); });
@@ -1151,7 +1167,7 @@ public class PlacesActivity extends Activity {
             drawerItems.addView(drawerHeading("Offline mode"));
             drawerItems.addView(drawerItem(null, "\u2630", "Local Files", "files"));
             if (data != null && data.optJSONArray("templates") != null && data.optJSONArray("templates").length() > 0)
-                drawerItems.addView(drawerItem("Medium/Template|Large/TemplateFill", "\u25a4", "Cached Templates", "templates"));
+                drawerItems.addView(drawerItem("Medium/Template|Large/TemplateFill", "\u25a4", "Templates", "templates"));
             View onlineRow = drawerItem(null, "\u21bb", "Switch to Online Mode", "online");
             onlineRow.setOnClickListener(v -> { showDrawer(false); toggleOfflineMode(false); });
             drawerItems.addView(onlineRow);
@@ -1391,9 +1407,15 @@ public class PlacesActivity extends Activity {
                 menu.dismiss();
                 PopupMenu places = new PopupMenu(this, anchor);
                 List<long[]> ids = new ArrayList<>();
+                long rootPlaceId = item.optLong("rootPlaceId");
                 if (result == null || result.length() == 0) {
-                    places.getMenu().add(0, 0, 0, "Open " + item.optString("name"));
-                    ids.add(new long[] {item.optLong("rootPlaceId")});
+                    if (rootPlaceId > 0) {
+                        places.getMenu().add(0, 0, 0, "Open " + item.optString("name"));
+                        ids.add(new long[] {rootPlaceId});
+                    } else {
+                        places.getMenu().add(0, 0, 0, "Couldn't load places").setEnabled(false);
+                        ids.add(new long[] {0});
+                    }
                 } else {
                     for (int k = 0; k < result.length(); k++) {
                         JSONObject pl = result.optJSONObject(k);
@@ -1439,7 +1461,7 @@ public class PlacesActivity extends Activity {
 
     private View newFileRow() {
         LinearLayout row = row(px(56));
-        TextView plus = text("+", 24, TEXT, true);
+        TextView plus = text("+", 24, Color.WHITE, true);
         plus.setGravity(Gravity.CENTER);
         plus.setBackground(round(ACCENT, px(6), 0));
         row.addView(plus, new LinearLayout.LayoutParams(px(40), px(40)));
@@ -1474,8 +1496,8 @@ public class PlacesActivity extends Activity {
                     finish();
                 })
                 .separator()
-                .item("New", "Ctrl+N", () -> createPlace(null))
-                .item("Open from File", "Ctrl+O", () -> startActivity(new Intent(this, FilePickerActivity.class)
+                .item("New", null, () -> createPlace(null))
+                .item("Open from File", null, () -> startActivity(new Intent(this, FilePickerActivity.class)
                         .putExtra(FilePickerActivity.EXTRA_ACTION, "openfile")));
         if (!offlineMode)
             menu.item("Open from Roblox", null, () -> goTo("mine"));
@@ -1487,7 +1509,7 @@ public class PlacesActivity extends Activity {
             menu.item("Cache assets for offline", null, this::cacheAssetsForOffline);
         menu.item(offlineMode ? "Refresh local files" : "Refresh places", null, this::load)
                 .separator()
-                .item("Studio Settings", "Alt+S", () -> startActivity(new Intent(this, StudioSettingsActivity.class)))
+                .item("Studio Settings", null, () -> startActivity(new Intent(this, StudioSettingsActivity.class)))
                 .choice("Theme", new String[] {"Auto", "Light", "Dark"}, Math.max(0, chosen), i -> {
                     StudioTheme.choose(this, choices[i]);
                     if (builtDark != StudioTheme.dark(this))
@@ -1546,7 +1568,7 @@ public class PlacesActivity extends Activity {
                 return;
             }
         } else {
-            if (target.endsWith("MIC-DEV.rbxl") && !refreshing) {
+            if (target != null && target.endsWith("MIC-DEV.rbxl") && !refreshing) {
                 refreshing = true;
                 pool.execute(() -> {
                     run("refresh");   // latest cloud save, without a Team Create session
@@ -1558,10 +1580,30 @@ public class PlacesActivity extends Activity {
                 return;
             }
             if (!MobileOverlay.credentialsPresent(this)) {
-                // A cached list can outlive a sign-out. Do not wait on a place that Studio cannot open.
-                MobileOverlay.beginSignIn(this);
-                startActivity(new Intent(this, com.termux.x11.MainActivity.class));
-                finish();
+                // Studio in online mode refuses to open even local files without credentials and
+                // sits on its Login Page behind the loading cover. Prompt for sign-in (or Offline
+                // mode for local files) instead of waiting forever.
+                boolean cloud = target != null && target.startsWith("roblox-studio:");
+                if (cloud) {
+                    MobileOverlay.beginSignIn(this);
+                    startActivity(new Intent(this, com.termux.x11.MainActivity.class));
+                    finish();
+                } else {
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle("Sign in required")
+                            .setMessage("Roblox Studio requires a Roblox account to open places while online. Sign in, or switch to Offline mode to open local files without an account.")
+                            .setPositiveButton("Sign in", (d, w) -> {
+                                MobileOverlay.beginSignIn(this);
+                                startActivity(new Intent(this, com.termux.x11.MainActivity.class));
+                                finish();
+                            })
+                            .setNeutralButton("Use Offline mode", (d, w) -> {
+                                toggleOfflineMode(true);
+                                open(target, name, icon, creator);
+                            })
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                }
                 return;
             }
         }

@@ -160,7 +160,7 @@ class StudioMenuPopupTests(unittest.TestCase):
         self.assertIn('enabled = 0;', im)
         inp = (ROOT / 'studio/src/main/java/player/studiodroid/input/StudioInput.java').read_text()
         start = inp.index('if (keyboardOnTap) {')
-        tap = inp[start:inp.index('TextFieldKeyboard.checkAfterTap(activity, 150);', start)]
+        tap = inp[start:inp.index('TextFieldKeyboard.checkAfterTap(activity, 220);', start)]
         self.assertIn('popupat ', tap)
         self.assertIn('KEYCODE_ENTER', tap)
 

@@ -353,6 +353,12 @@ struct Renderer {
         GLuint program, pos, coords;
         GLint rect, radius;
     } roundedProgram[2]{};
+    // Sharp-bilinear regions: crisp upscaling for magnified UI panels (keeps texel centers sharp while
+    // antialiasing only the 1-screen-pixel boundary between texels). [0] rgba, [1] bgra.
+    struct {
+        GLuint program, pos, coords;
+        GLint texSize, texScale;
+    } sharpProgram[2]{};
 
     EGLint configAttribs[13] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
@@ -407,6 +413,7 @@ struct Renderer {
     void reportViewport(int dstX, int dstY, int dstW, int dstH, float left, float top, float width, float height);
     void drawRegion(GLuint id, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint8_t flip);
     bool drawRoundedRegion(float u0, float v0, float u1, float v1, uint8_t flip, int x, int y, int w, int h, int radius);
+    bool drawSharpRegion(float u0, float v0, float u1, float v1, uint8_t flip, float texW, float texH, float scaleX, float scaleY);
     void drawCursor(float displayWidth, float displayHeight, float sourceLeft, float sourceTop, float cursorX, float cursorY);
 };
 #endif

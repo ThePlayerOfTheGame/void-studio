@@ -226,7 +226,7 @@ class MobileDisplayTests(unittest.TestCase):
     def test_camera_zoom_accumulates_without_overwriting_toolbar_commands(self):
         with patch.object(fill, 'CAMERA_ZOOM', 0.0), \
                 patch.object(fill, 'read_command', lambda: 'tool:move'), \
-                patch.object(fill, 'clear_command') as clear:
+                patch.object(fill, 'take_command', side_effect=lambda: 'tool:move') as clear:
             server = fill.ThreadingHTTPServer(('127.0.0.1', 0), fill.ModeHandler)
             thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -257,7 +257,7 @@ class MobileDisplayTests(unittest.TestCase):
                 patch.object(fill, 'TOOL_WINDOW', {'size': (400, 700)}), \
                 patch.object(fill, 'CAMERA_ZOOM', 0.0), \
                 patch.object(fill, 'read_command', lambda: command[0]), \
-                patch.object(fill, 'clear_command') as clear:
+                patch.object(fill, 'take_command', side_effect=lambda: command[0]) as clear:
             server = fill.ThreadingHTTPServer(('127.0.0.1', 0), fill.ModeHandler)
             thread = fill.threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -358,6 +358,17 @@ class DialogMirrorTests(unittest.TestCase):
         # Its page keeps the 720 x 480 its plugin fixed whatever Qt does (emulator, 2026-11-15): never dialogscale.
         info = {'hwnd': 262270, 'settings': True, 'tab': 'assistant'}
         self.assertIsNone(studiodialogs.scale_command(info, 728, 518, (2112, 1650), (900, 1400, 20)))
+
+    def test_a_large_message_box_is_not_made_the_areas_shape(self):
+        # Emulator, 2026-11-27: Script Sync's "Sync a folder" message (large, with a picture) was laid out phone-tall,
+        # mostly empty, with small text. A message gets the larger font; a large window still the area's shape.
+        message = {'hwnd': 5, 'qclass': 'RbxQt::PopupMessageBox'}
+        command = studiodialogs.scale_command(message, 500, 420, (3776, 1380), (558, 1362, 20))
+        self.assertTrue(command.startswith('dialogscale 5 30 '), command)
+        self.assertEqual(len(command.split()), 5)
+        window_ = {'hwnd': 6, 'qclass': 'QDialog'}
+        self.assertEqual(studiodialogs.scale_command(window_, 500, 420, (3776, 1380), (558, 1362, 20)),
+                         'dialogscale 6 20 558 1362 558 1362')
 
     def test_press_without_invoke_clicks_the_button(self):
         mirror = studiodialogs.DialogMirror(display=lambda: clicks)

@@ -174,22 +174,22 @@ public class HomeActivity extends Activity {
         stepLine.setPadding(0, dp(4), 0, 0);
         stepLine.setLineSpacing(0, 1.15f);
         statusBlock.addView(stepLine, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout barRow = new LinearLayout(this);
-        barRow.setGravity(Gravity.CENTER_VERTICAL);
-        barRow.setPadding(0, dp(16), 0, 0);
+        LinearLayout barBox = new LinearLayout(this);
+        barBox.setOrientation(LinearLayout.VERTICAL);
+        barBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        barBox.setPadding(0, dp(16), 0, 0);
         FrameLayout track = new FrameLayout(this);
         track.setBackground(rounded(TRACK, dp(3), 0));
         barFill = new View(this);
         barFill.setBackground(rounded(GREEN, dp(3), 0));
         track.addView(barFill, new FrameLayout.LayoutParams(0, -1));
-        barRow.addView(track, new LinearLayout.LayoutParams(0, dp(6), 1));
+        barBox.addView(track, new LinearLayout.LayoutParams(-1, dp(6)));
         percent = text("", 13, TEXT, true);
-        percent.setPadding(dp(12), 0, 0, 0);
-        percent.setMinWidth(dp(44));
-        percent.setGravity(Gravity.END);
-        barRow.addView(percent);
-        bar = barRow;
-        statusBlock.addView(barRow, new LinearLayout.LayoutParams(-1, -2));
+        percent.setPadding(0, dp(8), 0, 0);
+        percent.setGravity(Gravity.CENTER);
+        barBox.addView(percent, new LinearLayout.LayoutParams(-1, -2));
+        bar = barBox;
+        statusBlock.addView(barBox, new LinearLayout.LayoutParams(-1, -2));
         detail = text("", 12, DIM, false);
         detail.setTypeface(Typeface.MONOSPACE);
         detail.setSingleLine(true);
@@ -426,21 +426,6 @@ public class HomeActivity extends Activity {
         actions.addView(row, lp);
     }
 
-    private void showMoreMenu() {
-        String[] items = {
-                "Repair Void Linux runtime",
-                showLog ? "Hide details" : "Show details",
-                "Credits"
-        };
-        new AlertDialog.Builder(this)
-                .setItems(items, (dialog, which) -> {
-                    if (which == 0) service(RuntimeService.ACTION_SETUP_RUNTIME);
-                    else if (which == 1) toggleDetails();
-                    else startActivity(new Intent(this, CreditsActivity.class));
-                })
-                .show();
-    }
-
     private void place(View v, int kind) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(kind == 0 ? 60 : kind == 2 ? 44 : 54));
         lp.topMargin = actions.getChildCount() == 0 ? 0 : dp(kind == 2 ? 4 : 10);
@@ -635,16 +620,18 @@ public class HomeActivity extends Activity {
                 // the display is one tap away (or Recents), closing it is a separate, confirmed choice.
                 action("Return to Studio", 0, v -> openDisplay());
                 secondaryRow(
-                        new String[] {"Terminal", "Close Studio", "More"},
+                        new String[] {"Terminal", "Close Studio", "Repair Void"},
                         new int[] {DIM, DANGER, DIM},
-                        new View.OnClickListener[] {v -> openTerminal(), v -> confirmCloseStudio(), v -> showMoreMenu()}
+                        new View.OnClickListener[] {v -> openTerminal(), v -> confirmCloseStudio(),
+                                v -> confirmRepairVoid()}
                 );
             } else {
                 action("Open Studio", 0, v -> openMobile());
                 secondaryRow(
-                        new String[] {"Desktop mode", "Terminal", "More"},
+                        new String[] {"Desktop mode", "Terminal", "Repair Void"},
                         new int[] {DIM, DIM, DIM},
-                        new View.OnClickListener[] {v -> openDesktop(), v -> openTerminal(), v -> showMoreMenu()}
+                        new View.OnClickListener[] {v -> openDesktop(), v -> openTerminal(),
+                                v -> service(RuntimeService.ACTION_SETUP_RUNTIME)}
                 );
             }
         }
@@ -768,6 +755,27 @@ public class HomeActivity extends Activity {
                 .setTitle("Close Roblox Studio?")
                 .setMessage("Studio is asked to close; if it does not respond it is stopped. Unsaved changes may be lost.")
                 .setPositiveButton("Close Studio", (dialog, which) -> { service(RuntimeService.ACTION_CLOSE); refresh(); })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmRepairVoid() {
+        new AlertDialog.Builder(this)
+                .setTitle("Close Roblox Studio and repair Void Linux runtime?")
+                .setMessage("Studio is asked to close; if it does not respond it is stopped. Unsaved changes may be lost.")
+                .setPositiveButton("Close & repair", (dialog, which) -> {
+                    service(RuntimeService.ACTION_CLOSE);
+                    new Thread(() -> {
+                        long end = System.currentTimeMillis() + 50_000;
+                        while (RuntimeService.studioRunning() && System.currentTimeMillis() < end) {
+                            try { Thread.sleep(300); } catch (InterruptedException e) { return; }
+                        }
+                        handler.post(() -> {
+                            if (!RuntimeService.studioRunning() && !isFinishing() && !isDestroyed())
+                                service(RuntimeService.ACTION_SETUP_RUNTIME);
+                        });
+                    }, "repair after close").start();
+                })
                 .setNegativeButton("Cancel", null)
                 .show();
     }

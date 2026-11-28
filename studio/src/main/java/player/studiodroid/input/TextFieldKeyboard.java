@@ -16,10 +16,18 @@ import player.studiodroid.overlay.PluginMenus;
 public final class TextFieldKeyboard {
     private static final Object lock = new Object();
     private static int generation;
-    private static boolean shownByUs;
+    private static volatile boolean shownByUs;
     private static final long SETTLE_MS = 500, POLL_MS = 60;
 
     private TextFieldKeyboard() {}
+
+    /** Discard any pending delayed check and clear tracked IME ownership. */
+    public static void cancel() {
+        synchronized (lock) {
+            generation++;
+            shownByUs = false;
+        }
+    }
 
     /** Look DELAY_MS after a tap (Studio takes the click and moves the focus first). The latest tap wins. */
     public static void checkAfterTap(MainActivity activity, long delayMs) {
@@ -66,7 +74,7 @@ public final class TextFieldKeyboard {
                 synchronized (lock) {
                     if (mine != generation) return;   // another tap came since
                 }
-                if (activity.isDestroyed()) return;
+                if (activity.isDestroyed() || player.studiodroid.overlay.ScriptEditor.shown()) return;
                 LorieView view = activity.getLorieView();
                 InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
                 if (view == null || imm == null) return;

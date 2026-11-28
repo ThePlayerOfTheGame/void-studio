@@ -72,9 +72,26 @@ public class RuntimeService extends Service {
 
     /** A Studio launch is queued or unpacking the app's assets (startStudio, off the main thread). */
     private static volatile boolean studioStarting;
+    /** Last place target handed to Studio (for Reopen after an unexpected exit / OOM kill). */
+    private static volatile String lastTarget;
 
     public static boolean studioStarting() {
         return studioStarting;
+    }
+
+    public static String lastTarget() {
+        return lastTarget;
+    }
+
+    /** Exit code of the last RobloxStudioBeta.exe run (written by studio.sh), or -1 if unknown. */
+    public static int lastStudioExitCode(Context ctx) {
+        File f = new File(XServerService.tmpDir(ctx), "studio-droid-exit");
+        if (!f.isFile()) return -1;
+        try {
+            return Integer.parseInt(new String(java.nio.file.Files.readAllBytes(f.toPath())).trim());
+        } catch (Exception ignored) {
+            return -1;
+        }
     }
 
     /** Runs launches off the main thread: after an app update installAssets unpacks scripts and the ARM extras. */
@@ -436,6 +453,8 @@ public class RuntimeService extends Service {
     private synchronized void startStudio(String arg) {
         if (studioRunning() || !ready(this))
             return;
+        if (arg != null && !arg.isEmpty())
+            lastTarget = arg;
         Log.i(TAG, "starting Studio with " + (arg == null ? "no place" : arg));
         startForegroundService(new Intent(this, XServerService.class));
         try {

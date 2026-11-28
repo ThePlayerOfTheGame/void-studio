@@ -67,6 +67,32 @@ public final class ScriptEditor {
         C_GLOBAL = dark ? 0xff4ec9b0 : 0xff267f99;
         C_CHIP = dark ? 0xff3a3a3a : 0xffe4e4e4;
         C_SELECTION = dark ? 0x66264f78 : 0x66add6ff;
+        if (Looper.myLooper() == Looper.getMainLooper()) restyle();
+        else ui.post(ScriptEditor::restyle);
+    }
+
+    private static void restyle() {
+        if (panel != null) panel.setBackgroundColor(C_BG);
+        if (header != null) header.setBackgroundColor(C_BAR);
+        if (title != null) title.setTextColor(C_TEXT);
+        if (status != null) status.setTextColor(C_DIM);
+        if (studioChip != null) styleChip(studioChip);
+        if (code != null) {
+            code.setTextColor(C_TEXT);
+            code.setBackgroundColor(C_BG);
+            code.setHighlightColor(C_SELECTION);
+            code.numbers.setColor(C_DIM);
+            code.invalidate();
+            highlight();
+        }
+        if (keysScroll != null) keysScroll.setBackgroundColor(C_BAR);
+        if (keysRow != null) {
+            for (int i = 0; i < keysRow.getChildCount(); i++) {
+                View child = keysRow.getChildAt(i);
+                if (child instanceof TextView) styleChip((TextView) child);
+            }
+        }
+        if (switchBack != null) styleChip(switchBack);
     }
     private static final Pattern TOKENS = Pattern.compile(
             "--\\[(=*)\\[[\\s\\S]*?(?:\\]\\1\\]|\\z)|--[^\\n]*"                        // comments
@@ -82,9 +108,10 @@ public final class ScriptEditor {
     private static final Handler ui = new Handler(Looper.getMainLooper());
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
 
-    private static LinearLayout panel;
+    private static LinearLayout panel, header, keysRow;
+    private static HorizontalScrollView keysScroll;
     private static CodeView code;
-    private static TextView title, status;
+    private static TextView title, status, studioChip;
     private static String docId, base = "";
     private static long docModified, seq, sentSeq;
     private static boolean applying;
@@ -103,8 +130,35 @@ public final class ScriptEditor {
         activity.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("nativeScriptEditor", on).apply();
     }
 
-    static boolean shown() {
+    public static boolean shown() {
         return panel != null && panel.getParent() != null && panel.getVisibility() == View.VISIBLE;
+    }
+
+    /** Release views, runnables, and activity-scoped references when MainActivity is destroyed. */
+    public static void detach() {
+        if (poll != null) { ui.removeCallbacks(poll); poll = null; }
+        if (send != null) { ui.removeCallbacks(send); send = null; }
+        if (highlight != null) { ui.removeCallbacks(highlight); highlight = null; }
+        if (panel != null && panel.getParent() instanceof android.view.ViewGroup)
+            ((android.view.ViewGroup) panel.getParent()).removeView(panel);
+        if (switchBack != null && switchBack.getParent() instanceof android.view.ViewGroup)
+            ((android.view.ViewGroup) switchBack.getParent()).removeView(switchBack);
+        panel = null;
+        header = null;
+        title = null;
+        status = null;
+        studioChip = null;
+        code = null;
+        keysScroll = null;
+        keysRow = null;
+        switchBack = null;
+        area = null;
+        docId = null;
+        base = "";
+        docModified = 0;
+        seq = 0;
+        sentSeq = 0;
+        applying = false;
     }
 
     /** Shows the editor over area (the space between the app's bars), or hides it (area null). */
@@ -113,6 +167,7 @@ public final class ScriptEditor {
             hide(activity);
             return;
         }
+        player.studiodroid.input.TextFieldKeyboard.cancel();
         if (panel == null || panel.getContext() != activity)
             build(activity);
         if (panel.getParent() != root) {
@@ -211,7 +266,7 @@ public final class ScriptEditor {
         panel.setBackgroundColor(C_BG);
         panel.setClickable(true);   // touches stay here, not on Studio's picture behind
 
-        LinearLayout header = new LinearLayout(activity);
+        header = new LinearLayout(activity);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setBackgroundColor(C_BAR);
         header.setPadding(dp(activity, 12), 0, dp(activity, 6), 0);
@@ -226,23 +281,23 @@ public final class ScriptEditor {
         status.setTextSize(11);
         status.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
         header.addView(status);
-        TextView studio = chip(activity, "Studio editor");
-        studio.setOnClickListener(v -> {
+        studioChip = chip(activity, "Studio editor");
+        studioChip.setOnClickListener(v -> {
             setWanted(activity, false);
             hide(activity);
             MobileOverlay.refreshEditor(activity);
         });
-        header.addView(studio);
+        header.addView(studioChip);
         panel.addView(header, new LinearLayout.LayoutParams(-1, dp(activity, 36)));
 
         code = new CodeView(activity);
         panel.addView(code, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        HorizontalScrollView keysScroll = new HorizontalScrollView(activity);
+        keysScroll = new HorizontalScrollView(activity);
         keysScroll.setHorizontalScrollBarEnabled(false);
         keysScroll.setBackgroundColor(C_BAR);
-        LinearLayout keys = new LinearLayout(activity);
-        keys.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 4));
+        keysRow = new LinearLayout(activity);
+        keysRow.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 4));
         for (String k : KEYS) {
             TextView key = chip(activity, k);
             key.setTypeface(Typeface.MONOSPACE);
@@ -251,9 +306,9 @@ public final class ScriptEditor {
             key.setOnClickListener(v -> type(k.equals("Tab") ? "\t" : k));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -1);
             lp.rightMargin = dp(activity, 4);
-            keys.addView(key, lp);
+            keysRow.addView(key, lp);
         }
-        keysScroll.addView(keys);
+        keysScroll.addView(keysRow);
         panel.addView(keysScroll, new LinearLayout.LayoutParams(-1, dp(activity, 44)));
 
         code.addTextChangedListener(new TextWatcher() {
@@ -275,16 +330,24 @@ public final class ScriptEditor {
     private static TextView chip(Context ctx, String text) {
         TextView t = new TextView(ctx);
         t.setText(text);
-        t.setTextColor(C_TEXT);
         t.setTextSize(13);
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(ctx, 10), 0, dp(ctx, 10), 0);
-        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-        bg.setColor(C_CHIP);
-        bg.setCornerRadius(dp(ctx, 6));
-        t.setBackground(bg);
         t.setMinHeight(dp(ctx, 28));
+        styleChip(t);
         return t;
+    }
+
+    private static void styleChip(TextView t) {
+        t.setTextColor(C_TEXT);
+        if (t.getBackground() instanceof android.graphics.drawable.GradientDrawable) {
+            ((android.graphics.drawable.GradientDrawable) t.getBackground()).setColor(C_CHIP);
+        } else {
+            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+            bg.setColor(C_CHIP);
+            bg.setCornerRadius(dp(t.getContext(), 6));
+            t.setBackground(bg);
+        }
     }
 
     private static void type(String text) {
@@ -392,12 +455,18 @@ public final class ScriptEditor {
 
     private static void takeDoc(JSONObject doc) {
         if (code == null) return;
-        String id = doc.optString("id", null), source = doc.optString("source", null);
+        String id = doc.isNull("id") ? null : doc.optString("id", null);
+        String source = doc.isNull("source") ? null : doc.optString("source", null);
         if (id == null || source == null) {
+            docId = null;
+            base = "";
+            replaceText("");
             title.setText("No script open");
+            status.setText("");
             return;
         }
         long ack = doc.optLong("ack");
+        if (ack == 0 && sentSeq > 0 && id.equals(docId)) seq = sentSeq = 0;   // Studio restarted
         if (ack > seq) seq = sentSeq = ack;   // the app restarted, the plugin did not
         int people = doc.optInt("people");
         title.setText(doc.optString("path", doc.optString("name")));

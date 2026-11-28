@@ -186,6 +186,64 @@ def set_dragger_grids(root, mobile):
     return changed
 
 
+# The script editor's font (Studio setting "Font", Script Editor: "Fira Mono,15,..."). The app shows the editor about
+# three times larger than Studio draws it, so the desktop's 15 read too large on a phone (2026-11-27: "scale down the
+# script text size"). The mobile view keeps a size of its own (smaller by default); each view's last size, a pinch's
+# included (Studio saves it), is kept for it, so the desktop's is put back for the desktop view.
+# 8 (2026-11-27, "match the ui text size around it"): the app shows the editor ~3x larger than Studio draws it; on
+# a 1080-px phone the tab strip's digits are 21 px tall, the editor's 37 at 12, 25 at 8. 7 (and 7.5) came out blocky
+# (Fira Mono is drawn without smoothing under ~10 px) and no closer: 8 is the smallest that reads cleanly.
+SCRIPT_FONT_MOBILE = 8
+SCRIPT_FONT_SAVED = '.studio-droid-script-font.json'
+
+
+def set_script_font(root, mobile, default_mobile=SCRIPT_FONT_MOBILE):
+    """The script editor's font size for the view starting now (mobile or desktop); returns the size set, or None."""
+    root = Path(root)
+    path = root / 'GlobalSettings_13.xml'
+    saved = root / SCRIPT_FONT_SAVED
+    try:
+        text = path.read_text(encoding='utf-8')
+    except OSError:
+        return None
+    pattern = re.compile(r'(<QFont name="Font">)([^,<]*),(\d+(?:\.\d+)?)(,[^<]*</QFont>)')
+    match = pattern.search(text)
+    if not match:
+        return None
+    try:
+        kept = json.loads(saved.read_text()) if saved.exists() else {}
+    except (OSError, ValueError):
+        kept = {}
+    if not isinstance(kept, dict):
+        kept = {}
+    current = round(float(match.group(3)))
+    last = kept.get('view')
+    if last in ('mobile', 'desktop'):
+        kept[last] = current   # what that view ended with (a pinch in the mobile one)
+    elif mobile:
+        kept.setdefault('desktop', current)   # (the first mobile start: the desktop's own size, for its return)
+    if kept.get('mobile_default') != default_mobile:
+        kept.pop('mobile', None)   # (a new default: the size kept was the old one's, or a pinch from it)
+        kept['mobile_default'] = default_mobile
+    view = 'mobile' if mobile else 'desktop'
+    want = kept.get(view)
+    if not isinstance(want, int) or not 6 <= want <= 40:
+        want = default_mobile if mobile else current
+    kept['view'] = view
+    try:
+        if str(want) != match.group(3):   # (as written: a fractional size is put right too)
+            text = pattern.sub(lambda m: '%s%s,%d%s' % (m.group(1), m.group(2), want, m.group(4)), text, count=1)
+            part = path.with_suffix(path.suffix + '.part')
+            part.write_text(text, encoding='utf-8')
+            os.replace(part, path)
+            print('[studio-droid] script editor font %d -> %d (%s view)' % (current, want, view))
+        saved.write_text(json.dumps(kept))
+    except OSError as error:
+        print('[studio-droid] cannot set the script font: %s' % error, file=sys.stderr)
+        return None
+    return want
+
+
 if __name__ == '__main__':
     enable_mcp(sys.argv[1])
     try:
@@ -193,6 +251,7 @@ if __name__ == '__main__':
     except OSError:
         mobile = False
     set_dragger_grids(sys.argv[1], mobile)
+    set_script_font(sys.argv[1], mobile)
     try:
         quality = int(os.environ.get('SD_EDIT_QUALITY', EDIT_QUALITY))
     except ValueError:

@@ -60,19 +60,20 @@ public final class PluginMenus {
     /** The touch plugin's toolbar (StudioDroidTouch.luau CreateToolbar), left out of the Plugins tab. */
     private static final String TOUCH_TOOLBAR = "Void Studio";
     /** Classic dark or light (MobileOverlay.applyTheme sets them before the bars are built). */
-    private static int C_BAR = 0xff353535, C_MENU = 0xff272930, C_MENU_BORDER = 0xff1a1b20,
-            C_MENU_SEP = 0xff353842, C_MENU_TEXT = 0xfff7f7f8, C_MENU_DIM = 0xff6a6f81,
-            C_MENU_RIPPLE = 0x28ffffff, C_TEXT = 0xffe5e5e5, C_DIM = 0xff7a7a7a,
+    /** Menu colours are Studio's own QMenu's (dark), read off an X screen grab of the 3D view's context menu. */
+    private static int C_BAR = 0xff353535, C_MENU = 0xff191a1f, C_MENU_BORDER = 0xff202227,
+            C_MENU_SEP = 0xff202227, C_MENU_TEXT = 0xffbcbec8, C_MENU_DIM = 0xff494d5a,
+            C_MENU_HOVER = 0xff353741, C_TEXT = 0xffe5e5e5, C_DIM = 0xff7a7a7a,
             C_LINE = 0xff444444, C_CHIP = 0xff404040, C_RIPPLE = 0x33ffffff;
 
     static void applyTheme(boolean dark) {
         C_BAR = dark ? 0xff353535 : 0xfff3f3f3;
-        C_MENU = dark ? 0xff272930 : 0xffffffff;
-        C_MENU_BORDER = dark ? 0xff1a1b20 : 0xffc8ccd4;
-        C_MENU_SEP = dark ? 0xff353842 : 0xffe2e5ec;
-        C_MENU_TEXT = dark ? 0xfff7f7f8 : 0xff191b1f;
-        C_MENU_DIM = dark ? 0xff6a6f81 : 0xff8e949f;
-        C_MENU_RIPPLE = dark ? 0x28ffffff : 0x18000000;
+        C_MENU = dark ? 0xff191a1f : 0xffffffff;
+        C_MENU_BORDER = dark ? 0xff202227 : 0xffc8ccd4;
+        C_MENU_SEP = dark ? 0xff202227 : 0xffe2e5ec;
+        C_MENU_TEXT = dark ? 0xffbcbec8 : 0xff191b1f;
+        C_MENU_DIM = dark ? 0xff494d5a : 0xffa3a8b2;
+        C_MENU_HOVER = dark ? 0xff353741 : 0xffdde1e8;
         C_TEXT = dark ? 0xffe5e5e5 : 0xff1b1b1b;
         C_DIM = dark ? 0xff7a7a7a : 0xff8a8a8a;
         C_LINE = dark ? 0xff444444 : 0xffd6d6d6;
@@ -99,6 +100,8 @@ public final class PluginMenus {
     private static JSONArray pluginItems = new JSONArray();
     /** A menu flow of ours is running (opening the Plugins menu, a toolbar): the watcher leaves it alone. */
     private static volatile boolean busy;
+    /** Reading the Plugins menu into the ribbon. */
+    private static volatile boolean reading;
     private static Runnable watcher;
     private static long lastMenuHwnd;
     /** Inline groups, owned by MobileOverlay's ribbon area rather than another bar or window. */
@@ -253,8 +256,9 @@ public final class PluginMenus {
         ribbon.setVisibility(View.VISIBLE);
         if (barShown) return;
         barShown = true;
-        fillChips(activity, pluginItems);
+        reading = true;
         busy = true;
+        fillChips(activity, pluginItems);
         io.execute(() -> {
             // Studio's menus read through their actions (studiomenu.dll pluginsmenu), nothing opened: opened one by
             // one, each toolbar's menu showed for a moment.
@@ -309,6 +313,7 @@ public final class PluginMenus {
                 }
                 ui.post(() -> { if (barShown) fillChips(activity, pluginItems); });
             }
+            reading = false;
             busy = false;
             ui.post(() -> { if (barShown) fillChips(activity, pluginItems); });
         });
@@ -322,6 +327,7 @@ public final class PluginMenus {
                     toolbarItems.put(clean(item.optString("name")), item.optJSONArray("items"));
             }
         }
+        reading = false;
         ui.post(() -> {
             pluginItems = read;
             if (barShown) fillChips(activity, read);
@@ -385,6 +391,7 @@ public final class PluginMenus {
                     if (target == null) { closeAndWait(activity, open != null ? open.length() : 0); return; }
                     click(root.optLong("hwnd"), target.optJSONArray("rect"));
                     waitClosed();
+                    refreshToggles(activity);
                     return;
                 }
                 JSONObject sub = openToolbarMenu(activity, toolbar);
@@ -571,11 +578,17 @@ public final class PluginMenus {
         icons.evictAll();
         themedFiles.clear();
         themedFilesAt = -1;
+        synchronized (toolbarItems) {
+            toolbarItems.clear();
+        }
     }
 
     static void detach() {
         detachRibbon();
         dismissPopup();
+        synchronized (toolbarItems) {
+            toolbarItems.clear();
+        }
         if (watcher != null) {
             ui.removeCallbacks(watcher);
             watcher = null;
@@ -638,6 +651,7 @@ public final class PluginMenus {
     static void detachRibbon() {
         barShown = false;
         busy = false;
+        reading = false;
         lastMenuHwnd = 0;
         hiddenFor = -1;
         lastPopupRect = null;
@@ -651,36 +665,14 @@ public final class PluginMenus {
         if (chips == null) return;
         chips.removeAllViews();
         fillRibbon(activity, items);
-        if (ribbonGroups != null) {   // the buttons are in the bar; while reading, it says so after them
-            if (items.length() == 0 || busy) {
-                TextView wait = text(activity, "Reading plugins…", 12, C_DIM);
-                wait.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
-                chips.addView(wait, new LinearLayout.LayoutParams(-2, -1));
-            }
-            return;
-        }
-        if (items.length() == 0) {
+        if (reading) {
             TextView wait = text(activity, "Reading plugins…", 12, C_DIM);
             wait.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
             chips.addView(wait, new LinearLayout.LayoutParams(-2, -1));
-            return;
-        }
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject item = items.optJSONObject(i);
-            if (item == null || item.optBoolean("separator") || !item.optBoolean("enabled", true)) continue;
-            final String name = clean(item.optString("name"));
-            final boolean submenu = item.optBoolean("submenu");
-            TextView chip = text(activity, submenu ? name + "  ▾" : name, 12.5f, item.optBoolean("enabled", true) ? C_TEXT : C_DIM);
-            chip.setPadding(dp(activity, 12), 0, dp(activity, 12), 0);
-            GradientDrawable shape = new GradientDrawable();
-            shape.setColor(C_CHIP);
-            shape.setCornerRadius(dp(activity, 14));
-            chip.setBackground(new RippleDrawable(ColorStateList.valueOf(C_RIPPLE), shape, null));
-            chip.setEnabled(item.optBoolean("enabled", true));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(activity, 30));
-            lp.setMargins(dp(activity, 3), 0, dp(activity, 3), 0);
-            chips.addView(chip, lp);
-            chip.setOnClickListener(v -> openToolbar(activity, v, name));
+        } else if (chips.getChildCount() == 0) {
+            TextView empty = text(activity, "No plugins", 12, C_DIM);
+            empty.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
+            chips.addView(empty, new LinearLayout.LayoutParams(-2, -1));
         }
     }
 
@@ -762,26 +754,27 @@ public final class PluginMenus {
         if (activity.isFinishing()) return;
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(0, dp(activity, 4), 0, dp(activity, 4));
+        list.setPadding(0, qpx(activity, 2), 0, qpx(activity, 2));
         final boolean[] chosen = {false};
         populateMenuRows(activity, list, anchor, title, menu, depth, ours, chosen);
         ScrollView scroll = new ScrollView(activity);
-        scroll.addView(list);
+        // (Wrapped while it is measured: the rows' own width is the menu's. ScrollView's default is to fill it.)
+        scroll.addView(list, new FrameLayout.LayoutParams(-2, -2));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(C_MENU);
-        bg.setCornerRadius(dp(activity, 2));
-        bg.setStroke(dp(activity, 1), C_MENU_BORDER);
+        bg.setStroke(Math.max(1, dp(activity, 1)), C_MENU_BORDER);
         scroll.setBackground(bg);
+        scroll.setPadding(Math.max(1, dp(activity, 1)), 0, Math.max(1, dp(activity, 1)), 0);
         scroll.setClipToOutline(true);
+        scroll.setVerticalScrollBarEnabled(false);
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
-        int width = Math.min(dp(activity, 276), screenW - dp(activity, 24));
+        int width = Math.min(qpx(activity, 340), screenW - dp(activity, 16));
         int[] at = anchor == null ? place(activity, menu, depth) : null;
-        if (at != null) {
-            // A Studio-proportioned context menu, as wide as its items (with icons and shortcuts), not a sheet.
-            scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            width = Math.min(width, Math.max(dp(activity, 176), scroll.getMeasuredWidth()));
-        }
+        // As wide as its items, like Qt's QMenu (Studio's 3D view menu is 274 px), not a fixed sheet.
+        scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        width = Math.min(width, Math.max(qpx(activity, 140), scroll.getMeasuredWidth()));
+        list.getLayoutParams().width = ViewGroup.LayoutParams.MATCH_PARENT;
         popup = new PopupWindow(scroll, width, ViewGroup.LayoutParams.WRAP_CONTENT, true);
         popup.setElevation(dp(activity, 8));
         popup.setOutsideTouchable(true);
@@ -800,7 +793,7 @@ public final class PluginMenus {
         int naturalH = scroll.getMeasuredHeight();
         if (anchor != null && anchor.isAttachedToWindow()) {
             if (naturalH > maxHeight) popup.setHeight(maxHeight);
-            popup.showAsDropDown(anchor, 0, dp(activity, 4));
+            popup.showAsDropDown(anchor, 0, 0);
         } else if (at != null) {
             int[] xyh = fit(activity, root, at, width, naturalH, maxHeight);
             if (xyh[2] < naturalH) popup.setHeight(xyh[2]);
@@ -834,37 +827,39 @@ public final class PluginMenus {
             JSONObject menu, int depth, boolean ours, boolean[] chosen) {
         list.removeAllViews();
         JSONArray items = menu.optJSONArray("items");
-        if (title != null) {
-            TextView head = text(activity, title, 11f, C_MENU_DIM);
+        Typeface font = MobileOverlay.uiFont(activity);
+        float textSp = QPX * 13.5f;   // Studio's menu font: 13.5 px Source Sans (9 px capitals in a 22 px row)
+        if (title != null && anchor != null) {
+            // (A Plugins-ribbon dropdown: which toolbar it is. Studio's context menus and submenus have no title.)
+            TextView head = text(activity, title, textSp * 0.85f, C_MENU_DIM);
+            head.setTypeface(font);
             head.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-            head.setPadding(dp(activity, 12), dp(activity, 3), dp(activity, 12), dp(activity, 3));
-            list.addView(head);
-            View headLine = new View(activity);
-            headLine.setBackgroundColor(C_MENU_SEP);
-            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, dp(activity, 1));
-            hlp.setMargins(0, dp(activity, 2), 0, dp(activity, 3));
-            list.addView(headLine, hlp);
+            head.setPadding(qpx(activity, 30), 0, qpx(activity, 16), 0);
+            list.addView(head, new LinearLayout.LayoutParams(-1, qpx(activity, 22)));
+            addSeparator(activity, list);
         }
-        // Check if any visible item carries a checkmark/icon (for left gutter) and measure the widest shortcut
-        // so shortcuts sit in a clean left-aligned column just like Studio's native QMenu.
-        boolean hasGutter = false;
-        int maxShortcutW = 0;
-        TextView scMeasure = null;
+        // Qt's columns: the widest label sets every row's label width, and every shortcut starts a tab's width past
+        // it; the menu is as wide as that (Studio's 3D view menu: 274 px), not as wide as it is let be.
+        int maxShortcutW = 0, maxLabelW = 0;
+        boolean anySubmenu = false;
+        TextView scMeasure = text(activity, "", textSp, C_MENU_TEXT);
+        scMeasure.setTypeface(font);
         for (int i = 0; items != null && i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
             if (item == null || item.optBoolean("separator") || !hasVisibleRect(item)) continue;
-            if (!hasGutter && (item.has("checked") || icon(activity, item.optString("icon", null)) != null)) {
-                hasGutter = true;
-            }
             String[] parts = splitLabelAndShortcut(item.optString("name"));
             String sc = clean(item.optString("shortcut", ""));
             if (sc.isEmpty()) sc = parts[1];
-            if (!sc.isEmpty()) {
-                if (scMeasure == null) scMeasure = text(activity, "", 11.5f, C_MENU_TEXT);
-                int w = (int) Math.ceil(scMeasure.getPaint().measureText(sc));
-                if (w > maxShortcutW) maxShortcutW = w;
-            }
+            if (!sc.isEmpty()) maxShortcutW = Math.max(maxShortcutW, (int) Math.ceil(scMeasure.getPaint().measureText(sc)));
+            maxLabelW = Math.max(maxLabelW, (int) Math.ceil(scMeasure.getPaint().measureText(parts[0])) + 2);
+            anySubmenu |= item.optBoolean("submenu", false);
         }
+        TextView arrowMeasure = text(activity, "▶", textSp * 0.5f, C_MENU_TEXT);
+        int arrowW = (int) Math.ceil(arrowMeasure.getPaint().measureText("▶"));
+        int rightW = Math.max(maxShortcutW > 0 ? qpx(activity, 24 + 16) + maxShortcutW : qpx(activity, 16),
+                anySubmenu ? qpx(activity, 24 + 10) + arrowW : 0);
+        int room = activity.getResources().getDisplayMetrics().widthPixels - dp(activity, 18);
+        maxLabelW = Math.max(qpx(activity, 60), Math.min(maxLabelW, room - qpx(activity, 30) - rightW));
         final String beforeItems = items != null ? items.toString() : "";
         final long hwnd = menu.optLong("hwnd");
         boolean hasRows = false;
@@ -882,65 +877,54 @@ public final class PluginMenus {
             if (shortcut.isEmpty()) shortcut = parts[1];
             if (label.isEmpty()) continue;
             if (pendingSep) {
-                View line = new View(activity);
-                line.setBackgroundColor(C_MENU_SEP);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(activity, 1));
-                lp.setMargins(0, dp(activity, 3), 0, dp(activity, 3));
-                list.addView(line, lp);
+                addSeparator(activity, list);
                 pendingSep = false;
             }
             hasRows = true;
             boolean enabled = item.optBoolean("enabled", true);
             boolean checked = item.optBoolean("checked", false);
             boolean submenu = item.optBoolean("submenu", false);
-            Bitmap bmp = checked ? null : icon(activity, item.optString("icon", null));
             int fg = enabled ? C_MENU_TEXT : C_MENU_DIM;
 
+            // Studio's row: 22 px, text 30 px in, no icons (Studio's QMenu leaves them out), a flat highlight.
             LinearLayout row = new LinearLayout(activity);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(activity, hasGutter ? 8 : 20), dp(activity, 2), dp(activity, 10), dp(activity, 2));
-            row.setMinimumHeight(dp(activity, 28));
-            row.setBackground(new RippleDrawable(ColorStateList.valueOf(C_MENU_RIPPLE), null, new ColorDrawable(0xffffffff)));
+            row.setMinimumHeight(qpx(activity, 22));
+            if (enabled) {
+                android.graphics.drawable.StateListDrawable hl = new android.graphics.drawable.StateListDrawable();
+                hl.addState(new int[] {android.R.attr.state_pressed}, new ColorDrawable(C_MENU_HOVER));
+                hl.addState(new int[] {android.R.attr.state_hovered}, new ColorDrawable(C_MENU_HOVER));
+                hl.addState(new int[0], new ColorDrawable(0));
+                row.setBackground(new android.graphics.drawable.InsetDrawable(hl, Math.max(1, dp(activity, 1)), 0,
+                        Math.max(1, dp(activity, 1)), 0));
+            }
             row.setEnabled(enabled);
 
-            if (hasGutter) {
-                FrameLayout slot = new FrameLayout(activity);
-                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(activity, 18), dp(activity, 18));
-                slp.setMarginEnd(dp(activity, 8));
-                if (checked) {
-                    TextView tick = text(activity, "✓", 12f, fg);
-                    slot.addView(tick, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-                } else if (bmp != null) {
-                    ImageView iv = new ImageView(activity);
-                    iv.setImageBitmap(bmp);
-                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                    iv.setAlpha(enabled ? 1f : 0.4f);
-                    slot.addView(iv, new FrameLayout.LayoutParams(dp(activity, 14), dp(activity, 14), Gravity.CENTER));
-                }
-                row.addView(slot, slp);
-            }
+            // The left margin holds Qt's check mark (a checked action); otherwise it is empty.
+            TextView tick = text(activity, checked ? "✓" : "", textSp, fg);
+            tick.setTypeface(font);
+            row.addView(tick, new LinearLayout.LayoutParams(qpx(activity, 30), -1));
 
-            TextView labelView = text(activity, label, 12f, fg);
+            TextView labelView = text(activity, label, textSp, fg);
+            labelView.setTypeface(font);
             labelView.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
             labelView.setEllipsize(TextUtils.TruncateAt.END);
-            row.addView(labelView, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(labelView, new LinearLayout.LayoutParams(maxLabelW, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             if (submenu) {
-                TextView chev = text(activity, "▸", 11f, fg);
-                chev.setPadding(dp(activity, 12), 0, 0, 0);
-                row.addView(chev, new LinearLayout.LayoutParams(-2, -2));
-            } else if (!shortcut.isEmpty()) {
-                TextView sc = text(activity, shortcut, 11.5f, fg);
+                // Qt's small filled triangle at the right edge.
+                TextView chev = text(activity, "▶", textSp * 0.5f, fg);
+                chev.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+                chev.setPadding(0, 0, qpx(activity, 10), 0);
+                row.addView(chev, new LinearLayout.LayoutParams(rightW, -1));
+            } else {
+                // The shortcut column (empty in rows without one: every row is the same width).
+                TextView sc = text(activity, shortcut, textSp, fg);
+                sc.setTypeface(font);
                 sc.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-                sc.setMinWidth(maxShortcutW);
-                sc.setPadding(dp(activity, 18), 0, 0, 0);
-                row.addView(sc, new LinearLayout.LayoutParams(-2, -2));
-            } else if (maxShortcutW > 0) {
-                // Keep label column width consistent when other items have shortcuts.
-                View sp = new View(activity);
-                row.addView(sp, new LinearLayout.LayoutParams(maxShortcutW + dp(activity, 18), 1));
+                sc.setPadding(qpx(activity, 24), 0, 0, 0);
+                row.addView(sc, new LinearLayout.LayoutParams(rightW, -2));
             }
 
             final JSONObject pick = item;
@@ -1073,7 +1057,7 @@ public final class PluginMenus {
         boolean mapped = false;
         // Docked Output and the landscape side pane are drawn as separate renderer regions outside the main crop:
         // map menus opened from them through their region rectangle so the popup opens right at the tapped button.
-        for (int[] region : new int[][] {MobileOverlay.outputInput(), MobileOverlay.paneInput()}) {
+        for (int[] region : new int[][] {MobileOverlay.outputInputForSource(x, y), MobileOverlay.paneInput()}) {
             if (region != null && region[2] > 0 && region[3] > 0 && region[6] > region[4] && region[7] > region[5]
                     && x >= region[0] - 8 && x <= region[0] + region[2] + 8
                     && y >= region[1] - 8 && y <= region[1] + region[3] + 8) {
@@ -1142,6 +1126,7 @@ public final class PluginMenus {
     private static void dismissPopup() {
         PopupWindow p = popup;
         popup = null;
+        lastPopupRect = null;
         if (p != null && p.isShowing()) p.dismiss();
     }
 
@@ -1237,6 +1222,24 @@ public final class PluginMenus {
         t.setSingleLine(true);
         t.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
         return t;
+    }
+
+    /** Android dp per Studio pixel for menus: Studio's QMenu proportions, rows ~26 dp so a finger can pick them. */
+    private static final float QPX = 1.2f;
+
+    private static int qpx(Context ctx, float studioPx) {
+        return dp(ctx, studioPx * QPX);
+    }
+
+    /** Qt's separator: a 9 px gap with a 1 px line from the text column to the right edge. */
+    private static void addSeparator(Context ctx, LinearLayout list) {
+        // (An empty TextView, not a View: a View takes all the width it is offered, and the menu is measured
+        // with the screen's width to find its own.)
+        TextView line = new TextView(ctx);
+        line.setBackgroundColor(C_MENU_SEP);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(ctx, 1)));
+        lp.setMargins(qpx(ctx, 27), qpx(ctx, 4), qpx(ctx, 2), qpx(ctx, 4));
+        list.addView(line, lp);
     }
 
     private static int dp(Context ctx, float v) {

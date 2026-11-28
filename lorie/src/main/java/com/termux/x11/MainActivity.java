@@ -103,6 +103,8 @@ public class MainActivity extends AppCompatActivity {
     public static java.util.function.Consumer<Boolean> foregroundHook;
     /** Told when the activity is destroyed so the host overlay can clear static view/activity references. */
     public static java.util.function.Consumer<MainActivity> destroyHook;
+    /** Whether the host's X server or Studio session is still alive/starting, so connectTimeout keeps waiting. */
+    public static java.util.function.BooleanSupplier serverAliveHook;
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent event) {
@@ -145,8 +147,14 @@ public class MainActivity extends AppCompatActivity {
     private boolean closeWhenDisconnected, everConnected, closingDisconnected, connectTimeoutArmed;
     private final Runnable connectTimeout = () -> {
         connectTimeoutArmed = false;
-        if (!isFinishing() && !isDestroyed() && closeWhenDisconnected && !getLorieView().connected())
+        if (!isFinishing() && !isDestroyed() && closeWhenDisconnected && !getLorieView().connected()) {
+            if (serverAliveHook != null && serverAliveHook.getAsBoolean()) {
+                tryConnect();
+                armConnectTimeout();
+                return;
+            }
             closeDisconnected();
+        }
     };
     @Keep private long lastServerHeartbeat;
     private long lastServerWatchdogRun;
@@ -476,7 +484,8 @@ public class MainActivity extends AppCompatActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        relaunchAsTaggedIfNeeded(intent, false);
+        if (relaunchAsTaggedIfNeeded(intent, false) == null)
+            return;
         if (overlayHook != null && frm != null)
             overlayHook.accept(this, (FrameLayout) ((ViewGroup) findViewById(android.R.id.content)).getChildAt(0));
     }
@@ -493,6 +502,7 @@ public class MainActivity extends AppCompatActivity {
         if (mInputHandler != null)
             mInputHandler.onDestroy();
         instances.values().removeIf(ref -> ref.get() == this);
+        preservePendingConnection();
         super.onDestroy();
     }
 
@@ -532,7 +542,7 @@ public class MainActivity extends AppCompatActivity {
                 buttons.setVisibility(View.GONE);
                 visibility.setAlpha(menuUnselectedTrasparency);
                 int m = mInputHandler.mStylusInputHelperMode;
-                visibility.setText(m == 1 ? "L" : (m == 2 ? "M" : (m == 3 ? "R" : "U")));
+                visibility.setText(m == 1 ? "L" : (m == 2 ? "M" : (m == 4 ? "R" : "U")));
             } else {
                 RectF frmRect = getVisibleFrmRect();
                 buttons.setVisibility(View.VISIBLE);
@@ -548,10 +558,10 @@ public class MainActivity extends AppCompatActivity {
                 overlay.setY(MathUtils.clamp(overlay.getY(), frmRect.top, maxY));
 
                 int m = mInputHandler.mStylusInputHelperMode;
-                listener.onClick(m == 1 ? left : (m == 2 ? middle : (m == 3 ? right : left)));
+                listener.onClick(m == 1 ? left : (m == 2 ? middle : (m == 4 ? right : left)));
             }
         });
-        //Simulated mouse click 1 = left , 2 = middle , 3 = right
+        //Simulated mouse click 1 = left , 2 = middle , 4 = right
         mInputHandler.mStylusInputHelperMode = 1;
         listener.onClick(left);
 
@@ -565,8 +575,8 @@ public class MainActivity extends AppCompatActivity {
 
                 //Calculate screen border making sure btn is fully inside the view
                 float minX = frmRect.left, minY = frmRect.top;
-                float maxX = frmRect.right;
-                float maxY = frmRect.bottom;
+                float maxX = Math.max(minX, frmRect.right - overlay.getWidth());
+                float maxY = Math.max(minY, frmRect.bottom - overlay.getHeight());
 
                 switch (event.getAction()) {
                     case DragEvent.ACTION_DRAG_LOCATION:
@@ -575,12 +585,12 @@ public class MainActivity extends AppCompatActivity {
                         float dY = event.getY() + visibility.getHeight() / 2.0f;
 
                         //Make sure the dragged btn is inside the view with clamp
-                        overlay.setX(MathUtils.clamp(dX, frmRect.left, frmRect.right));
-                        overlay.setY(MathUtils.clamp(dY, frmRect.top, frmRect.bottom));
+                        overlay.setX(MathUtils.clamp(dX, minX, maxX));
+                        overlay.setY(MathUtils.clamp(dY, minY, maxY));
                         break;
                     case DragEvent.ACTION_DRAG_ENDED:
-                        overlay.setX(MathUtils.clamp(overlay.getX(), frmRect.left, frmRect.right));
-                        overlay.setY(MathUtils.clamp(overlay.getY(), frmRect.top, frmRect.bottom));
+                        overlay.setX(MathUtils.clamp(overlay.getX(), minX, maxX));
+                        overlay.setY(MathUtils.clamp(overlay.getY(), minY, maxY));
                         break;
                 }
                 return true;
@@ -968,6 +978,7 @@ public class MainActivity extends AppCompatActivity {
         if (mInputHandler != null)
             mInputHandler.reloadPreferences(prefs);
         getLorieView().reloadPreferences(prefs);
+        showMouseAuxButtons(prefs.showMouseHelper.get());
     }
 
     public LorieView getLorieView() {
@@ -1302,7 +1313,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onBackPressed() {
         java.util.function.Predicate<Boolean> hook = TouchInputHandler.backHook;
-        if (hook != null) hook.test(false);
+        if (hook == null || !hook.test(false))
+            super.onBackPressed();
     }
 
     private static float getSystemDimenFloat(String name, float fallback) {
@@ -1384,6 +1396,14 @@ public class MainActivity extends AppCompatActivity {
         handler.removeCallbacks(connectTimeout);
     }
 
+    private void preservePendingConnection() {
+        if (app == null || service == null)
+            return;
+        IBinder binder = service.asBinder();
+        if (binder != null && binder.isBinderAlive() && getInstance(tag) == null)
+            app.pendingConnections.putIfAbsent(tag, binder);
+    }
+
     private void closeDisconnected() {
         if (closingDisconnected)
             return;
@@ -1392,6 +1412,7 @@ public class MainActivity extends AppCompatActivity {
         handler.removeCallbacks(connectRetry);
         handler.removeCallbacks(serverWatchdog);
         instances.values().removeIf(ref -> ref.get() == this);
+        preservePendingConnection();
         finishAndRemoveTask();
         overridePendingTransition(0, 0);
     }

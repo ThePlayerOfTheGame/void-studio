@@ -14,7 +14,7 @@ class PluginWindowTests(unittest.TestCase):
     def test_opened_over_a_panel_tab_it_shows_on_the_place_tab(self):
         # Left on Explorer's tab, the loading mark waited for Explorer's (put away) window over the plugin's.
         self.assertIn('if (panel != null && isPanelTab(chromeTab)) {', OVERLAY)
-        self.assertIn('toolCrop == null && dialogCrop == null && pluginPanel == null', OVERLAY)
+        self.assertIn('isPanelTab(chromeTab) && toolCrop == null && pluginPanel == null', OVERLAY)
 
     def test_closed_by_the_touch_plugin_first(self):
         # Qtitan's close of Manage Plugins hung Studio's main thread; the widget switched off instead.

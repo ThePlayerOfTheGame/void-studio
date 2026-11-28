@@ -163,8 +163,13 @@ public class FilePickerActivity extends Activity {
         copier.execute(() -> {
             String[] opened = openFile(uri);
             runOnUiThread(() -> {
-                if (opened != null && !isDestroyed())
-                    openPlace(opened[0], opened[1]);
+                if (!isDestroyed()) {
+                    if (opened != null)
+                        openPlace(opened[0], opened[1]);
+                    else
+                        android.widget.Toast.makeText(getApplicationContext(), "Couldn't open the selected file",
+                                android.widget.Toast.LENGTH_LONG).show();
+                }
                 finish();
             });
         });
@@ -194,16 +199,20 @@ public class FilePickerActivity extends Activity {
 
     private void openPlace(String name, String path) {
         try {
-            MobileOverlay.enabled = true;
-            MobileOverlay.uiReady = false;
-            MobileOverlay.beginPlace();
-            MobileOverlay.opening = name;
+            if (MobileOverlay.enabled) {
+                MobileOverlay.uiReady = false;
+                MobileOverlay.beginPlace();
+                MobileOverlay.opening = name;
+                MobileOverlay.placeName = name;
+                MobileOverlay.openingIcon = null;
+                MobileOverlay.openingCreator = null;
+            }
             MobileOverlay.keepAwake(this, 10 * 60_000);
             startForegroundService(new Intent(this, RuntimeService.class)
                     .setAction(RuntimeService.ACTION_OPEN)
                     .putExtra("target", path));
             startActivity(new Intent(this, com.termux.x11.MainActivity.class)
-                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         } catch (Exception e) {
             Log.e(TAG, "cannot open the imported place", e);
         }

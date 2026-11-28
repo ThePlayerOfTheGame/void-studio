@@ -70,9 +70,12 @@ public class CmdEntryPoint extends ICmdEntryInterface.Stub {
         Intent intent = new Intent(ACTION_START);
         intent.putExtra(null, bundle);
         intent.setPackage(BuildConfig.APPLICATION_ID);
+        // Dispatch on the foreground broadcast queue so background broadcast backlogs (e.g.
+        // PACKAGE_ADDED/REPLACED right after install) cannot stall the X server binder handoff.
+        intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
 
         if (getuid() == 0 || getuid() == 2000)
-            intent.setFlags(0x00400000 /* FLAG_RECEIVER_FROM_SHELL */);
+            intent.addFlags(0x00400000 /* FLAG_RECEIVER_FROM_SHELL */);
 
         return intent;
     }

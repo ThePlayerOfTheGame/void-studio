@@ -92,11 +92,14 @@ public final class DialogTaps {
                 // Studio awake first: resting, Qt takes it for inactive and the click would only activate it.
                 new Thread(() -> {
                     StudioIdle.wakeNow();
-                    activity.runOnUiThread(() -> MobileOverlay.sendCommand(activity, click));
+                    activity.runOnUiThread(() -> {
+                        if (activity.isDestroyed()) return;
+                        MobileOverlay.sendCommand(activity, click);
+                        // A field in the dialog tapped: Android's keyboard (fill.py's dialog tap holds the button a third
+                        // of a second for dropdowns, so look a little after that).
+                        player.studiodroid.input.TextFieldKeyboard.checkAfterTap(activity, 650);
+                    });
                 }, "dialog tap").start();
-                // A field in the dialog tapped: Android's keyboard (fill.py's dialog tap holds the button a third
-                // of a second for dropdowns, so look a little after that).
-                player.studiodroid.input.TextFieldKeyboard.checkAfterTap(activity, 650);
                 break;
             }
             default:

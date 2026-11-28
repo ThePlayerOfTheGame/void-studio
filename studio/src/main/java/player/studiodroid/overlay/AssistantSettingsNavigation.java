@@ -66,6 +66,14 @@ final class AssistantSettingsNavigation {
         selected = -1;
     }
 
+    public static boolean isOpen() {
+        return layer != null && !closing;
+    }
+
+    public static void dismiss() {
+        close();
+    }
+
     private static void removeViews() {
         removeLayer();
         if (header != null && header.getParent() instanceof ViewGroup)

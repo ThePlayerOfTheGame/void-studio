@@ -45,7 +45,8 @@ class CombineTests(unittest.TestCase):
         self.assertIn('SetWindowPos(placed, HWND_TOP, x + frame_off[top_slot].x', MENU)
 
     def test_closing_one_splits_them(self):
-        self.assertIn('if (pairTab(tab) && combinedShown(activity)) splitPanels(activity);', OVERLAY)
+        self.assertIn('boolean wasCombined = pairTab(tab) && combinedShown(activity);', OVERLAY)
+        self.assertIn('if (wasCombined) splitPanels(activity);', OVERLAY)
 
 
 class SplitHandleTests(unittest.TestCase):
@@ -89,7 +90,7 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
         play_body = OVERLAY[OVERLAY.index('private static void onPlay'):][:1800]
         self.assertIn('outputDockHeight(activity, playArea)', play_body)
         inp = (ROOT / 'studio/src/main/java/player/studiodroid/input/StudioInput.java').read_text()
-        self.assertLess(inp.index('MobileOverlay.outputInput()'), inp.index('playTouch(event, view, action);'))
+        self.assertLess(inp.index('MobileOverlay.outputInputAt('), inp.index('playTouch(event, view, action);'))
 
     def test_grouped_tabs_wrap_full_blue_outline_around_group(self):
         self.assertIn('private static void applyTabLook(MainActivity activity, View tab, boolean active, int groupPos)', OVERLAY)
@@ -100,8 +101,8 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
         look = OVERLAY[OVERLAY.index('private static void applyTabLook'):][:1200]
         self.assertIn('int left = groupPos == 1 ? b : 0;', look)
         self.assertIn('look.setLayerInset(1, 0, b, b, b);', look)
-        # Landscape side pane applies the same grouped outline when both panels are in the pane.
-        self.assertIn('if (both) applyTabLook(activity, tab, activeTab, idx == 0 ? 1 : 2);', OVERLAY)
+        # Landscape side pane applies the same grouped outline when both Explorer and Properties are in the pane.
+        self.assertIn('if (showingPair && pairTab(panel)) applyTabLook(activity, tab, activeTab, "explorer".equals(panel) ? 1 : 2);', OVERLAY)
 
     def test_home_and_plugins_tabs_are_enabled_in_play_client(self):
         self.assertIn('ribbonTabViews[i].setAlpha(playStarting && !playReady ? C_DISABLED : 1f);', OVERLAY)
@@ -126,16 +127,18 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
     def test_output_buttons_and_menus_work_in_offline_play_and_combined_panels_persist(self):
         # StudioInput routes docked Output touches before `!enabled || crop == null` (Offline Play has ready=false).
         inp = (ROOT / 'studio/src/main/java/player/studiodroid/input/StudioInput.java').read_text()
-        on_touch = inp[inp.index('public boolean onTouch('):][:2600]
-        self.assertLess(on_touch.index('MobileOverlay.outputInput()'), on_touch.index('if (!enabled || crop == null) return false;'))
-        # outputHandle sits above Output's toolbar (`dst.top - h`), never swallowing button taps.
-        handle = OVERLAY[OVERLAY.index('private static void updateOutputHandle'):][:2200]
-        self.assertIn('lp.topMargin = viewAt[1] - base[1] + dst.top - h;', handle)
-        # Qt popup menus (All Messages, All Contexts, ...) are watched during Play and mapped through outputInput().
+        on_touch = inp[inp.index('public boolean onTouch('):][:3200]
+        self.assertLess(on_touch.index('MobileOverlay.outputInputAt('), on_touch.index('if (!enabled || crop == null) return false;'))
+        # outputHandle sits above Output's toolbar (`top - h`: the band's tab row, else Output's top), never
+        # swallowing button taps.
+        handle = OVERLAY[OVERLAY.index('private static void updateOutputHandle'):][:2600]
+        self.assertIn('int top = tabsAt != null ? tabsAt.top : dst.top;', handle)
+        self.assertIn('lp.topMargin = viewAt[1] - base[1] + top - h;', handle)
+        # Qt popup menus (All Messages, All Contexts, ...) are watched during Play and mapped through outputInputForSource.
         watch = OVERLAY[OVERLAY.index('static boolean watchMenus('):][:200]
         self.assertIn('(uiReady || playReady)', watch)
         pm = (ROOT / 'studio/src/main/java/player/studiodroid/overlay/PluginMenus.java').read_text()
-        self.assertIn('MobileOverlay.outputInput(), MobileOverlay.paneInput()', pm)
+        self.assertIn('MobileOverlay.outputInputForSource(x, y), MobileOverlay.paneInput()', pm)
         # Explorer and Properties remain combined in Play mode too.
         sync = OVERLAY[OVERLAY.index('private static void syncToolWindow'):][:500]
         self.assertIn('combinedShown(activity) && !(playStarting && !playReady)', sync)
@@ -176,7 +179,7 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
         env = (ROOT / 'studio/src/main/assets/scripts/env.sh').read_text()
         self.assertIn('SD_LVP_SYNC=${SD_LVP_SYNC:-1}', env)
         # Transient tool size failure keeps the last valid outputSrc instead of blanking Output black.
-        sync = OVERLAY[OVERLAY.index('private static void syncOutputDock('):][:3200]
+        sync = OVERLAY[OVERLAY.index('private static void syncOutputDock('):][:6800]
         self.assertLess(sync.index('if (rect == null)'), sync.index('outputSrc = rect;'))
 
 

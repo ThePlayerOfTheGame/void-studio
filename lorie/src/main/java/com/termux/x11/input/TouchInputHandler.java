@@ -1030,8 +1030,12 @@ public class TouchInputHandler {
         int k = e.getKeyCode();
 
         if (!mActivity.getLorieView().connected()) {
-            if (e.getKeyCode() == KEYCODE_BACK)
+            if (e.getKeyCode() == KEYCODE_BACK) {
+                java.util.function.Predicate<Boolean> hook = backHook;
+                if (hook != null && hook.test(e.getAction() == KeyEvent.ACTION_DOWN))
+                    return true;
                 mActivity.finish();
+            }
 
             return false;
         }
@@ -1072,7 +1076,8 @@ public class TouchInputHandler {
                 return true;
             }
 
-            if (e.getScanCode() == KEY_BACK && e.getDevice().getKeyboardType() != KEYBOARD_TYPE_ALPHABETIC || e.getScanCode() == 0) {
+            InputDevice dev = e.getDevice();
+            if (e.getScanCode() == KEY_BACK && (dev == null || dev.getKeyboardType() != KEYBOARD_TYPE_ALPHABETIC) || e.getScanCode() == 0) {
                 // The embedding app's own Back first (Void Studio: close a menu, else let go of the selection).
                 java.util.function.Predicate<Boolean> hook = backHook;
                 if (hook != null && hook.test(e.getAction() == KeyEvent.ACTION_DOWN))

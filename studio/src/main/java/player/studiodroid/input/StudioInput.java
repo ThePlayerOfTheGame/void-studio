@@ -184,6 +184,12 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
 
     /** The last layout was the whole screen as one panel (a panel tab), not the controls. */
     private boolean panelLayout;
+    /** Whether the current layout is specifically a panel tab (not the script editor surface). */
+    private boolean panelTabMode;
+
+    private boolean editorSurface() {
+        return keyboardOnTap && !panelTabMode && !pluginGesture && !paneGesture;
+    }
 
     public void configure(MainActivity activity, String text, int[] nextCrop, boolean allowed, boolean play, boolean client,
                    boolean tool, boolean boxSelect, boolean panelTab, boolean scriptOpen) {
@@ -204,7 +210,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                         data = new JSONObject(text);
                         serverLayout = false;
                     } else if (!panelTab) {
-                        cancel(); nativeTouch.configure(false, ""); nativeToken = "";
+                        cancel(); nativeTouch.configure(false, ""); nativeToken = ""; panelTabMode = false;
                         enabled = false; showVisuals(activity, false); emulatePointer(activity, true); return;
                     }
                 } else if (data.optBoolean("ready")) {
@@ -232,9 +238,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             // A play test with Explorer, Properties or Output on screen (either side): as in editing, all panel.
             if (allowed && nextCrop != null && play && panelTab) panels = true;
             if (!ready && !panels) {
-                cancel(); nativeTouch.configure(false, ""); nativeToken = "";
+                cancel(); nativeTouch.configure(false, ""); nativeToken = ""; panelTabMode = false;
                 enabled = false; showVisuals(activity, false); emulatePointer(activity, true); return;
             }
+            panelTabMode = panelTab;
             // The game's controls are only for the Client view without a transform tool. The Server view is Studio's
             // editor camera (no character, Studio's tools work): it takes touches exactly as editing does, and so
             // does the Client view while Move, Scale or Rotate is picked (their handles need the mouse).
@@ -424,7 +431,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         // Studio MCP isn't connected (`ready == false`, so `enabled == false`), yet taps and scrolls on the
         // Output region still must map into Output's floating window instead of falling through to the 3D view.
         if (action == MotionEvent.ACTION_DOWN) {
-            int[] out = player.studiodroid.overlay.MobileOverlay.outputInput();
+            dismissOutputMenu();
+            int[] out = player.studiodroid.overlay.MobileOverlay.outputInputAt(event.getX(), event.getY());
             boolean onOut = out != null && event.getX() >= out[4] && event.getX() < out[6]
                     && event.getY() >= out[5] && event.getY() < out[7];
             int[] pane = !play && !onOut ? player.studiodroid.overlay.MobileOverlay.paneInput() : null;
@@ -434,7 +442,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             lastTapOutput = onOut;
             paneMap = onOut ? out : onPane ? pane : null;
             paneGesture = onOut || onPane;
-            paneLuau = onPane && player.studiodroid.overlay.MobileOverlay.paneLuauAt(toX(event.getX(), event.getY())[1]);
+            paneLuau = onOut ? player.studiodroid.overlay.MobileOverlay.outputLuau()
+                    : onPane && player.studiodroid.overlay.MobileOverlay.paneLuauAt(toX(event.getX(), event.getY())[1]);
+            bandDragGen++;
+            if (bandStepping) {   // the last band drag still on its way: let go where it got to
+                handler.removeCallbacks(bandStepper);
+                if (bandAt != null) view.sendMouseEvent(bandAt[0], bandAt[1], InputStub.BUTTON_LEFT, false, false);
+                bandStepping = bandReleasing = false;
+            }
+            bandEditor = onOut && paneLuau;
             if (onOut || (onPane && !paneLuau)) explorerActive = false;
         }
         if (paneGesture) {
@@ -590,6 +606,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private static final float ZOOM_STEP = 1.09f;
     private static final int ZOOM_MAX = 8;
     private int zoomSteps;
+    /** The pinch's middle (view pixels): the wheel goes to the window under the X pointer, so the pointer is put there
+     *  first. Left where the last tap was (the place, a tab), the notches went to the 3D view, not the script's own
+     *  window in the panel strip, and the text kept its size. */
+    private float pinchX, pinchY;
     private android.widget.TextView zoomLabel;
     private final Runnable hideZoomLabel = () -> { if (zoomLabel != null) zoomLabel.setVisibility(android.view.View.GONE); };
     private final Runnable scriptHold = () -> {
@@ -600,14 +620,17 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         LorieView v = activity.getLorieView();
         // Explorer (tab or landscape side pane): hold & lift opens the right-click context menu, while hold & drag
         // presses BUTTON_LEFT on first movement so drag-and-drop reparenting continues to work seamlessly.
+        boolean editorSurface = editorSurface();
         boolean onExplorer = this.paneMap != null ? this.paneLuau
-                : (!pluginGesture && !keyboardOnTap && MobileOverlay.explorerAt(p[1]));
+                : (!editorSurface && !pluginGesture && MobileOverlay.explorerAt(p[1]));
         if (onExplorer) {
             scriptGesture = RIGHT_HOLD;
             v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
             return;
         }
         scriptGesture = SELECT;
+        if (isOutputSurface())
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
         v.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
         v.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
     };
@@ -640,6 +663,41 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
      *  touches mapped into the pane's window, not through the crop, until it and its fling are over. */
     private int[] paneMap;
     private boolean paneGesture, paneLuau;
+    /** The finger is on the Animation Editor or Accessory Fitting Tool in the band under the place: a drag across is
+     *  the mouse's (the timeline's scrubber and keyframes, the fitting sliders), a drag up or down scrolls. */
+    private boolean bandEditor;
+    /** A band drag: pressed BAND_PRESS_MS after the pointer is over the spot, held BAND_HOLD_MS, then moved toward
+     *  the finger at most BAND_STEP_PX X pixels every BAND_STEP_MS. */
+    private static final long BAND_PRESS_MS = 100, BAND_HOLD_MS = 150, BAND_STEP_MS = 30;
+    private static final float BAND_STEP_PX = 6;
+    private float[] bandAt, bandTarget;
+    private boolean bandStepping, bandReleasing;
+    private int bandDragGen;
+    private LorieView bandView;
+    private final Runnable bandStepper = this::bandStep;
+
+    private void bandStep() {
+        MainActivity activity = owner != null ? owner.get() : null;
+        LorieView view = bandView != null ? bandView : activity != null ? activity.getLorieView() : null;
+        float[] at = bandAt, to = bandTarget;
+        if (view == null || at == null || to == null) {
+            bandStepping = false;
+            return;
+        }
+        float dx = to[0] - at[0], dy = to[1] - at[1], d = (float) Math.hypot(dx, dy);
+        if (d > 0.5f) {
+            float k = Math.min(1f, BAND_STEP_PX / d);
+            bandAt = new float[] {at[0] + dx * k, at[1] + dy * k};
+            view.sendMouseEvent(bandAt[0], bandAt[1], InputStub.BUTTON_UNDEFINED, false, false);
+            handler.postDelayed(bandStepper, BAND_STEP_MS);
+        } else if (bandReleasing) {
+            view.sendMouseEvent(at[0], at[1], InputStub.BUTTON_LEFT, false, false);
+            bandStepping = bandReleasing = false;
+            bandView = null;
+        } else {
+            handler.postDelayed(bandStepper, BAND_STEP_MS);   // (waiting for the finger)
+        }
+    }
 
     private float[] toX(float x, float y) {
         int[] m = paneMap;
@@ -665,6 +723,12 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 if (scrollVelocity == null) scrollVelocity = android.view.VelocityTracker.obtain();
                 scrollVelocity.clear();
                 scrollVelocity.addMovement(event);
+                // Pre-hover on finger-down for Luau/Qt panels (Explorer, Terrain Editor, Output) so Studio processes
+                // hover before the finger lifts and clicks never drop on slow frames.
+                if (!editorSurface()) {
+                    float[] dp = toX(scriptDownX, scriptDownY);
+                    view.sendMouseEvent(dp[0], dp[1], InputStub.BUTTON_UNDEFINED, false, false);
+                }
                 handler.postDelayed(scriptHold, 450);
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
@@ -674,10 +738,14 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 // Ctrl+wheel is the script editor's. The gesture is dropped there.
                 if (pluginGesture || paneGesture || !keyboardOnTap) {
                     scriptGesture = NONE;
+                } else if (!editorSurface()) {
+                    scriptGesture = NONE;
                 } else if (scriptGesture != PINCH) {
                     scriptGesture = PINCH;
                     scriptSpan = span(event);
                     zoomSteps = 0;
+                    pinchX = (event.getX(0) + event.getX(1)) / 2f;
+                    pinchY = (event.getY(0) + event.getY(1)) / 2f;
                     showZoomLabel(activity, zoomText(0), 0);
                 }
                 break;
@@ -693,6 +761,29 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 } else if (scriptGesture == TAP && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
                     handler.removeCallbacks(scriptHold);
                     scriptGesture = SCROLL;
+                    if (paneGesture && bandEditor
+                            && Math.abs(event.getX() - scriptDownX) > Math.abs(event.getY() - scriptDownY)) {
+                        // Pressed where the finger came down, then dragged with it as a hand moves a mouse: over the
+                        // spot first, pressed a moment later, held, then a few pixels at a time toward the finger
+                        // (bandStep). Pressed and moved at once, or in one jump, the Animation Editor's keyframes
+                        // (small buttons) never started their drag; its big ruler did.
+                        scriptGesture = SELECT;
+                        final float[] start = toX(scriptDownX, scriptDownY);
+                        handler.removeCallbacks(bandStepper);
+                        bandAt = start;
+                        bandTarget = toX(event.getX(), event.getY());
+                        bandReleasing = false;
+                        bandStepping = true;
+                        final int gen = ++bandDragGen;
+                        view.sendMouseEvent(start[0] - 4, start[1], InputStub.BUTTON_UNDEFINED, false, false);
+                        handler.postDelayed(() -> {
+                            if (gen == bandDragGen) view.sendMouseEvent(start[0], start[1], InputStub.BUTTON_UNDEFINED, false, false);
+                        }, BAND_PRESS_MS / 2);
+                        handler.postDelayed(() -> {
+                            if (gen == bandDragGen) view.sendMouseEvent(start[0], start[1], InputStub.BUTTON_LEFT, true, false);
+                        }, BAND_PRESS_MS);
+                        handler.postDelayed(bandStepper, BAND_PRESS_MS + BAND_HOLD_MS);
+                    }
                 } else if (scriptGesture == RIGHT_HOLD && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
                     // Dragged after holding in Explorer: switch to left-button drag-and-drop reparenting.
                     scriptGesture = SELECT;
@@ -701,6 +792,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     view.sendMouseEvent(start[0], start[1], InputStub.BUTTON_LEFT, true, false);
                     float[] p = toX(event.getX(), event.getY());
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+                } else if (scriptGesture == SELECT && bandStepping) {
+                    bandTarget = toX(event.getX(), event.getY());   // (bandStep gets there)
                 } else if (scriptGesture == SELECT) {
                     float[] p = toX(event.getX(), event.getY());
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
@@ -721,31 +814,39 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 handler.removeCallbacks(scriptHold);
                 if (scriptGesture == TAP) {
                     float[] p = toX(event.getX(), event.getY());
+                    boolean editorSurface = editorSurface();
                     boolean onExplorer = this.paneMap != null ? this.paneLuau
-                            : (!pluginGesture && !keyboardOnTap && MobileOverlay.explorerAt(p[1]));
+                            : (!editorSurface && !pluginGesture && MobileOverlay.explorerAt(p[1]));
                     if (onExplorer) explorerActive = true;
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
-                    view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
-                    view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
-                    if (keyboardOnTap) {
-                        showKeyboard(activity, view);
-                        // A tap on the script editor's autocomplete list only highlights the suggestion in Studio;
-                        // Enter inserts it. Only in the script editor (keyboardOnTap): in panels (Properties
-                        // dropdowns, BrickColor palette, Insert Object), a stray Enter after picking an option
-                        // re-opens an inline editor on the row.
-                        final int ax = Math.round(p[0]), ay = Math.round(p[1]);
-                        new Thread(() -> {
-                            org.json.JSONObject at = PluginMenus.ask("popupat " + ax + " " + ay);
-                            if (at != null && at.optBoolean("popup"))
-                                handler.postDelayed(() -> {
-                                    view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, true);
-                                    view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, false);
-                                }, 120);
-                        }, "autocomplete tap").start();
+                    if (editorSurface) {
+                        view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
+                        view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
+                        if (keyboardOnTap) {
+                            showKeyboard(activity, view);
+                            // A tap on the script editor's autocomplete list only highlights the suggestion in Studio;
+                            // Enter inserts it. Only in the script editor (editorSurface): in panels (Properties
+                            // dropdowns, BrickColor palette, Insert Object), a stray Enter after picking an option
+                            // re-opens an inline editor on the row.
+                            final int ax = Math.round(p[0]), ay = Math.round(p[1]);
+                            new Thread(() -> {
+                                org.json.JSONObject at = PluginMenus.ask("popupat " + ax + " " + ay);
+                                if (at != null && at.optBoolean("popup"))
+                                    handler.postDelayed(() -> {
+                                        view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, true);
+                                        view.sendKeyEvent(28, android.view.KeyEvent.KEYCODE_ENTER, false);
+                                    }, 120);
+                            }, "autocomplete tap").start();
+                        }
                     } else {
+                        // Luau panels (Toolbox, Asset Manager, Comments, Explorer, Terrain Editor) drop short
+                        // hover+down+up bursts when Studio runs at 8-10 FPS; pace press and release across a frame.
+                        final float cx = p[0], cy = p[1];
+                        handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_LEFT, true, false), 10);
+                        handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_LEFT, false, false), 95);
                         // A panel's tab (Properties, Explorer, Assistant...): the keyboard only when the tap put the
                         // focus on a text field, as Studio reports it (TextFieldKeyboard).
-                        TextFieldKeyboard.checkAfterTap(activity, 150);
+                        TextFieldKeyboard.checkAfterTap(activity, 220);
                     }
                 } else if (scriptGesture == RIGHT_HOLD) {
                     float[] p = toX(scriptDownX, scriptDownY);
@@ -754,6 +855,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     rightClick(view, p[0], p[1], activate);
                 } else if (scriptGesture == SELECT) {
                     releaseSelect(view, event.getX(), event.getY());
+                    if (isOutputSurface())
+                        showOutputActionMode(activity, view, scriptDownX, scriptDownY, event.getX(), event.getY());
                 } else if (scriptGesture == PINCH) {
                     commitZoom(activity, view);
                 } else if (scriptGesture == SCROLL && scrollVelocity != null) {
@@ -806,7 +909,89 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
 
     private void releaseSelect(LorieView view, float x, float y) {
         float[] p = toX(x, y);
+        if (bandStepping) {   // a band drag: let go once its steps have reached the finger's last place
+            bandTarget = p;
+            bandReleasing = true;
+            bandView = view;
+            return;
+        }
         view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, false, false);
+    }
+
+    private android.view.ActionMode outputActionMode;
+
+    /** True when the current touch is inside Output (docked band or full-screen Output tab, never Animation/Accessory). */
+    private boolean isOutputSurface() {
+        if (paneGesture) return lastTapOutput && !bandEditor;
+        return !pluginGesture && !editorSurface() && MobileOverlay.outputTabActive();
+    }
+
+    /** Dismisses the floating Android Copy/Paste ActionMode for Output, returning true if one was open. */
+    public boolean dismissOutputMenu() {
+        android.view.ActionMode mode = outputActionMode;
+        if (mode == null) return false;
+        outputActionMode = null;
+        mode.finish();
+        return true;
+    }
+
+    private static void sendCtrlKey(LorieView view, int scanCode, int keyCode) {
+        view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, true);
+        view.sendKeyEvent(scanCode, keyCode, true);
+        view.sendKeyEvent(scanCode, keyCode, false);
+        view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, false);
+    }
+
+    /** Opens Android's native floating Copy / Paste / Select All ActionMode anchored to an Output selection. */
+    private void showOutputActionMode(MainActivity activity, LorieView view, float x1, float y1, float x2, float y2) {
+        dismissOutputMenu();
+        int maxW = Math.max(1, view.getWidth()), maxH = Math.max(1, view.getHeight());
+        final int left = Math.max(0, Math.min(maxW - 1, Math.round(Math.min(x1, x2))));
+        final int top = Math.max(0, Math.min(maxH - 1, Math.round(Math.min(y1, y2))));
+        final int right = Math.max(left + 1, Math.min(maxW, Math.round(Math.max(x1, x2))));
+        final int bottom = Math.max(top + 1, Math.min(maxH, Math.round(Math.max(y1, y2))));
+        outputActionMode = view.startActionMode(new android.view.ActionMode.Callback2() {
+            @Override public boolean onCreateActionMode(android.view.ActionMode mode, android.view.Menu menu) {
+                menu.add(android.view.Menu.NONE, android.R.id.copy, 0, android.R.string.copy);
+                android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                        activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip())
+                    menu.add(android.view.Menu.NONE, android.R.id.paste, 1, android.R.string.paste);
+                menu.add(android.view.Menu.NONE, android.R.id.selectAll, 2, android.R.string.selectAll);
+                return true;
+            }
+
+            @Override public boolean onPrepareActionMode(android.view.ActionMode mode, android.view.Menu menu) {
+                return false;
+            }
+
+            @Override public boolean onActionItemClicked(android.view.ActionMode mode, android.view.MenuItem item) {
+                int id = item.getItemId();
+                if (id == android.R.id.copy) {
+                    sendCtrlKey(view, 46, android.view.KeyEvent.KEYCODE_C);
+                    mode.finish();
+                    return true;
+                }
+                if (id == android.R.id.paste) {
+                    sendCtrlKey(view, 47, android.view.KeyEvent.KEYCODE_V);
+                    mode.finish();
+                    return true;
+                }
+                if (id == android.R.id.selectAll) {
+                    sendCtrlKey(view, 30, android.view.KeyEvent.KEYCODE_A);
+                    return true;
+                }
+                return false;
+            }
+
+            @Override public void onDestroyActionMode(android.view.ActionMode mode) {
+                if (outputActionMode == mode) outputActionMode = null;
+            }
+
+            @Override public void onGetContentRect(android.view.ActionMode mode, android.view.View v, android.graphics.Rect outRect) {
+                outRect.set(left, top, right, bottom);
+            }
+        }, android.view.ActionMode.TYPE_FLOATING);
     }
 
     private static float span(MotionEvent e) {
@@ -822,8 +1007,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         int steps = zoomSteps;
         zoomSteps = 0;
         if (steps == 0) { handler.post(hideZoomLabel); return; }
+        float[] at = toX(pinchX, pinchY);
+        view.sendMouseEvent(at[0], at[1], InputStub.BUTTON_UNDEFINED, false, false);
         for (int i = 0; i < Math.abs(steps); i++)
-            handler.postDelayed(() -> ctrlWheel(view, steps > 0 ? -1 : 1), 40L * i);
+            handler.postDelayed(() -> ctrlWheel(view, steps > 0 ? -1 : 1), 40L + 40L * i);
         showZoomLabel(activity, "Resizing text\u2026", 1100L * Math.abs(steps));
     }
 
@@ -1094,6 +1281,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             endDrag();
         }
         handler.removeCallbacks(heartbeat);
+        dismissOutputMenu();
         if (visuals != null) visuals.invalidate();
     }
 
@@ -1121,6 +1309,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     .toString();
             queueState(lastState);
             handler.removeCallbacks(heartbeat);
+        dismissOutputMenu();
             if (active) handler.postDelayed(heartbeat, 200);
         } catch (JSONException error) { Log.w("StudioDroid", "invalid control state", error); }
     }

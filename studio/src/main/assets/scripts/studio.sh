@@ -35,6 +35,9 @@ set_dpi() {
     # The registry write is a full Wine process. Keep it only for a new DPI or a new prefix.
     if [ "${1:-}" != force ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$stamp_value" ] \
             && [ -f /tmp/studio-droid-dpi.reg ]; then
+        if [ -f "$WINEPREFIX/user.reg" ] && ! grep -q '^"CurrentTheme"="'"$studio_theme"'"$' "$WINEPREFIX/user.reg"; then
+            python3 /opt/studio-droid/scripts/places.py settheme "$studio_theme" >/dev/null 2>&1 || true
+        fi
         return
     fi
     printf 'REGEDIT4\n\n[HKEY_CURRENT_USER\\Control Panel\\Desktop]\n"LogPixels"=dword:%08x\n\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]\n"LogPixels"=dword:%08x\n' "$dpi" "$dpi" > /tmp/studio-droid-dpi.reg
@@ -276,7 +279,7 @@ installed_plugin_dirs() {
 
 trim_mobile_plugins() {
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile=8
+        marker="$1/.studio-droid-mobile-profile" profile=10
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -300,7 +303,8 @@ trim_mobile_plugins() {
                 SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
                 Toolbox.rbxm|AssetManager.rbxm|PlaceAnnotations.rbxm|\
                 StudioCameraUI.rbxm|Assistant.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm) continue ;;   # Explorer, Toolbox, Asset Manager, PlaceAnnotations (Comments): the app's tabs; PluginManagement: Plugins > Manage Plugins
-                AnimationClipEditor.rbxm|LayeredClothingEditor.rbxm) continue ;;   # the Animation Editor and Accessory Fitting Tool tabs
+                AnimationClipEditor.rbxm|LayeredClothingEditor.rbxm|TerrainEditor.rbxm) continue ;;   # the Animation Editor, Accessory Fitting Tool, and Terrain Editor tabs
+                PublishPlaceAs.rbxm|ConvertToPackage.rbxm|PlaceVersionHistory.rbxm|ManageCollaborators.rbxm|ConnectionIndicator.rbxm) continue ;;   # online publishing, packages, version notes, and connection status
             esac
             local rel="${f#"$dir"/}"
             local dest="$stash/$rel"
@@ -333,7 +337,7 @@ LEAN_KEEP='Ribbon StartPage ExplorerPlugin PropertiesPlugin Footer SystemMenu Lo
 CancellableDialog ModerationDialog Notifications ConnectionIndicator DeviceSimulatorToolbar
 HotModuleReplacement TransformDragger SelectDragger MoveDragger ScaleDragger RotateDragger
 StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant PluginManagement AssetManager
-PlaceAnnotations AnimationClipEditor LayeredClothingEditor'
+PlaceAnnotations AnimationClipEditor LayeredClothingEditor PlaceVersionHistory PublishPlaceAs ConvertToPackage ManageCollaborators'
 lean_plugins() {
     local dir="$1" stash="$1/.studio-droid-lean-plugins"
     local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"
@@ -742,8 +746,11 @@ run)
     # background: Studio starts now.)
     nice -n 10 find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs" -maxdepth 1 -type f -name '*.log' \
         -mtime +7 -delete >/dev/null 2>&1 &
+    rm -f /tmp/studio-droid-exit /tmp/studio-droid-command
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
-    say "Studio exited ($?)"
+    rc=$?
+    printf '%s\n' "$rc" > /tmp/studio-droid-exit
+    say "Studio exited ($rc)"
     stop_offline_proxy
     # Studio's helpers (WebView2, StudioMCP) can outlive it and keep the session (and the app's idea that
     # Studio is running) alive forever: end them with it.

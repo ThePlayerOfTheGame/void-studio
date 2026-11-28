@@ -207,17 +207,19 @@ static jboolean requestConnection(__unused jlong ptr) {
     int r;
     r = connect(sock, (struct sockaddr *)&server, sizeof(server));
     check(r < 0 && errno != EINPROGRESS, "failed to connect socket: %s", strerror(errno));
-    if (r < 0 && errno == EINPROGRESS) {
-        // Connection is in progress; use poll to wait for it
-        struct pollfd pfd = { .fd = sock, .events = POLLOUT };
-        r = poll(&pfd, 1, 20);  // timeout set to 50ms
-        if (!r) goto end;
-        // check(!r, "Connection timed out after 20ms."); // We do not want to flood logcat with this message
-        check(r < 0, "poll failed: %s", strerror(errno));
-        socklen_t len = sizeof(so_error);
-        check(getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &len) < 0, "getsockopt failed: %s", strerror(errno));
-        if (so_error == ECONNREFUSED) goto end; // Regular situation which happens often if server is not started. No need to spam logcat with this.
-        check(so_error != 0, "Connection failed: %s", strerror(so_error));
+    if (r == 0 || (r < 0 && errno == EINPROGRESS)) {
+        if (r < 0) {
+            // Connection is in progress; use poll to wait for it
+            struct pollfd pfd = { .fd = sock, .events = POLLOUT };
+            r = poll(&pfd, 1, 20);  // timeout set to 20ms
+            if (!r) goto end;
+            // check(!r, "Connection timed out after 20ms."); // We do not want to flood logcat with this message
+            check(r < 0, "poll failed: %s", strerror(errno));
+            socklen_t len = sizeof(so_error);
+            check(getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &len) < 0, "getsockopt failed: %s", strerror(errno));
+            if (so_error == ECONNREFUSED) goto end; // Regular situation which happens often if server is not started. No need to spam logcat with this.
+            check(so_error != 0, "Connection failed: %s", strerror(so_error));
+        }
 
         check(write(sock, MAGIC, sizeof(MAGIC)) < 0, "failed to send message: %s", strerror(errno));
         sent = JNI_TRUE;

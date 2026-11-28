@@ -1119,6 +1119,38 @@ static int panel_named(void *panel, const char *name)
     return caption && same_text(qt_utf16(caption), name);
 }
 
+static int panel_docked(void *panel);
+
+/* A document by name. Every new script is called "Script", so a name can match several: SPEC "NAME#K" is the K-th
+   of them (0 first, Studio's order of opening, as the touch plugin's tabs report lists them); a bare NAME is the
+   first, or with PREFER_DOCKED the first still in Studio's window (a script just opened, not yet floated: the first
+   "Script" was already in its own window, and the new one was never floated). */
+static void *panel_by_name(const char *spec, int prefer_docked)
+{
+    char name[256];
+    int k = -1;
+    snprintf(name, sizeof name, "%s", spec);
+    char *hash = strrchr(name, '#');
+    if (hash && hash[1]) {
+        char *end = NULL;
+        long v = strtol(hash + 1, &end, 10);
+        if (end && !*end && v >= 0) { k = (int) v; *hash = 0; }
+    }
+    void *panels[64], *first = NULL;
+    int n = document_panels(panels, 64), seen = 0;
+    for (int i = 0; i < n; i++) {
+        if (!panel_named(panels[i], name)) continue;
+        if (k >= 0) {
+            if (seen++ == k) return panels[i];
+            continue;
+        }
+        if (!first) first = panels[i];
+        if (!prefer_docked) break;
+        if (panel_docked(panels[i])) return panels[i];
+    }
+    return first;
+}
+
 /* A panel's widget rectangle on screen (Qt's accessibility), and whether it is shown at all. */
 static int panel_rect(void *panel, int r[4])
 {
@@ -1141,6 +1173,14 @@ static int inside(void *widget, void *ancestor)
 }
 
 /* The panel of the script on screen: the one holding the keyboard focus, else the active one. */
+/* A document still in Studio's own window (not floated into one of its own). */
+static int panel_docked(void *panel)
+{
+    void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
+    void *w = qtn_widget_of ? qtn_widget(panel) : NULL;
+    return w && qt_window_of && main_widget && qt_window_of(w) == main_widget;
+}
+
 static void *script_panel(void)
 {
     void *panels[64];
@@ -1484,8 +1524,13 @@ static int popup_place(RECT p, LONG *ox, LONG *oy)
     RECT main;
     if (!main_window || !GetWindowRect(main_window, &main)) return 0;
     /* Only snap into a right-strip panel when the popup originated near/inside the strip, not inside
-       main_window's 3D viewport (otherwise Insert Object from the 3D viewport gets teleported off-crop). */
-    if (p.left < main.right - 20) return 0;
+       main_window's 3D viewport (otherwise Insert Object from the 3D viewport gets teleported off-crop). Opened
+       from a panel's button, the pointer is over the strip: Explorer's "+" list opens left of its button, mostly
+       over the main window's edge (851..1091 with Explorer at 963), and its left edge alone kept it there, half off
+       the phone (2026-11-27, "the insert menu going offscreen"). */
+    POINT cursor = {0, 0};
+    int from_strip = GetCursorPos(&cursor) && cursor.x >= main.right - 8;
+    if (p.left < main.right - 20 && !from_strip) return 0;
     nstrip_panels = 0;
     strip_from = main.right - 8;
     EnumWindows(collect_strip_panel, 0);
@@ -1592,6 +1637,141 @@ static void hide_if_panel_window(HWND hwnd)
         keep_away(hwnd, &r);
 }
 
+/* The part of the script editor the app shows (X screen pixels: left, top, width, height; width 0 = none), from
+   "popupfit". The editor's popups (autocomplete's list, its AutocompleteDocView beside it, tooltips) are placed by
+   Studio for a desktop screen: the list ran past the editor's right edge and the description went to its left,
+   outside what the app shows (2026-11-27, "have the class suggestion and autocomplete fit within the screen").
+   They are kept inside it as they move (fit_popup, from on_window), the description under or over the
+   list rather than beside it (the editor, phone-shaped, is too narrow for both). */
+static volatile LONG fit_area[4];
+static volatile LONG fit_seen, fit_stop, fit_moved;   /* (debugging, "popupfitinfo": calls, where they stopped, moves) */
+#define FIT_LINE 20   /* about a script line's height: a list with no room under its line goes over it */
+#define FIT_SLIVER 8
+#define FIT_NEAR 700  /* how far from the editor a popup may be put to count as its own */
+static int is_popup(HWND h);
+
+static int qt_class_is(HWND h, const char *name)
+{
+    void *widget = qt_find ? qt_find((uintptr_t)h) : NULL;
+    const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
+    return meta && qt_class_name && !strcmp(qt_class_name(meta), name);
+}
+
+static int frameless_popup(HWND h)
+{
+    LONG style = GetWindowLongW(h, GWL_STYLE);
+    return h != main_window && (style & WS_POPUP) && (style & WS_CAPTION) != WS_CAPTION && GetAncestor(h, GA_ROOT) == h;
+}
+
+/* Which of the editor's popups H is, for who goes where: 0 autocomplete's list (it holds a list: stays by the line it
+   is for), 1 the list's description (AutocompleteDocView: clear of the list), 2 any other (the signature help shown
+   over the line while a call's arguments are typed, a tooltip: clear of both). */
+static int has_list(void *iface, int depth)
+{
+    int n = iface ? VCALL(iface, V_CHILDCOUNT, CountFn)(iface) : 0;
+    for (int i = 0; i < n && i < 8; i++) {
+        void *child = VCALL(iface, V_CHILD, ChildFn)(iface, i);
+        if (!child) continue;
+        int role = VCALL(child, V_ROLE, RoleFn)(child);
+        if (role == 0x21 /* List */ || role == 0x23 /* Tree */ || (depth < 2 && has_list(child, depth + 1))) return 1;
+    }
+    return 0;
+}
+
+static int popup_rank(HWND h)
+{
+    if (qt_class_is(h, "RBX::ScriptEditor::AutocompleteDocView")) return 1;
+    return has_list(iface_of(h), 0) ? 0 : 2;
+}
+
+typedef struct { HWND self; int rank, n; RECT taken[6]; } FitPeers;
+
+/* The editor's popups shown in the area that come before one (a lower rank): where it must not go. */
+static BOOL CALLBACK fit_peer(HWND h, LPARAM lp)
+{
+    FitPeers *f = (FitPeers *)lp;
+    RECT r;
+    if (h == f->self || f->n >= 6 || !IsWindowVisible(h) || !frameless_popup(h) || !GetWindowRect(h, &r)
+            || r.right - r.left <= FIT_SLIVER || r.bottom - r.top <= FIT_SLIVER || r.left < fit_area[0]
+            || r.right > fit_area[0] + fit_area[2] || r.top < fit_area[1] || r.top > fit_area[1] + fit_area[3]
+            || qt_class_is(h, "Qtitan::DockWindow") || popup_rank(h) >= f->rank)
+        return TRUE;
+    f->taken[f->n++] = r;
+    return TRUE;
+}
+
+static int fit_clear(const FitPeers *f, int x, int y, int w, int h)
+{
+    for (int i = 0; i < f->n; i++)
+        if (x < f->taken[i].right && x + w > f->taken[i].left && y < f->taken[i].bottom && y + h > f->taken[i].top)
+            return 0;
+    return 1;
+}
+
+/* Where popup H (at X,Y, W by HH) goes to be in the area; whether it moves. */
+static int fit_place(HWND h, int x, int y, int w, int hh, int *ox, int *oy, int *ow)
+{
+    int fx = fit_area[0], fy = fit_area[1], fw = fit_area[2], fh = fit_area[3];
+    fit_seen++;
+    fit_stop = 1;
+    if (fw <= 0 || fh <= 0 || w <= FIT_SLIVER || hh <= FIT_SLIVER || x <= OFF_SCREEN / 2 || x + w < fx - FIT_NEAR
+            || x > fx + fw + FIT_NEAR || y + hh < fy - FIT_NEAR / 4 || y > fy + fh + FIT_NEAR)
+        return 0;
+    fit_stop = 2;
+    if (!is_popup(h)) return 0;   /* (a menu, a floating panel) */
+    fit_stop = 3;
+    int rank = popup_rank(h), nx = x, ny = y, nw = w < fw ? w : fw;
+    if (y + hh > fy + fh && y - FIT_LINE - hh >= fy && rank == 0)
+        ny = y - FIT_LINE - hh;   /* the list with no room under its line: over it */
+    else if (y < fy && rank == 2)
+        ny = y + hh + FIT_LINE;   /* put over its line (signature help) with no room there: under it */
+    if (nx + nw > fx + fw) nx = fx + fw - nw;
+    if (nx < fx) nx = fx;
+    if (ny + hh > fy + fh) ny = fy + fh - hh;
+    if (ny < fy) ny = fy;
+    if (rank > 0) {   /* clear of the popups before it: under one, else over one, else as it falls */
+        FitPeers f = {h, rank, 0, {{0}}};
+        EnumThreadWindows(GetCurrentThreadId(), fit_peer, (LPARAM)&f);
+        if (!fit_clear(&f, nx, ny, nw, hh)) {
+            int found = 0;
+            for (int pass = 0; pass < 2 && !found; pass++)
+                for (int i = 0; i < f.n && !found; i++) {
+                    int ty = pass == 0 ? f.taken[i].bottom : f.taken[i].top - hh;
+                    if (ty >= fy && ty + hh <= fy + fh && fit_clear(&f, nx, ty, nw, hh)) { ny = ty; found = 1; }
+                }
+        }
+    }
+    *ox = nx;
+    *oy = ny;
+    *ow = nw;
+    return nx != x || ny != y || nw != w;
+}
+
+/* Popup H moved, resized or shown (WM_WINDOWPOSCHANGED): put in the area if it is not. Moved after the fact: Wine
+   hands WH_CALLWNDPROC a copy of WM_WINDOWPOSCHANGING's WINDOWPOS, so changing it there did nothing. (Shown first
+   where Studio put it, outside what the app shows: nothing of that is seen.) */
+static void fit_popup(HWND h)
+{
+    RECT r;
+    int x, y, w;
+    if (fit_area[2] <= 0 || !IsWindowVisible(h) || !frameless_popup(h) || !GetWindowRect(h, &r)) return;
+    if (!fit_place(h, r.left, r.top, r.right - r.left, r.bottom - r.top, &x, &y, &w)) return;
+    fit_moved++;
+    SetWindowPos(h, NULL, x, y, w, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | (w == r.right - r.left ? SWP_NOSIZE : 0));
+}
+
+/* The popups after one (a higher rank) put again once it has moved or come up (Studio may place them first). */
+static BOOL CALLBACK refit_after(HWND h, LPARAM rank)
+{
+    RECT r;
+    if (IsWindowVisible(h) && frameless_popup(h) && GetWindowRect(h, &r) && r.left > OFF_SCREEN / 2
+            && r.right > fit_area[0] - FIT_NEAR && r.left < fit_area[0] + fit_area[2] + FIT_NEAR
+            && !qt_class_is(h, "Qtitan::DockWindow") && popup_rank(h) > (int)rank)
+        fit_popup(h);
+    return TRUE;
+}
+
 /* Pre-hook on WM_WINDOWPOSCHANGING: shifts QMenu windows off-screen BEFORE Wine maps/paints them on X11,
    eliminating visible native menu flashes and blocking Qt from moving a hidden menu back on-screen. */
 static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
@@ -1624,6 +1804,16 @@ static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
 {
     CWPRETSTRUCT *m = (CWPRETSTRUCT *)lp;
+    if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGED && fit_area[2] > 0 && frameless_popup(m->hwnd)
+            && !(((WINDOWPOS *)m->lParam)->flags & SWP_HIDEWINDOW)) {
+        RECT r;
+        if (GetWindowRect(m->hwnd, &r) && r.left > OFF_SCREEN / 2 && r.right > fit_area[0] - FIT_NEAR
+                && r.left < fit_area[0] + fit_area[2] + FIT_NEAR && is_popup(m->hwnd)) {
+            int rank = popup_rank(m->hwnd);
+            fit_popup(m->hwnd);
+            if (rank < 2) EnumThreadWindows(GetCurrentThreadId(), refit_after, (LPARAM)rank);
+        }
+    }
     if (code == HC_ACTION && hide_menus && ((m->message == WM_SHOWWINDOW && m->wParam)
             || (m->message == WM_WINDOWPOSCHANGED && (((WINDOWPOS *)m->lParam)->flags & SWP_SHOWWINDOW)))) {
         hide_if_menu(m->hwnd);
@@ -2432,10 +2622,7 @@ static void run(const char *cmd)
         if (sscanf(cmd + 12, "%d %d %d %d%n", &x, &y, &w, &h, &used) == 4 && w > 100 && h > 100) {
             sscanf(cmd + 12 + used, " %255[^\n]", name);
             if (name[0]) {
-                void *panels[64];
-                int n = document_panels(panels, 64);
-                for (int i = 0; i < n && !panel; i++)
-                    if (panel_named(panels[i], name)) panel = panels[i];
+                panel = panel_by_name(name, 1);
             } else {
                 panel = script_panel();
             }
@@ -3245,23 +3432,14 @@ static void run(const char *cmd)
         emit("}\n");
     } else if (!strncmp(cmd, "docfloat ", 9)) {
         /* docfloat NAME: whether that document is in a window of its own (else in Studio's window). */
-        void *main_widget = main_window ? qt_find((uintptr_t)main_window) : NULL;
-        void *panels[64];
-        int n = document_panels(panels, 64), found = 0, floating = 0;
-        for (int i = 0; i < n && !found; i++)
-            if (panel_named(panels[i], cmd + 9)) {
-                void *w = qtn_widget(panels[i]);
-                found = 1;
-                floating = w && qt_window_of && main_widget && qt_window_of(w) != main_widget;
-            }
+        /* (Of same-named documents, one still in Studio's window counts: it is the one to float.) */
+        void *panel = panel_by_name(cmd + 9, 1);
+        int found = panel != NULL, floating = panel && !panel_docked(panel);
         emit("{\"found\":%s,\"floating\":%s}\n", found ? "true" : "false", floating ? "true" : "false");
     } else if (!strncmp(cmd, "showplace ", 10)) {
         void *floated = script_window_panel();
         void *top = floated && qtn_top_window ? qtn_top_window(floated) : NULL;
-        void *panels[64], *place = NULL;
-        int n = document_panels(panels, 64);
-        for (int i = 0; i < n && !place; i++)
-            if (panel_named(panels[i], cmd + 10)) place = panels[i];
+        void *place = panel_by_name(cmd + 10, 0);
         /* Hidden only over Studio's window (with no panel strip). In the strip it stays as it is: nothing of the
            3D view is under it, and a window Qt has hidden came back without its contents. */
         HWND top_hwnd = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
@@ -3402,6 +3580,13 @@ static void run(const char *cmd)
         emit("{\"hwnd\":%llu,\"title\":", (unsigned long long)(uintptr_t)best);
         emit_utf16((const unsigned short *)title);
         emit(",\"rect\":[%ld,%ld,%ld,%ld]", r.left, r.top, r.right - r.left, r.bottom - r.top);
+        /* Its Qt class: a message (RbxQt::PopupMessageBox, QMessageBox) is not laid out as a window to work in,
+           whatever its size (fill.py/studiodialogs.py scale_command). */
+        {
+            void *dw = qt_find ? qt_find((uintptr_t)best) : NULL;
+            const void *dm = dw ? ((const void *(*)(const void *))((*(void ***)dw)[0]))(dw) : NULL;
+            if (dm && qt_class_name) emit(",\"qclass\":\"%s\"", qt_class_name(dm));
+        }
         RECT c;
         POINT origin = {0, 0};
         if (GetClientRect(best, &c) && ClientToScreen(best, &origin) && c.right > 0 && c.bottom > 0)
@@ -3752,6 +3937,29 @@ static int request(const char *cmd)
         emit("{\"needed\":%s,\"hooked\":%s,\"codes\":%d,\"hits\":%ld}\n",
              lvp_sync_needed() ? "true" : "false", lvp_sync_hooked ? "true" : "false",
              lvp_sync_codes, (long)lvp_sync_hits);
+        return 1;
+    }
+    if (!strcmp(cmd, "popupfitinfo")) {
+        outlen = 0;
+        out[0] = 0;
+        emit("{\"area\":[%ld,%ld,%ld,%ld],\"seen\":%ld,\"stop\":%ld,\"moved\":%ld,\"hooks\":[%d,%d]}\n", fit_area[0],
+             fit_area[1], fit_area[2], fit_area[3], fit_seen, fit_stop, fit_moved, window_pre_hook != NULL,
+             window_hook != NULL);
+        return 1;
+    }
+    if (!strncmp(cmd, "popupfit ", 9)) {
+        /* popupfit X Y W H: the editor's part the app shows; the editor's popups kept in it (fit_popup). 0 0 0 0: none. */
+        long a[4] = {0};
+        int n = sscanf(cmd + 9, "%ld %ld %ld %ld", &a[0], &a[1], &a[2], &a[3]);
+        if (n != 4 || a[2] <= 0 || a[3] <= 0) a[2] = a[3] = 0;
+        fit_area[2] = 0;   /* (never half old, half new while the UI thread reads it) */
+        fit_area[0] = a[0];
+        fit_area[1] = a[1];
+        fit_area[3] = a[3];
+        fit_area[2] = a[2];
+        outlen = 0;
+        out[0] = 0;
+        emit("{\"ok\":true}\n");
         return 1;
     }
     windows_fresh = 0;

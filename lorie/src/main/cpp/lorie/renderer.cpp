@@ -163,6 +163,30 @@ static const char fragmentShaderBgraSrc[] = FRAGMENT_SHADER(".bgra");
 static const char roundedFragmentShaderSrc[] = ROUNDED_FRAGMENT_SHADER();
 static const char roundedFragmentShaderBgraSrc[] = ROUNDED_FRAGMENT_SHADER(".bgra");
 
+// Sharp-bilinear upscaling for magnified UI regions: keeps texel centers crisp and antialiases only the
+// 1-screen-pixel boundary between source texels.
+#define SHARP_FRAGMENT_SHADER(texture) \
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" \
+    "precision highp float;\n" \
+    "#else\n" \
+    "precision mediump float;\n" \
+    "#endif\n" \
+    "varying vec2 outTexCoords;\n" \
+    "uniform sampler2D texture;\n" \
+    "uniform vec2 texSize;\n" \
+    "uniform vec2 texScale;\n" \
+    "void main(void) {\n" \
+    "   vec2 texel = outTexCoords * texSize;\n" \
+    "   vec2 box = max(texScale, vec2(1.0));\n" \
+    "   vec2 f = fract(texel - 0.5);\n" \
+    "   vec2 s = clamp((f - 0.5) * box + 0.5, 0.0, 1.0);\n" \
+    "   vec2 uv = (floor(texel - 0.5) + 0.5 + s) / texSize;\n" \
+    "   gl_FragColor = texture2D(texture, uv)" texture ";\n" \
+    "}\n"
+
+static const char sharpFragmentShaderSrc[] = SHARP_FRAGMENT_SHADER();
+static const char sharpFragmentShaderBgraSrc[] = SHARP_FRAGMENT_SHADER(".bgra");
+
 // Notifies activity.cpp's end of the GUI<->X server socket immediately when a GPU copy batch
 // finishes, instead of it waiting for the next vblank-tick poll.
 void Renderer::notifyGpuCopyDone() const {
@@ -355,6 +379,16 @@ void* Renderer::initThread() {
         roundedProgram[i].coords = (GLuint) glGetAttribLocation(program, "texCoords");
         roundedProgram[i].rect = glGetUniformLocation(program, "rect");
         roundedProgram[i].radius = glGetUniformLocation(program, "radius");
+    }
+    for (int i = 0; i < 2; i++) {
+        GLuint program = createProgram(vertexShaderSrc, i ? sharpFragmentShaderBgraSrc : sharpFragmentShaderSrc);
+        if (!program)
+            continue;
+        sharpProgram[i].program = program;
+        sharpProgram[i].pos = (GLuint) glGetAttribLocation(program, "position");
+        sharpProgram[i].coords = (GLuint) glGetAttribLocation(program, "texCoords");
+        sharpProgram[i].texSize = glGetUniformLocation(program, "texSize");
+        sharpProgram[i].texScale = glGetUniformLocation(program, "texScale");
     }
 
     glActiveTexture(GL_TEXTURE0);
@@ -1184,17 +1218,33 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     // A crop replaces all of the above: that rectangle of the X screen over the given part of the
     // surface (the whole surface if none). The
     // reported source rectangle is the crop, so touches map into it.
-    if (cropW > 0 && cropH > 0 && cropX >= 0 && cropY >= 0 &&
-        cropX + cropW <= desc->width && cropY + cropH <= desc->height) {
-        bool dst = cropDstW > 0 && cropDstH > 0;
+    // A crop reaching past the screen's edge (a window a few pixels below it, the screen just made smaller) is cut
+    // to the screen, its destination by as much: it fell back to the whole screen before, a tiny desktop on the
+    // phone in place of the script editor.
+    int cw = cropW, ch = cropH, cdw = cropDstW, cdh = cropDstH;
+    if (cw > 0 && ch > 0 && cropX >= 0 && cropY >= 0 && cropX < desc->width && cropY < desc->height) {
+        if (cropX + cw > (int) desc->width) {
+            int nw = (int) desc->width - cropX;
+            if (cdw > 0) cdw = (int) ((long long) cdw * nw / cw);
+            cw = nw;
+        }
+        if (cropY + ch > (int) desc->height) {
+            int nh = (int) desc->height - cropY;
+            if (cdh > 0) cdh = (int) ((long long) cdh * nh / ch);
+            ch = nh;
+        }
+    }
+    if (cw > 0 && ch > 0 && cropX >= 0 && cropY >= 0 &&
+        cropX + cw <= desc->width && cropY + ch <= desc->height) {
+        bool dst = cdw > 0 && cdh > 0;
         renderViewportX = dst ? cropDstX : 0;
         renderViewportY = dst ? cropDstY : 0;
-        renderViewportW = dst ? cropDstW : surfaceW;
-        renderViewportH = dst ? cropDstH : surfaceH;
+        renderViewportW = dst ? cdw : surfaceW;
+        renderViewportH = dst ? cdh : surfaceH;
         sourceLeft = (float) cropX;
         sourceTop = (float) cropY;
-        sourceWidth = logicalSourceWidth = (float) cropW;
-        sourceHeight = logicalSourceHeight = (float) cropH;
+        sourceWidth = logicalSourceWidth = (float) cw;
+        sourceHeight = logicalSourceHeight = (float) ch;
     }
 
     glDisable(GL_SCISSOR_TEST);
@@ -1248,6 +1298,11 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
         if (radius > g[6] / 2) radius = g[6] / 2;
         if (radius > g[7] / 2) radius = g[7] / 2;
         if (radius <= 0) {
+            if ((g[6] > g[2] || g[7] > g[3]) &&
+                drawSharpRegion(u0, v0, u1, v1, LorieBuffer_isRgba(buffer),
+                                (float) desc->width / xfactor, (float) desc->height,
+                                (float) g[6] / (float) g[2], (float) g[7] / (float) g[3]))
+                continue;
             drawRegion(0, -1.f, -1.f, 1.f, 1.f, u0, v0, u1, v1, LorieBuffer_isRgba(buffer));
             continue;
         }
@@ -1460,6 +1515,9 @@ void Renderer::threadLoop() {
     for (auto &rounded : roundedProgram)
         if (rounded.program)
             glDeleteProgram(rounded.program);
+    for (auto &sharp : sharpProgram)
+        if (sharp.program)
+            glDeleteProgram(sharp.program);
     if (gpuCopyFbo) {
         glDeleteFramebuffers(1, &gpuCopyFbo);
         gpuCopyFbo = 0;
@@ -1598,6 +1656,32 @@ bool Renderer::drawRoundedRegion(float u0, float v0, float u1, float v1, uint8_t
     glVertexAttribPointer(rounded.coords, 2, GL_FLOAT, GL_FALSE, 16, &coords[2]);
     glEnableVertexAttribArray(rounded.pos);
     glEnableVertexAttribArray(rounded.coords);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (lorieDebugEnabled)
+        checkGlError();
+    return true;
+}
+
+bool Renderer::drawSharpRegion(float u0, float v0, float u1, float v1, uint8_t flip, float texW, float texH, float scaleX, float scaleY) {
+    auto &sharp = sharpProgram[flip ? 1 : 0];
+    if (!sharp.program)
+        return false;
+    float coords[16] = {
+        -1.f, 1.f, u0, v0,
+        1.f, 1.f, u1, v0,
+        -1.f, -1.f, u0, v1,
+        1.f, -1.f, u1, v1,
+    };
+    glActiveTexture(GL_TEXTURE0);
+    glUseProgram(sharp.program);
+    glUniform2f(sharp.texSize, texW, texH);
+    glUniform2f(sharp.texScale, scaleX, scaleY);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glVertexAttribPointer(sharp.pos, 2, GL_FLOAT, GL_FALSE, 16, coords);
+    glVertexAttribPointer(sharp.coords, 2, GL_FLOAT, GL_FALSE, 16, &coords[2]);
+    glEnableVertexAttribArray(sharp.pos);
+    glEnableVertexAttribArray(sharp.coords);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     if (lorieDebugEnabled)
         checkGlError();

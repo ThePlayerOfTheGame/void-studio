@@ -1,0 +1,54 @@
+{
+  "description": "Per-menu mobile presentation rules for Roblox Studio dialogs and online menus. Evaluated in order; first match wins. mode: 'tab' converts the window into a full-screen tab in the top strip, 'dialog' keeps it as a floating dialog card. crop: [left, top, right, bottom] inset trim (values < 1.0 are fractions of width/height; >= 1 are X11 pixels).",
+  "profiles": [
+    {
+      "id": "message_box",
+      "qclass": ["QMessageBox", "RbxQt::PopupMessageBox"],
+      "mode": "dialog",
+      "scale": 1.35,
+      "crop": [0, 0, 0, 0]
+    },
+    {
+      "id": "version_notes",
+      "match": ["Save to Roblox with Notes", "Publish with Notes", "Version History"],
+      "mode": "tab",
+      "tab_title": "Version Notes",
+      "fill_room": true
+    },
+    {
+      "id": "asset_config",
+      "match": ["Asset Configuration", "Publish Model", "Publish Package", "Convert to Package", "Publish Animation", "Upload to Roblox", "Save Selection to Roblox"],
+      "mode": "tab",
+      "tab_title": "Upload",
+      "fill_room": true
+    },
+    {
+      "id": "publish_place",
+      "match": ["Publish Game", "Publish Place", "Publish to Roblox", "Save to Roblox"],
+      "mode": "tab",
+      "tab_title": "Publish",
+      "fill_room": true
+    },
+    {
+      "id": "collaborate",
+      "match": ["Collaborate", "Manage Collaborators", "Team Create"],
+      "mode": "tab",
+      "tab_title": "Collaborate",
+      "fill_room": true
+    },
+    {
+      "id": "bulk_import",
+      "match": ["Import 3D", "Bulk Import", "Asset Importer"],
+      "mode": "tab",
+      "tab_title": "Import",
+      "fill_room": true
+    },
+    {
+      "id": "game_settings",
+      "match": ["Game Settings", "Experience Settings", "Avatar Settings"],
+      "mode": "tab",
+      "tab_title": "Game Settings",
+      "fill_room": true
+    }
+  ]
+}

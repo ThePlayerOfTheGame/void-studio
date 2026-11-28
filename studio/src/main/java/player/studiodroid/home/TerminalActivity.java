@@ -69,8 +69,7 @@ public class TerminalActivity extends Activity {
         int text = dark ? TEXT : TEXT_LIGHT;
         int prompt = dark ? PROMPT : PROMPT_LIGHT;
         int inputBg = dark ? INPUT_BG : INPUT_BG_LIGHT;
-        getWindow().setStatusBarColor(bg);
-        getWindow().setNavigationBarColor(bg);
+        StudioTheme.systemBars(this, bg);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -168,10 +167,17 @@ public class TerminalActivity extends Activity {
         input.requestFocus();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (dark != StudioTheme.dark(this))
+            recreate();
+    }
+
     private void sendLine() {
+        if (stdin == null) return;
         String line = input.getText().toString();
         input.setText("");
-        if (stdin == null) return;
         appendOutput("$ " + line + "\n");
         io.execute(() -> {
             OutputStream out = stdin;

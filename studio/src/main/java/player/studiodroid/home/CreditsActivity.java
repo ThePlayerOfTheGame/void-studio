@@ -47,6 +47,7 @@ import java.util.Set;
 public class CreditsActivity extends Activity {
     private static final int GREEN = 0xff478061;
     private int BG, CARD, CARD_EDGE, LIGHT, TEXT, DIM, FAINT;
+    private boolean builtDark;
 
     private FrameLayout root;
     private ScrollView page;
@@ -56,6 +57,7 @@ public class CreditsActivity extends Activity {
     private ValueAnimator breath;
 
     private void applyTheme() {
+        builtDark = StudioTheme.dark(this);
         BG = StudioTheme.pick(this, 0xff0b110e, 0xffedf2ee);
         CARD = StudioTheme.pick(this, 0xff141c17, 0xffffffff);
         CARD_EDGE = StudioTheme.pick(this, 0xff213028, 0xffd3ddd5);
@@ -223,6 +225,13 @@ public class CreditsActivity extends Activity {
     protected void onStart() {
         super.onStart();
         if (breath != null && !breath.isStarted()) breath.start();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (builtDark != StudioTheme.dark(this))
+            recreate();
     }
 
     @Override

@@ -243,7 +243,15 @@ final class TeamPresence {
                 Bitmap shot = BitmapFactory.decodeByteArray(png, 0, png.length);
                 if (shot == null) return;
                 HEADSHOTS.put(id, shot);
-                MAIN.post(() -> { if (stack != null && people.size() > 1) redraw(stack.getContext()); });
+                MAIN.post(() -> {
+                    if (stack != null && people.size() > 1) {
+                        redraw(stack.getContext());
+                        if (popup != null && popup.isShowing() && stack.isAttachedToWindow()) {
+                            popup.dismiss();
+                            showList(stack);
+                        }
+                    }
+                });
             } catch (Exception e) {
                 ASKED.remove(id);   // tried again with the next change
             }

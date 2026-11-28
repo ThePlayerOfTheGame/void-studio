@@ -66,9 +66,7 @@ if not PLAY_DM then
 		if before == Enum.QualityLevel.Automatic or before.Value > target.Value then
 			rendering.EditQualityLevel = target
 		end
-		print("[StudioDroid] editor quality " .. before.Name .. " -> " .. rendering.EditQualityLevel.Name)
 	end)
-	if not ok then print("[StudioDroid] editor quality not set: " .. tostring(problem)) end
 end
 -- The plugin panel the app shows as its own screen (opened from its Plugins ribbon), and the ribbon's
 -- "a button is being pressed" window (set up by the edit-mode instance below).
@@ -126,29 +124,11 @@ if not RunService:IsEdit() then
 			for _ in fingers do count += 1 end
 			if count > peak and count <= 10 then
 				peak = count
-				print("[StudioDroid] touch contacts " .. peak)
-			end
-			if traceCount < 32 then
-				print(string.format("[StudioDroid] touch begin #%d %.0f,%.0f held=%d state=%s",
-					inputId(input), input.Position.X, input.Position.Y, count, tostring(input.UserInputState)))
 			end
 		end)
 		UIS.TouchEnded:Connect(function(input)
 			fingers[input] = nil
-			if traceCount < 32 then
-				traceCount += 1
-				local count = 0
-				for _ in fingers do count += 1 end
-				print("[StudioDroid] touch released; remaining " .. count)
-				local remaining = {}
-				for finger in fingers do
-					table.insert(remaining, inputId(finger) .. ":" .. tostring(finger.UserInputState))
-				end
-				print(string.format("[StudioDroid] touch end #%d %.0f,%.0f held=%d [%s]",
-					inputId(input), input.Position.X, input.Position.Y, count, table.concat(remaining, ",")))
-			end
 		end)
-		print("[StudioDroid] play input touch=" .. tostring(UIS.TouchEnabled))
 		-- The game's text boxes (the chat bar): the app shows the phone's keyboard while one has focus. A play
 		-- client cannot make HTTP requests, so it asks through Studio's log, which fill.py follows.
 		UIS.TextBoxFocused:Connect(function() print("[StudioDroid] keyboardshow") end)
@@ -190,6 +170,8 @@ local FALLBACK_DARK = { bg0 = { Color3.fromRGB(18, 18, 21), 0 }, bg1 = { Color3.
 -- /mode poll brings changes (the phone's dark theme, File > Theme) while editing; retheme() repaints.
 THEME_NAME = --[[SD_THEME]] nil or "dark"
 THEME_CHOICE = "auto"
+STUDIO_THEME_SYNC_AT = 0
+STUDIO_THEME_SYNC_TARGET = nil
 function palette(name)
 	local light = name == "light"
 	local P = table.clone((TOKENS and TOKENS[light and "Light" or "Dark"]) or FALLBACK_DARK)
@@ -600,9 +582,9 @@ function rescale()
 end
 
 function topCover()
-	if not appMobile then return TOP end
+	if not appMobile then return TOP or 56 end
 	local m = _G.__sdMobile
-	return m and m.coverUnits or appTopCover
+	return (m and m.coverUnits) or appTopCover or 0
 end
 
 ---------------------------------------------------------------- toast (WebStudio's: a dot in the message's colour)
@@ -894,7 +876,6 @@ function enableEditorTouch()
 		-- the last simulated device across sessions, and one of another shape is letterboxed (a strip of
 		-- the 3D view showed between the app's top bar and the strips).
 		editorTouchAttempted = true
-		print("[StudioDroid] editor input touch=" .. tostring(UIS.TouchEnabled))
 	end
 	editorDeviceArea = area
 	configuringEditorTouch = true
@@ -930,7 +911,6 @@ function enableEditorTouch()
 		if forPlay then
 			if not ok then warn("[StudioDroid] play device resize: " .. tostring(err)) end
 		else
-			print("[StudioDroid] editor touch simulator=" .. tostring(ok) .. " touch=" .. tostring(UIS.TouchEnabled))
 			if not ok then warn("[StudioDroid] editor touch: " .. tostring(err)) end
 		end
 		-- The app's area can change again while a device is being made (the phone turned, then the landscape
@@ -2178,7 +2158,7 @@ function ribbonAct(name)
 			record("Insert rig", function() rig.Parent = workspace end)
 			Selection:Set({ rig })
 		end)
-	elseif name == "material" then
+	elseif name == "material" or name == "materialprep" then
 		-- Studio's Material picker: search bar, grid/list toggle, Recents/Applied/Custom/Default filter chips,
 		-- and a 3-column grid of real 3D Roblox ViewportFrame material spheres.
 		local menu = root:FindFirstChild("MaterialMenu")
@@ -2197,7 +2177,10 @@ function ribbonAct(name)
 			local searchQuery = ""
 			local matService = game:GetService("MaterialService")
 
-			menu = make("Frame", { Name = "MaterialMenu", Visible = false, ZIndex = 40,
+			-- A blank button, not a Frame: a tap on its padding or between its chips is the menu's. Through a Frame
+			-- (even an Active one) it reached the dismiss layer behind and closed the menu.
+			menu = make("TextButton", { Name = "MaterialMenu", Visible = false, Text = "", AutoButtonColor = false,
+				ZIndex = 40,
 				Size = UDim2.fromOffset(440, 560), BackgroundColor3 = Color3.fromRGB(31, 33, 38),
 				Parent = root }, { corner(12), padding(14, 14, 14, 14) })
 			make("UIStroke", { Color = Color3.fromRGB(58, 62, 72), Thickness = 1.5, Parent = menu })
@@ -2247,7 +2230,9 @@ function ribbonAct(name)
 				BackgroundTransparency = 1, BorderSizePixel = 0, CanvasSize = UDim2.new(),
 				AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 5,
 				ScrollBarImageColor3 = Color3.fromRGB(100, 106, 120), ZIndex = 41, Parent = menu })
-			local gridLayout = make("UIGridLayout", { CellSize = UDim2.fromOffset(124, 124),
+			scrollers[scroll] = true   -- (a finger reaches Studio as a mouse: lists scroll by our own drag)
+			local GRID_CELL = UDim2.new(1 / 3, -6, 0, 132)   -- sphere + its name; three across at any width
+			local gridLayout = make("UIGridLayout", { CellSize = GRID_CELL,
 				CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroll })
 			local emptyLbl = text({ text = "No matching materials", size = 17, color = "text2",
 				frame = UDim2.new(1, 0, 0, 60) })
@@ -2279,10 +2264,11 @@ function ribbonAct(name)
 					BackgroundColor3 = Color3.fromRGB(24, 26, 31), ZIndex = 42, Visible = false,
 					Parent = scroll }, { corner(8) })
 				local cardStroke = make("UIStroke", { Color = Color3.fromRGB(48, 51, 60), Thickness = 1, Parent = card })
-				local vp = make("ViewportFrame", { Size = UDim2.new(1, -12, 1, -12),
-					Position = UDim2.fromOffset(6, 6), BackgroundTransparency = 1,
+				local vp = make("ViewportFrame", { Size = UDim2.new(1, -12, 1, -34),
+					AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 6), BackgroundTransparency = 1,
 					Ambient = Color3.fromRGB(168, 172, 182), LightColor = Color3.fromRGB(255, 255, 255),
 					LightDirection = Vector3.new(-1, -1.2, -1), ZIndex = 43, Parent = card })
+				make("UIAspectRatioConstraint", { AspectRatio = 1, Parent = vp })
 				local ball = Instance.new("Part")
 				ball.Shape = Enum.PartType.Ball
 				ball.Size = Vector3.new(10, 10, 10)
@@ -2305,7 +2291,6 @@ function ribbonAct(name)
 				nameLbl.Position = UDim2.fromOffset(60, 0)
 				nameLbl.TextXAlignment = Enum.TextXAlignment.Left
 				nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
-				nameLbl.Visible = false
 				nameLbl.ZIndex = 43
 				nameLbl.Parent = card
 
@@ -2335,7 +2320,7 @@ function ribbonAct(name)
 				return entry
 			end
 
-			local function refreshMaterialGrid()
+			local function refreshMaterialGrid(resetScroll)
 				for _, f in FILTERS do
 					local cb = chipBtns[f]
 					if cb then
@@ -2345,11 +2330,12 @@ function ribbonAct(name)
 					end
 				end
 				modeBtn.Text = listMode and "⊞" or "≡"
-				gridLayout.CellSize = listMode and UDim2.new(1, -10, 0, 54) or UDim2.fromOffset(124, 124)
+				gridLayout.CellSize = listMode and UDim2.new(1, -10, 0, 54) or GRID_CELL
 				gridLayout.CellPadding = listMode and UDim2.fromOffset(0, 6) or UDim2.fromOffset(8, 8)
 
-				-- Hide all pooled cards first
-				for _, entry in sphereCards do entry.card.Visible = false end
+				-- (No card is hidden and shown again: a ViewportFrame shown again draws its sphere anew, and on each
+				-- open the spheres blinked out and came back one by one.)
+				local shown = {}
 
 				-- Gather items for the active filter
 				local items = {}
@@ -2397,23 +2383,32 @@ function ribbonAct(name)
 					if match then
 						shownCount += 1
 						entry.card.LayoutOrder = shownCount
-						entry.card.Visible = true
+						shown[entry] = true
 						local isCurrent = (selMat ~= nil and entry.mat == selMat and entry.variant == selVar)
 						entry.stroke.Color = isCurrent and Color3.fromRGB(59, 108, 255) or Color3.fromRGB(48, 51, 60)
 						entry.stroke.Thickness = isCurrent and 1.8 or 1
 						if listMode then
+							entry.vp.AnchorPoint = Vector2.zero
 							entry.vp.Size = UDim2.fromOffset(44, 44)
 							entry.vp.Position = UDim2.fromOffset(8, 5)
-							entry.lbl.Visible = true
+							entry.lbl.Size, entry.lbl.Position = UDim2.new(1, -68, 1, 0), UDim2.fromOffset(60, 0)
+							entry.lbl.TextXAlignment, entry.lbl.TextSize = Enum.TextXAlignment.Left, 17
 						else
-							entry.vp.Size = UDim2.new(1, -14, 1, -14)
-							entry.vp.Position = UDim2.fromOffset(7, 7)
-							entry.lbl.Visible = false
+							-- Studio's picker: the sphere, its name centred underneath.
+							entry.vp.AnchorPoint = Vector2.new(0.5, 0)
+							entry.vp.Size = UDim2.new(1, -12, 1, -34)
+							entry.vp.Position = UDim2.new(0.5, 0, 0, 6)
+							entry.lbl.Size, entry.lbl.Position = UDim2.new(1, -8, 0, 24), UDim2.new(0, 4, 1, -27)
+							entry.lbl.TextXAlignment, entry.lbl.TextSize = Enum.TextXAlignment.Center, 14
 						end
 					end
 				end
+				for _, entry in sphereCards do
+					local want = shown[entry] == true
+					if entry.card.Visible ~= want then entry.card.Visible = want end
+				end
 				emptyLbl.Visible = (shownCount == 0)
-				scroll.CanvasPosition = Vector2.zero
+				if resetScroll then scroll.CanvasPosition = Vector2.zero end
 			end
 
 			for idx, f in FILTERS do
@@ -2424,27 +2419,42 @@ function ribbonAct(name)
 				chipBtns[f] = cb
 				onTap(cb, function()
 					activeFilter = f
-					refreshMaterialGrid()
+					refreshMaterialGrid(true)
 				end)
 			end
 			onTap(modeBtn, function()
 				listMode = not listMode
-				refreshMaterialGrid()
+				refreshMaterialGrid(true)
 			end)
 			searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 				searchQuery = searchBox.Text
-				refreshMaterialGrid()
+				refreshMaterialGrid(true)
 			end)
 			menu:GetPropertyChangedSignal("Visible"):Connect(function()
-				if menu.Visible then refreshMaterialGrid() end
+				if menu.Visible then refreshMaterialGrid(false) end
 			end)
 			if registerMenu then registerMenu(menu) end   -- (outside taps and the other menus close it)
+			-- Its 32 spheres made up front (each a ViewportFrame with its own part and camera): made on the first
+			-- tap, the menu took long enough to come up that a second tap went in and closed it again.
+			refreshMaterialGrid(true)
 		end
-		showMenu(menu)
-		if menu.Visible then
-			menu.Position = UDim2.fromOffset(menu.Position.X.Offset, math.max(menu.Position.Y.Offset, 56))
-		end
+		if name == "materialprep" then return end
+		-- A second tap while it is still coming up (a slow phone) is not a close.
+		local openedAt = menu:GetAttribute("sdOpenedAt") or 0
+		if menu.Visible and os.clock() - openedAt < 0.6 then return end
+		-- As tall as the room under the bar allows (the grid scrolls), so fitMenu has nothing to shrink: it shrank
+		-- and re-centred it a frame after it was shown, so it first came up at the left edge at full size.
+		local room = root.AbsoluteSize.Y / math.max(scaler.Scale, 0.01) - topCover() - 12
+		menu.Size = UDim2.fromOffset(440, math.clamp(math.floor(room), 300, 560))
+		showMenu(menu)   -- (flush under the bar and the document tabs, like the other ribbon dropdowns)
+		if menu.Visible then menu:SetAttribute("sdOpenedAt", os.clock()) end
 	end
+end
+-- The Material menu built a while after the plugin starts (editing only), so its first tap only shows it.
+if not PLAY_DM then
+	task.delay(15, function()
+		if not root:FindFirstChild("MaterialMenu") then pcall(ribbonAct, "materialprep") end
+	end)
 end
 openPalette = function()
 	prepareColorMenu()
@@ -3014,7 +3024,10 @@ do
 		local px, py, pz = cf.Position.X, cf.Position.Y, cf.Position.Z
 		local lx, ly, lz = cf.LookVector.X, cf.LookVector.Y, cf.LookVector.Z
 		local sx, sy, sz, n = 0, 0, 0, 0
-		if currentTool == "move" or currentTool == "scale" or currentTool == "rotate" then
+		-- Studio's own transform tools, and any other DraggerFramework handles up with another tool: Studio's Select
+		-- draws none, so those are a plugin's (the Animation Editor's joint rings and arrows, in CoreGui.DraggerUI as
+		-- well): left out, a finger on them turned the camera (2026-11-27).
+		if currentTool == "move" or currentTool == "scale" or currentTool == "rotate" or next(draggerHandles) ~= nil then
 			for o in draggerHandles do
 				local ok, p, l = pcall(function()
 					if not o.Parent or not o.Visible then return nil end
@@ -3163,7 +3176,10 @@ do
 				end)
 			end
 		end
-		if currentTool == "move" or currentTool == "scale" or currentTool == "rotate" then
+		-- Studio's own transform tools, and any other DraggerFramework handles up with another tool: Studio's Select
+		-- draws none, so those are a plugin's (the Animation Editor's joint rings and arrows, in CoreGui.DraggerUI as
+		-- well): left out, a finger on them turned the camera (2026-11-27).
+		if currentTool == "move" or currentTool == "scale" or currentTool == "rotate" or next(draggerHandles) ~= nil then
 			for o in draggerHandles do
 				local ok = pcall(function()
 					if not o.Parent or not o.Visible then return end
@@ -4767,7 +4783,6 @@ elseif plugin then
 				if u.Parent == g and grewByScale(unscaled) then
 					unscalable[g.Name] = true
 					u:Destroy()
-					print("[StudioDroid] plugin UI kept at its size (it measures itself): " .. g.Name)
 				end
 				finish()
 			end)
@@ -4891,12 +4906,18 @@ elseif plugin then
 				local coverChanged = cover ~= appTopCover
 				appTopCover = cover
 				local themeName, themeChoice = string.match(result, "\ntheme (%a+) (%a+)")
+				if themeName == STUDIO_THEME_SYNC_TARGET then
+					STUDIO_THEME_SYNC_AT = 0
+					STUDIO_THEME_SYNC_TARGET = nil
+				end
+				local waitingStudioSync = STUDIO_THEME_SYNC_TARGET and themeName ~= STUDIO_THEME_SYNC_TARGET
+					and os.clock() - STUDIO_THEME_SYNC_AT < 3
 				-- A choice made on the places screen; just after a tap here the app may not have stored it yet.
-				if themeChoice and themeChoice ~= THEME_CHOICE and os.clock() - THEME_TAPPED > 3 then
+				if not waitingStudioSync and themeChoice and themeChoice ~= THEME_CHOICE and os.clock() - THEME_TAPPED > 3 then
 					THEME_CHOICE = themeChoice
 					if THEME_MARK then THEME_MARK() end
 				end
-				if themeName == "light" or themeName == "dark" then retheme(themeName) end
+				if not waitingStudioSync and (themeName == "light" or themeName == "dark") then retheme(themeName) end
 				local area = w and Vector2.new(tonumber(w), tonumber(h)) or nil
 				local vw, vh = string.match(result, "\nview (%d+) (%d+)")
 				local view = vw and Vector2.new(tonumber(vw), tonumber(vh)) or nil
@@ -5300,6 +5321,38 @@ elseif plugin then
 				end
 			end
 		end) end
+	end
+	-- Studio -> Mobile UI (live): when the user changes Theme inside Studio's own Studio Settings,
+	-- repaint the touch layout at once and tell fill.py -> MobileOverlay so the phone UI matches.
+	do
+		local http = game:GetService("HttpService")
+		local function studioThemeName()
+			local okTheme, themeObj = pcall(function() return settings().Studio.Theme end)
+			if not okTheme or not themeObj then return nil end
+			local n = string.lower(tostring(themeObj.Name or ""))
+			return (n == "light" or n == "dark") and n or nil
+		end
+		pcall(function()
+			local studio = settings().Studio
+			local lastStudioTheme = studioThemeName()
+			on(studio.ThemeChanged, function()
+				local nextTheme = studioThemeName()
+				if not nextTheme or nextTheme == lastStudioTheme then return end
+				lastStudioTheme = nextTheme
+				if nextTheme == THEME_NAME then return end
+				STUDIO_THEME_SYNC_TARGET = nextTheme
+				STUDIO_THEME_SYNC_AT = os.clock()
+				THEME_CHOICE = nextTheme
+				THEME_TAPPED = os.clock()
+				if THEME_MARK then THEME_MARK() end
+				retheme(nextTheme)
+				task.spawn(function()
+					pcall(function()
+						http:GetAsync("http://127.0.0.1:8791/studiotheme/" .. nextTheme, true)
+					end)
+				end)
+			end)
+		end)
 	end
 	update()
 else

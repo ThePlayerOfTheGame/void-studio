@@ -59,7 +59,7 @@ class StudioLog:
         self.pos += len(data)
         # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
         # File > NAME through Studio's menu ("menu NAME", "export NAME") carries the item's name.
-        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export|tabs) [^\r\n]+|\w+)', data)
+        events = re.findall(rb'\[StudioDroid\] ((?:experiencesettings|avatarsettings|audience) \d+|(?:pluginui|menu|export|tabs|qaction) [^\r\n]+|\w+)', data)
         # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
         # auth code arriving). Studio's page turns white from here until the app leaves it.
         if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):

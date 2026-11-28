@@ -31,6 +31,7 @@ from studiodialogs import LARGE_DIALOG, DialogMirror, dialog_crop, placed  # noq
 from webview2 import start_reaper  # noqa: E402
 from appcommands import COMMAND, request, read_command, take_command, write_command, clear_command, plugin_command  # noqa: E402
 from tmpwatch import TmpWatch  # noqa: E402
+from tracklist import WIDENER  # noqa: E402
 
 # The files under /tmp the app and the touch plugin talk through, watched with inotify (main() starts it): the loops
 # below compare change counts instead of stat()ing and opening them every 50 ms through PRoot. Inactive (no inotify
@@ -39,6 +40,7 @@ WATCH = TmpWatch('/tmp')
 # Cuts the main loop's wait short (main_wait), set with each thing it answers at once: the mode or theme written, a
 # command from the app, the plugin's state, Studio Settings moved, a dialog gone, a File item tapped, the app back.
 MAIN_WAKE = threading.Event()
+WIDENER.on_change = MAIN_WAKE.set
 # There while the app is off the screen (StudioIdle, as it tells Studio "idle 2"): the main loop looks every AWAY_WAIT
 # seconds instead of every second, and the watch wakes it the moment the file goes.
 AWAY = '/tmp/studio-droid-away'
@@ -864,6 +866,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
             + ('toolsize %d %d %d %d %d %d\n' % (TOOL_WINDOW['size'] + (TOOL_WINDOW['x'], TOOL_WINDOW['slot'],
                                                                     TOOL_WINDOW['row'], STRIP_ROWS))
                if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 else '')
+            + ('aeborder %d\n' % WIDENER.border() if WIDENER.border() > 0 else '')
             + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
             + ('dialogread %s\n' % (reading if str(reading).startswith('settings') else
                                      'settings ' + SETTINGS['asked_kind'] if settings_coming() else '1')
@@ -994,8 +997,9 @@ class MobileFit:
                 # comes up as the place opens (Auto Recovery) had nothing behind it but black.
                 view = view_window(tree)
                 behind = picture_rect(view, main) if view else None
-                report_page(size, dialog_crop(other, size) if other else 'crop off dialog', page, ui, info,
-                            reading, behind)
+                crop_insets = info.get('crop_insets') if isinstance(info, dict) else None
+                report_page(size, dialog_crop(other, size, crop_insets=crop_insets) if other else 'crop off dialog',
+                            page, ui, info, reading, behind)
             return
         # The simulator fits the phone inside this surface. Resizing the entire desktop
         # from its letterboxed device image feeds those bars back into chrome_h and can
@@ -1312,7 +1316,11 @@ class ModeHandler(BaseHTTPRequestHandler):
             # (A script tab is fill.py's own: handle_command, show_script. In a play test, the bars' and the
             # ribbon's commands are the side on screen's: handle_command, not the edit DataModel's plugin.)
             if plugin_takes(cmd):
-                clear_command()
+                # Taken, not removed: a command the app wrote after the read above (a second ribbon tap) was
+                # removed unread, and the tap was lost. A newer one goes back for the plugin's next poll.
+                taken = take_command()
+                if taken and taken != cmd:
+                    write_command(taken)
                 if cmd.startswith('tab:'):
                     PANEL_TAB[0] = cmd in PANEL_TABS
                     SMALL_TEXT_TAB[0] = cmd in SMALL_TEXT_TABS
@@ -1392,6 +1400,14 @@ class ModeHandler(BaseHTTPRequestHandler):
             # The touch layout's File > Theme: the app stores the choice and writes the new theme.
             request('theme ' + self.path.rsplit('/', 1)[1])
             body = b'ok\n'
+        elif self.path in ('/studiotheme/light', '/studiotheme/dark'):
+            # Roblox Studio's own Studio Settings > Theme changed live: tell the app unless its effective
+            # theme already matches (avoiding a feedback loop and preserving "auto" when it already matches).
+            name = self.path.rsplit('/', 1)[1]
+            effective = (theme().split() or ['dark'])[0]
+            if name != effective:
+                request('studiotheme ' + name)
+            body = b'ok\n'
 
         elif self.path in ('/key/ctrl/down', '/key/ctrl/up'):
             # StudioDroidAnimators: Eclipse Animator snaps a drag to its increments only while Ctrl is held, so with its
@@ -1445,6 +1461,25 @@ class ModeHandler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 self.send_error(400)
                 return
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/editor/tracklist':
+            # The Animation Editor's picture while the app's band holds it ("x y w h"), or empty once it doesn't:
+            # its track list widened so its name and "..." menu show (tracklist.py).
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 <= length <= 64:
+                    raise ValueError('invalid length')
+                parts = self.rfile.read(length).split() if length else []
+                rect = [int(v) for v in parts]
+                if rect and (len(rect) != 4 or rect[2] <= 0 or rect[3] <= 0):
+                    raise ValueError('invalid rect')
+            except (OSError, ValueError):
+                self.send_error(400)
+                return
+            WIDENER.set(rect or None)
             self.send_response(204)
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -1550,13 +1585,26 @@ STUDIO_KEYS = {
 }
 
 
+STUDIO_QACTIONS = {
+    'publish': 'publishToRobloxAction',
+    'publishas': 'publishToRobloxAsAction',
+    'saveas': 'saveToRobloxAsAction',
+}
+
+
 def studio_key(name):
-    """Press the Studio shortcut for a File menu item; not in a play test (Studio saves only the edit
-    session). True when it was one of these names."""
+    """Trigger the Studio action for a File menu item; not in a play test (Studio saves only the edit
+    session). Uses studiomenu.dll qaction for publish/publishas/saveas (XTest Alt+P/Shift+P were
+    ignored by Qt) and falls back to XTest shortcuts. True when it was one of these names."""
     key = STUDIO_KEYS.get(name)
     if not key:
         return False
     if not (TESTING or PLAY):
+        act = STUDIO_QACTIONS.get(name)
+        if act:
+            res = MENUS.ask('qaction ' + act)
+            if res and res.get('ok'):
+                return True
         display().press(key[0], **key[1])
     return True
 
@@ -1760,12 +1808,26 @@ def start_menu_job(*args, **kwargs):
 
 SCRIPT_WINDOW = {'rect': None, 'want': False, 'busy': False, 'place_at': 0.0, 'dock': False}   # the floating script window (studiomenu.dll)
 SCRIPT_CHROME = [4, 42]   # its title and tab bars around the editor (Studio 0.7xx on a POCO F1), measured again
+# The measured bars, kept across Studio starts: measured anew in each, the first script of every session was floated,
+# docked back and floated again (three resizes on screen) when they differed from the default.
+SCRIPT_CHROME_FILE = '/tmp/studio-droid-script-chrome'
+try:
+    with open(SCRIPT_CHROME_FILE) as _f:
+        _cw, _ch = (int(v) for v in _f.read().split()[:2])
+    if 0 <= _cw <= 40 and 0 <= _ch <= 120:
+        SCRIPT_CHROME[:] = [_cw, _ch]
+except (OSError, ValueError):
+    pass
 
 
-def script_area(target, phone_w, k=1.0):
-    """The editor's size in X pixels: the app's area for the picture less its tab strip (34 dp), smaller by K
-    (the app shows it that much larger)."""
+def script_area(target, phone_w, k=1.0, m=None):
+    """The editor's size in X pixels: the app's room for it under the tab strip, smaller by K (the app shows it that
+    much larger). With the ribbon folded the room is taller (folded_room), as for the panels."""
     W, H = target
+    if m is not None and len(m) >= 9:
+        # The app's room (content_target, the mode's ninth field) has the tab strip taken off already. Taken off
+        # again here, the editor came out a strip (34 dp) short: a black bar under it on the phone.
+        return round(W / k), round((H + folded_room(m, W)) / k)
     try:
         density = float(os.environ.get('SD_DENSITY') or 440)
     except ValueError:
@@ -1774,67 +1836,182 @@ def script_area(target, phone_w, k=1.0):
     return round(W / k), round((H - strip) / k)
 
 
-def arrange_script_window(target, phone_w, screen, active):
+def script_size(target, phone_w, screen, m):
+    """The script window's size (title and tab bars included) and its place in the panel strip."""
+    stacked = bool(SIDE and TOOL_WINDOW['x'] > 6 and TOOL_WINDOW['row'])
+    W, H = script_area(target, phone_w, TOOL_WINDOW['k'] if stacked and TOOL_WINDOW['k'] else panel_scale(), m)
+    W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
+    # Its place in the panel strip, right of Studio's window (the 3D view is never under it), after the panels.
+    sx, sy = strip_place(SCRIPT_SLOT) if stacked else (6, 4)
+    # As tall as one row of the strip at most, and above the screen's bottom edge: smaller, the same shape (the app
+    # shows it as large). (Past the bottom, the editor's picture was off the screen and the app drew the whole screen.)
+    # (40: Wine puts the window's frame a little below the place asked, ~11 px, and the editor's bottom stayed on the
+    # screen only with room to spare; the app makes up the slight difference in shape.)
+    tallest = min(TOOL_WINDOW['row'] - 8 if stacked else screen[1], screen[1] - sy - 40)
+    if H + SCRIPT_CHROME[1] > tallest:
+        f = (tallest - SCRIPT_CHROME[1]) / max(1, H)
+        W, H = max(1, round(W * f)), max(1, round(H * f))
+    cw, ch = SCRIPT_CHROME
+    return sx, sy, min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
+
+
+def tab_specs():
+    """The tabs' report as (spec, tab) pairs, a spec being what studiomenu.dll takes for a document: its name, or
+    "NAME#K" for the K-th of several with that name (every new script is called "Script"; the DLL counts them in
+    Studio's order, which is the report's)."""
+    try:
+        tabs = [t for t in json.loads(TABS or '[]') if isinstance(t, dict) and t.get('name')]
+    except ValueError:
+        return []
+    out, seen = [], {}
+    for t in tabs:
+        k = seen.get(t['name'], 0)
+        seen[t['name']] = k + 1
+        out.append((t['name'], k, t))
+    return [(name if seen[name] == 1 else '%s#%d' % (name, k), t) for name, k, t in out]
+
+
+def script_name(active):
+    """The script to float, by name: ACTIVE, else the tabs' report's active script, else its newest one still in
+    Studio's window. Waited for (2 s at most) rather than floated without a name: the DLL then floats Qtitan's focus,
+    which just after Studio opens a script can still be the place (emulator, 2026-11-26: Place49.rbxlx floated into
+    the script window, Studio's window left empty, the app on an empty picture with no script tab)."""
+    end = time.monotonic() + 2.0
+    place = PLACE_CAPTION[0]
+    while True:
+        if active and active != place:
+            return active
+        tabs = [(spec, t) for spec, t in tab_specs() if t['name'] != place]
+        name = next((spec for spec, t in tabs if t.get('active')), None)
+        if name:
+            return name
+        for spec, t in reversed(tabs):
+            if (MENUS.ask('docfloat ' + spec, timeout=6) or {}).get('floating') is False:
+                return spec
+        if time.monotonic() >= end:
+            return None
+        time.sleep(0.1)
+
+
+def place_floated():
+    """The place's own document out of Studio's window (in a script window)."""
+    place = PLACE_CAPTION[0]
+    return bool(place) and (MENUS.ask('docfloat ' + place, timeout=6) or {}).get('floating') is True
+
+
+def editor_settled(ww, wh, wait=0.8):
+    """The floated editor's rectangle once it has its size (looked at every 0.1 s, WAIT at most): the fixed 0.8 s
+    sleeps were most of a script's opening time."""
+    end = time.monotonic() + wait
+    editor = None
+    while True:
+        editor = (MENUS.ask('scripteditor', timeout=6) or {}).get('rect')
+        if editor and abs(editor[2] - (ww - SCRIPT_CHROME[0])) <= 3 and abs(editor[3] - (wh - SCRIPT_CHROME[1])) <= 3:
+            return editor
+        if time.monotonic() >= end:
+            return editor
+        time.sleep(0.1)
+
+
+def arrange_script_window(target, phone_w, screen, active, m=None):
     """A script in front: in the script window, in its place in the panel strip, its editor the app's area under
     the tab strip (smaller by panel_scale, the app shows it larger). Each script gets a window of its own there,
     made once, the windows stacked: switching scripts raises one (studiomenu.dll showplace), nothing docked back
     or made again (slow, and the app showed Studio's own editor, smaller, while it happened)."""
     started = time.monotonic()
 
+    def wanted():
+        return active and SCRIPT_WINDOW.get('view_at', 0) < started and SCRIPT_WINDOW.get('target') in (None, active)
+
     def reactivate():
         # Floated, the script is no longer Studio's active one ("noscript": the app went back to the 3D view,
         # then to the script when something made it active again): made so again, unless another tab was
-        # tapped meanwhile.
-        if active and SCRIPT_WINDOW.get('view_at', 0) < started and SCRIPT_WINDOW.get('target') in (None, active):
-            raise_x((MENUS.ask('showplace ' + active, timeout=6) or {}).get('xid'))
+        # tapped meanwhile. Studio hands the focus to the place a moment after the float (0.2-0.8 s, not at
+        # once): watched for 2 s and the script made active again each time, rather than one fixed wait (which
+        # was most of the opening time, and a shorter one came before Studio's switch: the app went back to the
+        # place for good).
+        if not wanted():
+            return
+        raise_x((MENUS.ask('showplace ' + active, timeout=6) or {}).get('xid'))
+        name, place = active.split('#')[0] if '#' in active else active, PLACE_CAPTION[0]
+        calm = 0
+        for _ in range(10):
+            time.sleep(0.2)
+            if not wanted():
+                return
+            panels = (MENUS.ask('docpanels', timeout=6) or {}).get('panels') or []
+            script_focus = any(p.get('caption') == name and p.get('focus') for p in panels)
+            place_focus = any(p.get('caption') == place and p.get('focus') for p in panels)
+            if place_focus and not script_focus:
+                calm = 0
+                raise_x((MENUS.ask('showplace ' + active, timeout=6) or {}).get('xid'))
+            else:
+                calm += 1
+                if calm >= 4:
+                    return
 
     try:
         info = MENUS.ask('scriptwindow', timeout=6) or {}
         if 'rect' not in info:
             return   # an older studiomenu.dll: scripts stay in the main window
-        stacked = bool(SIDE and TOOL_WINDOW['x'] > 6 and TOOL_WINDOW['row'])
-        W, H = script_area(target, phone_w, TOOL_WINDOW['k'] if stacked and TOOL_WINDOW['k'] else panel_scale())
-        W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
-        # Its place in the panel strip, right of Studio's window (the 3D view is never under it), after the panels.
-        sx, sy = strip_place(SCRIPT_SLOT) if stacked else (6, 4)
-        if stacked and H + SCRIPT_CHROME[1] > TOOL_WINDOW['row'] - 8:
-            # As tall as one row of the strip at most: smaller, the same shape (the app shows it as large).
-            f = (TOOL_WINDOW['row'] - 8 - SCRIPT_CHROME[1]) / max(1, H)
-            W, H = max(1, round(W * f)), max(1, round(H * f))
-        if info.get('rect') is not None and active:
-            shown = (MENUS.ask('scripteditor', timeout=6) or {}).get('caption')
+        active = script_name(active)
+        if not active:
+            SCRIPT_WINDOW['want'] = True   # (the tabs' report is not in yet: the next turn of the main loop)
+            return
+        sx, sy, ww, wh = script_size(target, phone_w, screen, m)
+        if info.get('rect') is not None:
             # Only a script still in Studio's window is moved: which of the script windows is in front is the
             # tabs' (show_script). Switching here too, after Studio's report naming the script before, brought
-            # that one back over the one just tapped.
-            if shown is not None and shown != active \
-                    and (MENUS.ask('docfloat ' + active, timeout=6) or {}).get('floating') is False:
+            # that one back over the one just tapped. (Not "the editor shown is another script's": a new
+            # "Script" beside one already floated has the same caption, and was never floated.)
+            if (MENUS.ask('docfloat ' + active, timeout=6) or {}).get('floating') is False:
                 # In Studio's window (opened since): a window of its own in the same place, over the others.
-                ww, wh = SCRIPT_WINDOW.get('size') or (W + SCRIPT_CHROME[0], H + SCRIPT_CHROME[1])
                 MENUS.ask('floatscript %d %d %d %d %s' % (sx, sy, ww, wh, active), timeout=6)
-                time.sleep(0.5)
+                SCRIPT_WINDOW['size'] = (ww, wh)
+                editor_settled(ww, wh, 0.5)
                 reactivate()
+            else:
+                # The room changed since it was made (the ribbon folded or opened): the window in front made that
+                # size where it is, not docked and floated again (only its height changes: no black strip).
+                # (At its place in the strip, not at the corner Studio reports, which is its frame's: moved down by
+                # the frame's height at each resize, it went off the screen's bottom.)
+                r = info.get('rect') or [0, 0, 0, 0]
+                if abs(r[2] - ww) > 6 or abs(r[3] - wh) > 6 or r[1] + r[3] > screen[1] - 4:
+                    MENUS.ask('placescript %d %d %d %d' % (sx, sy, ww, wh), timeout=6)
+                    SCRIPT_WINDOW['size'] = (ww, wh)
         if info.get('rect') is None:
             # The window gets its final size as it is made: Qtitan's resize frame (4 px strips around it) stays
             # where the window was first put, so a window resized afterwards had a black strip across the
             # editor. Its title and tab bars come on top of the editor (SCRIPT_CHROME); measured, and the
-            # window made again if they differ.
+            # window made again if they differ (once per phone: the measure is kept, SCRIPT_CHROME_FILE).
             for attempt in range(2):
-                cw, ch = SCRIPT_CHROME
-                ww, wh = min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
                 # (y 4: Wine does not follow a move of a window without a frame to negative coordinates.)
-                # By name: Qtitan's focus can still be the place's while Studio already shows the script.
                 SCRIPT_WINDOW['size'] = (ww, wh)
-                if not (MENUS.ask(('floatscript %d %d %d %d %s' % (sx, sy, ww, wh, active or '')).strip(), timeout=6)
+                if not (MENUS.ask('floatscript %d %d %d %d %s' % (sx, sy, ww, wh, active), timeout=6)
                         or {}).get('ok'):
                     return
-                time.sleep(0.8)
-                editor = (MENUS.ask('scripteditor', timeout=6) or {}).get('rect')
+                if place_floated():
+                    # Floated the place after all (Qtitan's pick, an older DLL): back into Studio's window, and the
+                    # script tried again by name on the next turn.
+                    log_timing('script window: the place floated, docked back')
+                    MENUS.ask('dockscript', timeout=6)
+                    SCRIPT_WINDOW['want'] = True
+                    return
+                editor = editor_settled(ww, wh)
+                cw, ch = SCRIPT_CHROME
                 if not editor or (abs(editor[2] - (ww - cw)) <= 3 and abs(editor[3] - (wh - ch)) <= 3) or attempt:
                     break
                 SCRIPT_CHROME[:] = [max(0, ww - editor[2]), max(0, wh - editor[3])]
+                try:
+                    with open(SCRIPT_CHROME_FILE, 'w') as f:
+                        f.write('%d %d\n' % tuple(SCRIPT_CHROME))
+                except OSError:
+                    pass
+                sx, sy, ww, wh = script_size(target, phone_w, screen, m)
                 MENUS.ask('dockscript', timeout=6)
-                time.sleep(0.8)
+                time.sleep(0.3)
             reactivate()
+            log_timing('script window: %s floated in %d ms' % (active, (time.monotonic() - started) * 1000))
             info = MENUS.ask('scriptwindow', timeout=6) or {}
         elif not info.get('visible'):
             MENUS.ask('showscript', timeout=6)
@@ -1897,6 +2074,12 @@ def script_window_step(m, size):
         SCRIPT_WINDOW['dock'], SCRIPT_WINDOW['busy'] = False, True
         threading.Thread(target=dock_script_window, name='script window', daemon=True).start()
         return
+    if mobile and SCRIPT and len(m) >= 10:
+        # The ribbon folded or opened over a script: its window made the new room's size (arrange_script_window).
+        room = (m[7], m[8], m[9])
+        if SCRIPT_WINDOW['rect'] and SCRIPT_WINDOW.get('room') not in (None, room):
+            SCRIPT_WINDOW['want'] = True
+        SCRIPT_WINDOW['room'] = room
     if not (SCRIPT_WINDOW['want'] and not SCRIPT_WINDOW['busy'] and SCRIPT and not PLAY and not TESTING
             and m and m[0] == 'mobile' and len(m) >= 5):
         return
@@ -1904,14 +2087,11 @@ def script_window_step(m, size):
         target, phone_w = content_target(m), int(m[3])
     except ValueError:
         return
-    try:
-        active = next((t.get('name') for t in json.loads(TABS or '[]') if isinstance(t, dict) and t.get('active')), None)
-    except ValueError:
-        active = None
+    active = next((spec for spec, t in tab_specs() if t.get('active')), None)
     if SCRIPT_WINDOW.get('target') and time.monotonic() - SCRIPT_WINDOW.get('target_at', 0) < 3:
         active = SCRIPT_WINDOW['target']   # a script tab just tapped: Studio's report may still name the one before
     SCRIPT_WINDOW['want'], SCRIPT_WINDOW['busy'] = False, True
-    threading.Thread(target=arrange_script_window, args=(target, phone_w, size, active),
+    threading.Thread(target=arrange_script_window, args=(target, phone_w, size, active, m),
                      name='script window', daemon=True).start()
 
 
@@ -1926,22 +2106,24 @@ def script_window(w):
 
 # The app's panel tabs: Studio's own dock panels, by caption (Comments: Studio's notes pinned in a published place).
 TOOL_PANELS = ('Explorer', 'Properties', 'Output', 'Assistant', 'Comments', 'Toolbox', 'Asset Manager',
-               'Animation Editor', 'Accessory Fitting Tool')
-# Strip slot (0..6) per panel, mirrored by MobileOverlay.panelPlace. Animation Editor shares slot 4 with Comments
-# and Accessory Fitting Tool shares slot 6 with Asset Manager so all panels + the script window (SCRIPT_SLOT = 7)
-# stay in 4 columns (<= STRIP_MAX) and leave Studio's main window full width in landscape. MobileOverlay hides the
-# peer before opening a shared-slot panel so they never occupy the same window slot simultaneously.
+               'Animation Editor', 'Accessory Fitting Tool', 'Terrain Editor')
+# Strip slot (0..6) per panel, mirrored by MobileOverlay.panelPlace. Animation Editor shares slot 4 with Comments,
+# Terrain Editor shares slot 5 with Toolbox, and Accessory Fitting Tool shares slot 6 with Asset Manager so all
+# panels + the script window (SCRIPT_SLOT = 7) stay in 4 columns (<= STRIP_MAX) and leave Studio's main window
+# full width in landscape. MobileOverlay hides the peer before opening a shared-slot panel so they never occupy
+# the same window slot simultaneously.
 PANEL_SLOTS = {
     'Explorer': 0, 'Properties': 1, 'Output': 2,
     'Assistant': 3, 'Comments': 4, 'Toolbox': 5, 'Asset Manager': 6,
-    'Animation Editor': 4, 'Accessory Fitting Tool': 6,
+    'Animation Editor': 4, 'Terrain Editor': 5, 'Accessory Fitting Tool': 6,
 }
 SCRIPT_SLOT = 7
 # Panels made in the strip only once the app has shown them (studiomenu.dll "tool lazypark"); until then Studio's own
 # open one is closed. Floated at every start with the rest, the Toolbox made its Creator Store web view: a WebView2
 # browser that took ~1.4 GB and swapped the POCO F1 for a minute as the place appeared (2026-11-21), and each of these
 # docked beside the 3D view on its way out, narrowing it. The app's tabs open them with Studio's own actions.
-LAZY_PANELS = ('Assistant', 'Comments', 'Toolbox', 'Asset Manager', 'Animation Editor', 'Accessory Fitting Tool')
+LAZY_PANELS = ('Assistant', 'Comments', 'Toolbox', 'Asset Manager', 'Animation Editor', 'Accessory Fitting Tool',
+               'Terrain Editor')
 TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'row': 0, 'k': None, 'busy': False, 'park_at': 0.0}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
 TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measured), title bar included
@@ -2019,9 +2201,9 @@ def content_target(m):
 def panel_scale():
     """How much larger the app shows Studio's panels and the script window than Studio draws them."""
     try:
-        return min(3.0, max(1.0, float(os.environ.get('SD_PANEL_SCALE') or 1.8)))
+        return min(3.0, max(1.0, float(os.environ.get('SD_PANEL_SCALE') or 1.35)))
     except ValueError:
-        return 1.8
+        return 1.35
 
 
 def panel_zoom():
@@ -2033,6 +2215,7 @@ def panel_zoom():
 
 
 PANEL_FONT_PX = 13   # Studio's own text size in Properties (Qt, 96 DPI)
+PANEL_TARGET_PX = 36  # target rendered text height in phone pixels (1.15x UI scale)
 
 
 def panel_window_size(name, size):
@@ -2083,7 +2266,11 @@ def park_tool_windows(size):
             MENUS.ask('tool %s %d %d %d %d %s' % ('lazypark' if name in LAZY_PANELS else 'park', x, y, w, h, name),
                       timeout=6)
             if name == 'Properties':   # (the same size again is nothing to the DLL)
-                MENUS.ask('tool font %d %s' % (round(PANEL_FONT_PX * panel_zoom()), name), timeout=6)
+                m = TOOL_WINDOW.get('mode')
+                phone_w = int(m[3]) if m and len(m) >= 4 and str(m[3]).isdigit() and int(m[3]) > 200 else 0
+                px = round(PANEL_TARGET_PX * w / phone_w) if phone_w else round(PANEL_FONT_PX * panel_zoom())
+                px = max(9, min(16, px))
+                MENUS.ask('tool font %d %s' % (px, name), timeout=6)
     finally:
         TOOL_WINDOW['busy'] = False
 
@@ -2098,6 +2285,10 @@ def check_floaters():
     try:
         found = (MENUS.ask('floaters', timeout=6) or {}).get('panels')
         if found is not None:
+            # The app's own panel tabs are not floaters: the DLL's list leaves out only some of them, and the
+            # Animation Editor floated into the strip by its tab ("tool float") was shown over the 3D view as a
+            # plugin's panel, the tab dropped back to the place (2026-11-27).
+            found = [f for f in found if not any(f.startswith(t) for t in TOOL_PANELS)]
             FLOATER[0] = found[0] if found and not PLUGIN_UI else ''
     finally:
         FLOATER[2] = False
@@ -2225,6 +2416,8 @@ def show_place(caption, x, y):
 def show_script(name, tab_id=None):
     """A script tab: that script made the active document (studiomenu.dll): its window raised at once, or, one
     still in Studio's window, floated into the script place by the "script" that follows (arrange_script_window)."""
+    # (Of several with the name, the tapped one: its place among them in the tabs' report.)
+    name = next((spec for spec, t in tab_specs() if tab_id and t.get('id') == tab_id), name)
     raise_x((MENUS.ask('showplace ' + name, timeout=6) or {}).get('xid'))
     # (The script tapped, not the tabs' report: that came through Studio's log a moment later, still naming the
     # script before, which arrange_script_window then brought back.)
@@ -2269,13 +2462,16 @@ def tab_commands():
     it the active document and raises its window (show_script); the place's tab, the place's (show_place; X, Y:
     the editor's top left, for the fallback)."""
     checks, seen = 0, ''
-    name, count = os.path.basename(COMMAND), None
+    # (The file watched: its own name. It was "name", which a script tab's branch below also set, to the script's
+    # name; after one script tab tapped the watch looked for a file called "Script", and no command was taken
+    # again: dialog taps did nothing, 2026-11-27, "cant seem to click cancel".)
+    watched, count = os.path.basename(COMMAND), None
     while True:
         if WATCH.active:
             # Woken when the command file changes; a quarter second at most meanwhile, for the checks below.
-            have = WATCH.count(name)
+            have = WATCH.count(watched)
             if count == have:
-                have = WATCH.wait_for(name, have, 0.25 if SCRIPT_WINDOW.get('target') and checks < 2 else 1.0)
+                have = WATCH.wait_for(watched, have, 0.25 if SCRIPT_WINDOW.get('target') and checks < 2 else 1.0)
             if count == have and not (SCRIPT_WINDOW.get('target') and checks < 2):
                 continue
             count = have
@@ -2295,11 +2491,7 @@ def tab_commands():
             target, at = SCRIPT_WINDOW.get('target'), SCRIPT_WINDOW.get('target_at', 0)
             if checks < 2 and target and time.monotonic() - at > 1.5 * (checks + 1):
                 checks += 1
-                try:
-                    active = next((t.get('name') for t in json.loads(TABS or '[]')
-                                   if isinstance(t, dict) and t.get('active')), None)
-                except ValueError:
-                    active = None
+                active = next((spec for spec, t in tab_specs() if t.get('active')), None)
                 if active is not None and active != target:
                     raise_x((MENUS.ask('showplace ' + target, timeout=6) or {}).get('xid'))
                 else:

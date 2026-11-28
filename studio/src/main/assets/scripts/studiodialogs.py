@@ -12,36 +12,133 @@ import xlib
 from studiolog import LOGS
 
 CLOSING = '/tmp/studio-droid-closing'  # studio.sh close: when Studio was last asked to close
+PROFILES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dialog_profiles.json')
+_PROFILES_CACHE = {'mtime': None, 'path': None, 'profiles': []}
 
 
-def dialog_crop(dlg, size, margin=0):
+def load_profiles(path=None):
+    """Load per-menu dialog presentation profiles from dialog_profiles.json (cached by mtime)."""
+    p = path or PROFILES_PATH
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        return []
+    if _PROFILES_CACHE['path'] == p and _PROFILES_CACHE['mtime'] == mt:
+        return _PROFILES_CACHE['profiles']
+    try:
+        with open(p, encoding='utf-8') as f:
+            data = json.load(f)
+        profiles = data.get('profiles', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        profiles = [item for item in profiles if isinstance(item, dict)]
+    except (OSError, ValueError):
+        profiles = []
+    _PROFILES_CACHE.update(path=p, mtime=mt, profiles=profiles)
+    return profiles
+
+
+def match_profile(title, qclass=None, profiles=None):
+    """Return the first profile matching TITLE and/or QCLASS, or None."""
+    title_l = (title or '').strip().lower()
+    qclass_s = (qclass or '').strip()
+    for prof in (profiles if profiles is not None else load_profiles()):
+        qclasses = prof.get('qclass') or []
+        if isinstance(qclasses, str):
+            qclasses = [qclasses]
+        if qclasses and qclass_s not in qclasses:
+            continue
+        patterns = prof.get('match') or []
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        if patterns:
+            matched = False
+            for pat in patterns:
+                if not pat:
+                    continue
+                if pat.startswith('re:'):
+                    try:
+                        if re.search(pat[3:], title or '', re.IGNORECASE):
+                            matched = True
+                            break
+                    except re.error:
+                        continue
+                elif pat.lower() in title_l:
+                    matched = True
+                    break
+            if not matched:
+                continue
+        elif not qclasses:
+            continue
+        return prof
+    return None
+
+
+def apply_crop_insets(rect, crop_spec):
+    """Trim [x, y, w, h] by CROP_SPEC ([left, top, right, bottom]; <1 = fraction of w/h, >=1 = X11 px)."""
+    if not rect or len(rect) != 4 or not crop_spec or len(crop_spec) != 4:
+        return rect
+    x, y, w, h = rect
+    if w <= 0 or h <= 0:
+        return rect
+    l, t, r, b = crop_spec
+    dl = round(w * l) if 0 < l < 1 else int(max(0, l))
+    dr = round(w * r) if 0 < r < 1 else int(max(0, r))
+    dt = round(h * t) if 0 < t < 1 else int(max(0, t))
+    db = round(h * b) if 0 < b < 1 else int(max(0, b))
+    nw, nh = w - dl - dr, h - dt - db
+    if nw < 64 or nh < 64:
+        return rect
+    return [x + dl, y + dt, nw, nh]
+
+
+def dialog_crop(dlg, size, margin=0, crop_insets=None):
     """The dialog's window, kept on the screen: the app draws it enlarged over the dimmed place. (With the 12 px
     margin it had, a strip of whatever lay around the dialog was drawn enlarged with it.)"""
     x0, y0 = max(0, dlg.x - margin), max(0, dlg.y - margin)
     x1, y1 = min(size[0], dlg.x + dlg.w + margin), min(size[1], dlg.y + dlg.h + margin)
-    return 'crop %d %d %d %d dialog' % (x0, y0, x1 - x0, y1 - y0)
+    rect = apply_crop_insets([x0, y0, x1 - x0, y1 - y0], crop_insets)
+    return 'crop %d %d %d %d dialog' % tuple(rect)
 
 
 BASE_FONT_PX = 12   # Studio's dialog text (Builder Sans, 9 pt at 96 dpi)
 # A dialog at least this large (before it is scaled) is a window to work in (Studio Settings), not a message: it is
 # laid out in the shape of the app's area, filling it, rather than only given a larger font.
 LARGE_DIALOG = 450 * 300
+# Messages, whatever their size: a large one (Script Sync's "Sync a folder for the best experience", with its picture)
+# made the area's shape was a phone-tall card of empty space with small text (2026-11-27). Given the larger font,
+# as other messages are.
+MESSAGE_CLASSES = ('RbxQt::PopupMessageBox', 'QMessageBox')
 
 
-def scale_command(info, w, h, screen, room=None):
+def scale_command(info, w, h, screen, room=None, profile=None):
     """"dialogscale HWND PX MAXW MAXH [W H]" for a dialog read through Qt, or None. A large one (LARGE_DIALOG)
     is made ROOM's size (W, H, PX: the app's area's shape on the X screen and the font that reads there); a small
     one gets its font made larger by as much as it is narrower than nine tenths of the screen (at most 2.5 times),
-    the dialog kept on it."""
+    the dialog kept on it. PROFILE (from dialog_profiles.json) can override mode/fill_room/scale/font_px/width/height."""
     if not info or not info.get('hwnd') or not screen or w <= 0:
         return None
     if info.get('tab') == 'assistant':
         return None   # Luau draws it at a size of its own: Qt's resize and fonts do nothing to it (fill.py TEXT_BIG)
     sw, sh = screen
-    if room and (w * h >= LARGE_DIALOG or info.get('settings')):   # (a tab fills the tab, whatever its size)
+    message = info.get('qclass') in MESSAGE_CLASSES and not info.get('settings')
+    prof_mode = profile.get('mode') if profile else None
+    fill_room = bool(profile.get('fill_room') or prof_mode == 'tab') if profile else False
+    if profile and profile.get('width') and profile.get('height'):
+        pw = min(int(sw * 0.96), int(profile['width']))
+        ph = min(int(sh * 0.92), int(profile['height']))
+        px = int(profile.get('font_px') or round(BASE_FONT_PX * float(profile.get('scale', 1.25))))
+        return 'dialogscale %d %d %d %d %d %d' % (info['hwnd'], px, pw, ph, pw, ph)
+    if room and not message and (fill_room or (prof_mode != 'dialog' and (w * h >= LARGE_DIALOG or info.get('settings')))):
         rw, rh, px = room
+        if profile and profile.get('font_px'):
+            px = int(profile['font_px'])
+        elif profile and profile.get('scale'):
+            px = max(BASE_FONT_PX, round(px * float(profile['scale'])))
         return 'dialogscale %d %d %d %d %d %d' % (info['hwnd'], px, rw, rh, rw, rh)
+    if profile and profile.get('font_px'):
+        return 'dialogscale %d %d %d %d' % (info['hwnd'], int(profile['font_px']), int(sw * 0.96), int(sh * 0.9))
     k = min(2.5, 0.9 * sw / w)
+    if profile and profile.get('scale'):
+        k = min(2.5, float(profile['scale']))
     if k < 1.15:
         return None
     return 'dialogscale %d %d %d %d' % (info['hwnd'], round(BASE_FONT_PX * k), int(sw * 0.96), int(sh * 0.9))
@@ -93,13 +190,29 @@ class DialogMirror:
             def work(key=key, name=dlg.name, w=dlg.w, h=dlg.h, window=dlg.id, screen=screen, room=room):
                 # Qt's own accessibility first (studiomenu.dll): UI Automation under Wine is slow and
                 # finds nothing in some of Studio's dialogs.
-                def ask():
+                def ask(prof=None):
                     read = self.menus.ask('dialog %d %d %d' % (w, h, window))
-                    if read and read.get('hwnd') and window in self.tabs:
-                        # (room_w: the width every tab is laid out for, so a small window is not zoomed past it)
-                        read.update(settings=True, tab=self.tabs[window], room_w=room[0] if room else 0)
+                    if read and read.get('hwnd'):
+                        if window in self.tabs:
+                            # (room_w: the width every tab is laid out for, so a small window is not zoomed past it)
+                            read.update(settings=True, tab=self.tabs[window], room_w=room[0] if room else 0)
+                        elif prof and prof.get('mode') == 'tab' and read.get('qclass') not in MESSAGE_CLASSES:
+                            tab_name = prof.get('tab_title') or read.get('title') or name or prof.get('id', 'Dialog')
+                            self.tabs[window] = tab_name
+                            read.update(settings=True, tab=tab_name, room_w=room[0] if room else 0)
+                        if prof:
+                            if prof.get('id'):
+                                read['profile'] = prof['id']
+                            if prof.get('crop') and any(prof['crop']):
+                                read['crop_insets'] = prof['crop']
+                                if isinstance(read.get('client'), list) and len(read['client']) == 4:
+                                    read['client'] = apply_crop_insets(read['client'], prof['crop'])
                     return read
                 info = ask()
+                profile = match_profile((info.get('title') if info else None) or name,
+                                        info.get('qclass') if info else None)
+                if profile and info and info.get('hwnd'):
+                    info = ask(profile) or info
                 if window in self.tabs:
                     # The place stays usable behind its tab. A window that cannot let go of Studio (Wine's own file
                     # dialog, Open Auto Saves, is not Qt's) would leave a tab nothing else can be used beside: it
@@ -114,12 +227,12 @@ class DialogMirror:
                 # Shown as Studio drew it, made larger first through Qt so it reads on a phone: the dialog
                 # laid out again at a bigger font, about as wide as the screen (a large one, the app's area's
                 # shape). Read again for the new rects.
-                scale = scale_command(info, w, h, screen, room)
+                scale = scale_command(info, w, h, screen, room, profile)
                 if scale and self.key == key:
                     done = self.menus.ask(scale)
                     if done and done.get('ok'):
                         self.scaled = key
-                        info = ask() or info
+                        info = ask(profile) or info
                 if info and (info.get('buttons') or info.get('settings')):
                     # (A settings tab drawn by Luau, Assistant Settings, has no Qt buttons: it is kept as read.)
                     info['via'] = 'qt'

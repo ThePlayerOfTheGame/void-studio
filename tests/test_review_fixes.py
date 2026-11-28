@@ -49,7 +49,7 @@ class ChromeTests(unittest.TestCase):
         self.assertIn('if (!"view".equals(chromeTab)) {', OVERLAY)
         self.assertIn('if (menuUp || hasSel) {', OVERLAY)
         main = (ROOT / 'lorie/src/main/java/com/termux/x11/MainActivity.java').read_text()
-        self.assertIn('if (hook != null) hook.test(false);', main)
+        self.assertIn('if (hook == null || !hook.test(false))\n            super.onBackPressed();', main)
         home = (ROOT / 'studio/src/main/java/player/studiodroid/home/HomeActivity.java').read_text()
         self.assertIn('"Return to Studio"', home)
         self.assertIn('"Terminal", "Close Studio"', home)

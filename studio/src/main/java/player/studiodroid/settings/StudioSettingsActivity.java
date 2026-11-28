@@ -8,6 +8,7 @@ import player.studiodroid.runtime.RuntimeService;
 import player.studiodroid.ui.StudioTheme;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -123,7 +124,8 @@ public class StudioSettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        // The theme was changed elsewhere (the touch layout's File menu) while this screen was behind.
+        StudioTheme.syncPending(this);
+        // The theme was changed elsewhere (the touch layout's File menu / Studio Settings) while this screen was behind.
         if (builtDark != StudioTheme.dark(this))
             recreate();
     }
@@ -131,6 +133,7 @@ public class StudioSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        StudioTheme.syncPending(this);
         applyTheme();
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         StudioTheme.systemBars(this, NAV);
@@ -178,10 +181,10 @@ public class StudioSettingsActivity extends Activity {
             draw();
         });
         actions.addView(cancel, new LinearLayout.LayoutParams(0, px(48), 1));
-        save = text("Apply", 15, TEXT, true);
+        save = text("Apply", 15, Color.WHITE, true);
         save.setGravity(Gravity.CENTER);
         save.setBackground(round(ACCENT, px(10), 0));
-        save.setOnClickListener(v -> save());
+        save.setOnClickListener(v -> save(false));
         LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(0, px(48), 1);
         action.leftMargin = px(10);
         actions.addView(save, action);
@@ -200,21 +203,14 @@ public class StudioSettingsActivity extends Activity {
             draw();
             return;
         }
-        if (!expanded.isEmpty()) {
-            expanded.clear();
-            draw();
-            return;
-        }
         if (!edits.isEmpty() && !saving) {
-            PopupMenu ask = new PopupMenu(this, title);
-            ask.getMenu().add(0, 1, 0, "Apply changes");
-            ask.getMenu().add(0, 2, 1, "Discard changes");
-            ask.setOnMenuItemClickListener(m -> {
-                if (m.getItemId() == 1) save();
-                else finish();
-                return true;
-            });
-            ask.show();
+            new AlertDialog.Builder(this)
+                    .setTitle("Unsaved changes")
+                    .setMessage("Apply your changes before leaving Studio Settings?")
+                    .setPositiveButton("Apply", (d, w) -> save(true))
+                    .setNegativeButton("Discard", (d, w) -> finish())
+                    .setNeutralButton("Cancel", null)
+                    .show();
             return;
         }
         finish();
@@ -373,22 +369,11 @@ public class StudioSettingsActivity extends Activity {
     private volatile boolean offlineCacheBusy;
     private JSONObject offlineCacheStats;
 
-    /** Studio's theme as the registry has it ("Default" when it was never changed); read from user.reg. */
+    /** Studio's theme synced with StudioTheme.choice(this) ("Default", "Light", or "Dark"). */
     private String theme() {
-        try {
-            String reg = new String(Files.readAllBytes(new File(Runtime.rootfs(this), "root/prefix/user.reg").toPath()),
-                    StandardCharsets.UTF_8);
-            String key = "[Software\\\\Roblox\\\\RobloxStudio\\\\Themes]";
-            int at = reg.indexOf(key);
-            if (at >= 0) {
-                int end = reg.indexOf("\n[", at + key.length());
-                Matcher m = Pattern.compile("\"CurrentTheme\"=\"([^\"]*)\"")
-                        .matcher(end < 0 ? reg.substring(at) : reg.substring(at, end));
-                if (m.find()) return m.group(1);
-            }
-        } catch (IOException e) {
-            Log.w(TAG, "cannot read the theme", e);
-        }
+        String choice = StudioTheme.choice(this);
+        if (StudioTheme.LIGHT.equals(choice)) return "Light";
+        if (StudioTheme.DARK.equals(choice)) return "Dark";
         return "Default";
     }
 
@@ -432,7 +417,7 @@ public class StudioSettingsActivity extends Activity {
         updateSave();
     }
 
-    private void save() {
+    private void save(boolean finishAfter) {
         if (saving || edits.isEmpty() || file == null)
             return;
         if (RuntimeService.studioRunning() && !MobileOverlay.atHome) {
@@ -442,22 +427,18 @@ public class StudioSettingsActivity extends Activity {
             return;
         }
         if (RuntimeService.studioRunning()) {
-            PopupMenu ask = new PopupMenu(this, save);
-            ask.getMenu().add(0, 1, 0, "Close Studio and apply");
-            ask.getMenu().add(0, 2, 1, "Cancel");
-            ask.setOnMenuItemClickListener(m -> {
-                if (m.getItemId() == 1) write(true);
-                return true;
-            });
-            Toast.makeText(this, "Studio rewrites its settings when it closes, so it has to close first.",
-                    Toast.LENGTH_LONG).show();
-            ask.show();
+            new AlertDialog.Builder(this)
+                    .setTitle("Close Roblox Studio to apply?")
+                    .setMessage("Studio rewrites its settings when it closes, so it has to close first.")
+                    .setPositiveButton("Close Studio and apply", (d, w) -> write(true, finishAfter))
+                    .setNegativeButton("Cancel", null)
+                    .show();
             return;
         }
-        write(false);
+        write(false, finishAfter);
     }
 
-    private void write(boolean closeStudio) {
+    private void write(boolean closeStudio, boolean finishAfter) {
         saving = true;
         updateSave();
         Map<String, String> changes = new LinkedHashMap<>(edits);
@@ -467,6 +448,7 @@ public class StudioSettingsActivity extends Activity {
         File target = file;
         pool.execute(() -> {
             String problem = null;
+            boolean themeChanged = false;
             try {
                 if (closeStudio) {
                     startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_CLOSE));
@@ -476,13 +458,13 @@ public class StudioSettingsActivity extends Activity {
                 }
                 String theme = changes.remove("Studio\nTheme");
                 if (theme != null) {
-                    setTheme(theme);
+                    themeChanged = true;
+                    String choice = "Light".equals(theme) ? player.studiodroid.ui.StudioTheme.LIGHT
+                            : "Dark".equals(theme) ? player.studiodroid.ui.StudioTheme.DARK : player.studiodroid.ui.StudioTheme.AUTO;
                     // The app's theme with it (Places > Theme sets Studio's when it starts: both stay the same).
-                    player.studiodroid.ui.StudioTheme.choose(this, "Light".equals(theme) ? player.studiodroid.ui.StudioTheme.LIGHT
-                            : "Dark".equals(theme) ? player.studiodroid.ui.StudioTheme.DARK : player.studiodroid.ui.StudioTheme.AUTO);
+                    player.studiodroid.ui.StudioTheme.choose(this, choice, false);
+                    setTheme(player.studiodroid.ui.StudioTheme.studioThemeName(this));
                 }
-                String saver = changes.remove("Studio\n" + MEMORY_SAVER);
-                if (saver != null) Runtime.setMemorySaver(this, Boolean.parseBoolean(saver));
                 String xml = new String(Files.readAllBytes(target.toPath()), StandardCharsets.UTF_8);
                 for (Map.Entry<String, String> c : changes.entrySet()) {
                     String[] key = c.getKey().split("\n", 2);
@@ -496,6 +478,7 @@ public class StudioSettingsActivity extends Activity {
                 problem = e.getMessage();
             }
             String failed = problem;
+            boolean didTheme = themeChanged;
             handler.post(() -> {
                 if (dead) return;
                 saving = false;
@@ -506,6 +489,14 @@ public class StudioSettingsActivity extends Activity {
                 }
                 edits.clear();
                 Toast.makeText(this, "Applied. Studio uses them the next time it opens.", Toast.LENGTH_SHORT).show();
+                if (finishAfter) {
+                    finish();
+                    return;
+                }
+                if (didTheme) {
+                    recreate();
+                    return;
+                }
                 pool.execute(this::load);
             });
         });
@@ -767,9 +758,7 @@ public class StudioSettingsActivity extends Activity {
             sw.setChecked(Runtime.offlineMode(this));
             sw.setOnCheckedChangeListener((b, on) -> {
                 Runtime.setOfflineMode(this, on);
-                Toast.makeText(this, on
-                        ? "Offline mode on (local files only). Applies when Studio restarts."
-                        : "Offline mode off. Applies when Studio restarts.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Offline mode updated", Toast.LENGTH_SHORT).show();
             });
             top.addView(sw);
             row.addView(top);
@@ -829,7 +818,28 @@ public class StudioSettingsActivity extends Activity {
             row.setOnClickListener(x -> sw.toggle());
             return row;
         }
-        if (s.tag.equals("bool") || s.tag.equals("memory")) {
+        if (s.tag.equals("memory")) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(0, px(8), 0, px(10));
+            LinearLayout top = new LinearLayout(this);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(text(s.name, 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            Switch sw = new Switch(this);
+            sw.setChecked(Runtime.memorySaver(this));
+            sw.setOnCheckedChangeListener((b, on) -> {
+                Runtime.setMemorySaver(this, on);
+                Toast.makeText(this, "Memory saver updated. Applies the next time Studio starts.", Toast.LENGTH_SHORT).show();
+            });
+            top.addView(sw);
+            row.addView(top);
+            TextView hint = text("Reduces memory use in Studio. Applies the next time Studio starts.", 12, DIM, false);
+            hint.setPadding(0, px(5), 0, 0);
+            row.addView(hint);
+            row.setOnClickListener(x -> sw.toggle());
+            return row;
+        }
+        if (s.tag.equals("bool")) {
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setMinimumHeight(px(50));

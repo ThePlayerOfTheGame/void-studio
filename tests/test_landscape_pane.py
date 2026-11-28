@@ -29,7 +29,7 @@ class LandscapePaneTests(unittest.TestCase):
     def test_tabs_move_between_pane_and_main(self):
         self.assertIn('if ("pane".equals(drop)) {', OVERLAY)
         self.assertIn('paneTabs(activity).remove(panel);', OVERLAY)
-        self.assertIn('if (inPane(activity, panel)) continue;', OVERLAY)
+        self.assertIn('if (inPane(activity, panel)', OVERLAY)
 
     def test_main_combine_off_while_one_is_in_the_pane(self):
         body = OVERLAY[OVERLAY.index('private static boolean combinedShown'):][:500]
