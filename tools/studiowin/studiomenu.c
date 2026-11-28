@@ -2325,6 +2325,29 @@ static SendEventFn im_send_event;
 static VariantBoolFn im_variant_bool;
 static VariantDtorFn im_variant_dtor;
 
+/* A Win32 file dialog: Wine's comdlg32 (Open or Save As) is a #32770 window with a shell view in it. Plugins and Studio
+   open these themselves (the Terrain Editor's Import, StudioService:PromptImportFiles); fill.py has Android's picker
+   answer them ("filedialog XID"). */
+static BOOL CALLBACK find_shell_view(HWND c, LPARAM found)
+{
+    char cls[64] = "";
+    GetClassNameA(c, cls, sizeof cls);
+    if (!strcmp(cls, "SHELLDLL_DefView")) { *(int *)found = 1; return FALSE; }
+    return TRUE;
+}
+
+/* Its list of file types: the ComboBox whose text names patterns ("Allowed files (*.png *.jpg)"). */
+typedef struct { WCHAR text[256]; } FileTypes;
+static BOOL CALLBACK find_file_types(HWND c, LPARAM data)
+{
+    char cls[64] = "";
+    WCHAR text[256] = {0};
+    GetClassNameA(c, cls, sizeof cls);
+    if (strcmp(cls, "ComboBox") || !GetWindowTextW(c, text, 256) || !wcsstr(text, L"*.")) return TRUE;
+    wcscpy(((FileTypes *)data)->text, text);
+    return FALSE;
+}
+
 static void run(const char *cmd)
 {
     outlen = 0;
@@ -3602,6 +3625,35 @@ static void run(const char *cmd)
         emit("],\"checks\":[");
         dialog_items(iface, ROLE_CHECKBOX, 0);
         emit("]}\n");
+    } else if (!strncmp(cmd, "filedialog ", 11)) {
+        /* filedialog XID: {"file":true,"hwnd":H,"title":...,"ok":"&Open","types":"Allowed files (*.png *.jpg)"} when
+           that X window is a Win32 file dialog, else {"file":false}. */
+        unsigned long xid = strtoul(cmd + 11, NULL, 10);
+        HWND h = NULL;
+        for (int i = 0; i < nwindows && !h; i++)
+            if (xid && (unsigned long)(uintptr_t)GetPropA(windows[i], "__wine_x11_whole_window") == xid) h = windows[i];
+        char cls[64] = "";
+        int shell = 0;
+        if (h) {
+            GetClassNameA(h, cls, sizeof cls);
+            EnumChildWindows(h, find_shell_view, (LPARAM)&shell);
+        }
+        if (!h || strcmp(cls, "#32770") || !shell) {
+            emit("{\"file\":false}\n");
+            return;
+        }
+        WCHAR title[256] = {0}, ok[64] = {0};
+        FileTypes types = {{0}};
+        GetWindowTextW(h, title, 256);
+        GetDlgItemTextW(h, IDOK, ok, 64);
+        EnumChildWindows(h, find_file_types, (LPARAM)&types);
+        emit("{\"file\":true,\"hwnd\":%llu,\"title\":", (unsigned long long)(uintptr_t)h);
+        emit_utf16((const unsigned short *)title);
+        emit(",\"ok\":");
+        emit_utf16((const unsigned short *)ok);
+        emit(",\"types\":");
+        emit_utf16((const unsigned short *)types.text);
+        emit("}\n");
     } else if (!strncmp(cmd, "dialogscale ", 12)) {
         /* dialogscale HWND PX MAXW MAXH [W H]: the dialog's text and buttons drawn at PX pixels (Qt lays the dialog out
            again for it), the dialog no wider or taller than MAXW x MAXH (or made W x H: a large one, Studio Settings,

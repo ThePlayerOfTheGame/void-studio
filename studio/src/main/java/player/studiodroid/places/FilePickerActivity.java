@@ -22,11 +22,14 @@ import java.util.Locale;
  * Android's document picker for Studio's file commands: "openfile" opens the picked place; "import" and
  * "importmodel" (File > Import / Import Roblox Model) copy the file into the runtime and have fill.py answer
  * Studio's own file dialog with it ("fileimport ITEM|PATH"); "export" saves a file Studio wrote under /tmp
- * (EXTRA_FILE: File > Export as .obj / glTF, Download a Copy) where the user picks.
+ * (EXTRA_FILE: File > Export as .obj / glTF, Download a Copy) where the user picks. "dialogfile" answers a file dialog
+ * Studio or a plugin opened by itself (EXTRA_DIALOG, its X window; EXTRA_TYPES, the extensions it takes): the Terrain
+ * Editor's Import, StudioService:PromptImportFiles ("filedialog XID|PATH", or "filedialog XID|cancel").
  */
 public class FilePickerActivity extends Activity {
     public static final String EXTRA_ACTION = "action";
     public static final String EXTRA_FILE = "file";
+    public static final String EXTRA_DIALOG = "dialog", EXTRA_TYPES = "types";
     private static final int PICK = 42, SAVE = 43;
     private static final String TAG = "StudioDroid";
     /** Copies run here, not on the UI thread: a large place or model (or one the provider still downloads)
@@ -55,6 +58,11 @@ public class FilePickerActivity extends Activity {
         Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("*/*");
+        if ("dialogfile".equals(getIntent().getStringExtra(EXTRA_ACTION))) {
+            String[] mimes = mimeTypes(getIntent().getStringExtra(EXTRA_TYPES));
+            if (mimes != null)
+                picker.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
+        }
         if ("autosaves".equals(getIntent().getStringExtra(EXTRA_ACTION)))   // File > Open Auto Saves: opens on that folder
             picker.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
                     android.provider.DocumentsContract.buildDocumentUri(AutoSavesProvider.AUTHORITY, AutoSavesProvider.ROOT));
@@ -68,6 +76,21 @@ public class FilePickerActivity extends Activity {
             return null;
         File file = new File(XServerService.tmpDir(this), path.substring(5));
         return file.isFile() ? file : null;
+    }
+
+    /** The picker's types for a dialog's extensions ("png,jpg"), or null for any file: an extension Android has no
+     *  type for (Studio's .rbxm, .fbx...) would hide files the dialog takes. */
+    private static String[] mimeTypes(String extensions) {
+        if (extensions == null || extensions.isEmpty() || extensions.contains("*"))
+            return null;
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        for (String ext : extensions.split(",")) {
+            String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase(Locale.ROOT));
+            if (mime == null)
+                return null;
+            out.add(mime);
+        }
+        return out.isEmpty() ? null : out.toArray(new String[0]);
     }
 
     private static String mimeType(String name) {
@@ -114,8 +137,12 @@ public class FilePickerActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, result);
         String action = getIntent().getStringExtra(EXTRA_ACTION);
         boolean inPlace = "export".equals(action) || "import".equals(action) || "importmodel".equals(action)
-                || "autosaves".equals(action);   // (cancelled from the open place: back to it)
+                || "autosaves".equals(action) || "dialogfile".equals(action);   // (cancelled from the open place: back to it)
+        String dialog = getIntent().getStringExtra(EXTRA_DIALOG);
+        boolean dialogFile = "dialogfile".equals(action) && dialog != null && dialog.matches("\\d{1,20}");
         if (resultCode != RESULT_OK || result == null || result.getData() == null) {
+            if (dialogFile)   // (Studio's dialog closed too: it waits for an answer, and holds Studio until then)
+                MobileOverlay.sendCommand(this, "filedialog " + dialog + "|cancel");
             if (inPlace)
                 backToStudio();
             else
@@ -146,6 +173,18 @@ public class FilePickerActivity extends Activity {
             return;
         }
         Uri uri = result.getData();
+        if (dialogFile) {
+            copier.execute(() -> {
+                String path = importFile(uri);
+                runOnUiThread(() -> {
+                    MobileOverlay.sendCommand(this, "filedialog " + dialog + "|" + (path != null ? path : "cancel"));
+                    if (path == null)
+                        android.widget.Toast.makeText(getApplicationContext(), "Couldn't open the file", android.widget.Toast.LENGTH_LONG).show();
+                    if (!isDestroyed()) backToStudio();
+                });
+            });
+            return;
+        }
         if ("import".equals(action) || "importmodel".equals(action)) {
             String item = "import".equals(action) ? "Import" : "Import Roblox Model";
             copier.execute(() -> {

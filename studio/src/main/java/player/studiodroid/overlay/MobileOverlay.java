@@ -1007,6 +1007,14 @@ public final class MobileOverlay {
             // after Studio actually exits; Cancel leaves the current place and its edits untouched.
             activity.startForegroundService(new Intent(activity, RuntimeService.class).setAction(RuntimeService.ACTION_CLOSE_PLACE));
             startStudioWatch(activity, true);
+        } else if (action.matches("pickfile \\d{1,20} [A-Za-z0-9,*]{1,200}")) {
+            // A file dialog Studio or a plugin opened itself (the Terrain Editor's Import): Android's picker answers
+            // it (fill.py check_file_dialogs), for those file types.
+            String[] words = action.split(" ");
+            activity.startActivity(new Intent(activity, FilePickerActivity.class)
+                    .putExtra(FilePickerActivity.EXTRA_ACTION, "dialogfile")
+                    .putExtra(FilePickerActivity.EXTRA_DIALOG, words[1])
+                    .putExtra(FilePickerActivity.EXTRA_TYPES, words[2]));
         } else if ("openfile".equals(action) || "autosaves".equals(action) || "import".equals(action)
                 || "importmodel".equals(action)) {
             activity.startActivity(new Intent(activity, FilePickerActivity.class)

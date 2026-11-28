@@ -282,7 +282,69 @@ def is_dialog(w, main):
     is; tooltips)."""
     return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
             and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000 and not floating_panel(w, main)
-            and not script_window(w) and not strip_window(w, main) and not (SETTINGS['away'] and w.id == SETTINGS['id']))
+            and not script_window(w) and not strip_window(w, main) and not (SETTINGS['away'] and w.id == SETTINGS['id'])
+            and w.id not in FILE_DIALOGS)
+
+
+# Win32 file dialogs Studio or a plugin opened by itself (the Terrain Editor's Import, StudioService:PromptImportFiles):
+# Wine's Open dialog is a desktop's (a folder tree and a list, tiny on a phone), so Android's picker answers it instead
+# ("pickfile XID TYPES" to the app, "filedialog XID|PATH" or "filedialog XID|cancel" back). While the app waits for the
+# picker the dialog is not shown (is_dialog), for FILE_DIALOG_HIDE at most: should no answer come, it is Studio's again.
+# {X window: {'hwnd': Win32 handle, 'at': when asked}}; FILE_DIALOGS_SEEN: windows already asked about (studiomenu.dll).
+FILE_DIALOGS = {}
+FILE_DIALOGS_SEEN = set()
+FILE_DIALOG_HIDE = 600.0
+
+
+def check_file_dialogs(tree, main):
+    """A new Win32 file dialog the app did not open itself (its File > Import answers its own): Android's picker asked."""
+    live = {w.id for w in tree if w.viewable}
+    now = time.monotonic()
+    for xid in list(FILE_DIALOGS):
+        if xid not in live or now - FILE_DIALOGS[xid]['at'] > FILE_DIALOG_HIDE:
+            del FILE_DIALOGS[xid]
+    FILE_DIALOGS_SEEN.intersection_update(live)
+    if (FILE_JOB[0] is not None and FILE_JOB[0].is_alive()) or os.path.exists(MENU_JOB_FLAG) or TESTING:
+        return
+    for w in tree:
+        if w.id in FILE_DIALOGS_SEEN or not is_dialog(w, main):
+            continue
+        FILE_DIALOGS_SEEN.add(w.id)
+        info = MENUS.ask('filedialog %d' % w.id, 6) or {}
+        if not info.get('file') or 'save' in (info.get('ok') or '').lower():
+            continue   # (Save As: shown as Studio drew it, for now)
+        FILE_DIALOGS[w.id] = {'hwnd': info.get('hwnd'), 'at': now}
+        types = sorted({t.lower() for t in re.findall(r'\*\.([A-Za-z0-9]{1,8})\b', info.get('types') or '')})
+        print('file dialog %r: Android picker for %s' % (info.get('title'), ','.join(types) or 'any file'), flush=True)
+        request('pickfile %d %s' % (w.id, ','.join(types[:16]) or '*'))
+
+
+def answer_picked_file(xid, path):
+    """The file picked in Android's picker typed into file dialog XID, as File > Import's (answer_file_dialog); with
+    PATH None (the picker cancelled) the dialog closed."""
+    info = FILE_DIALOGS.get(xid) or {}
+    xd = xlib.Display()
+    try:
+        dlg = next((w for w in xd.tree() if w.id == xid and w.viewable), None)
+        if dlg is None:
+            return
+        if path is None:
+            if info.get('hwnd'):
+                MENUS.ask('closewin %d' % info['hwnd'], 6)
+            return
+        # The dialog may not have the keyboard: a click on its title bar, Alt+N to "File name:", Ctrl+A.
+        xd.click_paced(dlg.x + dlg.w // 2, dlg.y + 10)
+        time.sleep(0.4)
+        xd.press(0x6e, alt=True)
+        time.sleep(0.2)
+        xd.press(0x61, ctrl=True)
+        xd.type_text(windows_path(path))
+        time.sleep(0.2)
+        xd.press(0xff0d)   # Return
+        print('file dialog: answered with %s' % path, flush=True)
+    finally:
+        xd.close()
+        FILE_DIALOGS.pop(xid, None)
 
 
 # Studio Settings, a tab of the app's own (MobileOverlay): its X window once read (the dialog's info "settings"), and
@@ -2705,6 +2767,14 @@ def handle_command(tree):
         DIALOG.answer(cmd)
         clear_command()
         return
+    if cmd.startswith('filedialog ') and '|' in cmd:
+        # Android's picker answered a file dialog Studio opened itself (check_file_dialogs).
+        xid, path = cmd[11:].split('|', 1)
+        if xid.isdigit() and (path == 'cancel' or (path.startswith('/root/imports/') and '..' not in path)):
+            threading.Thread(target=answer_picked_file, args=(int(xid), None if path == 'cancel' else path),
+                             name='file dialog', daemon=True).start()
+        clear_command()
+        return
     if cmd.startswith('fileimport ') and '|' in cmd:
         # File > Import / Import Roblox Model, with the file the app copied in from Android's picker.
         item, path = cmd[11:].split('|', 1)
@@ -2853,6 +2923,7 @@ def main():
             PLACE_CAPTION[0] = re.split(r'[\\/]', win.name.split(' - ')[0])[-1].strip()
         if not size or not win:
             continue
+        check_file_dialogs(tree, win)
         events = log.poll()
         while PLUGIN_SIGNALS:
             events.append(PLUGIN_SIGNALS.popleft())
