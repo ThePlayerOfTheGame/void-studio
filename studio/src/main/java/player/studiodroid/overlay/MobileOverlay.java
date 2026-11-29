@@ -77,7 +77,7 @@ public final class MobileOverlay {
     private static final String TAG = "StudioDroid";
     private static final String PILL = "studiodroid-pill";
     private static final String CROP = "studio-droid-crop", REQUEST = "studio-droid-request", COVER = "studiodroid-cover",
-            COVER_STATUS = "studiodroid-cover-status", SIGNIN = "studio-droid-signin";
+            COVER_STATUS = "studiodroid-cover-status", COVER_TITLE = "studiodroid-cover-title", SIGNIN = "studio-droid-signin";
 
     /** The place being opened, for the cover ("Opening MIC [DEV]…"). */
     public static volatile String opening;
@@ -1099,8 +1099,8 @@ public final class MobileOverlay {
         icon.setImageResource(R.drawable.studio_logo);
         card.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
 
-        String name = signingIn ? "Roblox Studio" : opening != null ? opening : placeName != null ? placeName : "Roblox Studio";
-        TextView title = coverText(activity, name, 20, TEXT, true);
+        TextView title = coverText(activity, coverName(), 20, TEXT, true);
+        title.setTag(COVER_TITLE);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setPadding(0, (int) (14 * density), 0, 0);
@@ -1682,6 +1682,11 @@ public final class MobileOverlay {
         TextView label = cover.findViewWithTag(COVER_STATUS);
         if (label != null)
             label.setText(loadingText());
+        // The name too, as the status: made with the cover, it kept the place's old name through the Team Create
+        // reload after Publish As ("Place54" over "Opening Void Studio Fix Test 2...", 2026-11-29).
+        TextView title = cover.findViewWithTag(COVER_TITLE);
+        if (title != null)
+            title.setText(coverName());
         cover.setVisibility(show ? View.VISIBLE : View.GONE);
         if (coverLine != null) {
             if (show)
@@ -1702,6 +1707,11 @@ public final class MobileOverlay {
                 player.studiodroid.ui.StudioLook.clearCache();
             }
         }
+    }
+
+    /** The cover's name: the place being opened, else the one up. */
+    private static String coverName() {
+        return signingIn ? "Roblox Studio" : opening != null ? opening : placeName != null ? placeName : "Roblox Studio";
     }
 
     private static String loadingText() {
