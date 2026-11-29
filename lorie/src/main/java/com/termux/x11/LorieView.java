@@ -266,7 +266,12 @@ public class LorieView extends SurfaceView implements InputStub {
                 // beginBatchEdit was not called so it will not be reported otherwise
                 sendCursorPosition();
 
-            return replaceText(text, false);
+            boolean done = replaceText(text, false);
+            // (Gboard's Enter arrives as a committed "\n", not a key: the hook runs for both.)
+            Runnable hook = enterHook;
+            if (hook != null && text != null && text.length() > 0 && text.charAt(text.length() - 1) == '\n')
+                hook.run();
+            return done;
         }
 
         @Override
@@ -278,7 +283,11 @@ public class LorieView extends SurfaceView implements InputStub {
 
         @Override
         public boolean sendKeyEvent(KeyEvent event) {
-            return LorieView.this.dispatchKeyEvent(event);
+            boolean taken = LorieView.this.dispatchKeyEvent(event);
+            Runnable hook = enterHook;
+            if (hook != null && event.getAction() == KeyEvent.ACTION_UP && event.getKeyCode() == KeyEvent.KEYCODE_ENTER)
+                hook.run();
+            return taken;
         }
 
         @Override
@@ -741,6 +750,10 @@ public class LorieView extends SurfaceView implements InputStub {
     }
 
     private boolean codeInput;
+
+    /** Run after the keyboard's Enter has gone to X (the app: a field Enter closes, such as a Properties value, takes
+     *  the keyboard it showed away again). */
+    public static volatile Runnable enterHook;
 
     /** Code is being typed (a script is in front): the keyboard without suggestions or composing, see
      *  {@link #onCreateInputConnection}. The keyboard is restarted when this changes. UI thread. */

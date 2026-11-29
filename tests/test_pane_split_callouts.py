@@ -50,5 +50,19 @@ class StopTests(unittest.TestCase):
         self.assertIn("MENUS.ask('qaction simulationResetAction', 3)", FILL)
 
 
+KEYBOARD = (JAVA / 'input/TextFieldKeyboard.java').read_text()
+LORIE = (ROOT / 'lorie/src/main/java/com/termux/x11/LorieView.java').read_text()
+
+
+class EnterHidesKeyboardTests(unittest.TestCase):
+    def test_enter_from_the_keyboard_rechecks_the_text_focus(self):
+        self.assertIn("text.charAt(text.length() - 1) == '\\n'", LORIE)
+        self.assertIn('LorieView.enterHook = player.studiodroid.input.TextFieldKeyboard::afterEnter;', OVERLAY)
+        self.assertIn('answer.optInt("enabled", -1) != 0', KEYBOARD)
+
+    def test_not_in_a_script(self):
+        self.assertIn('if (activity == null || MobileOverlay.scriptInFront()) return;', KEYBOARD)
+
+
 if __name__ == '__main__':
     unittest.main()

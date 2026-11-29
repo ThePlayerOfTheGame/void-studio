@@ -107,6 +107,11 @@ public final class MobileOverlay {
     static volatile boolean signingIn;
     /** A script is open in Studio's editor: it is on screen instead of the 3D view. */
     private static boolean scriptOpen;
+
+    /** A script is open in front (Studio's editor or the app's): Enter there is a new line, the keyboard stays. */
+    public static boolean scriptInFront() {
+        return scriptOpen && !isPanelTab(chromeTab) && !settingsFront();
+    }
     private static TextView chromeScript;
     /** Studio's script editor on the X screen (the focused editable text, from studiomenu.dll), or null. */
     private static volatile int[] editorCrop;
@@ -594,6 +599,7 @@ public final class MobileOverlay {
         MainActivity.cameraZoomHook = MobileOverlay::sendCameraZoom;
         MainActivity.touchControlsHook = controls;
         MainActivity.overlayHook = MobileOverlay::attach;
+        LorieView.enterHook = player.studiodroid.input.TextFieldKeyboard::afterEnter;
         MainActivity.userActivityHook = () -> {
             StudioIdle.touched();
             watchPanelPopup();

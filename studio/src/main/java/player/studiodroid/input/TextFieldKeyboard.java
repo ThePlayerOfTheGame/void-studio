@@ -29,6 +29,36 @@ public final class TextFieldKeyboard {
         }
     }
 
+    /**
+     * The keyboard's Enter (LorieView.enterHook): some fields close on it (a Properties value is committed and its
+     * editor goes), and the keyboard stayed up over the panel (POCO, 2026-11-29). Asked shortly after whether the
+     * focus is still on something that takes text (studiomenu.dll "imfocus"); hidden if not. Whoever showed it: a
+     * Properties tap shows it directly (StudioInput). Never with the app's script editor up, and not while Studio's
+     * script editor has the focus (it takes text: imfocus says so).
+     */
+    public static void afterEnter() {
+        MainActivity activity = MainActivity.getFocusedOrAnyInstance();
+        if (activity == null || MobileOverlay.scriptInFront()) return;
+        new Thread(() -> {
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                return;
+            }
+            JSONObject answer = PluginMenus.ask("imfocus");
+            if (answer == null || answer.optInt("enabled", -1) != 0) return;
+            activity.runOnUiThread(() -> {
+                if (activity.isDestroyed() || player.studiodroid.overlay.ScriptEditor.shown()) return;
+                LorieView view = activity.getLorieView();
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (view == null || imm == null) return;
+                MobileOverlay.setImeFocusRect(activity, null);
+                imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+                shownByUs = false;
+            });
+        }, "keyboard after enter").start();
+    }
+
     /** Look DELAY_MS after a tap (Studio takes the click and moves the focus first). The latest tap wins. */
     public static void checkAfterTap(MainActivity activity, long delayMs) {
         final int mine;
