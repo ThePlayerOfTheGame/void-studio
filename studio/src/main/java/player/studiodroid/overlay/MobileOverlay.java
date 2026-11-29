@@ -6878,6 +6878,11 @@ public final class MobileOverlay {
                     android.widget.Toast.LENGTH_LONG).show();
             return;
         }
+        if (selName == null && !inputHasSel) {   // (Studio's action is disabled then: triggered, nothing happened)
+            android.widget.Toast.makeText(activity, "Select the accessory (or model) to upload first.",
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
         TOOL_WINDOWS.execute(() -> {
             org.json.JSONObject r = PluginMenus.ask("qactions publishSelectionToRobloxAction");
             org.json.JSONArray found = r != null ? r.optJSONArray("found") : null;
