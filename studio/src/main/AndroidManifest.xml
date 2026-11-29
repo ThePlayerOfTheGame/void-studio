@@ -62,6 +62,11 @@
 
         <!-- File > Experience Settings / Avatar Settings / Manage Audience in mobile mode. -->
         <activity
+            android:name=".settings.CreatorHubActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity
             android:name=".settings.ExperienceSettingsActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize"

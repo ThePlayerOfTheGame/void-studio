@@ -59,6 +59,9 @@ PLUGIN_QUIET = 2.0
 # picker: the Team Create reload after Publish took ~22 s on the POCO, and the app left at 5 s (2026-11-29).
 REOPEN = [0.0]
 REOPEN_WAIT = 120.0
+# The place's experience (studiolog "universe N") and the Manage Audience windows already handed to the app.
+UNIVERSE = [0]
+AUDIENCE_SEEN = set()
 
 MODE = '/tmp/studio-droid-mode'
 THEME = '/tmp/studio-droid-theme'
@@ -333,6 +336,26 @@ def check_file_dialogs(tree, main):
         types = sorted({t.lower() for t in re.findall(r'\*\.([A-Za-z0-9]{1,8})\b', info.get('types') or '')})
         print('file dialog %r: Android picker for %s' % (info.get('title'), ','.join(types) or 'any file'), flush=True)
         request('pickfile %d %s' % (w.id, ','.join(types[:16]) or '*'))
+
+
+def check_manage_audience(tree):
+    """Studio's Manage Audience (its PublishPlaceAs plugin, after Publish As) is a WebView2 page, which can't run here:
+    it showed "Publish status could not be loaded". Closed, and the same Creator Hub page opened in the app's
+    Android WebView (CreatorHubActivity) for the place's experience."""
+    live = {w.id for w in tree if w.viewable}
+    AUDIENCE_SEEN.intersection_update(live)
+    if not UNIVERSE[0] or PLAY or TESTING:
+        return
+    for w in tree:
+        if w.id in AUDIENCE_SEEN or not w.viewable or (w.name or '').strip() != 'Manage Audience':
+            continue
+        AUDIENCE_SEEN.add(w.id)
+        info = MENUS.ask('dialog %d %d %d' % (w.w, w.h, w.id), 6) or {}
+        if not info.get('hwnd'):
+            continue
+        MENUS.ask('closewin %d' % info['hwnd'], 3)
+        print('Manage Audience: Creator Hub in the app for universe %d' % UNIVERSE[0], flush=True)
+        request('creatorhub publishing %d' % UNIVERSE[0])
 
 
 def answer_picked_file(xid, path):
@@ -3135,6 +3158,8 @@ def main():
         if not size or not win:
             continue
         check_file_dialogs(tree, win)
+        if m[0] == 'mobile':   # (desktop mode lets Studio try its own WebView2)
+            check_manage_audience(tree)
         events = log.poll()
         while PLUGIN_SIGNALS:
             events.append(PLUGIN_SIGNALS.popleft())
@@ -3199,6 +3224,8 @@ def main():
                 PLUGIN_LOAD[0] = time.monotonic()
             elif what == b'placeopen':
                 REOPEN[0] = time.monotonic()
+            elif what.startswith(b'universe '):
+                UNIVERSE[0] = int(what[9:])
             elif what in (b'ui', b'ui0'):
                 PLAY, TESTING = False, False
                 ui = what == b'ui'

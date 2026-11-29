@@ -1048,6 +1048,13 @@ public final class MobileOverlay {
             activity.startActivity(new Intent(activity, FilePickerActivity.class)
                     .putExtra(FilePickerActivity.EXTRA_ACTION, action)
                     .putExtra(FilePickerActivity.EXTRA_FROM_PLACE, true));
+        } else if (action.matches("creatorhub (publishing|configure) \\d{1,18}")) {
+            // Studio's own Manage Audience (a WebView2 page after Publish As), closed by fill.py: the same Creator Hub
+            // page in Android's WebView instead.
+            String[] words = action.split(" ");
+            activity.startActivity(new Intent(activity, player.studiodroid.settings.CreatorHubActivity.class)
+                    .putExtra(player.studiodroid.settings.CreatorHubActivity.EXTRA_PAGE, words[1])
+                    .putExtra(player.studiodroid.settings.CreatorHubActivity.EXTRA_UNIVERSE, Long.parseLong(words[2])));
         } else if (action.matches("(experiencesettings|avatarsettings|audience) \\d{1,18}")) {
             // File > Experience Settings / Avatar Settings / Manage Audience, with the place's game.GameId.
             String[] words = action.split(" ");

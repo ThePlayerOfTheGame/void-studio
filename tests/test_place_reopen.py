@@ -32,6 +32,15 @@ class PlaceReopenTests(unittest.TestCase):
     def test_open_place_state_is_a_place_opening(self):
         self.assertIn(b'placeopen', self.poll(b'[telemetryLog] State: OpenPlaceInitialization\n'))
 
+    def test_publish_as_names_the_new_universe(self):
+        line = (b'2026-11-29T22:19:24.014Z,160.0,002c,6 [FLog::Output] PublishToDifferentGame srcPlaceId=0, '
+                b'dstPlaceId=137018606761112, srcUniverse=0, dstUniverse=10779887707\n'
+                b'[telemetryLog] universeid_fromcontext: 0\n')
+        self.assertIn(b'universe 10779887707', self.poll(line))
+
+    def test_zero_universe_is_ignored(self):
+        self.assertFalse([e for e in self.poll(b'[telemetryLog] universeid: 0\n') if e.startswith(b'universe')])
+
     def test_close_place_alone_is_not(self):
         self.assertNotIn(b'placeopen', self.poll(RELOAD.splitlines(True)[0]))
 

@@ -7,6 +7,7 @@
     places.py new                 JSON: a new local Baseplate file to open
     places.py template PLACE NAME JSON: a new local place file copied from that Studio template
     places.py settings UNIVERSE   JSON: the experience's settings (basic info, audience, avatar, places)
+    places.py webcookie           JSON: the active account's cookie, for the app's Creator Hub WebView only
     places.py setsettings UNIVERSE CHANGES
                                   applies CHANGES (a JSON object of changed settings); JSON {ok, errors, settings}
     places.py accounts            JSON: the accounts Studio is signed in with ({active, accounts: [{id, name,
@@ -971,6 +972,10 @@ def main():
         print(json.dumps(set_theme(sys.argv[2])))
     elif sys.argv[1:2] == ['addaccount']:
         print(json.dumps(set_active(None)))
+    elif sys.argv[1:2] == ['webcookie']:
+        # For the app's Creator Hub page (CreatorHubActivity) only: its Android WebView signs in as Studio's account.
+        user, cookie = account()
+        print(json.dumps({'user': user, 'cookie': cookie} if cookie else {'error': 'not signed in'}))
     elif sys.argv[1:2] == ['check']:   # for testing: whether the sign-in can be read (never prints it)
         print(json.dumps({'user': USER_ID, 'cookie': bool(COOKIE) and len(COOKIE)}))
     elif sys.argv[1:2] == ['places'] and len(sys.argv) == 3:

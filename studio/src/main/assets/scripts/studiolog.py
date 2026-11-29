@@ -85,6 +85,12 @@ class StudioLog:
         # again as a Team Create session; it sits on its start page for 20 s or more on a phone meanwhile.
         if re.search(rb'team create connect \(matchmaker start\)|State: OpenPlaceInitialization', data):
             events.append(b'placeopen')
+        # The experience the place belongs to (a Publish As names its new one): for Studio's Manage Audience, which
+        # the app shows in its own WebView (fill.py check_manage_audience).
+        universes = [u for m in re.finditer(rb'dstUniverse=(\d+)|universeid: (\d+)', data)
+                     for u in m.groups() if u and int(u)]
+        if universes:
+            events.append(b'universe ' + universes[-1])
         if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
             try:
                 if os.path.getmtime(newest) >= os.path.getmtime(SIGNIN):
@@ -99,5 +105,6 @@ class StudioLog:
             keep.extend([e for e in events if e == b'pluginui0' or e.startswith(b'pluginui ')][-1:])
             keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
             keep.extend(e for e in events if e in (b'signinready', b'signedin', b'signedout'))
+            keep.extend([e for e in events if e.startswith(b'universe ')][-1:])
             events = keep
         return events
