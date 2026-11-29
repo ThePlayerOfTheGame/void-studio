@@ -4458,7 +4458,7 @@ public final class MobileOverlay {
         java.util.List<String> open = paneOpen(activity);
         if (!open.contains(paneTab)) paneTab = open.get(0);
         boolean pairOpen = open.contains("explorer") && open.contains("properties");
-        boolean showingPair = pairOpen && pairTab(paneTab);
+        boolean showingPair = pairOpen && pairTab(paneTab) && paneStacks(box, activity);
         boolean compact = open.size() >= 3;
         LinearLayout pairPill = null;
         for (int idx = 0; idx < open.size(); idx++) {
@@ -4510,6 +4510,19 @@ public final class MobileOverlay {
         updatePaneEdgeHandle(activity, box);
     }
 
+    /** Explorer and Properties stacked in the pane (one window, "tool combine") only when it is taller than wide:
+     *  in a turned phone's low pane Qt kept the pair at least PANE_X_MIN_H tall, so the window came out ~620 wide and
+     *  was shown ~1.2x, text ~6 dp (POCO, 2026-11-29). There one is shown at a time, its pane tab switching them. */
+    private static boolean paneStacksNow(MainActivity activity) {
+        int[] box = paneBox(activity);
+        return box == null || paneStacks(box, activity);
+    }
+
+    private static boolean paneStacks(int[] box, MainActivity activity) {
+        float w = box[2] - box[0] - dp(activity, 1), h = box[3] - box[1] - dp(activity, STRIP_DP);
+        return h >= w * 1.1f;
+    }
+
     /** The pane's panels' window: the pane's shape at Explorer's place (or Terrain Editor's slot when selected). */
     private static void syncPaneWindow(MainActivity activity, int[] box) {
         int[] size = toolSize;
@@ -4519,11 +4532,11 @@ public final class MobileOverlay {
         if (open.isEmpty()) return;
         if (!open.contains(paneTab)) paneTab = open.get(0);
         boolean pairOpen = open.contains("explorer") && open.contains("properties");
-        boolean both = pairOpen && pairTab(paneTab);
         boolean isTerrain = "terrain".equals(paneTab);
-        String names = both ? panelName("explorer") + "|" + panelName("properties") : panelName(paneTab);
         float dstW = box[2] - box[0] - dp(activity, 1), dstH = box[3] - box[1] - dp(activity, STRIP_DP);
         if (dstW < 50 || dstH < 50) return;
+        boolean both = pairOpen && pairTab(paneTab) && paneStacks(box, activity);
+        String names = both ? panelName("explorer") + "|" + panelName("properties") : panelName(paneTab);
         int baseW = isTerrain ? 480 : PANE_X_WIDTH;
         int h = Math.max(both ? PANE_X_MIN_H : 300, Math.round(baseW * dstH / dstW));
         int shapeKey = Math.round(dstW) * 10000 + Math.round(dstH);
@@ -4533,7 +4546,8 @@ public final class MobileOverlay {
         }
         int w = Math.max(baseW, Math.min(size[3] - 8, Math.round(h * dstW / dstH)));
         int rows = size.length > 5 ? size[5] : 1;
-        int slotIdx = isTerrain ? panelPlace("terrain") : 0;
+        // (Explorer or Properties alone, the pair split: each at its own slot, so the other one is never under it.)
+        int slotIdx = isTerrain ? panelPlace("terrain") : pairOpen && !both ? panelPlace(paneTab) : 0;
         int x = size[2] + slotIdx / rows * size[3];
         int y = 4 + slotIdx % rows * (size.length > 4 ? size[4] : 0);
         String key = names + " " + w + " " + h + " " + x + " " + y;
@@ -4592,6 +4606,15 @@ public final class MobileOverlay {
                     if (!openPanels.contains("properties"))
                         PluginMenus.ask("tool hide " + panelName("properties"));
                 }
+                if (pairOpen && !isTerrain) {
+                    // The pair split (a low pane): the other one parked at its own slot at a panel's size. Split
+                    // after a turn, Properties kept the place it had before it (inside Studio's window, over the
+                    // 3D view: POCO, 2026-11-29).
+                    String other = "explorer".equals(paneTab) ? "properties" : "explorer";
+                    int place = panelPlace(other);
+                    int ox = size[2] + place / rows * size[3], oy = 4 + place % rows * (size.length > 4 ? size[4] : 0);
+                    PluginMenus.ask("tool size " + ox + " " + oy + " " + size[0] + " " + size[1] + " " + panelName(other));
+                }
                 r = PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + h + " " + names);
             }
             org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
@@ -4649,7 +4672,9 @@ public final class MobileOverlay {
             int[] src = paneSrc, a = paneTopRect, b = paneBottomRect;
             Rect dst = paneDst;
             java.util.List<String> open = paneOpen(activity);
-            boolean showPair = open.contains("explorer") && open.contains("properties") && pairTab(paneTab);
+            int[] pbox = paneBox(activity);
+            boolean showPair = open.contains("explorer") && open.contains("properties") && pairTab(paneTab)
+                    && pbox != null && paneStacks(pbox, activity);
             boolean show = frame != null && view != null && src != null && dst != null && a != null && b != null
                     && src[3] > 0 && paneOn(activity) && paneRegion && showPair && !dialogRegion
                     && !imeShown(frame) && !panelPopupUp && !panelPopupAsked;
@@ -6696,7 +6721,7 @@ public final class MobileOverlay {
                     selectTab(activity, "view");
                     return;
                 }
-            } else if (inPane(activity, tab) && !tab.equals(paneTab) && !(pairTab(tab) && pairTab(paneTab))) {
+            } else if (inPane(activity, tab) && !tab.equals(paneTab) && !(pairTab(tab) && pairTab(paneTab) && paneStacksNow(activity))) {
                 paneTab = tab;
                 paneWanted = null;
                 paneRechecked.clear();

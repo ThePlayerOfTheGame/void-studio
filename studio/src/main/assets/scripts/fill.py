@@ -281,7 +281,8 @@ def is_dialog(w, main):
     the app shows itself and studiomenu.dll keeps off screen; the script editor's autocomplete, shown where it
     is; tooltips)."""
     return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
-            and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000 and not floating_panel(w, main)
+            and w.w >= 200 and w.h >= 90 and (not w.popup or band_popup(w)) and w.x > -10000
+            and not floating_panel(w, main)
             and not script_window(w) and not strip_window(w, main) and not (SETTINGS['away'] and w.id == SETTINGS['id'])
             and w.id not in FILE_DIALOGS and w.id not in JOB_DIALOGS)
 
@@ -667,12 +668,20 @@ def note_panels(tree):
         PANEL_IDS.update(w.id for w in tree if w.depth == 1 and tool_window(w))
 
 
+def band_popup(w):
+    """A popup of a panel in the band, up while the place is in front (a teaching callout beside the Animation Editor,
+    an override-redirect window of its own): someone has to answer it, so it is a dialog (STRIP_POPUPS)."""
+    return (w.x, w.y, w.w, w.h) in STRIP_POPUPS[0] and w.w < 600 and w.h < 600
+
+
 def strip_window(w, main):
     """Explorer's, Properties' or the script's window (not a dialog): any of Studio's beside its main window (the
     panel strip, or off the screen), one parked there before (PANEL_IDS), or one of their size anywhere: Qtitan shows
     a new one somewhere else for a moment before it is moved into the strip, and that was taken for a dialog (an
     empty one)."""
     if not SIDE:
+        return False
+    if band_popup(w):
         return False
     # Right of Studio's window, whatever its name: a plain Qt dock floated into the strip (Team Create's chat) is
     # named by its caption, not "RobloxStudio" (fill.py centres real dialogs over Studio's window).
@@ -1835,6 +1844,8 @@ PANEL_TAB = [False]
 PANEL_TABS = ('tab:explorer', 'tab:properties', 'tab:output', 'tab:assistant', 'tab:comments', 'tab:toolbox', 'tab:assets',
               'tab:animation', 'tab:accessory')
 POPUPS = [[]]
+# Studio's popups (studiomenu.dll "popups", X rectangles) up while the place is in front: dialogs then (strip_window).
+STRIP_POPUPS = [set()]
 # Taps in a popup that put the focus in a text field (the Insert Object list's "Search object"), as the DLL counts
 # them: each brings up Android's keyboard, which goes again with the popup. [count seen, keyboard shown]
 POPUP_TEXT = [None, False]
@@ -3198,6 +3209,16 @@ def main():
                 POPUP_TEXT[0] = taps
         else:
             POPUPS[0] = []
+            # With the place in front, a popup of a panel in the band (the Animation Editor's "Face Animation Editor"
+            # callout, its "Got it!" below the editor's window) is shown as a dialog (strip_window): left in the
+            # strip it was cut off by the band, and could not be closed (POCO, 2026-11-29).
+            if m[0] == 'mobile' and SIDE and not PLAY and not TESTING:
+                answer = MENUS.ask('popups', 2) or {}
+                STRIP_POPUPS[0] = {tuple(p) for p in answer.get('popups') or [] if len(p) == 4}
+            else:
+                STRIP_POPUPS[0] = set()
+        if PANEL_TAB[0] or PLAY or TESTING:
+            STRIP_POPUPS[0] = set()
         if POPUP_TEXT[1] and not POPUPS[0]:
             request('keyboard hide')
             POPUP_TEXT[1] = False
