@@ -3699,6 +3699,30 @@ static void run(const char *cmd)
         emit(",\"types\":");
         emit_utf16((const unsigned short *)types.text);
         emit("}\n");
+    } else if (!strncmp(cmd, "filesubmit ", 11)) {
+        /* filesubmit HWND PATH: a Win32 Open/Save dialog answered without being on screen: PATH (UTF-8) put in its
+           "File name:" box (cmb13, or edt1 in the old style) and its OK button pressed. fill.py keeps the dialog off
+           the screen meanwhile; typed with XTest it had to be clicked first, and so shown (POCO, 2026-11-28).
+           {"ok":b,"field":ID} */
+        unsigned long long id = 0;
+        int at = 0;
+        HWND h = sscanf(cmd + 11, "%llu %n", &id, &at) >= 1 && at ? (HWND)(uintptr_t)id : NULL;
+        DWORD pid = 0;
+        if (h && IsWindow(h)) GetWindowThreadProcessId(h, &pid);
+        HWND field = NULL;
+        int field_id = 0;
+        if (pid == GetCurrentProcessId()) {
+            static const int ids[] = {0x47c, 0x480};   /* cmb13, edt1 */
+            for (int i = 0; i < 2 && !field; i++)
+                if ((field = GetDlgItem(h, ids[i]))) field_id = ids[i];
+        }
+        WCHAR path[1024] = {0};
+        int ok = field && MultiByteToWideChar(CP_UTF8, 0, cmd + 11 + at, -1, path, 1024) > 1;
+        if (ok) {
+            SetWindowTextW(field, path);
+            ok = PostMessageW(h, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(h, IDOK));
+        }
+        emit("{\"ok\":%s,\"field\":%d}\n", ok ? "true" : "false", field_id);
     } else if (!strncmp(cmd, "dialogscale ", 12)) {
         /* dialogscale HWND PX MAXW MAXH [W H]: the dialog's text and buttons drawn at PX pixels (Qt lays the dialog out
            again for it), the dialog no wider or taller than MAXW x MAXH (or made W x H: a large one, Studio Settings,

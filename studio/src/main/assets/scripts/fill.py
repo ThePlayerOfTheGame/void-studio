@@ -283,7 +283,7 @@ def is_dialog(w, main):
     return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
             and w.w >= 200 and w.h >= 90 and not w.popup and w.x > -10000 and not floating_panel(w, main)
             and not script_window(w) and not strip_window(w, main) and not (SETTINGS['away'] and w.id == SETTINGS['id'])
-            and w.id not in FILE_DIALOGS)
+            and w.id not in FILE_DIALOGS and w.id not in JOB_DIALOGS)
 
 
 # Win32 file dialogs Studio or a plugin opened by itself (the Terrain Editor's Import, StudioService:PromptImportFiles):
@@ -294,6 +294,10 @@ def is_dialog(w, main):
 # {X window: {'hwnd': Win32 handle, 'at': when asked}}; FILE_DIALOGS_SEEN: windows already asked about (studiomenu.dll).
 FILE_DIALOGS = {}
 FILE_DIALOGS_SEEN = set()
+# File dialogs the app's own File menu job is typing into (answer_file_dialog): not shown, as Android's picker or save
+# screen already stands for them. Shown, Studio's desktop Save dialog flashed up zoomed for a couple of seconds on
+# every Export (POCO, 2026-11-28).
+JOB_DIALOGS = set()
 FILE_DIALOG_HIDE = 600.0
 
 
@@ -375,7 +379,10 @@ def answer_picked_file(xid, path):
                     return
             print('file dialog: could not close it; shown again', flush=True)
             return
-        dlg = bring_back() or dlg
+        if hwnd and submit_file_dialog(xd, xid, hwnd, path, info.get('home') or (40, 40)):
+            print('file dialog: answered with %s' % path, flush=True)
+            return
+        dlg = find() or dlg
         # The dialog may not have the keyboard: a click on its title bar, Alt+N to "File name:", Ctrl+A.
         xd.click_paced(dlg.x + dlg.w // 2, dlg.y + 10)
         time.sleep(0.4)
@@ -389,6 +396,22 @@ def answer_picked_file(xid, path):
     finally:
         xd.close()
         FILE_DIALOGS.pop(xid, None)
+
+
+def submit_file_dialog(xd, xid, hwnd, path, home=None):
+    """PATH put into Win32 file dialog XID (HWND) and OK pressed through Win32 (studiomenu.dll "filesubmit"), the
+    dialog off the screen. True once it closed; otherwise it is put back at HOME (its place) for typing."""
+    ok = (MENUS.ask('filesubmit %d %s' % (hwnd, windows_path(path)), 4) or {}).get('ok')
+    if ok:
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            if not any(w.id == xid and w.viewable for w in xd.tree()):
+                return True
+            time.sleep(0.15)
+    if home:
+        MENUS.ask('moveto %d %d %d' % (hwnd, max(0, home[0]), max(0, home[1])), 2)
+        time.sleep(0.3)
+    return False
 
 
 def file_dialog_answer(cmd):
@@ -1867,12 +1890,22 @@ def answer_file_dialog(xd, path, before, timeout=30):
     """Type PATH into the file dialog Studio opened (a dialog that was not open before) and press Enter."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        time.sleep(0.5)
+        time.sleep(0.15)   # (soon after it appears: the app zooms onto a new dialog until it is taken off the screen)
         tree = xd.tree()
         main = main_window(tree)
         new = [w for w in tree if main and is_dialog(w, main) and w.id not in before]
         if new:
             dlg = new[0]
+            info = MENUS.ask('filedialog %d' % dlg.id, 3) or {}
+            if info.get('file') and info.get('hwnd'):
+                # Off the screen and answered through Win32: neither zoomed onto nor drawn over the place.
+                JOB_DIALOGS.add(dlg.id)
+                threading.Timer(15, JOB_DIALOGS.discard, (dlg.id,)).start()   # (shown again should it stay up)
+                MENUS.ask('moveto %d %d %d' % (info['hwnd'], SETTINGS_AWAY_X, dlg.y), 2)
+                time.sleep(0.8)   # Wine fills the dialog in
+                if submit_file_dialog(xd, dlg.id, info['hwnd'], path, (dlg.x, dlg.y)):
+                    return True
+                dlg = next((w for w in xd.tree() if w.id == dlg.id and w.viewable), dlg)
             time.sleep(1.2)   # Wine fills the dialog in
             # The dialog may not have the keyboard (the app's picture is over Studio): a click on its title
             # bar gives it the focus, Alt+N goes to "File name:", Ctrl+A selects the name Studio suggests.

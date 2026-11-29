@@ -126,11 +126,45 @@ class FileDialogTests(unittest.TestCase):
         self.assertEqual(tries[1:], [('key', (0xff1b,), {'alt': False}), ('key', (0xffc1,), {'alt': True})])
 
 
+class JobDialogTests(unittest.TestCase):
+    def test_a_file_dialog_the_menu_job_answers_is_not_shown(self):
+        # Off the screen and answered through Win32 (filesubmit): not zoomed onto, not drawn over the place.
+        fill = load_fill()
+        main = window(4, 'Place - Roblox Studio')
+        main.w, main.h = 1144, 1189
+        dlg = window(21, 'Export Place')
+        asked = []
+
+        def ask(cmd, timeout):
+            asked.append(cmd)
+            return {'file': True, 'hwnd': 7} if cmd.startswith('filedialog') else {'ok': True}
+        display = mock.Mock()
+        display.tree.side_effect = lambda: [main] if any(c.startswith('filesubmit') for c in asked) else [main, dlg]
+        with mock.patch.object(fill, 'main_window', return_value=main), \
+                mock.patch.object(fill.MENUS, 'ask', side_effect=ask), \
+                mock.patch.object(fill.time, 'sleep'), mock.patch.object(fill.threading, 'Timer'):
+            for name in ('floating_panel', 'script_window', 'strip_window'):
+                mock.patch.object(fill, name, return_value=False).start()
+            self.assertTrue(fill.answer_file_dialog(display, '/tmp/x/model.obj', set(), timeout=5))
+            self.assertFalse(fill.is_dialog(dlg, main))
+            mock.patch.stopall()
+        self.assertEqual(asked[1], 'moveto 7 %d 0' % fill.SETTINGS_AWAY_X)
+        self.assertTrue(asked[2].startswith('filesubmit 7 '))
+        display.click_paced.assert_not_called()
+
+    def test_the_picker_from_a_place_returns_to_it(self):
+        overlay = (JAVA / 'overlay/MobileOverlay.java').read_text()
+        picker = (JAVA / 'places/FilePickerActivity.java').read_text()
+        self.assertIn('.putExtra(FilePickerActivity.EXTRA_FROM_PLACE, true)', overlay)
+        self.assertIn('getIntent().getBooleanExtra(EXTRA_FROM_PLACE, false)', picker)
+
+
 class FileDialogSourceTests(unittest.TestCase):
     def test_dll_reports_file_dialogs(self):
         src = (ROOT / 'tools/studiowin/studiomenu.c').read_text()
         self.assertIn('!strncmp(cmd, "filedialog ", 11)', src)
         self.assertIn('"SHELLDLL_DefView"', src)
+        self.assertIn('!strncmp(cmd, "filesubmit ", 11)', src)
 
     def test_app_opens_the_picker_and_answers(self):
         overlay = (JAVA / 'overlay/MobileOverlay.java').read_text()

@@ -1018,7 +1018,8 @@ public final class MobileOverlay {
         } else if ("openfile".equals(action) || "autosaves".equals(action) || "import".equals(action)
                 || "importmodel".equals(action)) {
             activity.startActivity(new Intent(activity, FilePickerActivity.class)
-                    .putExtra(FilePickerActivity.EXTRA_ACTION, action));
+                    .putExtra(FilePickerActivity.EXTRA_ACTION, action)
+                    .putExtra(FilePickerActivity.EXTRA_FROM_PLACE, true));
         } else if (action.matches("(experiencesettings|avatarsettings|audience) \\d{1,18}")) {
             // File > Experience Settings / Avatar Settings / Manage Audience, with the place's game.GameId.
             String[] words = action.split(" ");

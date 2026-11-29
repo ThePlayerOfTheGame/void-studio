@@ -30,6 +30,9 @@ public class FilePickerActivity extends Activity {
     public static final String EXTRA_ACTION = "action";
     public static final String EXTRA_FILE = "file";
     public static final String EXTRA_DIALOG = "dialog", EXTRA_TYPES = "types";
+    /** Opened from the open place's File menu (MobileOverlay): cancelled, back to that place, not the place list behind
+     *  the picker (File > Open from File took three Backs to get back, the last one onto the home screen). */
+    public static final String EXTRA_FROM_PLACE = "fromPlace";
     private static final int PICK = 42, SAVE = 43;
     private static final String TAG = "StudioDroid";
     /** Copies run here, not on the UI thread: a large place or model (or one the provider still downloads)
@@ -169,7 +172,8 @@ public class FilePickerActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, result);
         String action = getIntent().getStringExtra(EXTRA_ACTION);
         boolean inPlace = "export".equals(action) || "import".equals(action) || "importmodel".equals(action)
-                || "autosaves".equals(action) || "dialogfile".equals(action);   // (cancelled from the open place: back to it)
+                || "autosaves".equals(action) || "dialogfile".equals(action)   // (cancelled from the open place: back to it)
+                || getIntent().getBooleanExtra(EXTRA_FROM_PLACE, false);
         String dialog = getIntent().getStringExtra(EXTRA_DIALOG);
         boolean dialogFile = "dialogfile".equals(action) && dialog != null && dialog.matches("\\d{1,20}");
         if (resultCode != RESULT_OK || result == null || result.getData() == null) {
