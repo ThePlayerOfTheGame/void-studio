@@ -143,5 +143,24 @@ class FileDialogSourceTests(unittest.TestCase):
         self.assertIn('Intent.EXTRA_MIME_TYPES', picker)
 
 
+
+class OnlineChecksTests(unittest.TestCase):
+    """Publish said "Feature not available in offline mode" on an online phone (POCO F1, 2026-11-28)."""
+
+    def test_dll_answers_studios_internet_check(self):
+        src = (ROOT / 'tools/studiowin/studiomenu.c').read_text()
+        self.assertIn('!strcmp(name, "InternetGetConnectedState")', src)
+        self.assertIn('hook_connected_state();', src)
+
+    def test_settings_plugins_are_kept_on_phones(self):
+        script = (SCRIPTS / 'studio.sh').read_text()
+        self.assertIn('GameSettings.rbxm|AvatarSettings.rbxm|CreatorConfig.rbxm) continue', script)
+        self.assertIn('GameSettings AvatarSettings CreatorConfig', script)
+
+    def test_toolless_touchscreen_events_are_fingers(self):
+        src = (ROOT / 'lorie/src/main/java/com/termux/x11/input/TouchInputHandler.java').read_text()
+        self.assertIn('MotionEvent.TOOL_TYPE_UNKNOWN', src)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -351,7 +351,13 @@ public class TouchInputHandler {
                 || (event.getSource() & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE)
             return mHMListener.onTouch(view, event);
 
-        if (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_FINGER) {
+        // Android 11's "input tap" (adb, UI tests, some accessibility tools) injects touchscreen events with no tool
+        // type: they fell through every branch below and were dropped, so nothing reached Studio's views or dialogs
+        // (POCO F1, 2026-11-28). A touchscreen's pointer of unknown kind is a finger.
+        boolean finger = event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_FINGER
+                || (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_UNKNOWN
+                    && (event.getSource() & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN);
+        if (finger) {
             // Dex touchpad (in non-captured mode) sends events as finger, but it should be considered as a mouse.
             if (isDexEvent(event) && mDexListener.onTouch(view, event))
                 return true;

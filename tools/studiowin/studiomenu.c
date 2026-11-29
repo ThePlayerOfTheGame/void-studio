@@ -1625,6 +1625,51 @@ static void hook_widget_move(void)
     }
 }
 
+/* Studio's internet check. Publish, Publish As, Game Settings and other online features ask
+   RBXMainWindow::CheckNetworkAndUserAuthentication first, which asks wininet's InternetGetConnectedState. Wine
+   answers that from the routes it finds (a default gateway on an interface that is up), and Android lets no app
+   see them (/proc/net/route and netlink route dumps are denied), so Studio said "Feature not available in offline
+   mode" on a phone that was online and signed in (POCO F1, 2026-11-28). Studio's own requests still fail as ever
+   when the phone really is offline; the app's offline mode keeps its own, separate path. */
+static BOOL WINAPI studio_connected(DWORD *flags, DWORD reserved)
+{
+    (void)reserved;
+    if (flags) *flags = 0x02;   /* INTERNET_CONNECTION_LAN */
+    return TRUE;
+}
+
+static BOOL WINAPI studio_connected_ex(DWORD *flags, void *name, DWORD len, DWORD reserved)
+{
+    (void)name; (void)len;
+    return studio_connected(flags, reserved);
+}
+
+/* Studio's imports of InternetGetConnectedState(Ex[AW]) made studio_connected, matched by name (the import's
+   thunk may hold a forwarder's address rather than wininet's own). */
+static void hook_connected_state(void)
+{
+    static int hooked;
+    if (hooked) return;
+    hooked = 1;
+    unsigned char *base = (unsigned char *)GetModuleHandleW(NULL);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress); dir->Size && d->Name; d++) {
+        if (_stricmp((const char *)base + d->Name, "wininet.dll") || !d->OriginalFirstThunk) continue;
+        IMAGE_THUNK_DATA *names = (IMAGE_THUNK_DATA *)(base + d->OriginalFirstThunk);
+        void **slot = (void **)(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slot++) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            const char *name = (const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name;
+            void *mine = NULL;
+            if (!strcmp(name, "InternetGetConnectedState")) mine = (void *)studio_connected;
+            else if (!strcmp(name, "InternetGetConnectedStateExW") || !strcmp(name, "InternetGetConnectedStateExA"))
+                mine = (void *)studio_connected_ex;
+            if (mine) write_code((unsigned char *)slot, (const unsigned char *)&mine, sizeof mine);
+        }
+    }
+}
+
 static void hide_if_panel_window(HWND hwnd)
 {
     RECT r;
@@ -4206,6 +4251,7 @@ static int resolve(void)
     qt_weak_ref = (WeakRef *(*)(const void *))(void *)GetProcAddress(core,
         "?getAndRef@ExternalRefCountData@QtSharedPointer@@SAPEAU12@PEBVQObject@@@Z");
     if (qt_class_name) hook_widget_move();
+    hook_connected_state();
     return qt_find && qt_query && qt_utf16 && qt_string_dtor && qt_focus && qt_parent;
 }
 
