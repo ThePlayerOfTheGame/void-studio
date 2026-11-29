@@ -44,6 +44,7 @@ class FileDialogTests(unittest.TestCase):
         with mock.patch.object(self.fill.MENUS, 'ask', return_value=answer) as ask, \
                 mock.patch.object(self.fill.os.path, 'exists', return_value=False):
             self.fill.check_file_dialogs([self.main, *windows], self.main)
+        self._ask = ask
         return ask
 
     def test_open_dialog_asks_for_the_picker_and_is_hidden(self):
@@ -51,6 +52,8 @@ class FileDialogTests(unittest.TestCase):
         self.check({'file': True, 'hwnd': 77, 'title': 'Import File', 'ok': '&Open',
                     'types': 'Allowed files (*.png *.jpg *.JPEG)'}, dlg)
         self.assertEqual(self.requests, ['pickfile %d jpeg,jpg,png' % dlg.id])
+        # Moved off the screen meanwhile: X draws it over the place otherwise.
+        self.assertIn(mock.call('moveto 77 %d 0' % self.fill.SETTINGS_AWAY_X, 2), self._ask.call_args_list)
         self.assertFalse(self.fill.is_dialog(dlg, self.main))   # the app shows the place meanwhile
         # Asked once: not again on the next turn of the main loop.
         ask = self.check({'file': True, 'hwnd': 77, 'ok': '&Open'}, dlg)
@@ -91,6 +94,37 @@ class FileDialogTests(unittest.TestCase):
             cleared.assert_called_once()
         self.assertEqual(started, [(14, '/root/imports/1-map.png'), (14, None)])
 
+    def test_an_unanswered_dialog_is_put_back(self):
+        dlg = window(15)
+        dlg.x, dlg.y = 200, 300
+        self.check({'file': True, 'hwnd': 9, 'ok': '&Open', 'types': ''}, dlg)
+        self.fill.FILE_DIALOGS[15]['at'] -= self.fill.FILE_DIALOG_HIDE + 1
+        ask = self.check({'file': True, 'hwnd': 9, 'ok': '&Open'}, dlg)
+        ask.assert_any_call('moveto 9 200 300', 2)
+        self.assertEqual(self.fill.FILE_DIALOGS, {})
+
+    def cancel(self, closes_on):
+        # The dialog stays until the closes_on-th way of closing it (1: WM_CLOSE, 2: Escape, 3: Alt+F4).
+        dlg = window(16)
+        tries = []
+        self.fill.FILE_DIALOGS[16] = {'hwnd': 9, 'at': 0, 'home': (10, 20)}
+        display = mock.Mock()
+        display.tree.side_effect = lambda: [] if len(tries) >= closes_on else [dlg]
+        display.press.side_effect = lambda *a, **k: tries.append(('key', a, k))
+        ask = mock.Mock(side_effect=lambda cmd, t: tries.append(cmd) if cmd.startswith('closewin') else {})
+        with mock.patch.object(self.fill.xlib, 'Display', return_value=display), \
+                mock.patch.object(self.fill.MENUS, 'ask', ask), mock.patch.object(self.fill.time, 'sleep'):
+            self.fill.answer_picked_file(16, None)
+        self.assertEqual(self.fill.FILE_DIALOGS, {})
+        return tries
+
+    def test_cancel_closes_the_dialog(self):
+        self.assertEqual(self.cancel(1), ['closewin 9'])
+
+    def test_cancel_falls_back_to_keys(self):
+        tries = self.cancel(3)
+        self.assertEqual(tries[1:], [('key', (0xff1b,), {'alt': False}), ('key', (0xffc1,), {'alt': True})])
+
 
 class FileDialogSourceTests(unittest.TestCase):
     def test_dll_reports_file_dialogs(self):
@@ -102,7 +136,10 @@ class FileDialogSourceTests(unittest.TestCase):
         overlay = (JAVA / 'overlay/MobileOverlay.java').read_text()
         picker = (JAVA / 'places/FilePickerActivity.java').read_text()
         self.assertIn('action.matches("pickfile \\\\d{1,20} [A-Za-z0-9,*]{1,200}")', overlay)
-        self.assertIn('"filedialog " + dialog + "|cancel"', picker)
+        self.assertIn('answerDialog(getApplicationContext(), dialog, "cancel")', picker)
+        self.assertIn('"http://127.0.0.1:8791/filedialog"', picker)
+        fill = (SCRIPTS / 'fill.py').read_text()
+        self.assertIn("if self.path == '/filedialog':", fill)
         self.assertIn('Intent.EXTRA_MIME_TYPES', picker)
 
 

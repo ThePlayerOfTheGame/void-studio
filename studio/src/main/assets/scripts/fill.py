@@ -289,7 +289,8 @@ def is_dialog(w, main):
 # Win32 file dialogs Studio or a plugin opened by itself (the Terrain Editor's Import, StudioService:PromptImportFiles):
 # Wine's Open dialog is a desktop's (a folder tree and a list, tiny on a phone), so Android's picker answers it instead
 # ("pickfile XID TYPES" to the app, "filedialog XID|PATH" or "filedialog XID|cancel" back). While the app waits for the
-# picker the dialog is not shown (is_dialog), for FILE_DIALOG_HIDE at most: should no answer come, it is Studio's again.
+# picker the dialog is moved off the screen and not shown (is_dialog), for FILE_DIALOG_HIDE at most: should no answer
+# come, it is put back and is Studio's again.
 # {X window: {'hwnd': Win32 handle, 'at': when asked}}; FILE_DIALOGS_SEEN: windows already asked about (studiomenu.dll).
 FILE_DIALOGS = {}
 FILE_DIALOGS_SEEN = set()
@@ -302,7 +303,10 @@ def check_file_dialogs(tree, main):
     now = time.monotonic()
     for xid in list(FILE_DIALOGS):
         if xid not in live or now - FILE_DIALOGS[xid]['at'] > FILE_DIALOG_HIDE:
-            del FILE_DIALOGS[xid]
+            old = FILE_DIALOGS.pop(xid)
+            if xid in live and old.get('hwnd'):   # (no answer came: Studio's again, where it was)
+                hx, hy = old.get('home') or (40, 40)
+                MENUS.ask('moveto %d %d %d' % (old['hwnd'], max(0, hx), max(0, hy)), 2)
     FILE_DIALOGS_SEEN.intersection_update(live)
     if (FILE_JOB[0] is not None and FILE_JOB[0].is_alive()) or os.path.exists(MENU_JOB_FLAG) or TESTING:
         return
@@ -313,7 +317,9 @@ def check_file_dialogs(tree, main):
         info = MENUS.ask('filedialog %d' % w.id, 6) or {}
         if not info.get('file') or 'save' in (info.get('ok') or '').lower():
             continue   # (Save As: shown as Studio drew it, for now)
-        FILE_DIALOGS[w.id] = {'hwnd': info.get('hwnd'), 'at': now}
+        FILE_DIALOGS[w.id] = {'hwnd': info.get('hwnd'), 'at': now, 'home': (w.x, w.y)}
+        if info.get('hwnd'):   # (off the screen while the picker is up: X draws it over the place otherwise)
+            MENUS.ask('moveto %d %d %d' % (info['hwnd'], SETTINGS_AWAY_X, w.y), 2)
         types = sorted({t.lower() for t in re.findall(r'\*\.([A-Za-z0-9]{1,8})\b', info.get('types') or '')})
         print('file dialog %r: Android picker for %s' % (info.get('title'), ','.join(types) or 'any file'), flush=True)
         request('pickfile %d %s' % (w.id, ','.join(types[:16]) or '*'))
@@ -321,17 +327,55 @@ def check_file_dialogs(tree, main):
 
 def answer_picked_file(xid, path):
     """The file picked in Android's picker typed into file dialog XID, as File > Import's (answer_file_dialog); with
-    PATH None (the picker cancelled) the dialog closed."""
+    PATH None (the picker cancelled) the dialog closed. The dialog waits off the screen (check_file_dialogs)."""
     info = FILE_DIALOGS.get(xid) or {}
+    hwnd = info.get('hwnd')
     xd = xlib.Display()
+
+    def find():
+        return next((w for w in xd.tree() if w.id == xid and w.viewable), None)
+
+    def gone(seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if find() is None:
+                return True
+            time.sleep(0.15)
+        return find() is None
+
+    def bring_back():
+        # Back where it was, for keys: XTest's pointer can't reach it off the screen.
+        hx, hy = info.get('home') or (40, 40)
+        if hwnd:
+            MENUS.ask('moveto %d %d %d' % (hwnd, max(0, hx), max(0, hy)), 2)
+            time.sleep(0.3)
+        return find()
+
     try:
-        dlg = next((w for w in xd.tree() if w.id == xid and w.viewable), None)
+        dlg = find()
         if dlg is None:
             return
         if path is None:
-            if info.get('hwnd'):
-                MENUS.ask('closewin %d' % info['hwnd'], 6)
+            # WM_CLOSE first; should the dialog still be there (a busy dialog, a lost message), Escape on it, then
+            # Alt+F4. Left open, it holds Studio modal, off the screen where nobody can close it.
+            if hwnd:
+                MENUS.ask('closewin %d' % hwnd, 6)
+                if gone(2.0):
+                    print('file dialog: cancelled', flush=True)
+                    return
+            for keys in ((0xff1b, False), (0xffc1, True)):   # Escape, Alt+F4
+                dlg = bring_back()
+                if dlg is None:
+                    return
+                xd.click_paced(dlg.x + dlg.w // 2, dlg.y + 10)
+                time.sleep(0.3)
+                xd.press(keys[0], alt=keys[1])
+                if gone(2.0):
+                    print('file dialog: cancelled by keys', flush=True)
+                    return
+            print('file dialog: could not close it; shown again', flush=True)
             return
+        dlg = bring_back() or dlg
         # The dialog may not have the keyboard: a click on its title bar, Alt+N to "File name:", Ctrl+A.
         xd.click_paced(dlg.x + dlg.w // 2, dlg.y + 10)
         time.sleep(0.4)
@@ -345,6 +389,19 @@ def answer_picked_file(xid, path):
     finally:
         xd.close()
         FILE_DIALOGS.pop(xid, None)
+
+
+def file_dialog_answer(cmd):
+    """'XID|PATH' or 'XID|cancel' (the app's command, or POST /filedialog): answer_picked_file on its own thread.
+    True when it was valid."""
+    if '|' not in cmd:
+        return False
+    xid, path = cmd.split('|', 1)
+    if not (xid.isdigit() and (path == 'cancel' or (path.startswith('/root/imports/') and '..' not in path))):
+        return False
+    threading.Thread(target=answer_picked_file, args=(int(xid), None if path == 'cancel' else path),
+                     name='file dialog', daemon=True).start()
+    return True
 
 
 # Studio Settings, a tab of the app's own (MobileOverlay): its X window once read (the dialog's info "settings"), and
@@ -1544,6 +1601,22 @@ class ModeHandler(BaseHTTPRequestHandler):
                 return
             PLUGIN_SIGNALS.append(what)
             MAIN_WAKE.set()
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/filedialog':
+            # Android's picker's answer to a file dialog (FilePickerActivity): not the command file, which the
+            # app's return to the place could overwrite before the main loop read it.
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 4096:
+                    raise ValueError('invalid length')
+                if not file_dialog_answer(self.rfile.read(length).decode('utf-8').strip()):
+                    raise ValueError('not an answer')
+            except (OSError, ValueError, UnicodeDecodeError):
+                self.send_error(400)
+                return
             self.send_response(204)
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -2769,10 +2842,7 @@ def handle_command(tree):
         return
     if cmd.startswith('filedialog ') and '|' in cmd:
         # Android's picker answered a file dialog Studio opened itself (check_file_dialogs).
-        xid, path = cmd[11:].split('|', 1)
-        if xid.isdigit() and (path == 'cancel' or (path.startswith('/root/imports/') and '..' not in path)):
-            threading.Thread(target=answer_picked_file, args=(int(xid), None if path == 'cancel' else path),
-                             name='file dialog', daemon=True).start()
+        file_dialog_answer(cmd[11:])
         clear_command()
         return
     if cmd.startswith('fileimport ') and '|' in cmd:

@@ -125,6 +125,38 @@ public class FilePickerActivity extends Activity {
         }
     }
 
+    /** The picker's answer to Studio's file dialog XID (fill.py's POST /filedialog): a command could be overwritten by
+     *  the next one (the return to the place sends its own) before fill.py read it, leaving the dialog open. The
+     *  command file only when fill.py can't be reached. Off the UI thread. */
+    private static void answerDialog(android.content.Context context, String dialog, String answer) {
+        Runnable post = () -> {
+            byte[] body = (dialog + "|" + answer).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.net.HttpURLConnection c = null;
+            try {
+                c = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:8791/filedialog").openConnection();
+                c.setConnectTimeout(1500);
+                c.setReadTimeout(3000);
+                c.setDoOutput(true);
+                c.setRequestMethod("POST");
+                c.setFixedLengthStreamingMode(body.length);
+                try (java.io.OutputStream out = c.getOutputStream()) {
+                    out.write(body);
+                }
+                if (c.getResponseCode() == 204)
+                    return;
+            } catch (java.io.IOException e) {
+                Log.w(TAG, "file dialog answer over HTTP failed", e);
+            } finally {
+                if (c != null) c.disconnect();
+            }
+            MobileOverlay.sendCommand(context, "filedialog " + dialog + "|" + answer);
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+            new Thread(post, "file dialog answer").start();
+        else
+            post.run();
+    }
+
     /** Back to the open place: the display is in its own task, so finishing alone shows the place list. */
     private void backToStudio() {
         startActivity(new Intent(this, com.termux.x11.MainActivity.class)
@@ -142,7 +174,7 @@ public class FilePickerActivity extends Activity {
         boolean dialogFile = "dialogfile".equals(action) && dialog != null && dialog.matches("\\d{1,20}");
         if (resultCode != RESULT_OK || result == null || result.getData() == null) {
             if (dialogFile)   // (Studio's dialog closed too: it waits for an answer, and holds Studio until then)
-                MobileOverlay.sendCommand(this, "filedialog " + dialog + "|cancel");
+                answerDialog(getApplicationContext(), dialog, "cancel");
             if (inPlace)
                 backToStudio();
             else
@@ -176,8 +208,8 @@ public class FilePickerActivity extends Activity {
         if (dialogFile) {
             copier.execute(() -> {
                 String path = importFile(uri);
+                answerDialog(getApplicationContext(), dialog, path != null ? path : "cancel");
                 runOnUiThread(() -> {
-                    MobileOverlay.sendCommand(this, "filedialog " + dialog + "|" + (path != null ? path : "cancel"));
                     if (path == null)
                         android.widget.Toast.makeText(getApplicationContext(), "Couldn't open the file", android.widget.Toast.LENGTH_LONG).show();
                     if (!isDestroyed()) backToStudio();
