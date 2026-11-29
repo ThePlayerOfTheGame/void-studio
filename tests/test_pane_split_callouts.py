@@ -30,5 +30,20 @@ class BandPopupTests(unittest.TestCase):
         self.assertIn('if band_popup(w):\n        return False', FILL)
 
 
+PLUGIN_MENUS = (JAVA / 'overlay/PluginMenus.java').read_text()
+
+
+class BackTurnsPluginToolsOffTests(unittest.TestCase):
+    def test_back_presses_a_lit_plugin_button_before_going_home(self):
+        self.assertIn('PluginMenus.backOrElse(activity, () -> goHome(activity));', OVERLAY)
+        self.assertIn('if (lit != null && !busy) press(activity, lit[0], lit[1]);', PLUGIN_MENUS)
+
+    def test_the_apps_own_touch_ui_toggle_is_never_pressed(self):
+        self.assertIn('if ("Void Studio".equals(bar.getKey())) continue;', PLUGIN_MENUS)
+
+    def test_plugin_panels_float_below_the_tab_strip(self):
+        self.assertIn('new int[] {v0[0], v0[1] + cover, v0[2], v0[3] - cover}', OVERLAY)
+
+
 if __name__ == '__main__':
     unittest.main()

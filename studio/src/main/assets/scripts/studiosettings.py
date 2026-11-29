@@ -139,9 +139,26 @@ DRAGGER_GRIDS_SAVED = '.studio-droid-dragger-grids.json'
 
 def set_dragger_grids(root, mobile):
     """Turns the dragger grids off for the mobile view (remembering the user's values) or restores them."""
+    return set_view_bools(root, mobile, {name: 'false' for name in DRAGGER_GRIDS}, DRAGGER_GRIDS_SAVED, 'dragger grids')
+
+
+# Studio setting "Reload plugins on file changed" (Studio > Directories), off by default: a plugin the app's Plugins
+# Folder sheet added (PluginsFolder.java) loaded only at Studio's next start. On in the mobile view, Studio loads (and
+# unloads) it within seconds; the user's own value is kept and put back for the desktop view.
+PLUGIN_RELOAD = 'ReloadLocalPluginsOnChange'
+PLUGIN_RELOAD_SAVED = '.studio-droid-plugin-reload.json'
+
+
+def set_plugin_reload(root, mobile):
+    return set_view_bools(root, mobile, {PLUGIN_RELOAD: 'true'}, PLUGIN_RELOAD_SAVED, 'plugin reload')
+
+
+def set_view_bools(root, mobile, wanted, saved_name, label):
+    """Sets the bool settings WANTED ({name: 'true'|'false'}) for the mobile view, remembering the user's values
+    (in SAVED_NAME beside the settings), or puts the user's values back for the desktop view."""
     root = Path(root)
     path = root / 'GlobalSettings_13.xml'
-    saved = root / DRAGGER_GRIDS_SAVED
+    saved = root / saved_name
     try:
         text = path.read_text(encoding='utf-8')
     except OSError:
@@ -153,7 +170,7 @@ def set_dragger_grids(root, mobile):
     if not isinstance(kept, dict):
         kept = {}
     changed = {}
-    for name in DRAGGER_GRIDS:
+    for name, mobile_value in wanted.items():
         pattern = re.compile(r'(<bool name="%s">)(true|false)(</bool>)' % name)
         match = pattern.search(text)
         if not match:
@@ -161,7 +178,7 @@ def set_dragger_grids(root, mobile):
         current = match.group(2)
         if mobile:
             kept.setdefault(name, current)
-            want = 'false'
+            want = mobile_value
         else:
             want = kept.pop(name, current)
             if want not in ('true', 'false'):
@@ -179,10 +196,10 @@ def set_dragger_grids(root, mobile):
         else:
             saved.unlink(missing_ok=True)
     except OSError as error:
-        print('[studio-droid] cannot set dragger grids: %s' % error, file=sys.stderr)
+        print('[studio-droid] cannot set %s: %s' % (label, error), file=sys.stderr)
         return {}
     if changed:
-        print('[studio-droid] dragger grids %s' % ', '.join('%s=%s' % c for c in sorted(changed.items())))
+        print('[studio-droid] %s %s' % (label, ', '.join('%s=%s' % c for c in sorted(changed.items()))))
     return changed
 
 
@@ -251,6 +268,7 @@ if __name__ == '__main__':
     except OSError:
         mobile = False
     set_dragger_grids(sys.argv[1], mobile)
+    set_plugin_reload(sys.argv[1], mobile)
     set_script_font(sys.argv[1], mobile)
     try:
         quality = int(os.environ.get('SD_EDIT_QUALITY', EDIT_QUALITY))

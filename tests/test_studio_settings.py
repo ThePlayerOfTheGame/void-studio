@@ -160,6 +160,18 @@ class DraggerGridTests(unittest.TestCase):
             self.assertEqual(path.read_text(), self.TEXT)
             self.assertFalse((root / settings.DRAGGER_GRIDS_SAVED).exists())
 
+    def test_mobile_reloads_local_plugins_on_change_and_desktop_restores(self):
+        text = self.TEXT.replace('\t\t</Properties>',
+                                 '\t\t\t<bool name="ReloadLocalPluginsOnChange">false</bool>\n\t\t</Properties>')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'GlobalSettings_13.xml'
+            path.write_text(text)
+            self.assertEqual(settings.set_plugin_reload(root, True), {'ReloadLocalPluginsOnChange': 'true'})
+            self.assertIn('"ReloadLocalPluginsOnChange">true<', path.read_text())
+            self.assertEqual(settings.set_plugin_reload(root, False), {'ReloadLocalPluginsOnChange': 'false'})
+            self.assertEqual(path.read_text(), text)
+
     def test_missing_settings_file_is_left_alone(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(settings.set_dragger_grids(Path(directory), True), {})

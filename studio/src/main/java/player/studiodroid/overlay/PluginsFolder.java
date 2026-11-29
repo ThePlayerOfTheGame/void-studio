@@ -18,9 +18,9 @@ import java.util.Locale;
 /**
  * Plugins > Plugins Folder on the phone: Studio's own item opens Wine's desktop file browser on the folder, which is
  * neither usable by touch nor able to reach the phone's files. The app lists the folder's plugins instead, adds one
- * picked with Android's picker (FilePickerActivity "addplugin"), and removes one on a tap. Studio reads the folder
- * only when it starts (a file added or changed while it runs was not picked up on the phone), so the sheet says a
- * change applies from the next place opened. The app's own plugins (StudioDroid*) are not listed.
+ * picked with Android's picker (FilePickerActivity "addplugin"), and removes one on a tap. Studio loads and unloads
+ * it within seconds: the mobile view turns on its "Reload plugins on file changed" (studiosettings.py). The app's own
+ * plugins (StudioDroid*) are not listed.
  */
 public final class PluginsFolder {
     private PluginsFolder() {}
@@ -57,7 +57,7 @@ public final class PluginsFolder {
                                 .putExtra(FilePickerActivity.EXTRA_ACTION, "addplugin")))
                 .setNegativeButton("Close", null);
         if (names.length == 0)
-            b.setMessage("No local plugins yet. Add a .rbxm, .rbxmx or .lua plugin file: Studio loads it the next time it opens a place.");
+            b.setMessage("No local plugins yet. Add a .rbxm, .rbxmx or .lua plugin file and Studio loads it in a few seconds.");
         else {
             b.setItems(names, (d, which) -> confirmRemove(activity, plugins.get(which)));
             b.setTitle("Plugins Folder · tap one to remove it");
@@ -68,7 +68,7 @@ public final class PluginsFolder {
     private static void confirmRemove(Activity activity, File plugin) {
         new AlertDialog.Builder(activity)
                 .setTitle("Remove " + plugin.getName() + "?")
-                .setMessage("It is deleted from the Plugins folder. Studio stops loading it from the next place you open.")
+                .setMessage("It is deleted from the Plugins folder and Studio unloads it in a few seconds.")
                 .setPositiveButton("Remove", (d, w) -> {
                     boolean gone = plugin.delete();
                     Toast.makeText(activity, gone ? "Removed " + plugin.getName() : "Couldn't remove " + plugin.getName(),

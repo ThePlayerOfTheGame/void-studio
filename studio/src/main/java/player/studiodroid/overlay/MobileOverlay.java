@@ -836,6 +836,10 @@ public final class MobileOverlay {
             sendCommand(activity, "act:back");
             return true;
         }
+        if (!playReady && !playStarting) {   // a plugin tool still on (Render Settings, Edit Rig): off first
+            PluginMenus.backOrElse(activity, () -> goHome(activity));
+            return true;
+        }
         goHome(activity);
         return true;
     }
@@ -1594,8 +1598,14 @@ public final class MobileOverlay {
         pluginWatch = new Runnable() {
             @Override public void run() {
                 if (!title.equals(pluginPanel) || activity.isFinishing()) return;
-                int[] v = lastViewportCrop;
-                if (v == null) { handler.postDelayed(this, 500); return; }
+                int[] v0 = lastViewportCrop;
+                if (v0 == null) { handler.postDelayed(this, 500); return; }
+                // The tab strip lies over the view's top: a panel floated at the view's top edge had its title bar
+                // and close button under it (Render Settings, POCO 2026-11-29). Placed below the strip.
+                LorieView lv = activity.getLorieView();
+                int cover = tabStrip != null && lv != null && lv.getHeight() > 0
+                        ? Math.round(dp(activity, STRIP_DP) * (float) v0[3] / lv.getHeight()) : 0;
+                int[] v = cover > 0 && cover < v0[3] / 3 ? new int[] {v0[0], v0[1] + cover, v0[2], v0[3] - cover} : v0;
                 int bar = pluginBarHeight(activity);
                 pluginBarPx = bar;
                 new Thread(() -> {

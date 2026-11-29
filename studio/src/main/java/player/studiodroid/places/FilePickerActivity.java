@@ -226,7 +226,7 @@ public class FilePickerActivity extends Activity {
                 String added = addPlugin(uri);
                 runOnUiThread(() -> {
                     android.widget.Toast.makeText(getApplicationContext(), added != null ? "Added " + added
-                            + ". Studio loads it the next time it opens a place." : "That isn't a plugin file (.rbxm, .rbxmx or .lua)",
+                            + ". Studio loads it in a few seconds." : "That isn't a plugin file (.rbxm, .rbxmx or .lua)",
                             android.widget.Toast.LENGTH_LONG).show();
                     if (!isDestroyed()) backToStudio();
                 });

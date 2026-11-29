@@ -441,6 +441,34 @@ public final class PluginMenus {
         }, "plugin toggles").start();
     }
 
+    /**
+     * Back with nothing of the app's left to close: a plugin tool still on (its toolbar button lit) is turned off
+     * first, as a desktop user would by pressing it again. Render Settings draws over the 3D view and Edit Rig
+     * (RigEdit+) is a tool mode, neither a window the app knows of: Back went straight to Home with them still up
+     * (POCO, 2026-11-29). Lit as of the ribbon's reads (studiomenu.dll "pluginsmenu", read again after each press);
+     * a fresh read takes Studio's UI thread longer than the DLL's 3 s on a phone, so it is not waited for here.
+     * OTHERWISE runs when none is on.
+     */
+    static void backOrElse(MainActivity activity, Runnable otherwise) {
+        String[] lit = null;
+        synchronized (toolbarItems) {
+            for (Map.Entry<String, JSONArray> bar : toolbarItems.entrySet()) {
+                // (The app's own toolbar: its Touch UI is always on in the mobile view. Pressed, the touch layout
+                // went off.)
+                if ("Void Studio".equals(bar.getKey())) continue;
+                JSONArray buttons = bar.getValue();
+                for (int j = 0; buttons != null && lit == null && j < buttons.length(); j++) {
+                    JSONObject b = buttons.optJSONObject(j);
+                    if (b != null && b.optBoolean("checked") && !b.optBoolean("separator") && !b.optBoolean("submenu"))
+                        lit = new String[] {bar.getKey(), clean(b.optString("name"))};
+                }
+                if (lit != null) break;
+            }
+        }
+        if (lit != null && !busy) press(activity, lit[0], lit[1]);
+        else otherwise.run();
+    }
+
     /** One ribbon group: buttons in a row, the group's name under them, a rule after it. */
     private static void addGroup(MainActivity activity, String title, String toolbar, JSONArray buttons) {
         LinearLayout group = new LinearLayout(activity);
