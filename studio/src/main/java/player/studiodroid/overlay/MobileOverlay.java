@@ -2179,9 +2179,21 @@ public final class MobileOverlay {
                 sendCommand(activity, "tab:view");
                 updateChrome(activity);
             }
+            boolean closed = scriptOpen && !script;
             scriptOpen = script;
             refreshChrome(activity);
             watchEditor(activity);
+            if (closed && !ScriptEditor.shown()) {
+                // The last script closed: its keyboard goes with it. Left up over the place, it squeezed the view
+                // and a play test started then came back cropped, black boxes in it (POCO, 2026-11-29).
+                LorieView view = activity.getLorieView();
+                android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager)
+                        activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (view != null && imm != null) {
+                    setImeFocusRect(activity, null);
+                    imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+                }
+            }
         }
         syncToolWindow(activity);
         if (!java.util.Objects.equals(panel, pluginPanel)) {

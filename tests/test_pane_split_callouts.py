@@ -64,5 +64,11 @@ class EnterHidesKeyboardTests(unittest.TestCase):
         self.assertIn('if (activity == null || MobileOverlay.scriptInFront()) return;', KEYBOARD)
 
 
+class ScriptCloseKeyboardTests(unittest.TestCase):
+    def test_closing_the_last_script_hides_the_keyboard(self):
+        self.assertIn('boolean closed = scriptOpen && !script;', OVERLAY)
+        self.assertIn('if (closed && !ScriptEditor.shown()) {', OVERLAY)
+
+
 if __name__ == '__main__':
     unittest.main()
