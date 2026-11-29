@@ -24,7 +24,8 @@ class FloaterTests(unittest.TestCase):
         # shown over the 3D view, its tab dropped back to the place.
         fill = load_fill()
         for found, want in ((['Animation Editor'], ''), (['Accessory Fitting Tool'], ''),
-                            (['Animation Editor', 'Plugin Management'], 'Plugin Management')):
+                            (['Animation Editor', 'Plugin Management'], ''),
+                            (['Plugin Management', 'Collaborators'], 'Collaborators')):
             with mock.patch.object(fill.MENUS, 'ask', return_value={'panels': found}):
                 fill.PLUGIN_UI = ''
                 fill.check_floaters()

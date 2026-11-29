@@ -2342,7 +2342,7 @@ def script_window(w):
 
 # The app's panel tabs: Studio's own dock panels, by caption (Comments: Studio's notes pinned in a published place).
 TOOL_PANELS = ('Explorer', 'Properties', 'Output', 'Assistant', 'Comments', 'Toolbox', 'Asset Manager',
-               'Animation Editor', 'Accessory Fitting Tool', 'Terrain Editor')
+               'Animation Editor', 'Accessory Fitting Tool', 'Terrain Editor', 'Plugin Management')
 # Strip slot (0..6) per panel, mirrored by MobileOverlay.panelPlace. Animation Editor shares slot 4 with Comments,
 # Terrain Editor shares slot 5 with Toolbox, and Accessory Fitting Tool shares slot 6 with Asset Manager so all
 # panels + the script window (SCRIPT_SLOT = 7) stay in 4 columns (<= STRIP_MAX) and leave Studio's main window
@@ -2352,6 +2352,7 @@ PANEL_SLOTS = {
     'Explorer': 0, 'Properties': 1, 'Output': 2,
     'Assistant': 3, 'Comments': 4, 'Toolbox': 5, 'Asset Manager': 6,
     'Animation Editor': 4, 'Terrain Editor': 5, 'Accessory Fitting Tool': 6,
+    'Plugin Management': 3,   # Plugins > Manage Plugins, a tab sharing the Assistant's slot (MobileOverlay "plugins")
 }
 SCRIPT_SLOT = 7
 # Panels made in the strip only once the app has shown them (studiomenu.dll "tool lazypark"); until then Studio's own
@@ -2359,7 +2360,7 @@ SCRIPT_SLOT = 7
 # browser that took ~1.4 GB and swapped the POCO F1 for a minute as the place appeared (2026-11-21), and each of these
 # docked beside the 3D view on its way out, narrowing it. The app's tabs open them with Studio's own actions.
 LAZY_PANELS = ('Assistant', 'Comments', 'Toolbox', 'Asset Manager', 'Animation Editor', 'Accessory Fitting Tool',
-               'Terrain Editor')
+               'Terrain Editor', 'Plugin Management')
 TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'row': 0, 'k': None, 'busy': False, 'park_at': 0.0}
 TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
 TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measured), title bar included
@@ -2458,6 +2459,11 @@ def panel_window_size(name, size):
     """The window NAME is made at. Explorer (a Luau plugin, drawn at fixed pixel sizes) in a window panel_zoom()
     times smaller: the app shows it the room's size, so that much larger. Properties (Qt, and never shorter than
     TOOL_MIN_H) keeps the window and has its font made larger instead (park_tool_windows)."""
+    if name == 'Plugin Management' and TOOL_WINDOW.get('slot'):
+        # Its rows (icon, name, toggle, "...") need ~400 pixels: at a panel's width they ran off the left edge and
+        # the app showed the list four times larger (POCO, 2026-11-29). Wider within its strip column, so it lays out
+        # whole and is shown smaller.
+        return min(round(size[0] * 1.65), TOOL_WINDOW['slot'] - 12), size[1]
     z = panel_zoom()
     if name != 'Explorer' or z <= 1.0:
         return size
@@ -2489,6 +2495,27 @@ def combined_panels():
         return set()
 
 
+# The Studio (its main window) whose saved layout was checked for Manage Plugins (close_saved_plugin_management).
+PLUGIN_MANAGEMENT_CHECKED = [None]
+
+
+def close_saved_plugin_management():
+    """Manage Plugins reopened from Studio's saved layout as a place opens: closed through its own action, once per
+    Studio, before the DLL's first look ("tool lazypark" closes an unshown panel through Qtitan, which hung Studio's
+    main thread for this one). True when it was closed now."""
+    try:
+        key = os.path.getmtime('/tmp/studio-droid-studio-start')   # (studio.sh touches it as each Studio starts)
+    except OSError:
+        key = 0
+    if PLUGIN_MANAGEMENT_CHECKED[0] == key:
+        return False
+    PLUGIN_MANAGEMENT_CHECKED[0] = key
+    if (MENUS.ask('qchecked managePluginsAction', 6) or {}).get('checked'):
+        MENUS.ask('qaction managePluginsAction', 6)
+        return True
+    return False
+
+
 def park_tool_windows(size):
     """Explorer and Properties each in a window of its own, in its own place in the panel strip (Studio docks them
     beside the 3D view as it starts). They stay there: the app's tabs only choose which one it shows."""
@@ -2497,6 +2524,8 @@ def park_tool_windows(size):
         for name in TOOL_PANELS:
             if name in combined:
                 continue   # (the app's: one window for both, "tool combine")
+            if name == 'Plugin Management' and close_saved_plugin_management():
+                continue
             x, y = strip_place(PANEL_SLOTS[name])
             w, h = panel_window_size(name, size)
             MENUS.ask('tool %s %d %d %d %d %s' % ('lazypark' if name in LAZY_PANELS else 'park', x, y, w, h, name),

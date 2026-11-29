@@ -1317,6 +1317,10 @@ public final class MobileOverlay {
             int byHeight = Math.round((maxPairH - 24) / roomShape);
             reqW = Math.max(size[0], Math.min(size[3] - 8, Math.min(targetW, byHeight)));
         }
+        // Manage Plugins' rows need ~400 Studio pixels: as wide as other panels they ran off its left edge, drawn four
+        // times larger. Wider within its strip column (fill.py panel_window_size), and so shown smaller.
+        if ("plugins".equals(chromeTab) && size.length > 3 && size[3] > 0)
+            reqW = Math.min(size[3] - 12, Math.round(size[0] * 1.65f));
         final int askW = reqW;
         final int propFontPx = pair && room != null && (room[2] - room[0]) > 100
                 ? Math.max(9, Math.min(16, Math.round(36f * askW / (room[2] - room[0])))) : 0;
@@ -3241,7 +3245,7 @@ public final class MobileOverlay {
     public static boolean luauPanelTab() {
         String tab = chromeTab;
         return "toolbox".equals(tab) || "assets".equals(tab) || "assistant".equals(tab) || "comments".equals(tab)
-                || "explorer".equals(tab) || "terrain".equals(tab);
+                || "explorer".equals(tab) || "terrain".equals(tab) || "plugins".equals(tab);
     }
 
     /** Whether X point Y on the current panel tab is inside Explorer (including the upper half when Explorer and
@@ -3255,7 +3259,7 @@ public final class MobileOverlay {
     private static boolean isPanelTab(String tab) {
         return "explorer".equals(tab) || "properties".equals(tab) || "output".equals(tab)
                 || "assistant".equals(tab) || "comments".equals(tab) || "toolbox".equals(tab) || "assets".equals(tab)
-                || "animation".equals(tab) || "accessory".equals(tab) || "terrain".equals(tab);
+                || "animation".equals(tab) || "accessory".equals(tab) || "terrain".equals(tab) || "plugins".equals(tab);
     }
 
     /** A panel's caption in Studio and its place in the panel strip (fill.py TOOL_PANELS). */
@@ -3269,11 +3273,16 @@ public final class MobileOverlay {
         if ("animation".equals(tab)) return "Animation Editor";
         if ("accessory".equals(tab)) return "Accessory Fitting Tool";
         if ("terrain".equals(tab)) return "Terrain Editor";
+        // Plugins > Manage Plugins: the built-in PluginManagement plugin's panel. Shown floating over the 3D view at
+        // Studio's desktop size, its list was clipped at the left edge, too small to read, and Back from it left the
+        // place for the home screen (POCO, 2026-11-29): a tab like the Toolbox's instead.
+        if ("plugins".equals(tab)) return "Plugin Management";
         return "Output";
     }
 
     /** The name on a panel's tab. */
     private static String panelTitle(String tab) {
+        if ("plugins".equals(tab)) return "Plugins";
         return panelName(tab);
     }
 
@@ -3673,6 +3682,7 @@ public final class MobileOverlay {
         if ("animation".equals(tab)) return 4;   // shares slot 4 with Comments (kept in 4 columns for landscape)
         if ("terrain".equals(tab)) return 5;     // shares slot 5 with Toolbox
         if ("accessory".equals(tab)) return 6;   // shares slot 6 with Asset Manager
+        if ("plugins".equals(tab)) return 3;     // shares slot 3 with Assistant
         return 2;
     }
 
@@ -3684,6 +3694,8 @@ public final class MobileOverlay {
         if ("toolbox".equals(tab)) return "terrain";
         if ("accessory".equals(tab)) return "assets";
         if ("assets".equals(tab)) return "accessory";
+        if ("plugins".equals(tab)) return "assistant";
+        if ("assistant".equals(tab)) return "plugins";
         return null;
     }
 
@@ -3815,6 +3827,13 @@ public final class MobileOverlay {
                 org.json.JSONObject r = PluginMenus.ask("qchecked toggleTerrainToolsDockAction");
                 if (r != null && r.optBoolean("checked")) PluginMenus.ask("qaction toggleTerrainToolsDockAction");
                 PluginMenus.ask("tool hide " + panelName("terrain"));
+            });
+        } else if ("plugins".equals(tab)) {
+            // Through its action, never Qtitan's close ("tool close" hung Studio's main thread with this panel).
+            TOOL_WINDOWS.execute(() -> {
+                org.json.JSONObject r = PluginMenus.ask("qchecked managePluginsAction");
+                if (r != null && r.optBoolean("checked")) PluginMenus.ask("qaction managePluginsAction");
+                PluginMenus.ask("tool hide " + panelName("plugins"));
             });
         }
         openPanels.remove(tab);
@@ -6596,6 +6615,13 @@ public final class MobileOverlay {
         }
     }
 
+    /** A panel's tab opened, or closed when open, from elsewhere (Plugins > Manage Plugins in PluginMenus). */
+    public static void togglePanelTab(MainActivity activity, String tab) {
+        handler.post(() -> {
+            if (!activity.isDestroyed()) onPanelButton(activity, tab);
+        });
+    }
+
     private static void onPanelButton(MainActivity activity, String tab) {
         // Over Studio Settings the button brings its panel in front (Settings stays open behind it), open or not.
         if (settingsFront()) {
@@ -6708,6 +6734,7 @@ public final class MobileOverlay {
         else if ("animation".equals(tab)) openAnimationEditor();
         else if ("accessory".equals(tab)) openStudioAction("layeredClothingEditorAction", "Accessory Fitting Tool", tab);
         else if ("terrain".equals(tab)) openStudioAction("toggleTerrainToolsDockAction", "Terrain Editor", tab);
+        else if ("plugins".equals(tab)) openStudioAction("managePluginsAction", "Plugin Management", tab);
     }
 
     /** Studio's Animation Editor (its Clip Editor, Avatar > Animation Editor on a desktop): the built-in
@@ -7333,6 +7360,7 @@ public final class MobileOverlay {
             case "animation": path = "WidgetIcons/Dark/Large/AnimationEditor"; break;
             case "accessory": path = "WidgetIcons/Dark/Large/AccessoryFittingTool"; break;
             case "terrain": path = "WidgetIcons/Dark/Large/TerrainEditor"; break;
+            case "plugins": path = "WidgetIcons/Dark/Large/ManagePlugins"; break;
             case "upload": path = "InsertableObjects/Dark/Standard/PublishService"; break;
             case "script": path = "InsertableObjects/Dark/Standard/Script"; break;
             default:

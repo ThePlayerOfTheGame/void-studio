@@ -41,7 +41,7 @@ class DisplayReconnectTests(unittest.TestCase):
 
     def test_closing_combined_explorer_or_properties_keeps_peer_open(self):
         src = MOBILE_OVERLAY.read_text(encoding='utf-8')
-        body = src[src.index('private static void closePanelTab('):][:2200]
+        body = src[src.index('private static void closePanelTab('):][:3200]
         self.assertIn('boolean wasCombined = pairTab(tab) && combinedShown(activity);', body)
         self.assertIn('String survivingPeer = pairTab(tab) ? ("explorer".equals(tab) ? "properties" : "explorer") : null;', body)
         self.assertIn('selectTab(activity, survivingPeer);', body)

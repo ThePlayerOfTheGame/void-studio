@@ -362,6 +362,10 @@ public final class PluginMenus {
     /** A ribbon button: the item in that toolbar's submenu (or the Plugins menu itself), clicked where Studio
      *  drew it, so the plugin sees its own button pressed. */
     private static void press(MainActivity activity, String toolbar, String button) {
+        if (toolbar == null && "Manage Plugins".equals(clean(button))) {   // a panel tab of the app's (MobileOverlay)
+            MobileOverlay.togglePanelTab(activity, "plugins");
+            return;
+        }
         // A panel the button opens stays open (the touch plugin hides other plugins' panels in mobile mode).
         MobileOverlay.sendCommand(activity, "pluginpress");
         // The button's action triggered (studiomenu.dll pluginpress), no menu opened, when the DLL read it.

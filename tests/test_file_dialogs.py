@@ -204,6 +204,28 @@ class JobDialogTests(unittest.TestCase):
         self.assertIn('getIntent().getBooleanExtra(EXTRA_FROM_PLACE, false)', picker)
 
 
+class PluginManagementTabTests(unittest.TestCase):
+    """Plugins > Manage Plugins is a panel tab, not a window floated over the 3D view (2026-11-29)."""
+
+    def test_it_is_one_of_the_apps_panels(self):
+        fill = load_fill()
+        self.assertIn('Plugin Management', fill.TOOL_PANELS)
+        self.assertEqual(fill.PANEL_SLOTS['Plugin Management'], fill.PANEL_SLOTS['Assistant'])
+        overlay = (JAVA / 'overlay/MobileOverlay.java').read_text()
+        self.assertIn('if ("plugins".equals(tab)) return "Plugin Management";', overlay)
+        self.assertIn('openStudioAction("managePluginsAction", "Plugin Management", tab)', overlay)
+        menus = (JAVA / 'overlay/PluginMenus.java').read_text()
+        self.assertIn('MobileOverlay.togglePanelTab(activity, "plugins")', menus)
+
+    def test_a_saved_open_one_is_closed_through_its_action(self):
+        fill = load_fill()
+        asked = []
+        with mock.patch.object(fill.MENUS, 'ask', side_effect=lambda c, t: asked.append(c) or {'checked': True}):
+            self.assertTrue(fill.close_saved_plugin_management())
+            self.assertFalse(fill.close_saved_plugin_management())   # (once per Studio)
+        self.assertEqual(asked, ['qchecked managePluginsAction', 'qaction managePluginsAction'])
+
+
 class FileDialogSourceTests(unittest.TestCase):
     def test_dll_reports_file_dialogs(self):
         src = (ROOT / 'tools/studiowin/studiomenu.c').read_text()
