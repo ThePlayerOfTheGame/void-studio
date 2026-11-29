@@ -1133,8 +1133,10 @@ class MobileFit:
                     # then it changing, as it was read and laid out (2026-11-14).
                     # Also until it is back on the screen from behind another tab (settings_front): Studio takes the
                     # move a second or so later, and the app drew the whole screen, small, from where it still was.
-                    on_screen = other.x >= 0 and other.y >= 0 and other.x + other.w <= size[0] \
-                        and other.y + other.h <= size[1]
+                    # (A few pixels of slack: laid out for the tab, Customize Shortcuts and Beta Features came out
+                    # 882 high on an 880 screen, and their tabs stayed empty for good, POCO 2026-11-29.)
+                    on_screen = other.x >= -8 and other.y >= -8 and other.x + other.w <= size[0] + 8 \
+                        and other.y + other.h <= size[1] + 8
                     if not on_screen or not settings_laid_out(other, info):
                         info, reading = None, 'settings ' + settings_kind(other, info)
                 elif other:

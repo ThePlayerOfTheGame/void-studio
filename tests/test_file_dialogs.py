@@ -226,6 +226,13 @@ class PluginManagementTabTests(unittest.TestCase):
         self.assertEqual(asked, ['qchecked managePluginsAction', 'qaction managePluginsAction'])
 
 
+class SettingsTabTests(unittest.TestCase):
+    def test_a_tab_a_pixel_or_two_taller_than_the_screen_is_shown(self):
+        # Customize Shortcuts and Beta Features came out 882 high on an 880 screen: their tabs stayed empty.
+        src = (SCRIPTS / 'fill.py').read_text()
+        self.assertIn('and other.y + other.h <= size[1] + 8', src)
+
+
 class FileDialogSourceTests(unittest.TestCase):
     def test_dll_reports_file_dialogs(self):
         src = (ROOT / 'tools/studiowin/studiomenu.c').read_text()
