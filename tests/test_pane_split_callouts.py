@@ -45,5 +45,10 @@ class BackTurnsPluginToolsOffTests(unittest.TestCase):
         self.assertIn('new int[] {v0[0], v0[1] + cover, v0[2], v0[3] - cover}', OVERLAY)
 
 
+class StopTests(unittest.TestCase):
+    def test_stop_triggers_studios_stop_action_first(self):
+        self.assertIn("MENUS.ask('qaction simulationResetAction', 3)", FILL)
+
+
 if __name__ == '__main__':
     unittest.main()

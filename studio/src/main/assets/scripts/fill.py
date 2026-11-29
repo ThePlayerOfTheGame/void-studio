@@ -2979,7 +2979,12 @@ def handle_command(tree):
         display().press(0xffc2)           # F5: play/pause
     elif cmd == 'stop':
         CONTROLS.set_paused(True)        # Revoke/release native touches before changing DataModels.
-        display().press(0xffc2, shift=True)
+        # Studio's own Stop (Test > Stop), triggered through its action: Shift+F5 went to whichever window had the
+        # keyboard focus, and in a play test on the POCO that was not one that ends it (Stop did nothing,
+        # 2026-11-29). The key only when the action can't be reached.
+        answer = MENUS.ask('qaction simulationResetAction', 3) or {}
+        if not answer.get('ok'):
+            display().press(0xffc2, shift=True)
     elif cmd in STUDIO_KEYS:
         studio_key(cmd)
     elif cmd in ('client', 'server'):
