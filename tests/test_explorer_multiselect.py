@@ -37,6 +37,12 @@ class ExplorerMultiSelectTests(unittest.TestCase):
     def test_menu_action_ends_selecting(self):
         self.assertIn('if (!pick.optBoolean("submenu") && player.studiodroid.input.ExplorerMultiSelect.active())', MENUS)
 
+    def test_toggle_on_explorers_search_row(self):
+        self.assertIn('private static void updateMultiToggle(MainActivity activity) {', OVERLAY)
+        self.assertIn('float x0 = win[0] + win[2] - MULTI_RIGHT_X - MULTI_SIZE_X, y0 = win[1] + MULTI_TOP_X;', OVERLAY)
+        self.assertIn('player.studiodroid.input.ExplorerMultiSelect.start(activity, selName);', OVERLAY)
+        self.assertIn('player.studiodroid.overlay.MobileOverlay.multiSelectChanged(activity);', MULTI)
+
     def test_bar_shows_the_selection(self):
         self.assertIn('ExplorerMultiSelect.update(selName);', OVERLAY)
         self.assertIn('"Nothing selected"', MULTI)

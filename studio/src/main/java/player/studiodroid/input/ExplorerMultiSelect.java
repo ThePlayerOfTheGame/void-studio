@@ -33,7 +33,10 @@ public final class ExplorerMultiSelect {
         if (activity == null || activity.isFinishing()) return;
         active = true;
         ViewGroup content = activity.findViewById(android.R.id.content);
-        if (content == null || content.findViewWithTag(TAG) != null) return;
+        if (content == null || content.findViewWithTag(TAG) != null) {
+            player.studiodroid.overlay.MobileOverlay.multiSelectChanged(activity);
+            return;
+        }
         float d = activity.getResources().getDisplayMetrics().density;
         LinearLayout bar = new LinearLayout(activity);
         bar.setTag(TAG);
@@ -75,6 +78,7 @@ public final class ExplorerMultiSelect {
         lp.bottomMargin = Math.round(24 * d);
         lp.leftMargin = lp.rightMargin = Math.round(12 * d);
         content.addView(bar, lp);
+        player.studiodroid.overlay.MobileOverlay.multiSelectChanged(activity);
     }
 
     /** The touch plugin's selection name ("Baseplate", "3 selected", null for none). */
@@ -92,5 +96,6 @@ public final class ExplorerMultiSelect {
         ViewGroup content = activity.findViewById(android.R.id.content);
         View bar = content != null ? content.findViewWithTag(TAG) : null;
         if (bar != null) ((ViewGroup) bar.getParent()).removeView(bar);
+        player.studiodroid.overlay.MobileOverlay.multiSelectChanged(activity);
     }
 }
