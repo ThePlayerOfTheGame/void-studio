@@ -152,6 +152,51 @@ class JobDialogTests(unittest.TestCase):
         self.assertTrue(asked[2].startswith('filesubmit 7 '))
         display.click_paced.assert_not_called()
 
+    def test_an_options_dialog_first_is_left_to_the_user(self):
+        # glTF: "Export Configuration" comes first; the path goes into the Save As after it, not into it.
+        fill = load_fill()
+        main = window(4, 'Place - Roblox Studio')
+        main.w, main.h = 1144, 1189
+        options, save = window(22, 'Export Configuration'), window(23, 'Save As')
+        asked, rounds = [], []
+
+        def ask(cmd, timeout):
+            asked.append(cmd)
+            if cmd == 'filedialog 22':
+                return {'file': False}
+            return {'file': True, 'hwnd': 9} if cmd == 'filedialog 23' else {'ok': True}
+
+        def tree():
+            rounds.append(1)
+            if any(c.startswith('filesubmit') for c in asked):
+                return [main]
+            return [main, options] if len(rounds) < 3 else [main, save]
+        display = mock.Mock()
+        display.tree.side_effect = tree
+        with mock.patch.object(fill, 'main_window', return_value=main), \
+                mock.patch.object(fill.MENUS, 'ask', side_effect=ask), \
+                mock.patch.object(fill.time, 'sleep'), mock.patch.object(fill.threading, 'Timer'):
+            for name in ('floating_panel', 'script_window', 'strip_window'):
+                mock.patch.object(fill, name, return_value=False).start()
+            self.assertTrue(fill.answer_file_dialog(display, '/tmp/x/model.glb', set(), timeout=5))
+            mock.patch.stopall()
+        self.assertTrue(any(c.startswith('filesubmit 9 ') for c in asked))
+        self.assertFalse(any(c.startswith('filesubmit 22') or c.startswith('moveto 22') for c in asked))
+        display.press.assert_not_called()
+
+    def test_save_copy_of_a_local_place_uses_its_own_file(self):
+        fill = load_fill()
+        main = window(4, 'C:\\users\\user\\Documents\\Places\\Place14.rbxlx - Roblox Studio')
+        display = mock.Mock()
+        display.tree.return_value = [main]
+        with mock.patch.object(fill, 'main_window', return_value=main), \
+                mock.patch.object(fill.os.path, 'isfile', return_value=True):
+            self.assertEqual(fill.local_place_file(display),
+                             '/root/prefix/drive_c/users/user/Documents/Places/Place14.rbxlx')
+        main.name = 'Void Studio Test - Roblox Studio'
+        with mock.patch.object(fill, 'main_window', return_value=main):
+            self.assertIsNone(fill.local_place_file(display))
+
     def test_the_picker_from_a_place_returns_to_it(self):
         overlay = (JAVA / 'overlay/MobileOverlay.java').read_text()
         picker = (JAVA / 'places/FilePickerActivity.java').read_text()
@@ -188,7 +233,7 @@ class OnlineChecksTests(unittest.TestCase):
 
     def test_settings_plugins_are_kept_on_phones(self):
         script = (SCRIPTS / 'studio.sh').read_text()
-        self.assertIn('GameSettings.rbxm|AvatarSettings.rbxm|CreatorConfig.rbxm) continue', script)
+        self.assertIn('GameSettings.rbxm|AvatarSettings.rbxm|CreatorConfig.rbxm|AssetExport.rbxm) continue', script)
         self.assertIn('GameSettings AvatarSettings CreatorConfig', script)
 
     def test_toolless_touchscreen_events_are_fingers(self):

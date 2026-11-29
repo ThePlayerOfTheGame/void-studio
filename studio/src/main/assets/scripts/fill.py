@@ -1815,7 +1815,7 @@ def studio_action(name):
     threading.Thread(target=run, daemon=True).start()
 
 
-STUDIO_EXPORTS = {'Export as .obj': 'obj', 'Export as glTF': 'glb', 'Download a Copy': 'rbxl'}
+STUDIO_EXPORTS = {'Export as .obj': 'obj', 'Export as glTF': 'gltf', 'Download a Copy': 'rbxl'}
 FILE_JOB = [None]   # the running menu job: one at a time
 
 
@@ -1896,7 +1896,13 @@ def answer_file_dialog(xd, path, before, timeout=30):
         new = [w for w in tree if main and is_dialog(w, main) and w.id not in before]
         if new:
             dlg = new[0]
-            info = MENUS.ask('filedialog %d' % dlg.id, 3) or {}
+            info = MENUS.ask('filedialog %d' % dlg.id, 3)
+            if info is not None and not info.get('file'):
+                # Not the file dialog: the glTF exporter's "Export Configuration" first, which the user answers.
+                # Typed into, the path went into it and its Enter pressed Export; the Save As after it was left up.
+                before = set(before) | {dlg.id}
+                continue
+            info = info or {}
             if info.get('file') and info.get('hwnd'):
                 # Off the screen and answered through Win32: neither zoomed onto nor drawn over the place.
                 JOB_DIALOGS.add(dlg.id)
@@ -1927,6 +1933,36 @@ def dialogs_now(xd):
     return {w.id for w in tree if main and is_dialog(w, main)}
 
 
+def local_place_file(xd):
+    """The open local place's file in the runtime (from Studio's title, "C:\\...\\Place14.rbxlx - Roblox Studio"),
+    or None (a Roblox place, or no title)."""
+    main = main_window(xd.tree())
+    m = re.match(r'([A-Za-z]):\\(.+\.rbxlx?) - Roblox Studio$', (main.name or '') if main else '')
+    if not m:
+        return None
+    path = '/root/prefix/drive_%s/%s' % (m.group(1).lower(), m.group(2).replace('\\', '/'))
+    return path if os.path.isfile(path) else None
+
+
+def save_local_copy(xd):
+    """Save Copy of a local place: saved in place (File > Save to File), then copied out for the save screen."""
+    import shutil
+    src = local_place_file(xd)
+    if not src:
+        request('toast Save Copy is not available for this place')
+        return
+    before = os.path.getmtime(src)
+    if click_studio_menu(('Save to File', 'Save')):
+        end = time.monotonic() + 20
+        while time.monotonic() < end and os.path.getmtime(src) == before:
+            time.sleep(0.3)
+        time.sleep(1)   # (written out)
+    out = os.path.join(EXPORT_DIR, os.path.basename(src))
+    shutil.copyfile(src, out)
+    print('file menu: copied %s' % src, flush=True)
+    request('export ' + out)
+
+
 def menu_job(item, path=None, export_ext=None):
     """File > ITEM; with PATH, answer its file dialog; with EXPORT_EXT, PATH is a file to export and save."""
     import shutil
@@ -1941,7 +1977,13 @@ def menu_job(item, path=None, export_ext=None):
             os.makedirs(EXPORT_DIR, exist_ok=True)
             path = '%s/%s.%s' % (EXPORT_DIR, 'place' if export_ext == 'rbxl' else 'model', export_ext)
         before = dialogs_now(xd)
-        if not click_studio_menu(item):
+        if item == 'Download a Copy' and not click_studio_menu(item):
+            # Save Copy of a local place: Studio's "Download a Copy" is only in a Roblox place's File menu ("not found
+            # or disabled", POCO 2026-11-28), and its "Save to File As" would make the copy the open file. The place
+            # saved where it is, and that file handed to the phone's save screen.
+            save_local_copy(xd)
+            return
+        if item != 'Download a Copy' and not click_studio_menu(item):
             print('file menu: %s not found or disabled' % item, flush=True)
             request('toast %s is not available now' % item)
             return
@@ -1951,6 +1993,8 @@ def menu_job(item, path=None, export_ext=None):
         # An export can show its options first (the glTF exporter's panel): wait while they are answered.
         if not answer_file_dialog(xd, path, before, timeout=180 if export_ext else 30):
             print('file menu: no file dialog for %s' % item, flush=True)
+            if not dialogs_now(xd) - before:
+                request('toast %s did not open' % item)
             return   # Studio showed something else first (nothing selected...): it is on screen to answer
         print('file menu: answered the file dialog with %s' % path, flush=True)
         if not export_ext:
@@ -1973,6 +2017,7 @@ def menu_job(item, path=None, export_ext=None):
             last = sizes
         else:
             return
+        files = [f for f in files if not f.endswith('.lock')]   # (Studio's lock beside a saved place)
         if len(files) == 1:
             out = os.path.join(EXPORT_DIR, files[0])
         else:
@@ -1988,6 +2033,8 @@ def menu_job(item, path=None, export_ext=None):
 
 def start_menu_job(*args, **kwargs):
     if FILE_JOB[0] is not None and FILE_JOB[0].is_alive():
+        # Said, not dropped: the next File menu items did nothing while an export waited for its dialog (POCO).
+        request('toast Still working on the last File menu item')
         return
     if TESTING or PLAY:
         return   # the File menu acts on the edit session

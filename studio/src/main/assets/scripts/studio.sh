@@ -279,7 +279,7 @@ installed_plugin_dirs() {
 
 trim_mobile_plugins() {
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile=11
+        marker="$1/.studio-droid-mobile-profile" profile=12
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -305,7 +305,7 @@ trim_mobile_plugins() {
                 StudioCameraUI.rbxm|Assistant.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm) continue ;;   # Explorer, Toolbox, Asset Manager, PlaceAnnotations (Comments): the app's tabs; PluginManagement: Plugins > Manage Plugins
                 AnimationClipEditor.rbxm|LayeredClothingEditor.rbxm|TerrainEditor.rbxm) continue ;;   # the Animation Editor, Accessory Fitting Tool, and Terrain Editor tabs
                 PublishPlaceAs.rbxm|ConvertToPackage.rbxm|PlaceVersionHistory.rbxm|ManageCollaborators.rbxm|ConnectionIndicator.rbxm) continue ;;   # online publishing, packages, version notes, and connection status
-                GameSettings.rbxm|AvatarSettings.rbxm|CreatorConfig.rbxm) continue ;;   # Game Settings (and its Avatar page), and the experience config Publish uses
+                GameSettings.rbxm|AvatarSettings.rbxm|CreatorConfig.rbxm|AssetExport.rbxm) continue ;;   # Game Settings (and its Avatar page), the experience config Publish uses, and File > Export as glTF
             esac
             local rel="${f#"$dir"/}"
             local dest="$stash/$rel"
@@ -339,7 +339,7 @@ CancellableDialog ModerationDialog Notifications ConnectionIndicator DeviceSimul
 HotModuleReplacement TransformDragger SelectDragger MoveDragger ScaleDragger RotateDragger
 StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant PluginManagement AssetManager
 PlaceAnnotations AnimationClipEditor LayeredClothingEditor PlaceVersionHistory PublishPlaceAs ConvertToPackage ManageCollaborators
-GameSettings AvatarSettings CreatorConfig'
+GameSettings AvatarSettings CreatorConfig AssetExport'
 lean_plugins() {
     local dir="$1" stash="$1/.studio-droid-lean-plugins"
     local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"

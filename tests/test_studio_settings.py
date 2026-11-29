@@ -41,7 +41,7 @@ class StudioSettingsTests(unittest.TestCase):
     def test_mobile_profile_keeps_the_mcp_integration(self):
         script = (ROOT / 'studio/src/main/assets/scripts/studio.sh').read_text()
         self.assertRegex(script, r'Assistant\.rbxm[|)][^\n]*continue')
-        self.assertIn('profile=11', script)
+        self.assertIn('profile=12', script)
 
     def test_mobile_profile_keeps_the_avatar_tools(self):
         # The Animation and Accessory tabs are the built-in Clip Editor and Accessory Fitting Tool panels.
