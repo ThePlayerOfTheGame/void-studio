@@ -54,6 +54,8 @@
  *   assistsize W H        the Assistant's Settings dialog made W x H instead of its fixed 720 x 480 (0: off):
  *                          StudioWidget::setFixedSize is detoured and that one 720 x 480 call rewritten, so the
  *                          Luau page lays itself out to fit the phone (720 x 480 setFixedSize rewritten) {"ok":b}
+ *   audience [close]       Studio's Manage Audience window while it is up (mobile: kept away, the app shows the
+ *                          page in Android's WebView): {"hwnd":H}, 0 when none; "close" closes it (the page closed)
  *   closewin HWND          that window of Studio's asked to close (WM_CLOSE, as its title bar's x): the app's tab x
  *                          for a settings window without a Close button (Assistant Settings) {"ok":b}
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
@@ -1821,9 +1823,37 @@ static BOOL CALLBACK refit_after(HWND h, LPARAM rank)
 
 /* Pre-hook on WM_WINDOWPOSCHANGING: shifts QMenu windows off-screen BEFORE Wine maps/paints them on X11,
    eliminating visible native menu flashes and blocking Qt from moving a hidden menu back on-screen. */
+/* Mobile mode: Studio's Manage Audience (its PublishPlaceAs plugin's WebView2 page, which can't run here) is shown by
+   the app in Android's WebView instead (fill.py check_manage_audience closes this one). Kept away from its first show
+   (moved there afterwards, its empty window was still seen over the place for a frame or two) at AWAY_X, which X still
+   maps: at OFF_SCREEN Wine unmapped it and fill.py never found it. */
+#define AUDIENCE_AWAY_X (AWAY_X + 1400)
+static volatile HWND audience_window;   /* the last one kept away, for fill.py ("audience") */
+static int manage_audience(HWND hwnd)
+{
+    WCHAR title[32];
+    return GetWindowTextW(hwnd, title, 32) > 0 && !lstrcmpW(title, L"Manage Audience");
+}
+
 static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
 {
     CWPSTRUCT *m = (CWPSTRUCT *)lp;
+    if (code == HC_ACTION && hide_menus && m->message == WM_WINDOWPOSCHANGING) {
+        WINDOWPOS *p = (WINDOWPOS *)m->lParam;
+        /* (Every move that would bring it on screen, not only its show: Qt centres it on Studio right after.) */
+        if (p && (!(p->flags & SWP_NOMOVE) || (p->flags & SWP_SHOWWINDOW)) && m->hwnd != main_window
+                && manage_audience(m->hwnd)) {
+            RECT r;
+            audience_window = m->hwnd;
+            if (!(p->flags & SWP_NOMOVE)) {
+                if (!IS_AWAY(p->x)) p->x = AUDIENCE_AWAY_X;
+            } else if (GetWindowRect(m->hwnd, &r) && !IS_AWAY(r.left)) {
+                p->x = AUDIENCE_AWAY_X;
+                p->y = r.top;
+                p->flags &= ~SWP_NOMOVE;
+            }
+        }
+    }
     if (code == HC_ACTION && hide_menus && !hide_suspended && m->message == WM_WINDOWPOSCHANGING) {
         WINDOWPOS *p = (WINDOWPOS *)m->lParam;
         if (p && ((!(p->flags & SWP_NOMOVE) && p->x > OFF_SCREEN / 2) || (p->flags & SWP_SHOWWINDOW))) {
@@ -1851,6 +1881,15 @@ static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
 {
     CWPRETSTRUCT *m = (CWPRETSTRUCT *)lp;
+    /* (Qt gives the window its title after showing it: caught as the title is set, or as it is shown.) */
+    if (code == HC_ACTION && hide_menus && m->hwnd != main_window
+            && (m->message == WM_SETTEXT || m->message == WM_WINDOWPOSCHANGED)
+            && manage_audience(m->hwnd)) {
+        RECT r;
+        audience_window = m->hwnd;
+        if (GetWindowRect(m->hwnd, &r) && !IS_AWAY(r.left))
+            SetWindowPos(m->hwnd, NULL, AUDIENCE_AWAY_X, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGED && fit_area[2] > 0 && frameless_popup(m->hwnd)
             && !(((WINDOWPOS *)m->lParam)->flags & SWP_HIDEWINDOW)) {
         RECT r;
@@ -4047,6 +4086,14 @@ static void run(const char *cmd)
            rewritten (for checking, after a Studio update, that the hook still fires). */
         emit("{\"ok\":%s,\"calls\":%ld,\"hits\":%ld}\n", g_assist_target ? "true" : "false",
              (long)g_assist_calls, (long)g_assist_hits);
+    } else if (!strcmp(cmd, "audience") || !strcmp(cmd, "audience close")) {
+        /* audience: Studio's Manage Audience while it is up (kept away, manage_audience), else 0: {"hwnd":H}. Past the
+           X screen, X has no window for it to be found by. audience close: closed now, as its x would (the app's page
+           was closed). Closed as soon as it was up, Studio skipped the Team Create reload that follows Publish As. */
+        HWND w = audience_window;
+        if (w && !(IsWindow(w) && IsWindowVisible(w))) audience_window = w = NULL;
+        if (w && cmd[8]) PostMessageW(w, WM_CLOSE, 0, 0);
+        emit("{\"hwnd\":%llu}\n", (unsigned long long)(uintptr_t)w);
     } else if (!strncmp(cmd, "closewin ", 9)) {
         unsigned long long id = 0;
         HWND w = sscanf(cmd + 9, "%llu", &id) == 1 ? (HWND)(uintptr_t)id : NULL;

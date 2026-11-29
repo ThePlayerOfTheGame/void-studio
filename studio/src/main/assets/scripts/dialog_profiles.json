@@ -20,7 +20,8 @@
       "match": ["Asset Configuration", "Publish Model", "Publish Package", "Convert to Package", "Publish Animation", "Upload to Roblox", "Save Selection to Roblox"],
       "mode": "tab",
       "tab_title": "Upload",
-      "fill_room": true
+      "fill_room": true,
+      "room_scale": 1.3
     },
     {
       "id": "publish_place",

@@ -65,6 +65,15 @@ class DialogProfilesTests(unittest.TestCase):
                                               profile={'mode': 'dialog', 'font_px': 18})
         self.assertEqual(cmd_dlg, 'dialogscale 42 18 1036 1728')
 
+    def test_room_scale_enlarges_the_tab_window(self):
+        info = {'hwnd': 42, 'qclass': 'QDialog'}
+        cmd = studiodialogs.scale_command(info, 300, 200, (1080, 1920), room=(600, 900, 16),
+                                          profile={'mode': 'tab', 'fill_room': True, 'room_scale': 1.2})
+        self.assertEqual(cmd, 'dialogscale 42 16 720 1080 720 1080')
+        capped = studiodialogs.scale_command(info, 300, 200, (700, 1000), room=(600, 900, 16),
+                                             profile={'mode': 'tab', 'room_scale': 1.2})
+        self.assertEqual(capped, 'dialogscale 42 16 672 920 672 920')
+
     def test_studiolog_preserves_qaction_arguments(self):
         src = (SCRIPTS / 'studiolog.py').read_text(encoding='utf-8')
         self.assertIn('(?:pluginui|menu|export|tabs|qaction)', src)

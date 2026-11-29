@@ -1987,6 +1987,7 @@ public final class MobileOverlay {
         String panel = null;
         String dialogInfo = null, sel = null, snapLine = null, people = null;
         boolean published = false, pluginsLoading = false, scriptSelected = false, reopening = false;
+        String caption = null;
         String tabs = null;
         int[] tool = null;
         int aeBorder = 0;
@@ -2026,6 +2027,10 @@ public final class MobileOverlay {
             }
             if (line.startsWith("snap ")) {
                 snapLine = line.substring(5).trim();
+                continue;
+            }
+            if (line.startsWith("caption ")) {   // the place's name in Studio's title (fill.py PLACE_CAPTION)
+                caption = line.substring(8).trim().replaceAll("(?i)\\.rbxlx?$", "");
                 continue;
             }
             if (line.equals("reopening 1")) {   // a place is opening behind Studio's start page (fill.py REOPEN)
@@ -2626,6 +2631,20 @@ public final class MobileOverlay {
             }
             if (opening != null)
                 placeName = opening;
+            else if (caption != null && !caption.isEmpty() && !home && uiReady)
+                placeName = caption;   // Studio's own name for the open place (renamed by Publish As)
+            if (home)
+                placeLeft = true;
+            else if (uiReady && caption != null && !caption.isEmpty()) {
+                if (lastPlaceCaption != null && (placeLeft || !caption.equals(lastPlaceCaption))) {
+                    outputWanted = null;   // the band and the tabs' panels placed again (syncOutputDock, syncToolWindow)
+                    toolShown = null;
+                    toolRects.clear();
+                    toolRechecked.clear();
+                }
+                lastPlaceCaption = caption;
+                placeLeft = false;
+            }
             // The bars follow the editor/play state (play swaps undo/redo for Client/Server and Stop).
             updateChrome(activity);
         }
@@ -5188,6 +5207,11 @@ public final class MobileOverlay {
     private static volatile int[] outputRegions;
     private static volatile int aeBorderX;
     private static volatile String outputWanted;
+    /** The place last seen up (fill.py "caption"), and whether Studio's start page came between: either way another
+     *  place is up in the same Studio (File > New, the Team Create reload after Publish), and Studio has moved its
+     *  panels for it. The band's Output stayed black: the same band size asked nothing again (outputWanted). */
+    private static String lastPlaceCaption;
+    private static boolean placeLeft;
     private static boolean outputRegion, outputDockMade, outputDragging;
     private static final java.util.Set<String> outputRechecked = new java.util.HashSet<>();
     private static SplitHandle outputHandle;

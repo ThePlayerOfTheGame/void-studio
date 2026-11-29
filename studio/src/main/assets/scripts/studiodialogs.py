@@ -113,7 +113,7 @@ def scale_command(info, w, h, screen, room=None, profile=None):
     """"dialogscale HWND PX MAXW MAXH [W H]" for a dialog read through Qt, or None. A large one (LARGE_DIALOG)
     is made ROOM's size (W, H, PX: the app's area's shape on the X screen and the font that reads there); a small
     one gets its font made larger by as much as it is narrower than nine tenths of the screen (at most 2.5 times),
-    the dialog kept on it. PROFILE (from dialog_profiles.json) can override mode/fill_room/scale/font_px/width/height."""
+    the dialog kept on it. PROFILE (from dialog_profiles.json) can override mode/fill_room/scale/font_px/width/height/room_scale."""
     if not info or not info.get('hwnd') or not screen or w <= 0:
         return None
     if info.get('tab') == 'assistant':
@@ -129,6 +129,13 @@ def scale_command(info, w, h, screen, room=None, profile=None):
         return 'dialogscale %d %d %d %d %d %d' % (info['hwnd'], px, pw, ph, pw, ph)
     if room and not message and (fill_room or (prof_mode != 'dialog' and (w * h >= LARGE_DIALOG or info.get('settings')))):
         rw, rh, px = room
+        if profile and profile.get('room_scale'):
+            # A Luau panel that lays its text out for a wider window (Qt's font does nothing to it): the room's shape,
+            # larger by ROOM_SCALE in Studio's pixels, so the app shows it that much smaller. Upload's "You can add
+            # additional media..." line ran off both sides of its column at the room's own size and still did at 1.2
+            # (POCO, 2026-11-29). The height stops at the X screen's, so a tall room leaves a strip under the window.
+            k = float(profile['room_scale'])
+            rw, rh = min(int(sw * 0.96), round(rw * k)), min(int(sh * 0.92), round(rh * k))
         if profile and profile.get('font_px'):
             px = int(profile['font_px'])
         elif profile and profile.get('scale'):

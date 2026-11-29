@@ -61,9 +61,11 @@
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- File > Experience Settings / Avatar Settings / Manage Audience in mobile mode. -->
+        <!-- In Studio's task (MainActivity's affinity): closed, it went back to the home screen's task instead. -->
         <activity
             android:name=".settings.CreatorHubActivity"
             android:exported="false"
+            android:taskAffinity=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar" />
         <activity

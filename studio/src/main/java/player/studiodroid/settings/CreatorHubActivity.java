@@ -318,6 +318,10 @@ public class CreatorHubActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        // Studio's own Manage Audience, kept out of sight meanwhile, closed with this page: as its x would, which is
+        // when Studio goes on to its Team Create reload after Publish As (studiomenu.dll "audience close").
+        if (isFinishing())
+            new Thread(() -> player.studiodroid.overlay.PluginMenus.ask("audience close"), "audience close").start();
         if (web != null) {
             web.destroy();
             web = null;

@@ -87,6 +87,9 @@ class StudioLog:
             events.append(b'placeopen')
         # The experience the place belongs to (a Publish As names its new one): for Studio's Manage Audience, which
         # the app shows in its own WebView (fill.py check_manage_audience).
+        # Studio's Manage Audience panel being made (its PublishPlaceAs widget): fill.py asks studiomenu.dll for it.
+        if b'rbxm_PublishStatus' in data:
+            events.append(b'audiencepanel')
         universes = [u for m in re.finditer(rb'dstUniverse=(\d+)|universeid: (\d+)', data)
                      for u in m.groups() if u and int(u)]
         if universes:

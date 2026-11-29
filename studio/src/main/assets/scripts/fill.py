@@ -62,6 +62,11 @@ REOPEN_WAIT = 120.0
 # The place's experience (studiolog "universe N") and the Manage Audience windows already handed to the app.
 UNIVERSE = [0]
 AUDIENCE_SEEN = set()
+# When studiomenu.dll is next asked for a Manage Audience window it keeps away (check_audience_window): at once after
+# the log shows the panel made, else every AUDIENCE_EVERY s.
+AUDIENCE_CHECK = [0.0]
+AUDIENCE_EVERY = 5.0
+AUDIENCE_SHOWN = [0]   # the window whose page the app was asked for (once each)
 
 MODE = '/tmp/studio-droid-mode'
 THEME = '/tmp/studio-droid-theme'
@@ -292,7 +297,7 @@ def is_dialog(w, main):
             and w.w >= 200 and w.h >= 90 and (not w.popup or band_popup(w)) and w.x > -10000
             and not floating_panel(w, main)
             and not script_window(w) and not strip_window(w, main) and not (SETTINGS['away'] and w.id == SETTINGS['id'])
-            and w.id not in FILE_DIALOGS and w.id not in JOB_DIALOGS)
+            and w.id not in FILE_DIALOGS and w.id not in JOB_DIALOGS and w.id not in AUDIENCE_SEEN)
 
 
 # Win32 file dialogs Studio or a plugin opened by itself (the Terrain Editor's Import, StudioService:PromptImportFiles):
@@ -340,8 +345,9 @@ def check_file_dialogs(tree, main):
 
 def check_manage_audience(tree):
     """Studio's Manage Audience (its PublishPlaceAs plugin, after Publish As) is a WebView2 page, which can't run here:
-    it showed "Publish status could not be loaded". Closed, and the same Creator Hub page opened in the app's
-    Android WebView (CreatorHubActivity) for the place's experience."""
+    it showed "Publish status could not be loaded". The same Creator Hub page opened in the app's Android WebView
+    (CreatorHubActivity) for the place's experience, and Studio's kept out of sight until the app's page closes it
+    ("audience close"). A fallback: studiomenu.dll keeps it away past the X screen first (check_audience_window)."""
     live = {w.id for w in tree if w.viewable}
     AUDIENCE_SEEN.intersection_update(live)
     if not UNIVERSE[0] or PLAY or TESTING:
@@ -349,13 +355,35 @@ def check_manage_audience(tree):
     for w in tree:
         if w.id in AUDIENCE_SEEN or not w.viewable or (w.name or '').strip() != 'Manage Audience':
             continue
-        AUDIENCE_SEEN.add(w.id)
+        AUDIENCE_SEEN.add(w.id)   # (not a dialog to show: is_dialog)
+        # Out of sight through X at once: it was drawn over the place for ~1.5 s otherwise (POCO, 2026-11-29).
+        try:
+            display().move(w.id, SETTINGS_AWAY_X, w.y)
+        except Exception:
+            pass
         info = MENUS.ask('dialog %d %d %d' % (w.w, w.h, w.id), 6) or {}
-        if not info.get('hwnd'):
-            continue
-        MENUS.ask('closewin %d' % info['hwnd'], 3)
+        if info.get('hwnd') and info['hwnd'] == AUDIENCE_SHOWN[0]:
+            continue   # (asked for already: check_audience_window)
+        AUDIENCE_SHOWN[0] = info.get('hwnd') or AUDIENCE_SHOWN[0]
         print('Manage Audience: Creator Hub in the app for universe %d' % UNIVERSE[0], flush=True)
-        request('creatorhub publishing %d' % UNIVERSE[0])
+        request('creatorhub publishing %d' % UNIVERSE[0])   # (closed with the page: "audience close")
+
+
+def check_audience_window():
+    """Manage Audience as studiomenu.dll keeps it (mobile mode: away from its first show, past the X screen, where X has
+    no window for check_manage_audience): the page opened in the app (which closes Studio's with it)."""
+    now = time.monotonic()
+    if now < AUDIENCE_CHECK[0] or not UNIVERSE[0] or PLAY or TESTING:
+        return
+    AUDIENCE_CHECK[0] = now + AUDIENCE_EVERY
+    hwnd = (MENUS.ask('audience', 2) or {}).get('hwnd')
+    if not hwnd or hwnd == AUDIENCE_SHOWN[0]:
+        return
+    AUDIENCE_SHOWN[0] = hwnd
+    # Studio's window stays up (away) until the page is closed: the app closes it then ("audience close"), and Studio
+    # goes on to its Team Create reload as when its own x is pressed.
+    print('Manage Audience: Creator Hub in the app for universe %d' % UNIVERSE[0], flush=True)
+    request('creatorhub publishing %d' % UNIVERSE[0])
 
 
 def answer_picked_file(xid, path):
@@ -1044,6 +1072,9 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
             + SIGNIN_CARD
             + ('loading 1\n' if time.monotonic() - PLUGIN_LOAD[0] < PLUGIN_QUIET and not PLAY and not TESTING else '')
             + ('reopening 1\n' if reopening(page) else '')
+            # The place's name as Studio's title has it: the app's title follows a Publish As (the new experience's name)
+            # and the Team Create reload after it, where it had kept the local "Place51" (2026-11-29).
+            + ('caption %s\n' % PLACE_CAPTION[0] if page == 'place' and PLACE_CAPTION[0] else '')
             + ('settings away %s\n' % (SETTINGS['kind'] or 'studio') if SETTINGS['away'] and SETTINGS['id'] else '')
             + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
             + ('sel %s\n' % PLUGIN_STATE['sel'] if PLUGIN_STATE['sel'] and not PLAY and not TESTING else '')
@@ -3226,11 +3257,15 @@ def main():
                 REOPEN[0] = time.monotonic()
             elif what.startswith(b'universe '):
                 UNIVERSE[0] = int(what[9:])
+            elif what == b'audiencepanel':
+                AUDIENCE_CHECK[0] = 0.0   # looked for at once (check_audience_window)
             elif what in (b'ui', b'ui0'):
                 PLAY, TESTING = False, False
                 ui = what == b'ui'
             else:
                 studio_key(what.decode(errors='replace'))   # File > Save / Publish (STUDIO_KEYS)
+        if m[0] == 'mobile':
+            check_audience_window()
         SIGNIN_CARD = signin_card(tree, win)
         # The app reads Studio's menus straight from studiomenu.dll (127.0.0.1:8793); load it into this Studio.
         if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0] \

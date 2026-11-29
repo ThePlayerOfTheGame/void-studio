@@ -38,6 +38,11 @@ class PlaceReopenTests(unittest.TestCase):
                 b'[telemetryLog] universeid_fromcontext: 0\n')
         self.assertIn(b'universe 10779887707', self.poll(line))
 
+    def test_manage_audience_panel_is_reported(self):
+        line = (b'2026-11-29T23:17:03.773Z,65.7,002c,6,Warning [FLog::StudioPluginRelay] PluginQWidgetRelay::onResizeEvent: '
+                b'edit_builtin_PublishPlaceAs.rbxm_PublishStatus - Failed Empty\n')
+        self.assertIn(b'audiencepanel', self.poll(line))
+
     def test_zero_universe_is_ignored(self):
         self.assertFalse([e for e in self.poll(b'[telemetryLog] universeid: 0\n') if e.startswith(b'universe')])
 
