@@ -5126,7 +5126,13 @@ public final class MobileOverlay {
         int minOut = dp(activity, 130);
         boolean clientTest = (playReady || playStarting) && chromeClient;
         int minTop = dp(activity, 140) + (!clientTest && tabStrip != null ? dp(activity, STRIP_DP) : 0);
-        if (area.height() <= minOut + minTop) return Math.max(0, area.height() / 3);
+        if (area.height() <= minOut + minTop) {
+            // A short room (the phone turned): a fixed third ignored the panel's own height and the divider's drags,
+            // so the Animation Editor got ~65 px of tracks and Output one line (POCO landscape, 2026-11-29). The
+            // panel's share then, the view kept at least 100 dp.
+            int h = Math.round(area.height() * outputFrac(activity));
+            return Math.max(Math.min(dp(activity, 80), area.height() / 3), Math.min(area.height() - dp(activity, 100), h));
+        }
         int h = Math.round(area.height() * outputFrac(activity));
         return Math.max(minOut, Math.min(area.height() - minTop, h));
     }

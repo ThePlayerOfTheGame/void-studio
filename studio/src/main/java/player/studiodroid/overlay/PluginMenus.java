@@ -799,19 +799,27 @@ public final class PluginMenus {
         scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
         int naturalH = scroll.getMeasuredHeight();
+        // Cut short (a tall menu on a turned phone): the half row at the edge read as clipped, not as a list that
+        // scrolls. Its scrollbar and a fade at the cut show there is more (POCO landscape, 2026-11-29).
+        Runnable scrolls = () -> {
+            scroll.setVerticalScrollBarEnabled(true);
+            scroll.setScrollbarFadingEnabled(false);
+            scroll.setVerticalFadingEdgeEnabled(true);
+            scroll.setFadingEdgeLength(qpx(activity, 28));
+        };
         if (anchor != null && anchor.isAttachedToWindow()) {
-            if (naturalH > maxHeight) popup.setHeight(maxHeight);
+            if (naturalH > maxHeight) { popup.setHeight(maxHeight); scrolls.run(); }
             popup.showAsDropDown(anchor, 0, 0);
         } else if (at != null) {
             int[] xyh = fit(activity, root, at, width, naturalH, maxHeight);
-            if (xyh[2] < naturalH) popup.setHeight(xyh[2]);
+            if (xyh[2] < naturalH) { popup.setHeight(xyh[2]); scrolls.run(); }
             lastPopupRect = new int[] {xyh[0], xyh[1], width, xyh[2]};
             popup.setClippingEnabled(false);   // placed already, fully on the screen
             if (android.os.Build.VERSION.SDK_INT >= 29) popup.setIsLaidOutInScreen(true);
             popup.showAtLocation(root, Gravity.NO_GRAVITY, xyh[0], xyh[1]);
         } else {
             lastPopupRect = null;
-            if (naturalH > maxHeight) popup.setHeight(maxHeight);
+            if (naturalH > maxHeight) { popup.setHeight(maxHeight); scrolls.run(); }
             popup.showAtLocation(root, Gravity.CENTER, 0, 0);
         }
     }
