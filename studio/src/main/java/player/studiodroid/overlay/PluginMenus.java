@@ -366,6 +366,10 @@ public final class PluginMenus {
             MobileOverlay.togglePanelTab(activity, "plugins");
             return;
         }
+        if (toolbar == null && "Plugins Folder".equals(clean(button))) {   // (Studio's opens Wine's file browser)
+            activity.runOnUiThread(() -> PluginsFolder.show(activity));
+            return;
+        }
         // A panel the button opens stays open (the touch plugin hides other plugins' panels in mobile mode).
         MobileOverlay.sendCommand(activity, "pluginpress");
         // The button's action triggered (studiomenu.dll pluginpress), no menu opened, when the DLL read it.

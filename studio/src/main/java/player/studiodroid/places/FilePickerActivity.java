@@ -172,7 +172,7 @@ public class FilePickerActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, result);
         String action = getIntent().getStringExtra(EXTRA_ACTION);
         boolean inPlace = "export".equals(action) || "import".equals(action) || "importmodel".equals(action)
-                || "autosaves".equals(action) || "dialogfile".equals(action)   // (cancelled from the open place: back to it)
+                || "autosaves".equals(action) || "dialogfile".equals(action) || "addplugin".equals(action)   // (cancelled from the open place: back to it)
                 || getIntent().getBooleanExtra(EXTRA_FROM_PLACE, false);
         String dialog = getIntent().getStringExtra(EXTRA_DIALOG);
         boolean dialogFile = "dialogfile".equals(action) && dialog != null && dialog.matches("\\d{1,20}");
@@ -216,6 +216,18 @@ public class FilePickerActivity extends Activity {
                 runOnUiThread(() -> {
                     if (path == null)
                         android.widget.Toast.makeText(getApplicationContext(), "Couldn't open the file", android.widget.Toast.LENGTH_LONG).show();
+                    if (!isDestroyed()) backToStudio();
+                });
+            });
+            return;
+        }
+        if ("addplugin".equals(action)) {   // Plugins > Plugins Folder (PluginsFolder)
+            copier.execute(() -> {
+                String added = addPlugin(uri);
+                runOnUiThread(() -> {
+                    android.widget.Toast.makeText(getApplicationContext(), added != null ? "Added " + added
+                            + ". Studio loads it the next time it opens a place." : "That isn't a plugin file (.rbxm, .rbxmx or .lua)",
+                            android.widget.Toast.LENGTH_LONG).show();
                     if (!isDestroyed()) backToStudio();
                 });
             });
@@ -327,6 +339,32 @@ public class FilePickerActivity extends Activity {
             return "/root/imports/" + target.getName();
         } catch (Exception e) {
             Log.e(TAG, "cannot import selected file", e);
+            return null;
+        }
+    }
+
+    /** Copies a picked plugin file into Studio's Plugins folder under its own name; that name, or null. */
+    private String addPlugin(Uri uri) {
+        try {
+            String name = displayName(uri).replaceAll("[\\\\/:*?\"<>|]", "_");
+            if (!player.studiodroid.overlay.PluginsFolder.isPlugin(name) || name.startsWith("StudioDroid"))
+                return null;
+            File dir = player.studiodroid.overlay.PluginsFolder.folder(this);
+            if (!dir.mkdirs() && !dir.isDirectory())
+                throw new IllegalStateException("cannot create the Plugins folder");
+            File part = new File(dir, "." + name + ".part");
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 FileOutputStream out = new FileOutputStream(part)) {
+                if (in == null)
+                    throw new IllegalStateException("the selected file could not be opened");
+                copy(in, out);
+            }
+            // (Renamed into place whole: Studio would load a half-written file.)
+            if (!part.renameTo(new File(dir, name)))
+                throw new IllegalStateException("cannot move the plugin into place");
+            return name;
+        } catch (Exception e) {
+            Log.e(TAG, "cannot add the plugin", e);
             return null;
         }
     }
