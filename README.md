@@ -57,6 +57,11 @@ layout or use the full desktop window. No root needed.
     is still being made shows Studio's own three-square loading mark instead of a black screen.
   - **Animator add-on:** Moon Animator 2 and Eclipse Animator are laid out for a phone, with the
     timeline along the top and touch buttons for play, frame steps, increments and move/rotate.
+  - **Studio Build Suite add-on:** when SBS is open, its toolbar gets finger-sized buttons, sits
+    below the tab strip, and can collapse to a small tab or scroll when the screen is short. The
+    plugin itself is not changed, and its layout is restored when you leave mobile mode.
+  - **Native Beta Features:** Studio's Beta Features window is shown as a phone-sized tab with
+    search, filters, the Auto-Enable switch, and Save/Cancel that go through Studio.
   - **Desktop mode:** the complete Studio window, for a mouse and keyboard or a larger screen.
 - **Keeps your sign-in and places through updates** to Studio, Wine or the app.
 - **Opens local places offline.** While online it caches what your local places use; without a
