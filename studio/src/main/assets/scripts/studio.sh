@@ -443,6 +443,16 @@ install_animators() {
     cmp -s "$src" "$dir/StudioDroidAnimators.lua" 2>/dev/null || cp -f "$src" "$dir/StudioDroidAnimators.lua"
 }
 
+# Studio Build Suite (SBS) laid out for the phone in mobile mode (StudioDroidSBS.luau: scaled toolbar,
+# anchored below the tab strip, with collapse/expand and scroll controls). Does nothing until SBS is open.
+install_sbs() {
+    local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
+    local src=/opt/studio-droid/scripts/StudioDroidSBS.luau
+    [ -f "$src" ] || return 0
+    mkdir -p "$dir"
+    cmp -s "$src" "$dir/StudioDroidSBS.lua" 2>/dev/null || cp -f "$src" "$dir/StudioDroidSBS.lua"
+}
+
 # Classic (2019-2021) Studio icons for the app's bars and the touch plugin, recovered by content
 # from the installed RobloxStudioBeta.exe (classic_icons.py; nothing of Roblox's ships with the app).
 # /root/classic-icons is read by the app; the copy in Studio's content folder is the plugin's
@@ -735,6 +745,7 @@ run)
     mark "classic icons"
     install_touch
     install_animators
+    install_sbs
     mark "touch plugin"
     start_fill
     mark "fill watchers"

@@ -140,6 +140,8 @@ static ActionMenuFn qt_widget_action_default;             /* QWidgetAction::defa
 static ActionsFn qt_widget_action_created;                /* QWidgetAction::createdWidgets() const -> QList<QWidget *> */
 static ActionTextFn qt_button_text, qt_label_text;        /* QAbstractButton::text(), QLabel::text() */
 static ActionBoolFn qt_button_checkable, qt_button_checked, qt_widget_enabled;
+static void (*qt_button_click)(void *);                   /* QAbstractButton::click() */
+static void *(*qt_table_cell_widget)(const void *, int, int); /* QTableWidget::cellWidget(int, int) const */
 /* QMenu::aboutToShow(), the signal: Studio fills its Plugins menu (and each toolbar's) only from it, when the menu
    opens. Emitted here, the menu is filled without being shown. */
 typedef void (*MenuSignalFn)(void *);
@@ -2067,6 +2069,86 @@ static void settings_layout(void *dialog, int px, int w, int h)
     if (qt_set_column_width) qt_set_column_width(tree, 0, wide ? w * 3 / 8 : w / 2);
 }
 
+/* ---- Native Android Beta Features tab bridge ("betalist", "betasave", "betacancel").
+   Reads Studio's live BetaFeaturesDialog (QTableWidget + Auto-Enable toggle + Save/Cancel buttons) so Void Studio
+   can show a clean, searchable, native Android Beta Features tab with zero clipping, then apply changes and click
+   Studio's own Save/Cancel buttons. */
+typedef struct { HWND hwnd; void *dialog; } BetaFound;
+static BOOL CALLBACK beta_enum_cb(HWND h, LPARAM lp)
+{
+    BetaFound *out_f = (BetaFound *)lp;
+    if (h == main_window || !IsWindow(h)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    void *w = qt_find ? qt_find((uintptr_t)h) : NULL;
+    if (!w || !qt_class_name) return TRUE;
+    const void *meta = ((const void *(*)(const void *))((*(void ***)w)[0]))(w);
+    if (meta && !strcmp(qt_class_name(meta), "BetaFeaturesDialog")) {
+        out_f->hwnd = h;
+        out_f->dialog = w;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+typedef struct { void *table, *auto_btn, *save_btn, *cancel_btn; } BetaParts;
+static BetaParts beta_find_parts(void *dialog)
+{
+    BetaParts p = {0};
+    if (!dialog || !qt_find_children || !qt_widget_meta || !qt_class_name || !qt_from_utf8) return p;
+    void *name = NULL;
+    qt_from_utf8(&name, "", 0);
+    struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
+    qt_find_children(dialog, &name, qt_widget_meta, &list, 1);
+    qt_string_dtor(&name);
+    for (int k = list->begin; k < list->end; k++) {
+        void *o = list->array[k];
+        const void *meta = ((const void *(*)(const void *))((*(void ***)o)[0]))(o);
+        const char *c = meta ? qt_class_name(meta) : "";
+        if (!strcmp(c, "QTableWidget") && !p.table) {
+            p.table = o;
+        } else if (!strcmp(c, "QPushButton") && qt_button_text) {
+            void *t = NULL;
+            qt_button_text(o, &t);
+            const unsigned short *u = qt_utf16(&t);
+            char txt[64] = "";
+            if (u && *u) WideCharToMultiByte(CP_UTF8, 0, (const WCHAR *)u, -1, txt, sizeof txt, NULL, NULL);
+            qt_string_dtor(&t);
+            if (!strcmp(txt, "Save") || !strcmp(txt, "&Save")) p.save_btn = o;
+            else if (!strcmp(txt, "Cancel") || !strcmp(txt, "&Cancel")) p.cancel_btn = o;
+            else if (!txt[0] && !p.table && !p.auto_btn && qt_button_checkable && qt_button_checkable(o)) p.auto_btn = o;
+        }
+    }
+    list_release(list);
+    return p;
+}
+
+static void *beta_cell_child(void *cell, int want_cb)
+{
+    if (!cell || !qt_class_name) return NULL;
+    const void *meta = ((const void *(*)(const void *))((*(void ***)cell)[0]))(cell);
+    const char *c = meta ? qt_class_name(meta) : "";
+    if (want_cb && !strcmp(c, "QCheckBox")) return cell;
+    if (!want_cb && (!strcmp(c, "QLabel") || !strcmp(c, "ClickableLabel"))) return cell;
+    if (!qt_find_children || !qt_widget_meta || !qt_from_utf8) return NULL;
+    void *name = NULL;
+    qt_from_utf8(&name, "", 0);
+    struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
+    qt_find_children(cell, &name, qt_widget_meta, &list, 1);
+    qt_string_dtor(&name);
+    void *found = NULL;
+    for (int k = list->begin; k < list->end && !found; k++) {
+        void *o = list->array[k];
+        const void *om = ((const void *(*)(const void *))((*(void ***)o)[0]))(o);
+        const char *oc = om ? qt_class_name(om) : "";
+        if (want_cb && !strcmp(oc, "QCheckBox")) found = o;
+        else if (!want_cb && (!strcmp(oc, "QLabel") || !strcmp(oc, "ClickableLabel"))) found = o;
+    }
+    list_release(list);
+    return found;
+}
+
 /* Runs on Studio's UI thread. */
 /* ---- Frame cap ("framecap N"): Void Studio's low-battery cap (the app's Settings).
    Studio draws through DXVK's DXGI swap chain. Its Present and Present1 are hooked in the vtables of DXVK's
@@ -3983,6 +4065,76 @@ static void run(const char *cmd)
             ok = SetWindowPos(h, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) && GetWindowRect(h, &r);
         emit("{\"ok\":%s,\"rect\":[%ld,%ld,%ld,%ld]}\n", ok ? "true" : "false", r.left, r.top, r.right - r.left,
              r.bottom - r.top);
+    } else if (!strcmp(cmd, "betalist")) {
+        BetaFound bf = {0};
+        EnumWindows(beta_enum_cb, (LPARAM)&bf);
+        BetaParts bp = beta_find_parts(bf.dialog);
+        if (!bf.dialog || !bp.table || !qt_table_rows || !qt_table_cell_widget || !qt_label_text || !qt_button_checked) {
+            emit("{\"ok\":false}\n");
+        } else {
+            int auto_on = bp.auto_btn && qt_button_checked(bp.auto_btn) ? 1 : 0;
+            int rows = qt_table_rows(bp.table);
+            emit("{\"ok\":true,\"hwnd\":%llu,\"auto\":%s,\"hasAuto\":%s,\"items\":[",
+                 (unsigned long long)(uintptr_t)bf.hwnd, auto_on ? "true" : "false", bp.auto_btn ? "true" : "false");
+            int emitted = 0;
+            for (int r = 0; r < rows; r++) {
+                void *cb = beta_cell_child(qt_table_cell_widget(bp.table, r, 0), 1);
+                void *nl = beta_cell_child(qt_table_cell_widget(bp.table, r, 1), 0);
+                void *dl = beta_cell_child(qt_table_cell_widget(bp.table, r, 2), 0);
+                if (!cb || !nl) continue;
+                void *ns = NULL, *ds = NULL;
+                qt_label_text(nl, &ns);
+                if (dl) qt_label_text(dl, &ds);
+                emit("%s{\"i\":%d,\"on\":%s,\"name\":", emitted++ ? "," : "", r,
+                     qt_button_checked(cb) ? "true" : "false");
+                emit_utf16(qt_utf16(&ns));
+                emit(",\"desc\":");
+                emit_utf16(ds ? qt_utf16(&ds) : NULL);
+                emit("}");
+                qt_string_dtor(&ns);
+                if (ds) qt_string_dtor(&ds);
+            }
+            emit("]}\n");
+        }
+    } else if (!strncmp(cmd, "betasave ", 9)) {
+        /* betasave AUTO_TOGGLE [CSV_ROW_INDICES]: clicks toggled checkboxes, optional Auto-Enable toggle, then Save. */
+        BetaFound bf = {0};
+        EnumWindows(beta_enum_cb, (LPARAM)&bf);
+        BetaParts bp = beta_find_parts(bf.dialog);
+        if (!bf.dialog || !bp.table || !bp.save_btn || !qt_table_rows || !qt_table_cell_widget || !qt_button_click) {
+            emit("{\"ok\":false}\n");
+        } else {
+            int auto_toggle = 0, toggled = 0, rows = qt_table_rows(bp.table);
+            const char *p = cmd + 9;
+            auto_toggle = (*p == '1');
+            while (*p && *p != ' ') p++;
+            while (*p == ' ') p++;
+            if (auto_toggle && bp.auto_btn) qt_button_click(bp.auto_btn);
+            while (*p) {
+                char *end = NULL;
+                long idx = strtol(p, &end, 10);
+                if (end == p) break;
+                if (idx >= 0 && idx < rows) {
+                    void *cb = beta_cell_child(qt_table_cell_widget(bp.table, (int)idx, 0), 1);
+                    if (cb) { qt_button_click(cb); toggled++; }
+                }
+                p = *end == ',' ? end + 1 : end;
+            }
+            qt_button_click(bp.save_btn);
+            emit("{\"ok\":true,\"toggled\":%d}\n", toggled);
+        }
+    } else if (!strcmp(cmd, "betacancel")) {
+        BetaFound bf = {0};
+        EnumWindows(beta_enum_cb, (LPARAM)&bf);
+        BetaParts bp = beta_find_parts(bf.dialog);
+        int ok = 0;
+        if (bp.cancel_btn && qt_button_click) {
+            qt_button_click(bp.cancel_btn);
+            ok = 1;
+        } else if (bf.hwnd && IsWindow(bf.hwnd)) {
+            ok = PostMessageW(bf.hwnd, WM_CLOSE, 0, 0) != 0;
+        }
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
     } else {
         emit("{}\n");
     }
@@ -4221,6 +4373,8 @@ static int resolve(void)
     qt_splitter_orient = (SetIntFn)(void *)GetProcAddress(widgets, "?setOrientation@QSplitter@@QEAAXW4Orientation@Qt@@@Z");
     qt_table_vheader = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?verticalHeader@QTableView@@QEBAPEAVQHeaderView@@XZ");
     qt_table_rows = (int (*)(const void *))(void *)GetProcAddress(widgets, "?rowCount@QTableWidget@@QEBAHXZ");
+    qt_table_cell_widget = (void *(*)(const void *, int, int))(void *)GetProcAddress(widgets, "?cellWidget@QTableWidget@@QEBAPEAVQWidget@@HH@Z");
+    qt_button_click = (void (*)(void *))(void *)GetProcAddress(widgets, "?click@QAbstractButton@@QEAAXXZ");
     qt_default_section = (SetIntFn)(void *)GetProcAddress(widgets, "?setDefaultSectionSize@QHeaderView@@QEAAXH@Z");
     qt_tree_header = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?header@QTreeView@@QEBAPEAVQHeaderView@@XZ");
     qt_section_mode = (void (*)(void *, int, int))(void *)GetProcAddress(widgets,

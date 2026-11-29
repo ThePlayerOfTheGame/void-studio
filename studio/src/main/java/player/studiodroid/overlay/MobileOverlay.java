@@ -176,7 +176,7 @@ public final class MobileOverlay {
     /** A Luau panel Studio can make again well after it first appears (its plugin still loading). */
     private static boolean slowPanel(String tab) {
         return "toolbox".equals(tab) || "assets".equals(tab) || "assistant".equals(tab) || "comments".equals(tab)
-                || "plugins".equals(tab);
+                || "plugins".equals(tab) || "animation".equals(tab);
     }
     private static final java.util.concurrent.ExecutorService TOOL_WINDOWS =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -359,6 +359,7 @@ public final class MobileOverlay {
         settingsWant = null;
         settingsShown = settingsWaiting = settingsAway = false;
         settingsKind = null;
+        BetaFeaturesTab.reset();
         settingsClosingUntil = 0;
         settingsLeaving = false;
         tabTapped = null;
@@ -731,6 +732,9 @@ public final class MobileOverlay {
         dockPreview = null;
         panelLoading = null;
         panelLoadingAt = null;
+        dockLoading = null;
+        dockLoadingAt = null;
+        BetaFeaturesTab.reset();
         ribbonCells.clear();
         imeWatched = false;
         controls.detach();
@@ -1428,7 +1432,7 @@ public final class MobileOverlay {
                 // front: over the first ninety seconds.
                 final String tabNow = chromeTab;
                 if (crop != null && slowPanel(tabNow) && toolSlowChecked.add(key)) {
-                    for (int delay : new int[] {6000, 15000, 30000, 50000, 80000}) handler.postDelayed(() -> {
+                    for (int delay : new int[] {3000, 7000, 15000, 30000, 50000, 80000}) handler.postDelayed(() -> {
                         if (tabNow.equals(chromeTab) && (key.equals(toolWanted) || ("recheck " + key).equals(toolWanted))) {
                             toolWanted = "recheck " + key;
                             syncToolWindow(activity);
@@ -1436,16 +1440,14 @@ public final class MobileOverlay {
                     }, delay);
                 }
                 if (crop == null && toolRetries > 0) {
-                    // Asked again a second later (only while this panel is still the one wanted).
+                    // Asked again shortly (only while this panel is still the one wanted). Avoid spamming
+                    // reopenStudioPanel on the first two quick polls while Studio's Luau plugin is still loading.
                     toolRetries--;
-                    // Not up at all: opened again first. Studio can have closed it meanwhile (fill.py closes these
-                    // panels once as a place opens when Studio brought them back from its saved layout; tapped just
-                    // before that, the button found it open and left it, and the tab stayed black).
-                    reopenStudioPanel(chromeTab);
+                    if (toolRetries <= 10) reopenStudioPanel(chromeTab);
                     toolWanted = "retry " + key;
                     handler.postDelayed(() -> {
                         if (("retry " + key).equals(toolWanted)) syncToolWindow(activity);
-                    }, 1000);
+                    }, 500);
                 }
                 if (java.util.Arrays.equals(crop, toolCrop)) {
                     if (pair) updateSplitHandle(activity);
@@ -2150,7 +2152,10 @@ public final class MobileOverlay {
             dialogCrop = null;
             dialogInfo = null;
         }
-        if (!settingsRead && !waiting && !settingsBehind) settingsKind = null;   // (kept while its tab is coming back)
+        if (!settingsRead && !waiting && !settingsBehind) {
+            if ("Beta Features".equals(settingsKind)) BetaFeaturesTab.reset();
+            settingsKind = null;   // (kept while its tab is coming back)
+        }
         boolean wasFront = settingsFront();
         settingsShown = settingsRead;
         settingsWaiting = waiting;
@@ -2272,6 +2277,24 @@ public final class MobileOverlay {
         }
         ScriptEditor.show(activity, root, nativeEditor ? scriptArea : null);
         ScriptEditor.showSwitch(activity, root, APP_SCRIPT_EDITOR && !nativeEditor ? scriptArea : null);
+        // Native Android Beta Features tab over Studio's BetaFeaturesDialog (searchable stacked cards, zero clipping).
+        boolean betaDialog = dialogInfo != null && dialogInfo.contains("\"BetaFeaturesDialog\"");
+        boolean betaFront = enabled && !signingIn && ((settingsFront() && "Beta Features".equals(settingsKind)) || betaDialog);
+        if (root != null) {
+            if (betaFront) {
+                int[] at = new int[2], rootAt = new int[2];
+                view.getLocationInWindow(at);
+                root.getLocationInWindow(rootAt);
+                Rect ba = new Rect(view.getAvailableRect());
+                ba.bottom += bottomToolsShown ? dp(activity, TOOLS_DP) : toolsBand(activity);
+                int bTop = belowStrip(view, ba.top + (tabStrip != null ? dp(activity, STRIP_DP) : 0));
+                BetaFeaturesTab.sync(activity, root, true, !Boolean.FALSE.equals(themeDark),
+                        at[0] - rootAt[0] + ba.left, at[1] - rootAt[1] + bTop,
+                        ba.width(), Math.max(1, ba.bottom - bTop), () -> closeSettings(activity));
+            } else {
+                BetaFeaturesTab.sync(activity, root, false, !Boolean.FALSE.equals(themeDark), 0, 0, 0, 0, null);
+            }
+        }
         int[] panelWindow = isPanelTab(chromeTab) ? toolCrop : null;   // a panel's tab over whatever Studio shows
         // A panel's tab whose panel Studio is still making: Studio's loading mark in its place, not the place or black.
         showPanelLoading(activity, view, ((isPanelTab(chromeTab) && toolCrop == null && pluginPanel == null)
@@ -3938,6 +3961,7 @@ public final class MobileOverlay {
     /** Studio Settings closed with its own Close button (fill.py "settings close": back on the screen if it was
      * behind another tab, then its Close clicked). */
     private static void closeSettings(MainActivity activity) {
+        BetaFeaturesTab.reset();
         settingsClosingUntil = android.os.SystemClock.uptimeMillis() + SETTINGS_MASK_MS;
         settingsWant = null;
         settingsShown = settingsWaiting = settingsAway = false;
@@ -4419,6 +4443,7 @@ public final class MobileOverlay {
             combinedMade = false;
             toolRects.clear();
             toolWanted = null;
+            applyMode(activity);
         }
         if (paneView != null) paneView.setVisibility(View.GONE);
         if (paneEdgeHandle != null) paneEdgeHandle.setVisibility(View.GONE);
@@ -5034,6 +5059,8 @@ public final class MobileOverlay {
         Rect dst = paneDst;
         Rect oDst = outputDst;
         int[] oSrc = outputSrcCrop(outputSrc, oDst);
+        showDockLoading(activity, view, oDst, oDst != null && outputSrc == null && !dialogRegion && !settingsWaiting
+                && enabled && !signingIn);
         boolean showPane = paneOn(activity) && src != null && dst != null && !dialogRegion;
         boolean showOut = outputDockedView(activity) && oSrc != null && oDst != null && !dialogRegion;
         int[] outRegs = showOut ? outputBandRegions(activity, outputSrc, oSrc, oDst) : null;
@@ -5481,7 +5508,7 @@ public final class MobileOverlay {
                     outputWanted = null;
                     handler.postDelayed(() -> {
                         if (outputDockedView(activity)) applyCrop(activity);
-                    }, 1000);
+                    }, 400);
                     return;
                 }
                 if (rect == null) {
@@ -5489,19 +5516,22 @@ public final class MobileOverlay {
                     outputWanted = null;
                     handler.postDelayed(() -> {
                         if (outputDockedView(activity)) applyCrop(activity);
-                    }, 1000);
+                    }, 500);
                     return;
                 }
                 outputSrc = rect;
                 dockSeen.add(name);
                 if ("animation".equals(panel)) postTrackList(rect);
                 applyCrop(activity);
-                if (outputRechecked.add(key)) handler.postDelayed(() -> {
-                    if (key.equals(outputWanted) && outputDockedView(activity)) {
-                        outputWanted = null;
-                        applyCrop(activity);
-                    }
-                }, 1200);
+                if (outputRechecked.add(key)) {
+                    int[] delays = "animation".equals(panel) ? new int[] {1200, 3500, 8000} : new int[] {1200};
+                    for (int delay : delays) handler.postDelayed(() -> {
+                        if (key.equals(outputWanted) && outputDockedView(activity)) {
+                            outputWanted = null;
+                            applyCrop(activity);
+                        }
+                    }, delay);
+                }
             });
         });
     }
@@ -6642,6 +6672,55 @@ public final class MobileOverlay {
     private static StudioLoadingIndicator panelLoading;
     private static String panelLoadingAt;
     private static volatile boolean panelLoadingWanted;
+    private static StudioLoadingIndicator dockLoading;
+    private static String dockLoadingAt;
+    private static volatile boolean dockLoadingWanted;
+
+    /** Studio's three-square loading mark over the bottom docked band (e.g. Animation Editor while its Luau plugin
+     *  loads) so the band shows a clean loader instead of a black box. */
+    private static void showDockLoading(MainActivity activity, LorieView view, Rect outArea, boolean show) {
+        activity.runOnUiThread(() -> {
+            FrameLayout frame = chromeRoot(activity);
+            if (frame == null || view == null) return;
+            dockLoadingWanted = show;
+            boolean up = dockLoading != null && dockLoading.getParent() == frame && dockLoading.getVisibility() == View.VISIBLE;
+            if (!show && !up) return;
+            if (show && outArea != null && outArea.width() > 20 && outArea.height() > 20) {
+                int[] at = new int[2], base = new int[2];
+                view.getLocationInWindow(at);
+                frame.getLocationInWindow(base);
+                int x = at[0] - base[0] + outArea.left, y = at[1] - base[1] + outArea.top;
+                int w = outArea.width(), h = outArea.height();
+                if (dockLoading == null || dockLoading.getParent() != frame) {
+                    if (dockLoading != null && dockLoading.getParent() instanceof ViewGroup)
+                        ((ViewGroup) dockLoading.getParent()).removeView(dockLoading);
+                    dockLoading = new StudioLoadingIndicator(activity);
+                    dockLoading.setClickable(true);
+                    dockLoading.setElevation(dp(activity, 1));
+                    frame.addView(dockLoading, new FrameLayout.LayoutParams(w, h));
+                    dockLoadingAt = null;
+                }
+                String place = x + " " + y + " " + w + " " + h;
+                if (!place.equals(dockLoadingAt)) {
+                    dockLoadingAt = place;
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h, Gravity.TOP | Gravity.START);
+                    lp.leftMargin = x;
+                    lp.topMargin = y;
+                    dockLoading.setLayoutParams(lp);
+                }
+                boolean dark = themeDark == null || themeDark;
+                dockLoading.configure(dark, dark ? 0xFF191A1F : 0xFFF7F7F8, dp(activity, 1));
+                if (dockLoading.getVisibility() != View.VISIBLE) dockLoading.setVisibility(View.VISIBLE);
+                return;
+            }
+            if (!show && dockLoading != null) {
+                boolean gone = !outputDockedView(activity);
+                dockLoading.postDelayed(() -> {
+                    if (!dockLoadingWanted && dockLoading != null) dockLoading.setVisibility(View.GONE);
+                }, gone ? 0 : 1200);
+            }
+        });
+    }
 
     /** Studio's three-square loading mark (StudioLoadingIndicator) over the panel's room, below the tab strip, while a
      *  panel tab waits for Studio to make its panel; drawn at the scale the panel will be, as Studio draws it in it. */
@@ -7009,17 +7088,17 @@ public final class MobileOverlay {
 
     private static void openAnimationEditorNow(String name) {
         if (!openPanels.contains("animation") || !pressStudioAction("animationEditorAction")) return;
-        if (waitPanel(name, 5000, "animation") || !openPanels.contains("animation")) return;
-        // Pressed off, the plugin makes its panel (closed); pressed on again ~2 s later, it shows it. Off and on at
+        if (waitPanel(name, 2500, "animation") || !openPanels.contains("animation")) return;
+        // Pressed off, the plugin makes its panel (closed); pressed on again ~1.5 s later, it shows it. Off and on at
         // once left it checked and still without a panel (emulator, 2026-11-25).
         org.json.JSONObject r = PluginMenus.ask("qchecked animationEditorAction");
         if (r != null && r.optBoolean("checked")) {
             PluginMenus.ask("qaction animationEditorAction");
-            long until = android.os.SystemClock.uptimeMillis() + 2500;
+            long until = android.os.SystemClock.uptimeMillis() + 1500;
             while (android.os.SystemClock.uptimeMillis() < until) {
                 if (!openPanels.contains("animation")) return;
                 try {
-                    Thread.sleep(250);
+                    Thread.sleep(200);
                 } catch (InterruptedException e) {
                     return;
                 }
