@@ -54,6 +54,11 @@ AWAY_WAIT = 10.0
 # main thread, and the view stuttered through the account's installed plugins as it appeared (POCO, 2026-11-21).
 PLUGIN_LOAD = [0.0]
 PLUGIN_QUIET = 2.0
+# When Studio last started opening a place (studiolog "placeopen"). While it is still on its start page within
+# REOPEN_WAIT s the report says "reopening 1", so the app keeps the place's cover up instead of going to its place
+# picker: the Team Create reload after Publish took ~22 s on the POCO, and the app left at 5 s (2026-11-29).
+REOPEN = [0.0]
+REOPEN_WAIT = 120.0
 
 MODE = '/tmp/studio-droid-mode'
 THEME = '/tmp/studio-droid-theme'
@@ -998,6 +1003,14 @@ def signin_card(tree, win):
     return 'signin %d %d %d %d\n' % (x + (w - cw) // 2, y + strip + (h - strip - ch) // 2, cw, ch)
 
 
+def reopening(page):
+    """A place is opening while Studio still shows its start page (REOPEN); once a place is up, that is over."""
+    if page != 'home':
+        REOPEN[0] = 0.0
+        return False
+    return REOPEN[0] > 0 and time.monotonic() - REOPEN[0] < REOPEN_WAIT
+
+
 def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None):
     """The app's crop report. "ui" is the touch layout being on screen: until then, while a place is
     opening, the app keeps its loading cover instead of showing Studio's desktop UI. "play" lets the
@@ -1007,6 +1020,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
                                                                        1 if TESTING else 0)
             + SIGNIN_CARD
             + ('loading 1\n' if time.monotonic() - PLUGIN_LOAD[0] < PLUGIN_QUIET and not PLAY and not TESTING else '')
+            + ('reopening 1\n' if reopening(page) else '')
             + ('settings away %s\n' % (SETTINGS['kind'] or 'studio') if SETTINGS['away'] and SETTINGS['id'] else '')
             + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
             + ('sel %s\n' % PLUGIN_STATE['sel'] if PLUGIN_STATE['sel'] and not PLAY and not TESTING else '')
@@ -3183,6 +3197,8 @@ def main():
                 CLIENT_SURFACE[0] = None
             elif what == b'pluginload':
                 PLUGIN_LOAD[0] = time.monotonic()
+            elif what == b'placeopen':
+                REOPEN[0] = time.monotonic()
             elif what in (b'ui', b'ui0'):
                 PLAY, TESTING = False, False
                 ui = what == b'ui'

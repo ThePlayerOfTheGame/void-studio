@@ -81,6 +81,10 @@ class StudioLog:
         # account's installed plugins took 4.4 s, Moon Animator 1.4 s at once, as a place appeared on the POCO).
         if re.search(rb'plugins requested to load for gst|Running plugin |loadPlugin ', data):
             events.append(b'pluginload')
+        # A place opening in this Studio. After a publish with Team Create on, Studio closes the place and opens it
+        # again as a Team Create session; it sits on its start page for 20 s or more on a phone meanwhile.
+        if re.search(rb'team create connect \(matchmaker start\)|State: OpenPlaceInitialization', data):
+            events.append(b'placeopen')
         if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
             try:
                 if os.path.getmtime(newest) >= os.path.getmtime(SIGNIN):

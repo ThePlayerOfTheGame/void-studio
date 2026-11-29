@@ -1979,7 +1979,7 @@ public final class MobileOverlay {
         int[] behind = null;   // the place's 3D view under a dialog (fill.py "behind"), for its dimmed backdrop
         String panel = null;
         String dialogInfo = null, sel = null, snapLine = null, people = null;
-        boolean published = false, pluginsLoading = false, scriptSelected = false;
+        boolean published = false, pluginsLoading = false, scriptSelected = false, reopening = false;
         String tabs = null;
         int[] tool = null;
         int aeBorder = 0;
@@ -2019,6 +2019,10 @@ public final class MobileOverlay {
             }
             if (line.startsWith("snap ")) {
                 snapLine = line.substring(5).trim();
+                continue;
+            }
+            if (line.equals("reopening 1")) {   // a place is opening behind Studio's start page (fill.py REOPEN)
+                reopening = true;
                 continue;
             }
             if (line.equals("loading 1")) {   // Studio is loading plugins (fill.py PLUGIN_LOAD)
@@ -2621,6 +2625,11 @@ public final class MobileOverlay {
         // Studio's own UI only for a dialog someone has to answer; otherwise the cover until a place's view
         // is up. Studio's start page is never shown: while a place is opening it is covered too, otherwise
         // (a place was closed, opening failed) the place picker takes its place.
+        // Studio reopening the place by itself (the Team Create session after Publish): the same cover as an open
+        // from the place picker, not the picker. It left for the picker after 5 s on the start page, and opening the
+        // place from there restarted Studio (2026-11-29).
+        if (reopening && home && opening == null && placeName != null && !signingIn)
+            opening = placeName;
         if (opening != null && openingSince == 0)
             openingSince = System.currentTimeMillis();
         boolean loading = opening != null && System.currentTimeMillis() - openingSince < OPENING_TIMEOUT;
