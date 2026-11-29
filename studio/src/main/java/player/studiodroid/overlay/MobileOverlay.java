@@ -165,6 +165,14 @@ public final class MobileOverlay {
     private static final java.util.Map<String, int[]> toolRects = new java.util.concurrent.ConcurrentHashMap<>();
     /** Panel keys whose place has been asked again after their first answer (syncToolWindow's recheck). */
     private static final java.util.Set<String> toolRechecked = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Panels (by their key) whose slow rechecks are scheduled (syncToolWindow). */
+    private static final java.util.Set<String> toolSlowChecked = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** A Luau panel Studio can make again well after it first appears (its plugin still loading). */
+    private static boolean slowPanel(String tab) {
+        return "toolbox".equals(tab) || "assets".equals(tab) || "assistant".equals(tab) || "comments".equals(tab)
+                || "plugins".equals(tab);
+    }
     private static final java.util.concurrent.ExecutorService TOOL_WINDOWS =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private static Runnable pluginWatch;
@@ -351,6 +359,7 @@ public final class MobileOverlay {
         tabTapped = null;
         toolRects.clear();   // the last session's panel places: an empty part of the strip until the new panel is up
         toolRechecked.clear();
+        toolSlowChecked.clear();
     }
 
     /** The place's icon and creator, for the loading cover's art (from the place picker). */
@@ -672,6 +681,7 @@ public final class MobileOverlay {
         parsedDialogJson = null;
         paneRechecked.clear();
         toolRechecked.clear();
+        toolSlowChecked.clear();
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             handler.post(studioIcons::clear);
         }
@@ -1398,6 +1408,19 @@ public final class MobileOverlay {
                         syncToolWindow(activity);
                     }
                 }, 1500);
+                // Studio's heavier Luau panels (the Toolbox above all) are made again once their plugin has loaded,
+                // up to a minute after the first: a new window, never placed, and the tab stayed black for good
+                // (POCO F1, 2026-11-29; asked for again it showed at once). Placed again while the tab stays in
+                // front: over the first ninety seconds.
+                final String tabNow = chromeTab;
+                if (crop != null && slowPanel(tabNow) && toolSlowChecked.add(key)) {
+                    for (int delay : new int[] {6000, 15000, 30000, 50000, 80000}) handler.postDelayed(() -> {
+                        if (tabNow.equals(chromeTab) && (key.equals(toolWanted) || ("recheck " + key).equals(toolWanted))) {
+                            toolWanted = "recheck " + key;
+                            syncToolWindow(activity);
+                        }
+                    }, delay);
+                }
                 if (crop == null && toolRetries > 0) {
                     // Asked again a second later (only while this panel is still the one wanted).
                     toolRetries--;
@@ -3370,6 +3393,7 @@ public final class MobileOverlay {
         activity.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("panelsCombined", on).apply();
         toolRects.clear();
         toolRechecked.clear();
+        toolSlowChecked.clear();
         toolWanted = null;
         if (!on) splitPanels(activity);
     }
@@ -3379,6 +3403,7 @@ public final class MobileOverlay {
     private static void splitPanels(MainActivity activity) {
         toolRects.clear();
         toolRechecked.clear();
+        toolSlowChecked.clear();
         toolWanted = null;
         if (combinedMade) {
             combinedMade = false;
