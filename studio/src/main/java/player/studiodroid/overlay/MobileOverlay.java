@@ -4604,7 +4604,12 @@ public final class MobileOverlay {
             if (!key.equals(paneWanted)) return;
             if (!paneMade) {
                 paneMade = true;
-                combinedMade = false;
+                if (combinedMade) {
+                    // Explorer and Properties were combined in portrait: carry that state into the pane so a low
+                    // landscape pane (both == false) splits them instead of sizing a half-height combined dock.
+                    paneCombinedMade = true;
+                    combinedMade = false;
+                }
             }
             syncCombinedFlag();
             org.json.JSONObject r;

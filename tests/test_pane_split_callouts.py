@@ -19,6 +19,12 @@ class PaneTests(unittest.TestCase):
         self.assertIn('pairOpen && !both ? panelPlace(paneTab) : 0', OVERLAY)
         self.assertIn('String other = "explorer".equals(paneTab) ? "properties" : "explorer";', OVERLAY)
 
+    def test_portrait_combined_pair_splits_in_low_landscape_pane(self):
+        self.assertIn('if (combinedMade) {\n'
+                      '                    // Explorer and Properties were combined in portrait', OVERLAY)
+        self.assertIn('paneCombinedMade = true;\n'
+                      '                    combinedMade = false;', OVERLAY)
+
     def test_short_band_keeps_the_panels_share(self):
         self.assertIn('Math.min(area.height() - dp(activity, 100), h)', OVERLAY)
 
