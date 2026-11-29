@@ -644,7 +644,12 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
      *  registers the item under the cursor, optionally left-clicks to activate an unfocused floating Explorer window,
      *  then presses and releases BUTTON_RIGHT so Studio opens its context menu (which PluginMenus surfaces natively). */
     private void rightClick(LorieView view, float x, float y, boolean activateFirst) {
-        PluginMenus.recordRightClick(lastRawX, lastRawY);
+        rightClick(view, x, y, activateFirst, false);
+    }
+
+    /** EXPLORER: the menu is Explorer's, which gets the app's "Select multiple" row (ExplorerMultiSelect). */
+    private void rightClick(LorieView view, float x, float y, boolean activateFirst, boolean explorer) {
+        PluginMenus.recordRightClick(lastRawX, lastRawY, explorer);
         view.sendMouseEvent(x, y, InputStub.BUTTON_UNDEFINED, false, false);
         if (activateFirst) {
             view.sendMouseEvent(x, y, InputStub.BUTTON_LEFT, true, false);
@@ -853,17 +858,25 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                             handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_UNDEFINED, false, false), 130);
                             at = 170;
                         }
+                        // Selecting several in Explorer (ExplorerMultiSelect): the tap is a Ctrl-click, which adds the
+                        // row to Studio's selection or takes it out.
+                        final boolean ctrl = onExplorer && ExplorerMultiSelect.active();
+                        if (ctrl) handler.postDelayed(() -> view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, true), at - 5);
                         handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_LEFT, true, false), at);
                         handler.postDelayed(() -> view.sendMouseEvent(cx, cy, InputStub.BUTTON_LEFT, false, false), at + 85);
+                        if (ctrl) handler.postDelayed(() -> view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, false), at + 130);
                         // A panel's tab (Properties, Explorer, Assistant...): the keyboard only when the tap put the
                         // focus on a text field, as Studio reports it (TextFieldKeyboard).
                         TextFieldKeyboard.checkAfterTap(activity, 220);
                     }
                 } else if (scriptGesture == RIGHT_HOLD) {
                     float[] p = toX(scriptDownX, scriptDownY);
-                    boolean activate = !explorerActive;
+                    // (The activating left-click replaces a selection of several with the held row: none then,
+                    // so Group as Model etc. act on all of them. Studio's right-click doesn't change it.)
+                    boolean activate = !explorerActive && !ExplorerMultiSelect.active()
+                            && !player.studiodroid.overlay.MobileOverlay.multiSelected();
                     explorerActive = true;
-                    rightClick(view, p[0], p[1], activate);
+                    rightClick(view, p[0], p[1], activate, true);
                 } else if (scriptGesture == SELECT) {
                     releaseSelect(view, event.getX(), event.getY());
                     if (isOutputSurface())

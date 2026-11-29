@@ -774,6 +774,10 @@ public final class MobileOverlay {
             goHome(activity);
             return true;
         }
+        if (player.studiodroid.input.ExplorerMultiSelect.active()) {   // selecting several in Explorer: done
+            player.studiodroid.input.ExplorerMultiSelect.stop(activity);
+            return true;
+        }
         FrameLayout root = chromeRoot(activity);
         if (root != null && root.findViewWithTag(MORE_SHEET) != null) {
             closeMoreSheet(activity);
@@ -3783,6 +3787,9 @@ public final class MobileOverlay {
             switchedScript = switchOffScriptTab(activity);
         }
         chromeTab = tab;
+        // Selecting several in Explorer ends when another tab comes to the front.
+        if (!tab.equals(prevTab) && player.studiodroid.input.ExplorerMultiSelect.active())
+            player.studiodroid.input.ExplorerMultiSelect.stop(activity);
         if (!switchedScript) sendCommand(activity, "tab:" + tab);
         else if (!"view".equals(prevTab)) handler.postDelayed(() -> sendCommand(activity, "tab:view"), 150);
         updateChrome(activity);
@@ -6188,9 +6195,21 @@ public final class MobileOverlay {
     /** The ribbon's Comments button is shown (a published place: Studio's Comments need one). */
     private static boolean commentsShown;
 
+    /** What the touch plugin says is selected ("Baseplate", "3 selected"), or null for nothing. */
+    public static String selectionName() {
+        return selName;
+    }
+
+    /** Several things are selected (the plugin's "N selected"). */
+    public static boolean multiSelected() {
+        String s = selName;
+        return s != null && s.endsWith(" selected");
+    }
+
     /** The plugin's selection and snap report ("sel NAME", "selscript 1", "snap MOVEON MOVE ROTON ROT"): the bars that show them. */
     private static void takePluginState(MainActivity activity, String sel, boolean scriptSelected, String snapLine) {
         selName = sel == null || sel.isEmpty() ? null : sel;
+        player.studiodroid.input.ExplorerMultiSelect.update(selName);
         boolean scriptChanged = selScript != scriptSelected;
         selScript = scriptSelected;
         if (snapLine != null) {
