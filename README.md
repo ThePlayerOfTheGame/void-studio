@@ -62,7 +62,11 @@ layout or use the full desktop window. No root needed.
     plugin itself is not changed, and its layout is restored when you leave mobile mode.
   - **Native Beta Features:** Studio's Beta Features window is shown as a phone-sized tab with
     search, filters, the Auto-Enable switch, and Save/Cancel that go through Studio.
+  - **Creator Hub pages:** Studio's web panels need WebView2, which is too heavy for a phone. Manage
+    Audience after a publish opens instead in Android's own WebView, signed in as your Studio account.
   - **Desktop mode:** the complete Studio window, for a mouse and keyboard or a larger screen.
+- **Opens "Edit in Studio" links.** Android offers Void Studio for Roblox's `roblox-studio:` links,
+  from the website or another app, and opens the place in it.
 - **Keeps your sign-in and places through updates** to Studio, Wine or the app.
 - **Opens local places offline.** While online it caches what your local places use; without a
   connection a loopback-only proxy answers Studio from that cache.
