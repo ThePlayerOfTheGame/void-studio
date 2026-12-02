@@ -126,21 +126,6 @@ public class HomeActivity extends Activity {
         box.setClipToPadding(false);
         box.setClipChildren(false);
 
-        // 3 GB phones and smaller: a standing warning (see Runtime.unsupportedRam). Nothing is blocked.
-        if (Runtime.unsupportedRam(this)) {
-            LinearLayout warn = new LinearLayout(this);
-            warn.setOrientation(LinearLayout.VERTICAL);
-            warn.setPadding(dp(16), dp(14), dp(16), dp(14));
-            warn.setBackground(rounded(CARD, dp(16), DANGER));
-            warn.addView(text("Unsupported RAM size", 15, DANGER, true));
-            TextView why = text(RAM_WARNING_TEXT.replace("%s", Runtime.totalRamGb(this)), 13, DIM, false);
-            why.setPadding(0, dp(4), 0, 0);
-            warn.addView(why);
-            LinearLayout.LayoutParams warnLp = new LinearLayout.LayoutParams(-1, -2);
-            warnLp.topMargin = dp(8);
-            box.addView(warn, warnLp);
-        }
-
         // Top breathing spacer so the hero mark & title float serenely in the upper-middle.
         View topSpacer = new View(this);
         topSpacer.setMinimumHeight(dp(44));
@@ -288,26 +273,6 @@ public class HomeActivity extends Activity {
             prefs.edit().putString("touchMode", "2").apply();
 
         startForegroundService(new Intent(this, XServerService.class));
-        maybeWarnUnsupportedRam();
-    }
-
-    private static final String RAM_WARNING_TEXT = "This phone has %s GB of RAM. Void Studio needs at least 4 GB: "
-            + "Roblox Studio may load very slowly or be closed by Android. You can still use it, "
-            + "but problems on phones with 3 GB or less will not be fixed.";
-
-    private AlertDialog ramDialog;
-
-    /** Once per install on a 3 GB phone or smaller; the card above stays as the reminder. */
-    private void maybeWarnUnsupportedRam() {
-        SharedPreferences prefs = getSharedPreferences("runtime", MODE_PRIVATE);
-        if (!Runtime.unsupportedRam(this) || prefs.getBoolean("ramWarningShown", false))
-            return;
-        prefs.edit().putBoolean("ramWarningShown", true).apply();
-        ramDialog = new AlertDialog.Builder(this)
-                .setTitle("Unsupported RAM size")
-                .setMessage(RAM_WARNING_TEXT.replace("%s", Runtime.totalRamGb(this)))
-                .setPositiveButton("Continue anyway", null)
-                .show();
     }
 
     private int dp(float v) {
@@ -733,7 +698,7 @@ public class HomeActivity extends Activity {
      * priority or make Studio unkillable. Never ask again after the first answer.
      */
     private void maybeAskBatteryOptimization() {
-        if (isFinishing() || isDestroyed() || (ramDialog != null && ramDialog.isShowing()))
+        if (isFinishing() || isDestroyed())
             return;
         SharedPreferences prefs = getSharedPreferences("runtime", MODE_PRIVATE);
         if (prefs.getBoolean("batteryPromptShown", false))

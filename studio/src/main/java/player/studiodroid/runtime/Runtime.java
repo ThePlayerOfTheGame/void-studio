@@ -77,7 +77,7 @@ public final class Runtime {
      * reports a 6 GB phone as about 5.5 GB). On a 3 GB Galaxy A20 Studio filled RAM and 2 GB of
      * swap at the sign-in screen, so these get the strictest trims (SD_LOW_MEMORY=2).
      */
-    static boolean veryLowMemoryDevice(Context ctx) {
+    public static boolean veryLowMemoryDevice(Context ctx) {
         ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
         ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
         if (am != null)
@@ -97,6 +97,22 @@ public final class Runtime {
 
     public static void setMemorySaver(Context ctx, boolean on) {
         ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("memorySaver", on).apply();
+    }
+
+    /**
+     * Whether Studio loads the user's Roblox cloud plugins automatically in mobile mode.
+     * Enabled by default on 6 GB+ devices; disabled by default on low-RAM (< 5 GB) devices
+     * (where the Places low-memory popup lets the user toggle it on or off).
+     */
+    public static boolean cloudPlugins(Context ctx) {
+        android.content.SharedPreferences p = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE);
+        if (p.contains("cloudPlugins"))
+            return p.getBoolean("cloudPlugins", true);
+        return !veryLowMemoryDevice(ctx);
+    }
+
+    public static void setCloudPlugins(Context ctx, boolean on) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("cloudPlugins", on).apply();
     }
 
     /**
@@ -269,6 +285,7 @@ public final class Runtime {
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
                 "SD_LOW_MEMORY=" + (memorySaver(ctx) || veryLowMemoryDevice(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
+                "SD_CLOUD_PLUGINS=" + (cloudPlugins(ctx) ? "1" : "0"),
                 "SD_OFFLINE=" + (offlineMode(ctx) ? "1" : "0"),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,

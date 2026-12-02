@@ -72,6 +72,7 @@ public class PlacesActivity extends Activity {
 
     /** Prevent the Studio home-page watcher from putting a second picker above this one. */
     public static volatile boolean active;
+    private static boolean lowMemoryPopupShown;
 
     /** Open the selected place in desktop mode instead of the touch layout. */
     public static final String EXTRA_DESKTOP = "desktop";
@@ -307,6 +308,63 @@ public class PlacesActivity extends Activity {
             createPlace(null);
         else if ("recent".equals(start) && !offlineMode)
             goTo("recent");
+        maybeShowLowMemoryPopup();
+    }
+
+    /**
+     * On low-memory devices (< 5 GB RAM), warn on the Places home screen that plugins may be disabled
+     * automatically to save memory, and let the user toggle cloud plugins on or off right there.
+     */
+    private void maybeShowLowMemoryPopup() {
+        if (lowMemoryPopupShown || isFinishing() || isDestroyed())
+            return;
+        if (!Runtime.unsupportedRam(this) && !Runtime.veryLowMemoryDevice(this))
+            return;
+        lowMemoryPopupShown = true;
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(px(22), px(12), px(22), px(4));
+
+        String warning = Runtime.unsupportedRam(this)
+                ? "This device has " + Runtime.totalRamGb(this) + " GB of RAM. Void Studio needs at least 4 GB: "
+                  + "Roblox Studio may load slowly or be closed by Android, and cloud plugins may be disabled "
+                  + "automatically due to low device memory."
+                : "This device has " + Runtime.totalRamGb(this) + " GB of RAM. Cloud plugins may be disabled "
+                  + "automatically due to low device memory so Roblox Studio stays stable.";
+        content.addView(text(warning, 14, TEXT2, false));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(LINE);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, Math.max(1, px(1)));
+        dlp.topMargin = px(14);
+        dlp.bottomMargin = px(12);
+        content.addView(divider, dlp);
+
+        LinearLayout toggleRow = new LinearLayout(this);
+        toggleRow.setOrientation(LinearLayout.HORIZONTAL);
+        toggleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView label = text("Load cloud plugins", 15, TEXT, true);
+        toggleRow.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setChecked(Runtime.cloudPlugins(this));
+        sw.setOnCheckedChangeListener((b, on) -> Runtime.setCloudPlugins(this, on));
+        toggleRow.addView(sw);
+        toggleRow.setOnClickListener(v -> sw.toggle());
+        content.addView(toggleRow, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView note = text("Loads your Roblox cloud plugins automatically when Studio starts. Turning this on may use more memory.", 12.5f, DIM, false);
+        note.setPadding(0, px(6), 0, 0);
+        content.addView(note);
+
+        int theme = StudioTheme.dark(this)
+                ? android.R.style.Theme_Material_Dialog_Alert
+                : android.R.style.Theme_Material_Light_Dialog_Alert;
+        new android.app.AlertDialog.Builder(this, theme)
+                .setTitle("Low device memory")
+                .setView(content)
+                .setPositiveButton("Continue", null)
+                .show();
     }
 
     @Override

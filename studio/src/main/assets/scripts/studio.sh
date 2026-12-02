@@ -85,13 +85,13 @@ try:
 except (OSError, ValueError):
     flags = {}
 flags['FIntStudioLoginPageRolloutPercent4'] = 100
-# Cloud plugins are re-downloaded on every launch and defeat the mobile stash. Their plugin names are
-# cloud_<asset id>; deny every ID in the stash and in the live InstalledPlugins folders (the mobile
-# profile no longer moves them on every launch). The app's own touch plugin stays enabled.
-# Roblox's own defaults must survive: replacing the key with only the cloud IDs re-enabled the 12
-# plugins Roblox blocks in StudioAppSettings.json. Read them and merge, with a static fallback.
+# Cloud plugins (cloud_<asset id>): loaded automatically when SD_CLOUD_PLUGINS=1 (the default on
+# 6 GB+ devices, or when toggled on in Settings / the Places low-memory popup). When SD_CLOUD_PLUGINS=0,
+# every cloud ID in the stash and InstalledPlugins is added to FStringExternalUserPluginLoadDenyList
+# to save RAM on constrained devices. Roblox's own 12 default blocked plugins always survive.
 version_dir = os.path.dirname(os.path.dirname(path))
 roblox_root = os.path.dirname(os.path.dirname(version_dir))
+cloud_plugins = os.environ.get('SD_CLOUD_PLUGINS', '1') != '0'
 deny = set('''AutomaticRun.rbxm,AvatarImporter.rbxm,CageMeshMigrationTool.rbxm,DeveloperInspector.rbxm,
 DeveloperStorybook.rbxm,DynamicHeadExportTool.rbxm,Flipbook.rbxm,InternalAvatarTools.rbxm,
 NestedPackagePublisher.rbxm,RoduxDevtools.rbxm,SuperTemplate.rbxm,UserInputPlayback.rbxm'''.replace('\n', '').split(','))
@@ -100,18 +100,21 @@ try:
     deny.update(filter(None, str(remote.get('FStringExternalUserPluginLoadDenyList', '')).split(',')))
 except (OSError, ValueError):
     pass
-deny.update(filter(None, flags.get('FStringExternalUserPluginLoadDenyList', '').split(',')))
-cloud_root = os.path.join(version_dir, '.studio-droid-mobile-cloud')
-for root, dirs, _ in os.walk(cloud_root):
-    if os.path.basename(root) == 'InstalledPlugins':
-        deny.update('cloud_' + d for d in dirs if d.isdigit())
-for pattern in ('*/InstalledPlugins', 'Versions/*/InstalledPlugins', 'Versions/*/*/InstalledPlugins'):
-    for folder in glob.glob(os.path.join(roblox_root, pattern)):
-        try:
-            entries = os.listdir(folder)
-        except OSError:
-            continue
-        deny.update(e for e in entries if e.startswith('cloud_') and e[6:].isdigit())
+if cloud_plugins:
+    deny = {e for e in deny if not (e.startswith('cloud_') and e[6:].isdigit())}
+else:
+    deny.update(filter(None, flags.get('FStringExternalUserPluginLoadDenyList', '').split(',')))
+    cloud_root = os.path.join(version_dir, '.studio-droid-mobile-cloud')
+    for root, dirs, _ in os.walk(cloud_root):
+        if os.path.basename(root) == 'InstalledPlugins':
+            deny.update('cloud_' + d for d in dirs if d.isdigit())
+    for pattern in ('*/InstalledPlugins', 'Versions/*/InstalledPlugins', 'Versions/*/*/InstalledPlugins'):
+        for folder in glob.glob(os.path.join(roblox_root, pattern)):
+            try:
+                entries = os.listdir(folder)
+            except OSError:
+                continue
+            deny.update(e for e in entries if e.startswith('cloud_') and e[6:].isdigit())
 flags['FStringExternalUserPluginLoadDenyList'] = ','.join(sorted(deny))
 # Phones under 6 GB: Studio refuses to start below MininumRequiredMemoryInMB (Roblox's spelling;
 # 2560 MB in 0.745/0.746), showing "This system does not meet the minimum requirements" behind the
@@ -292,18 +295,50 @@ installed_plugin_dirs() {
     done
 }
 
+restore_cloud_plugins() {
+    local cloud="$1/.studio-droid-mobile-cloud"
+    local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+    [ -d "$cloud" ] || return 0
+    local f rel dest parent
+    find "$cloud" -type f 2>/dev/null | while IFS= read -r f; do
+        rel="${f#"$cloud"/}"
+        dest="$users/$rel"
+        parent="${dest%/*}"
+        [ -d "$parent" ] || mkdir -p "$parent"
+        [ -e "$dest" ] || mv "$f" "$dest" 2>/dev/null || true
+    done
+    rm -rf "$cloud"
+}
+
+stash_cloud_plugins() {
+    local cloud="$1/.studio-droid-mobile-cloud"
+    local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+    installed_plugin_dirs "$users" | while IFS= read -r installed; do
+        local rel="${installed#"$users"/}"
+        local dest="$cloud/$rel"
+        [ -d "$dest" ] || mkdir -p "$dest"
+        for item in "$installed"/* "$installed"/.[!.]*; do
+            [ -e "$item" ] || continue
+            rm -rf "$dest/${item##*/}"
+            mv "$item" "$dest"/ 2>/dev/null || true
+        done
+    done
+}
+
 trim_mobile_plugins() {
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
         marker="$1/.studio-droid-mobile-profile" profile=12
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
-    # Studio downloads its cloud plugins again in every session, but they are denied by name in
-    # set_flags(); moving thousands of files in and out of the stash on every launch cost ~2 s
-    # through PRoot, so only the first launch (or a desktop -> mobile switch) does the full trim.
     local builtins_trimmed=0
     if [ -f "$marker" ] && [ "$(cat "$marker")" = "$profile" ] && [ -d "$stash" ] \
             && [ -n "$(find "$stash" -type f -print -quit 2>/dev/null)" ]; then
+        if [ "${SD_CLOUD_PLUGINS:-1}" = 0 ]; then
+            stash_cloud_plugins "$dir"
+        else
+            restore_cloud_plugins "$dir"
+        fi
         return 0
     fi
     [ "$builtins_trimmed" = 1 ] || restore_mobile_plugins "$dir"
@@ -341,19 +376,13 @@ trim_mobile_plugins() {
         fi
     done
     # Cloud-installed plugins live in every InstalledPlugins folder, including the copies under
-    # Versions/version-*. Move all of them into a separate reversible stash.
-    # (Not the stash's own copies, which would nest the stash inside itself.) A newer download
-    # replaces the stashed copy, so a plugin the user updated comes back updated in desktop mode.
-    installed_plugin_dirs "$users" | while IFS= read -r installed; do
-        local rel="${installed#"$users"/}"
-        local dest="$cloud/$rel"
-        [ -d "$dest" ] || mkdir -p "$dest"
-        for item in "$installed"/* "$installed"/.[!.]*; do
-            [ -e "$item" ] || continue
-            rm -rf "$dest/${item##*/}"
-            mv "$item" "$dest"/ 2>/dev/null || true
-        done
-    done
+    # Versions/version-*. When SD_CLOUD_PLUGINS=0 (low-RAM default or toggled off), stash them
+    # reversibly; when SD_CLOUD_PLUGINS=1, restore any stashed copies so Studio loads them automatically.
+    if [ "${SD_CLOUD_PLUGINS:-1}" = 0 ]; then
+        stash_cloud_plugins "$dir"
+    else
+        restore_cloud_plugins "$dir"
+    fi
     printf '%s' "$profile" > "$marker"
 }
 

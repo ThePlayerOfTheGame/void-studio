@@ -323,6 +323,14 @@ public class StudioSettingsActivity extends Activity {
             saver.cat = "Performance";
             saver.value = String.valueOf(Runtime.memorySaver(this));
             got.get("Studio").add(1, saver);
+            // Automatic Roblox cloud plugin loading in mobile mode (Runtime.cloudPlugins).
+            Setting cloudPlugins = new Setting();
+            cloudPlugins.section = "Studio";
+            cloudPlugins.name = CLOUD_PLUGINS;
+            cloudPlugins.tag = "cloudplugins";
+            cloudPlugins.cat = "Performance";
+            cloudPlugins.value = String.valueOf(Runtime.cloudPlugins(this));
+            got.get("Studio").add(2, cloudPlugins);
             // The app's low-battery frame cap (BatteryFrameCap): live, so its switch saves at once.
             Setting cap = new Setting();
             cap.section = "Studio";
@@ -330,7 +338,7 @@ public class StudioSettingsActivity extends Activity {
             cap.tag = "fpscap";
             cap.cat = "Performance";
             cap.value = String.valueOf(player.studiodroid.overlay.BatteryFrameCap.enabled(this));
-            got.get("Studio").add(2, cap);
+            got.get("Studio").add(3, cap);
             // Offline mode (local files only) & offline asset cache controls.
             Setting offline = new Setting();
             offline.section = "Studio";
@@ -338,14 +346,14 @@ public class StudioSettingsActivity extends Activity {
             offline.tag = "offline";
             offline.cat = "Offline";
             offline.value = String.valueOf(Runtime.offlineMode(this));
-            got.get("Studio").add(3, offline);
+            got.get("Studio").add(4, offline);
             Setting offlineCache = new Setting();
             offlineCache.section = "Studio";
             offlineCache.name = OFFLINE_CACHE;
             offlineCache.tag = "offlinecache";
             offlineCache.cat = "Offline";
             offlineCache.value = "";
-            got.get("Studio").add(4, offlineCache);
+            got.get("Studio").add(5, offlineCache);
         }
         JSONObject names = api != null && api.optJSONObject("enums") != null ? api.optJSONObject("enums") : new JSONObject();
         String failed = problem;
@@ -362,6 +370,7 @@ public class StudioSettingsActivity extends Activity {
     }
 
     private static final String MEMORY_SAVER = "Memory saver";
+    private static final String CLOUD_PLUGINS = "Load cloud plugins";
     private static final String FPS_CAP = "Cap at " + player.studiodroid.overlay.BatteryFrameCap.CAP_FPS
             + " FPS below " + player.studiodroid.overlay.BatteryFrameCap.LOW_PERCENT + "% battery";
     private static final String OFFLINE_MODE = "Offline mode (local files only)";
@@ -834,6 +843,27 @@ public class StudioSettingsActivity extends Activity {
             top.addView(sw);
             row.addView(top);
             TextView hint = text("Reduces memory use in Studio. Applies the next time Studio starts.", 12, DIM, false);
+            hint.setPadding(0, px(5), 0, 0);
+            row.addView(hint);
+            row.setOnClickListener(x -> sw.toggle());
+            return row;
+        }
+        if (s.tag.equals("cloudplugins")) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(0, px(8), 0, px(10));
+            LinearLayout top = new LinearLayout(this);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(text(s.name, 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            Switch sw = new Switch(this);
+            sw.setChecked(Runtime.cloudPlugins(this));
+            sw.setOnCheckedChangeListener((b, on) -> {
+                Runtime.setCloudPlugins(this, on);
+                Toast.makeText(this, "Cloud plugins updated. Applies the next time Studio starts.", Toast.LENGTH_SHORT).show();
+            });
+            top.addView(sw);
+            row.addView(top);
+            TextView hint = text("Loads Roblox cloud plugins automatically when Studio starts. May use more memory.", 12, DIM, false);
             hint.setPadding(0, px(5), 0, 0);
             row.addView(hint);
             row.setOnClickListener(x -> sw.toggle());
