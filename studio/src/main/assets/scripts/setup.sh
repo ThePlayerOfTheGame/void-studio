@@ -6,11 +6,11 @@ set -e
 . /opt/studio-droid/scripts/env.sh
 
 # Pinned downloads: the app only accepts these exact files.
-SODA_VERSION=soda-11.0-10
+SODA_VERSION=soda-11.0-39-experimental
 SODA_X86_64_URL=https://github.com/bottlesdevs/wine/releases/download/$SODA_VERSION/$SODA_VERSION-x86_64.tar.xz
-SODA_X86_64_SHA=14633fabd180d308d2c1ebcb84a16f36d0484dded5809c64f8a7c93e654d7296
+SODA_X86_64_SHA=2183f6b5789c3c19b8aa6d843b7fdcf427261ac2973f1a012c9eb9502162b120
 SODA_AARCH64_URL=https://github.com/bottlesdevs/wine/releases/download/$SODA_VERSION/$SODA_VERSION-aarch64.tar.xz
-SODA_AARCH64_SHA=c277585a98989ea05c8f76f0f6f907ee718c7f5a90e222f302eaff8aa5fe50c1
+SODA_AARCH64_SHA=3326b70192992d99d82d3dd4559301af7f28d69b0ad24b78a3e4a415e824cfbd
 # Microsoft's Fixed Version WebView2 runtime (x64, all 64-bit): Studio's sign-in page needs WebView2,
 # and the usual installer is a 32-bit program, which Wine under box64 cannot run here.
 WEBVIEW2_VERSION=155.0.4283.62
