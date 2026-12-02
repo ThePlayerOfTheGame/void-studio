@@ -965,8 +965,10 @@ public final class MobileOverlay {
         applyMode(activity);
         if (enabled && !signingIn)
             updateChrome(activity);
-        else
+        else {
+            removeChrome();
             setLorieMargins(activity, 0, 0);
+        }
         if (!enabled || signingIn)
             addPill(activity, root);
         if (signingIn)
@@ -3004,6 +3006,11 @@ public final class MobileOverlay {
 
     /** Puts the native bars around the picture (fitted into the space between them). */
     private static void updateChrome(MainActivity activity) {
+        if (!enabled || signingIn) {
+            removeChrome();
+            setLorieMargins(activity, 0, 0);
+            return;
+        }
         FrameLayout frame = chromeRoot(activity);
         if (frame == null)
             return;
@@ -3114,7 +3121,7 @@ public final class MobileOverlay {
         boolean testing = playReady || playStarting;
         if (tabs == null || testing) tabs = new org.json.JSONArray();
         boolean settings = settingsOpen() && !testing, settingsInFront = settings && settingsFront();
-        boolean show = frame != null && enabled && (tabs.length() > 0 || !openPanels.isEmpty() || settings)
+        boolean show = frame != null && enabled && !signingIn && (tabs.length() > 0 || !openPanels.isEmpty() || settings)
                 && (!testing || playTabs());
         if (!show) {
             if (tabStrip != null && tabStrip.getParent() instanceof ViewGroup)
@@ -4824,7 +4831,7 @@ public final class MobileOverlay {
             boolean showPair = open.contains("explorer") && open.contains("properties") && pairTab(paneTab)
                     && pbox != null && paneStacks(pbox, activity);
             boolean show = frame != null && view != null && src != null && dst != null && a != null && b != null
-                    && src[3] > 0 && paneOn(activity) && paneRegion && showPair && !dialogRegion
+                    && src[3] > 0 && enabled && !signingIn && paneOn(activity) && paneRegion && showPair && !dialogRegion
                     && !imeShown(frame) && !panelPopupUp && !panelPopupAsked;
             if (!show) {
                 if (paneHandle != null && paneHandle.getVisibility() != View.GONE) paneHandle.setVisibility(View.GONE);
@@ -4861,7 +4868,7 @@ public final class MobileOverlay {
     private static void updatePaneEdgeHandle(MainActivity activity, int[] box) {
         FrameLayout frame = chromeRoot(activity);
         if (frame == null) return;
-        boolean show = box != null && paneOn(activity) && !dialogRegion && !imeShown(frame)
+        boolean show = box != null && enabled && !signingIn && paneOn(activity) && !dialogRegion && !imeShown(frame)
                 && !panelPopupUp && !panelPopupAsked;
         if (!show) {
             if (paneEdgeHandle != null && paneEdgeHandle.getVisibility() != View.GONE)
@@ -5493,7 +5500,7 @@ public final class MobileOverlay {
             LorieView view = activity.getLorieView();
             if (frame != null) watchIme(activity, frame);
             Rect dst = outputDst;
-            boolean show = frame != null && view != null && dst != null && outputDockedView(activity)
+            boolean show = frame != null && view != null && dst != null && enabled && !signingIn && outputDockedView(activity)
                     && !dialogRegion && !imeShown(frame);
             if (!show) {
                 if (outputHandle != null && outputHandle.getVisibility() != View.GONE) outputHandle.setVisibility(View.GONE);
@@ -6051,12 +6058,22 @@ public final class MobileOverlay {
         AssistantSettingsNavigation.hide();
         if (themeActivity != null) closeMoreSheet(themeActivity);
         PluginMenus.detachRibbon();
-        for (View v : new View[] {chromeTop, chromeBottom}) {
+        for (View v : new View[] {chromeTop, chromeBottom, tabStrip, splitHandle, paneHandle, paneEdgeHandle,
+                paneDragView, outputHandle, paneView}) {
             if (v != null && v.getParent() instanceof ViewGroup)
                 ((ViewGroup) v.getParent()).removeView(v);
         }
         chromeTop = chromeBottom = null;
         chromePluginsRibbon = chromeZoom = null;
+        tabStrip = null;
+        tabStripKey = null;
+        splitHandle = null;
+        paneHandle = null;
+        paneEdgeHandle = null;
+        paneDragView = null;
+        outputHandle = null;
+        paneView = null;
+        paneViewKey = null;
     }
 
     /** The picture starts below the top bar and ends above the bottom stack: its frame's padding. */
