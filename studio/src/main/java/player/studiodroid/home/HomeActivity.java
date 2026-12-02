@@ -126,6 +126,23 @@ public class HomeActivity extends Activity {
         box.setClipToPadding(false);
         box.setClipChildren(false);
 
+        // Devices under 4 GB of RAM: a standing low-memory warning (see Runtime.unsupportedRam). Nothing is blocked.
+        if (Runtime.unsupportedRam(this)) {
+            LinearLayout warn = new LinearLayout(this);
+            warn.setOrientation(LinearLayout.VERTICAL);
+            warn.setPadding(dp(16), dp(14), dp(16), dp(14));
+            warn.setBackground(rounded(CARD, dp(16), DANGER));
+            warn.addView(text("Low device memory", 15, DANGER, true));
+            TextView why = text("This device has " + Runtime.totalRamGb(this) + " GB of RAM. "
+                    + "Void Studio may or may not work on devices with under 4 GB of RAM: "
+                    + "Roblox Studio may load slowly or be closed by Android.", 13, DIM, false);
+            why.setPadding(0, dp(4), 0, 0);
+            warn.addView(why);
+            LinearLayout.LayoutParams warnLp = new LinearLayout.LayoutParams(-1, -2);
+            warnLp.topMargin = dp(8);
+            box.addView(warn, warnLp);
+        }
+
         // Top breathing spacer so the hero mark & title float serenely in the upper-middle.
         View topSpacer = new View(this);
         topSpacer.setMinimumHeight(dp(44));

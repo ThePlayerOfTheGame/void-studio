@@ -132,8 +132,9 @@ class CloudPluginsSettingTests(unittest.TestCase):
         self.assertIn('"SD_CLOUD_PLUGINS=" + (cloudPlugins(ctx) ? "1" : "0")', rt)
 
         home = HOME_JAVA.read_text()
+        self.assertIn("Runtime.unsupportedRam(this)", home)
+        self.assertIn("may or may not work on devices with under 4 GB of RAM", home)
         self.assertNotIn("maybeWarnUnsupportedRam", home)
-        self.assertNotIn("RAM_WARNING_TEXT", home)
 
         places = PLACES_JAVA.read_text()
         self.assertIn("maybeShowLowMemoryPopup()", places)
