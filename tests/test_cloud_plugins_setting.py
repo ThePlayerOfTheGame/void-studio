@@ -37,8 +37,8 @@ class CloudPluginsSettingTests(unittest.TestCase):
             prefix = root / "prefix"
             local_app = prefix / "drive_c" / "users" / "user" / "AppData" / "Local"
             exe_dir = local_app / "Roblox" / "Versions" / "version-test"
-            plugins = local_app / "Roblox" / "12345" / "InstalledPlugins" / "cloud_987654321"
-            plugins.mkdir(parents=True)
+            (local_app / "Roblox" / "12345" / "InstalledPlugins" / "987654321" / "111").mkdir(parents=True)
+            (local_app / "Roblox" / "12345" / "InstalledPlugins" / "0").mkdir(parents=True)
             exe_dir.mkdir(parents=True)
 
             # Seed an existing deny list containing both a Roblox default entry and an old cloud_ entry.
@@ -68,10 +68,11 @@ class CloudPluginsSettingTests(unittest.TestCase):
             self.assertIn("DeveloperStorybook.rbxm", deny_on)
             self.assertFalse(any(x.startswith("cloud_") for x in deny_on), deny_on)
 
-            # With SD_CLOUD_PLUGINS=0, cloud_987654321 is added back.
+            # With SD_CLOUD_PLUGINS=0, cloud_987654321 is added back (and placeholder dir "0" is ignored).
             off_flags = run_set_flags("0")
             deny_off = set(off_flags["FStringExternalUserPluginLoadDenyList"].split(","))
             self.assertIn("cloud_987654321", deny_off)
+            self.assertNotIn("cloud_0", deny_off)
             self.assertIn("DeveloperStorybook.rbxm", deny_off)
 
     def test_studio_sh_trim_and_restore_cloud_plugins(self):

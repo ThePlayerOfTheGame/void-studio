@@ -107,14 +107,18 @@ else:
     cloud_root = os.path.join(version_dir, '.studio-droid-mobile-cloud')
     for root, dirs, _ in os.walk(cloud_root):
         if os.path.basename(root) == 'InstalledPlugins':
-            deny.update('cloud_' + d for d in dirs if d.isdigit())
+            deny.update('cloud_' + d for d in dirs if d.isdigit() and d != '0')
     for pattern in ('*/InstalledPlugins', 'Versions/*/InstalledPlugins', 'Versions/*/*/InstalledPlugins'):
         for folder in glob.glob(os.path.join(roblox_root, pattern)):
             try:
                 entries = os.listdir(folder)
             except OSError:
                 continue
-            deny.update(e for e in entries if e.startswith('cloud_') and e[6:].isdigit())
+            for e in entries:
+                if e.isdigit() and e != '0':
+                    deny.add('cloud_' + e)
+                elif e.startswith('cloud_') and e[6:].isdigit() and e[6:] != '0':
+                    deny.add(e)
 flags['FStringExternalUserPluginLoadDenyList'] = ','.join(sorted(deny))
 # Phones under 6 GB: Studio refuses to start below MininumRequiredMemoryInMB (Roblox's spelling;
 # 2560 MB in 0.745/0.746), showing "This system does not meet the minimum requirements" behind the
