@@ -912,8 +912,10 @@ public final class MobileOverlay {
                 applyCrop(activity);
             };
             sizeWatch = (v, l, t, r, b, ol, ot, or, ob) -> {
+                if (r - l == or - ol && b - t == ob - ot)
+                    return;
                 handler.removeCallbacks(pendingLayout);
-                handler.postDelayed(pendingLayout, 250);
+                handler.postDelayed(pendingLayout, 100);
             };
             view.addOnLayoutChangeListener(sizeWatch);
             File tmp = XServerService.tmpDir(activity);

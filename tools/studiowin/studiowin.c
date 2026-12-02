@@ -229,6 +229,21 @@ int main(int argc, char **argv)
         screen_file = argv[2];
     if (!strcmp(argv[1], "visibility-watch") || !strcmp(argv[1], "visibility")) {
         if (!strcmp(argv[1], "visibility-watch")) load_touch_compatibility();
+        HANDLE dir_watch = INVALID_HANDLE_VALUE;
+        if (screen_file) {
+            const char *slash = strrchr(screen_file, '\\');
+            if (!slash) slash = strrchr(screen_file, '/');
+            if (slash && slash > screen_file) {
+                char dir[MAX_PATH];
+                size_t len = (size_t)(slash - screen_file);
+                if (len < sizeof(dir)) {
+                    memcpy(dir, screen_file, len);
+                    dir[len] = 0;
+                    dir_watch = FindFirstChangeNotificationA(dir, FALSE,
+                        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+                }
+            }
+        }
         unsigned idle = 0;
         do {
             picking = !strcmp(argv[1], "visibility-watch");
@@ -236,21 +251,46 @@ int main(int argc, char **argv)
             best_area = 0;
             studio_windows = 0;
             EnumWindows(visibility, 0);
+            BOOL main_ready = FALSE;
             if (picking) {
                 RECT r;
                 /* Do not enlarge splash windows or sign-in prompts before the main UI exists. */
-                if (best && GetWindowRect(best, &r) && r.right - r.left >= 600 && r.bottom - r.top >= 400)
+                if (best && GetWindowRect(best, &r) && r.right - r.left >= 600 && r.bottom - r.top >= 400) {
+                    main_ready = TRUE;
                     fill_main();
+                }
             }
             printf("windows");
             for (unsigned i = 0; i < studio_windows; i++)
                 printf(" %llx:%d", (unsigned long long)seen_windows[i].xid, seen_windows[i].visible);
             printf("\n");
             fflush(stdout);
-            if (!strcmp(argv[1], "visibility")) return 0;
+            if (!strcmp(argv[1], "visibility")) {
+                if (dir_watch != INVALID_HANDLE_VALUE) FindCloseChangeNotification(dir_watch);
+                return 0;
+            }
             idle = studio_windows ? 0 : idle + 1;
-            Sleep(500);
+            /* Wake immediately when fill.py replaces screen_file instead of waiting up to 500 ms. */
+            DWORD deadline = GetTickCount() + 500;
+            for (;;) {
+                DWORD now = GetTickCount();
+                DWORD rem = (int)(deadline - now) > 0 ? deadline - now : 0;
+                if (dir_watch == INVALID_HANDLE_VALUE) {
+                    if (rem) Sleep(rem);
+                    break;
+                }
+                if (!rem) break;
+                DWORD w = WaitForSingleObject(dir_watch, rem);
+                if (w == WAIT_OBJECT_0) {
+                    FindNextChangeNotification(dir_watch);
+                    if (main_ready && IsWindow(best))
+                        fill_main();
+                } else {
+                    break;
+                }
+            }
         } while (idle < 360);
+        if (dir_watch != INVALID_HANDLE_VALUE) FindCloseChangeNotification(dir_watch);
         if (touch_detach) touch_detach();
         if (touch_module) FreeLibrary(touch_module);
         return 0;
