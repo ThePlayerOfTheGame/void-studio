@@ -331,7 +331,7 @@ stash_cloud_plugins() {
 
 trim_mobile_plugins() {
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile=12
+        marker="$1/.studio-droid-mobile-profile" profile="13-${SD_LOW_MEMORY:-0}"
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -358,11 +358,15 @@ trim_mobile_plugins() {
             case "$base" in
                 LoginPage.rbxm|SystemMenu.rbxm|Dialog.rbxm|CancellableDialog.rbxm|\
                 SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
-                Toolbox.rbxm|AssetManager.rbxm|PlaceAnnotations.rbxm|\
-                StudioCameraUI.rbxm|Assistant.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm) continue ;;   # Explorer, Toolbox, Asset Manager, PlaceAnnotations (Comments): the app's tabs; PluginManagement: Plugins > Manage Plugins
-                AnimationClipEditor.rbxm|LayeredClothingEditor.rbxm|TerrainEditor.rbxm) continue ;;   # the Animation Editor, Accessory Fitting Tool, and Terrain Editor tabs
-                PublishPlaceAs.rbxm|ConvertToPackage.rbxm|PlaceVersionHistory.rbxm|ManageCollaborators.rbxm|ConnectionIndicator.rbxm) continue ;;   # online publishing, packages, version notes, and connection status
-                GameSettings.rbxm|AvatarSettings.rbxm|CreatorConfig.rbxm|AssetExport.rbxm) continue ;;   # Game Settings (and its Avatar page), the experience config Publish uses, and File > Export as glTF
+                Toolbox.rbxm|AssetManager.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm|\
+                AnimationClipEditor.rbxm|TerrainEditor.rbxm|\
+                PublishPlaceAs.rbxm|GameSettings.rbxm|CreatorConfig.rbxm) continue ;;
+                # Heavy optional React/Roact built-in plugins: kept on 6 GB+ phones, trimmed on < 5 GB
+                # (SD_LOW_MEMORY=2) so each does not spawn its own Luau VM + UI bundle on constrained RAM.
+                Assistant.rbxm|PlaceAnnotations.rbxm|LayeredClothingEditor.rbxm|AvatarSettings.rbxm|\
+                StudioCameraUI.rbxm|ConvertToPackage.rbxm|PlaceVersionHistory.rbxm|ManageCollaborators.rbxm|\
+                ConnectionIndicator.rbxm|AssetExport.rbxm)
+                    [ "${SD_LOW_MEMORY:-0}" = 2 ] || continue ;;
             esac
             if [ "${f%/*}" = "$src" ]; then
                 batch+=("$f")

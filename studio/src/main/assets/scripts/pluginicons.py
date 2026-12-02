@@ -13,6 +13,8 @@ gives a button no icon: {"buttons": [{"toolbar": name|null, "names": [..], "inde
 beside it. "names" are the button's possible captions (text, id, then tooltip, as Studio falls back), "index"
 its place among its toolbar's buttons in the code.
 """
+import ctypes
+import gc
 import json
 import os
 import re
@@ -297,18 +299,19 @@ def only_toolbar(texts):
 def plugin_files(roblox):
     """Each installed plugin's newest version, and the local plugins."""
     files = []
-    for user in os.listdir(roblox) if os.path.isdir(roblox) else ():
-        installed = os.path.join(roblox, user, 'InstalledPlugins')
-        if not os.path.isdir(installed):
-            continue
-        for plugin in os.listdir(installed):
-            versions = [v for v in os.listdir(os.path.join(installed, plugin)) if v.isdigit()] \
-                if os.path.isdir(os.path.join(installed, plugin)) else []
-            for v in sorted(versions, key=int, reverse=True):
-                f = os.path.join(installed, plugin, v, 'Plugin.rbxm')
-                if os.path.isfile(f):
-                    files.append(f)
-                    break
+    if os.environ.get('SD_CLOUD_PLUGINS', '1') != '0':
+        for user in os.listdir(roblox) if os.path.isdir(roblox) else ():
+            installed = os.path.join(roblox, user, 'InstalledPlugins')
+            if not os.path.isdir(installed):
+                continue
+            for plugin in os.listdir(installed):
+                versions = [v for v in os.listdir(os.path.join(installed, plugin)) if v.isdigit()] \
+                    if os.path.isdir(os.path.join(installed, plugin)) else []
+                for v in sorted(versions, key=int, reverse=True):
+                    f = os.path.join(installed, plugin, v, 'Plugin.rbxm')
+                    if os.path.isfile(f):
+                        files.append(f)
+                        break
     local = os.path.join(roblox, 'Plugins')
     for name in sorted(os.listdir(local)) if os.path.isdir(local) else ():
         if not name.lower().endswith(('.rbxm', '.rbxmx', '.lua', '.luau')):
@@ -489,6 +492,15 @@ def write(menu, plugins, content):
 MENU = '/tmp/studio-droid-pluginsmenu.json'
 
 
+def _trim_heap():
+    """Return freed .rbxm decompression buffers to the OS so fill.py stays lean on low-RAM phones."""
+    gc.collect()
+    try:
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def watch(roblox):
     """Keeps plugins.json current for the app. Every plugin's icons are fetched at start and when the plugins
     change, so they are here before the Plugins bar opens; the icons are matched to the menu whenever the app
@@ -513,6 +525,7 @@ def watch(roblox):
                             read[f] = (at, plugin_buttons(f))
                         except (OSError, ValueError, IndexError, struct.error, ImportError):
                             read[f] = (at, [])
+                _trim_heap()
         plugins = [read[f][1] for f in files if read.get(f, (0, []))[1]]
         if changed or (retries and now >= next_retry):
             try:
