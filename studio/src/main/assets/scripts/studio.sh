@@ -439,29 +439,36 @@ install_touch() {
     local stamp="$dir/StudioDroidTouch.stamp"
     local base="$dir/StudioDroidTouch.base" basestamp="$dir/StudioDroidTouch.base-stamp"
     local scale quality=${SD_EDIT_QUALITY:-10}
+    local sdir="${1:-}"
+    [ -n "$sdir" ] || sdir=$(studio_dir)
     case "$quality" in ''|*[!0-9]*) quality=10 ;; esac
-    mkdir -p "$dir"
+    [ -d "$dir" ] || mkdir -p "$dir"
     # The desktop-only build (native-edit) installs its own play plugin; with the touch layout it would
     # add a second set of camera controls and force Studio's device emulation. It is not this build's.
-    rm -f "$dir/StudioDroidPlay.lua"
+    [ ! -e "$dir/StudioDroidPlay.lua" ] || rm -f "$dir/StudioDroidPlay.lua"
     local classic=nil
-    [ -d "$(studio_dir)/content/studio_droid_classic" ] && classic=true
+    [ -d "$sdir/content/studio_droid_classic" ] && classic=true
     # Theme + class index do not depend on the phone's current view size. Cache that output so a
     # rotation only re-runs the cheap sed, not two Python starts and the 424 KB XML parse.
-    local basekey="$(basename "$(studio_dir)")|$classic|${SD_DPI:-96}|${SD_DENSITY:-160}|$(wc -c < "$src" 2>/dev/null || echo 0)"
-    if [ ! -f "$base" ] || [ "$(cat "$basestamp" 2>/dev/null || true)" != "$basekey" ]; then
+    local sname="${sdir%/}"; sname="${sname##*/}"
+    local basekey="$sname|$classic|${SD_DPI:-96}|${SD_DENSITY:-160}|$(wc -c < "$src" 2>/dev/null || echo 0)"
+    local have_base=
+    [ -f "$basestamp" ] && IFS= read -r have_base < "$basestamp" || true
+    if [ ! -f "$base" ] || [ "$have_base" != "$basekey" ]; then
         { (cd /opt/webstudio 2>/dev/null && WEBSTUDIO_PLATFORM=android WEBSTUDIO_PREFIX="$WINEPREFIX" \
             python3 studiotheme.py --plugin "$src" app) || cat "$src"; } \
-            | python3 /opt/studio-droid/scripts/classindex.py "$(studio_dir)/ReflectionMetadata.xml" \
+            | python3 /opt/studio-droid/scripts/classindex.py "$sdir/ReflectionMetadata.xml" \
             > "$base.part" && mv "$base.part" "$base" || { rm -f "$base.part"; return; }
         printf '%s' "$basekey" > "$basestamp"
     fi
     # The app's light/dark theme (StudioTheme) to start in; the plugin follows changes itself.
-    local theme
-    theme=$(cut -d' ' -f1 /tmp/studio-droid-theme 2>/dev/null || true)
+    local theme=
+    [ -f /tmp/studio-droid-theme ] && read -r theme _ < /tmp/studio-droid-theme || true
     [ "$theme" = light ] || theme=dark
     local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$theme|q$quality"
-    if [ -f "$dir/StudioDroidTouch.lua" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$key" ]; then
+    local have_stamp=
+    [ -f "$stamp" ] && IFS= read -r have_stamp < "$stamp" || true
+    if [ -f "$dir/StudioDroidTouch.lua" ] && [ "$have_stamp" = "$key" ]; then
         return
     fi
     # (Only now: a Python start through FEX/PRoot just for this division, on every launch, was most of the
@@ -479,7 +486,7 @@ install_animators() {
     local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
     local src=/opt/studio-droid/scripts/StudioDroidAnimators.luau
     [ -f "$src" ] || return 0
-    mkdir -p "$dir"
+    [ -d "$dir" ] || mkdir -p "$dir"
     cmp -s "$src" "$dir/StudioDroidAnimators.lua" 2>/dev/null || cp -f "$src" "$dir/StudioDroidAnimators.lua"
 }
 
@@ -489,7 +496,7 @@ install_sbs() {
     local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
     local src=/opt/studio-droid/scripts/StudioDroidSBS.luau
     [ -f "$src" ] || return 0
-    mkdir -p "$dir"
+    [ -d "$dir" ] || mkdir -p "$dir"
     cmp -s "$src" "$dir/StudioDroidSBS.lua" 2>/dev/null || cp -f "$src" "$dir/StudioDroidSBS.lua"
 }
 
@@ -498,10 +505,12 @@ install_sbs() {
 # /root/classic-icons is read by the app; the copy in Studio's content folder is the plugin's
 # rbxasset://studio_droid_classic/... Redone when Studio updates.
 install_classic() {
-    local studio out=/root/classic-icons key
-    studio=$(studio_dir)
-    key="$(basename "$studio")|$(wc -c < /opt/studio-droid/scripts/classic_icons.json)|$(wc -c < /opt/studio-droid/scripts/classgrid.py)"
-    if [ "$(cat "$out/.stamp" 2>/dev/null || true)" = "$key" ] && [ -d "$studio/content/studio_droid_classic" ]; then
+    local studio="${1:-}" out=/root/classic-icons key have=
+    [ -n "$studio" ] || studio=$(studio_dir)
+    local sname="${studio%/}"; sname="${sname##*/}"
+    key="$sname|$(wc -c < /opt/studio-droid/scripts/classic_icons.json)|$(wc -c < /opt/studio-droid/scripts/classgrid.py)"
+    [ -f "$out/.stamp" ] && IFS= read -r have < "$out/.stamp" || true
+    if [ "$have" = "$key" ] && [ -d "$studio/content/studio_droid_classic" ]; then
         return
     fi
     rm -rf "$out.part" && mkdir -p "$out.part" \
@@ -545,14 +554,24 @@ start_fill() {
 # Studio's sound: a PulseAudio server with one null sink (its clock paces Wine's playback, so audio never
 # stalls when nothing reads it). The app records the sink's monitor (studio.sh audio) into Android's
 # AudioTrack. No shared memory: memfd/shm segments do not cross PRoot's process boundaries reliably.
-start_audio() {
+launch_audio_bg() {
     command -v pulseaudio >/dev/null 2>&1 || return 0
-    pactl info >/dev/null 2>&1 && return 0
-    mkdir -p /tmp/pulse && chmod 700 /tmp/pulse
+    [ -S /tmp/pulse/native ] && pactl info >/dev/null 2>&1 && return 0
+    [ -d /tmp/pulse ] || mkdir -p /tmp/pulse
+    chmod 700 /tmp/pulse 2>/dev/null || true
     setsid pulseaudio -n -F /opt/studio-droid/scripts/studio-droid.pa --daemonize=no --exit-idle-time=-1 \
         --use-pid-file=no --disable-shm=yes --system=no --high-priority=no --realtime=no \
         >/tmp/studio-droid-pulse.log 2>&1 &
-    for _ in $(seq 1 50); do pactl info >/dev/null 2>&1 && return 0; sleep 0.1; done
+}
+
+start_audio() {
+    command -v pulseaudio >/dev/null 2>&1 || return 0
+    [ -S /tmp/pulse/native ] && pactl info >/dev/null 2>&1 && return 0
+    pgrep -x pulseaudio >/dev/null 2>&1 || launch_audio_bg
+    for _ in $(seq 1 50); do
+        [ -S /tmp/pulse/native ] && pactl info >/dev/null 2>&1 && return 0
+        sleep 0.1
+    done
     say "PulseAudio did not start (see /tmp/studio-droid-pulse.log)"
 }
 
@@ -635,6 +654,8 @@ run)
     [ -n "$dir" ] || { say "Roblox Studio is not installed yet"; exit 1; }
     cleanup_studio
     mark "cleanup"
+    # Start PulseAudio in the background now so it finishes initializing while the pre-launch steps run.
+    launch_audio_bg
     # Studio keeps every sound it downloads in Temp/Roblox/sounds and never trims it (8 GB on a phone
     # after a few sessions). Drop what has not been used for a day; Studio downloads again what it needs.
     # Keep cached sounds untouched in offline mode so places still have audio without internet.
@@ -810,9 +831,9 @@ run)
           if pkill -f '[R]obloxCrashHandler.exe'; then break; fi
           sleep 5
       done ) >/dev/null 2>&1 &
-    install_classic
+    install_classic "$dir"
     mark "classic icons"
-    install_touch
+    install_touch "$dir"
     install_animators
     install_sbs
     mark "touch plugin"
