@@ -1503,6 +1503,63 @@ public final class MobileOverlay {
     /** Where a panel was dragged to by its title bar (X, Y of its top left), by title: floated there again. */
     private static final java.util.Map<String, int[]> pluginMoved = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** Temporary upward shift (X pixels, > 0) applied while the soft keyboard is up so inputs in floating
+     *  plugin panels (e.g. Rojo Host/Port) stay visible above the keyboard, then restored when it closes. */
+    private static volatile int pluginImeShift;
+    private static volatile String pluginImeTitle;
+
+    private static void anchorPluginPanelForIme(MainActivity activity, boolean imeUp) {
+        if (imeUp) {
+            final String title = pluginPanel;
+            int[] v0 = lastViewportCrop;
+            if (!enabled || signingIn || title == null || v0 == null || pluginImeShift != 0) return;
+            LorieView lv = activity.getLorieView();
+            int cover = tabStrip != null && lv != null && lv.getHeight() > 0
+                    ? Math.round(dp(activity, STRIP_DP) * (float) v0[3] / lv.getHeight()) : 0;
+            final int topY = v0[1] + (cover > 0 && cover < v0[3] / 3 ? cover : 0) + 4;
+            new Thread(() -> {
+                org.json.JSONObject f = PluginMenus.ask("find " + title);
+                org.json.JSONArray r = f != null && f.optBoolean("floating") ? f.optJSONArray("rect") : null;
+                if (r == null || r.length() != 4) return;
+                int curY = r.optInt(1);
+                if (curY <= topY + 12) return;
+                int dy = topY - curY;   // negative: move upward
+                org.json.JSONObject moved = PluginMenus.ask("tool move 0 " + dy + " " + title);
+                org.json.JSONArray nr = moved != null ? moved.optJSONArray("rect") : null;
+                int[] at = nr != null && nr.length() == 4 && nr.optInt(2) > 40 && nr.optInt(3) > 40
+                        ? new int[] {nr.optInt(0), nr.optInt(1), nr.optInt(2), nr.optInt(3)} : null;
+                handler.post(() -> {
+                    if (!title.equals(pluginPanel) || activity.isFinishing()) return;
+                    pluginImeShift = -dy;
+                    pluginImeTitle = title;
+                    if (at != null) {
+                        pluginCrop = at;
+                        applyCrop(activity);
+                    }
+                });
+            }, "plugin panel ime up").start();
+        } else {
+            final int shift = pluginImeShift;
+            final String title = pluginImeTitle;
+            pluginImeShift = 0;
+            pluginImeTitle = null;
+            if (shift <= 0 || title == null || !title.equals(pluginPanel)) return;
+            new Thread(() -> {
+                org.json.JSONObject moved = PluginMenus.ask("tool move 0 " + shift + " " + title);
+                org.json.JSONArray nr = moved != null ? moved.optJSONArray("rect") : null;
+                int[] at = nr != null && nr.length() == 4 && nr.optInt(2) > 40 && nr.optInt(3) > 40
+                        ? new int[] {nr.optInt(0), nr.optInt(1), nr.optInt(2), nr.optInt(3)} : null;
+                handler.post(() -> {
+                    if (!title.equals(pluginPanel) || activity.isFinishing()) return;
+                    if (at != null) {
+                        pluginCrop = at;
+                        applyCrop(activity);
+                    }
+                });
+            }, "plugin panel ime down").start();
+        }
+    }
+
     /** The panel's rectangle (X, Y, W, H, X screen pixels) over the 3D view's crop V; its own size SIZE (W, H)
      *  when known (made larger as its UI is), kept within the view; where it was dragged to, if it was. */
     private static int[] pluginPlace(String title, int[] v, int[] size) {
@@ -1541,6 +1598,8 @@ public final class MobileOverlay {
         if (panel == null) return;
         if (pluginWatch != null) handler.removeCallbacks(pluginWatch);   // or it floats it again
         floatedPlugin = null;
+        pluginImeShift = 0;
+        pluginImeTitle = null;
         new Thread(() -> {
             // First as the plugin's own close button does: the touch plugin switches its DockWidgetPluginGui off.
             // Closed through Qtitan ("tool close"), Manage Plugins hung Studio's main thread for good (emulator,
@@ -1599,7 +1658,8 @@ public final class MobileOverlay {
                         if (!title.equals(pluginPanel)) return;
                         if (at != null && !java.util.Arrays.equals(at, pluginCrop)) {
                             pluginCrop = at;
-                            pluginMoved.put(title, new int[] {at[0], at[1] + bar});
+                            if (pluginImeShift == 0)
+                                pluginMoved.put(title, new int[] {at[0], at[1] + bar});
                             applyCrop(activity);
                         }
                         handler.postDelayed(self, 700);
@@ -1620,9 +1680,13 @@ public final class MobileOverlay {
         }
         if (pluginPanel == null) {
             pluginCrop = null;
+            pluginImeShift = 0;
+            pluginImeTitle = null;
             applyCrop(activity);
             return;
         }
+        FrameLayout imeFrame = chromeRoot(activity);
+        if (imeFrame != null) watchIme(activity, imeFrame);
         final String title = pluginPanel;
         pluginWatch = new Runnable() {
             @Override public void run() {
@@ -3663,6 +3727,7 @@ public final class MobileOverlay {
             updateSplitHandle(activity);
             updatePaneHandle(activity);
             updateOutputHandle(activity);
+            anchorPluginPanelForIme(activity, shown);
         });
     }
 
