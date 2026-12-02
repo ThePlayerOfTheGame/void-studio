@@ -368,48 +368,77 @@ public class PlacesActivity extends Activity {
         content.addView(optRow, new LinearLayout.LayoutParams(-1, -2));
 
         TextView optNote = text(Runtime.unsupportedRam(this)
-                ? "Enabled by default for 3 GB or less. Reduces RAM usage with tighter DXVK slabs, trimmed optional plugins, and a smaller shader cache."
-                : "Optional on 4\u20135 GB devices. Reduces RAM usage with tighter DXVK slabs, trimmed optional plugins, and a smaller shader cache.",
+                ? "Enabled by default for 3 GB or less. Reduces RAM usage across Studio."
+                : "Optional on 4\u20135 GB devices. Reduces RAM usage across Studio.",
                 12.5f, DIM, false);
         optNote.setPadding(0, px(4), 0, px(8));
         content.addView(optNote);
 
-        // Collapsed "..." expander pill between Memory optimizations / Trim optional and Load cloud plugins.
-        TextView dotsExpander = text("\u2022 \u2022 \u2022", 13, DIM, true);
-        dotsExpander.setGravity(Gravity.CENTER);
-        dotsExpander.setPadding(px(12), px(6), px(12), px(6));
-        dotsExpander.setBackground(round(RAISE, px(8), LINE));
-        LinearLayout.LayoutParams dotsLp = new LinearLayout.LayoutParams(-1, -2);
-        dotsLp.bottomMargin = px(12);
-        content.addView(dotsExpander, dotsLp);
+        // Tree container under Memory optimizations:
+        // Collapsed:  └ • • •  →  └ Trim optional built-in plugins  →  └ Load cloud plugins
+        // Expanded:   ├ Memory saver  ├ Tight DXVK slabs  ├ Smaller shader cache  ├ Trim optional  └ Load cloud plugins
+        LinearLayout treeBox = new LinearLayout(this);
+        treeBox.setOrientation(LinearLayout.VERTICAL);
+        treeBox.setPadding(px(10), px(4), 0, 0);
+        content.addView(treeBox, new LinearLayout.LayoutParams(-1, -2));
 
-        // Inline dropdown panel built into the dialog: opening it grows the dialog window height
-        // to show the rest of the individual optimization toggles.
+        // 1) Collapsed "└ • • •" row (tapping expands the hidden optimization rows inline, growing the dialog).
+        LinearLayout dotsExpander = new LinearLayout(this);
+        dotsExpander.setOrientation(LinearLayout.HORIZONTAL);
+        dotsExpander.setGravity(Gravity.CENTER_VERTICAL);
+        dotsExpander.setPadding(0, px(4), 0, px(8));
+        TextView dotsBranch = text("\u2514 ", 14, DIM, false);
+        dotsExpander.addView(dotsBranch);
+        TextView dotsPill = text("\u2022 \u2022 \u2022", 13, DIM, true);
+        dotsPill.setGravity(Gravity.CENTER);
+        dotsPill.setPadding(px(14), px(4), px(14), px(4));
+        dotsPill.setBackground(round(RAISE, px(8), LINE));
+        dotsExpander.addView(dotsPill, new LinearLayout.LayoutParams(0, -2, 1));
+        treeBox.addView(dotsExpander, new LinearLayout.LayoutParams(-1, -2));
+
+        // 2) Inline expandable container for the rest of the optimizations (replaces "└ • • •" when open).
         LinearLayout optDropdown = new LinearLayout(this);
         optDropdown.setOrientation(LinearLayout.VERTICAL);
-        optDropdown.setPadding(px(12), px(8), px(12), px(8));
-        optDropdown.setBackground(round(RAISE, px(10), LINE));
-        LinearLayout.LayoutParams ddLp = new LinearLayout.LayoutParams(-1, -2);
-        ddLp.bottomMargin = px(12);
         optDropdown.setVisibility(View.GONE);
-        content.addView(optDropdown, ddLp);
+        treeBox.addView(optDropdown, new LinearLayout.LayoutParams(-1, -2));
 
-        // Cloud plugins toggle directly underneath.
+        // 3) Always-visible "└ Trim optional built-in plugins" row.
+        LinearLayout trimRow = new LinearLayout(this);
+        trimRow.setOrientation(LinearLayout.HORIZONTAL);
+        trimRow.setGravity(Gravity.CENTER_VERTICAL);
+        trimRow.setPadding(0, px(6), 0, px(6));
+        trimRow.addView(text("\u2514 ", 14, DIM, false));
+        LinearLayout trimText = new LinearLayout(this);
+        trimText.setOrientation(LinearLayout.VERTICAL);
+        trimText.addView(text("Trim optional built-in plugins", 14, TEXT, true));
+        TextView trimDesc = text("Skips 10 heavy optional plugins (Assistant, Clothing, Comments, etc.).", 11.5f, DIM, false);
+        trimDesc.setPadding(0, px(2), 0, 0);
+        trimText.addView(trimDesc);
+        trimRow.addView(trimText, new LinearLayout.LayoutParams(0, -2, 1));
+        android.widget.Switch trimSw = new android.widget.Switch(this);
+        trimRow.addView(trimSw);
+        trimRow.setOnClickListener(v -> trimSw.toggle());
+        treeBox.addView(trimRow, new LinearLayout.LayoutParams(-1, -2));
+
+        // 4) Always-visible "└ Load cloud plugins" row at the bottom.
         LinearLayout toggleRow = new LinearLayout(this);
         toggleRow.setOrientation(LinearLayout.HORIZONTAL);
         toggleRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = text("Load cloud plugins", 15, TEXT, true);
-        toggleRow.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        toggleRow.setPadding(0, px(6), 0, px(2));
+        toggleRow.addView(text("\u2514 ", 14, DIM, false));
+        LinearLayout cloudText = new LinearLayout(this);
+        cloudText.setOrientation(LinearLayout.VERTICAL);
+        cloudText.addView(text("Load cloud plugins", 14, TEXT, true));
+        TextView note = text("Loads Roblox cloud plugins automatically. Turning this on may use more memory.", 11.5f, DIM, false);
+        note.setPadding(0, px(2), 0, 0);
+        cloudText.addView(note);
+        toggleRow.addView(cloudText, new LinearLayout.LayoutParams(0, -2, 1));
         android.widget.Switch sw = new android.widget.Switch(this);
         toggleRow.addView(sw);
         toggleRow.setOnClickListener(v -> sw.toggle());
-        content.addView(toggleRow, new LinearLayout.LayoutParams(-1, -2));
+        treeBox.addView(toggleRow, new LinearLayout.LayoutParams(-1, -2));
 
-        TextView note = text("Loads your Roblox cloud plugins automatically when Studio starts. Turning this on may use more memory.", 12.5f, DIM, false);
-        note.setPadding(0, px(4), 0, 0);
-        content.addView(note);
-
-        android.widget.Switch[] subSwitches = new android.widget.Switch[4];
+        android.widget.Switch[] subSwitches = new android.widget.Switch[3];
         Runnable syncSwitches = () -> {
             syncing[0] = true;
             int activeCount = (Runtime.memorySaver(this) ? 1 : 0)
@@ -421,45 +450,45 @@ public class PlacesActivity extends Activity {
                     : activeCount == 0 ? "Normal settings"
                     : activeCount + " of 5 active");
             optSw.setChecked(activeCount == 5);
+            trimSw.setChecked(Runtime.optTrimPlugins(this));
             sw.setChecked(Runtime.cloudPlugins(this));
             if (subSwitches[0] != null) subSwitches[0].setChecked(Runtime.memorySaver(this));
             if (subSwitches[1] != null) subSwitches[1].setChecked(Runtime.optDxvkSlabs(this));
-            if (subSwitches[2] != null) subSwitches[2].setChecked(Runtime.optTrimPlugins(this));
-            if (subSwitches[3] != null) subSwitches[3].setChecked(Runtime.optSmallShaderCache(this));
+            if (subSwitches[2] != null) subSwitches[2].setChecked(Runtime.optSmallShaderCache(this));
             syncing[0] = false;
         };
 
         String[][] subItems = {
                 {"Memory saver (low-VRAM)", "Tighter VRAM budget, edit quality 3, single arena."},
                 {"Tight DXVK slabs (16 MB)", "Prevents 128 MB Vulkan slab over-allocation."},
-                {"Trim optional built-in plugins", "Skips 10 heavy optional plugins (Assistant, etc.)."},
                 {"Smaller shader cache (64 MB)", "Caps Mesa shader cache at 64 MB."},
         };
         for (int i = 0; i < subItems.length; i++) {
             final int idx = i;
             LinearLayout itemRow = new LinearLayout(this);
-            itemRow.setOrientation(LinearLayout.VERTICAL);
-            itemRow.setPadding(0, i == 0 ? px(2) : px(8), 0, px(4));
-            LinearLayout itemTop = new LinearLayout(this);
-            itemTop.setGravity(Gravity.CENTER_VERTICAL);
-            itemTop.addView(text(subItems[i][0], 13.5f, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            itemRow.setOrientation(LinearLayout.HORIZONTAL);
+            itemRow.setGravity(Gravity.CENTER_VERTICAL);
+            itemRow.setPadding(0, px(5), 0, px(5));
+            itemRow.addView(text("\u2514 ", 14, DIM, false));
+            LinearLayout itemText = new LinearLayout(this);
+            itemText.setOrientation(LinearLayout.VERTICAL);
+            itemText.addView(text(subItems[i][0], 13.5f, TEXT, false));
+            TextView subDesc = text(subItems[i][1], 11.5f, DIM, false);
+            subDesc.setPadding(0, px(2), 0, 0);
+            itemText.addView(subDesc);
+            itemRow.addView(itemText, new LinearLayout.LayoutParams(0, -2, 1));
             android.widget.Switch subSw = new android.widget.Switch(this);
             subSwitches[i] = subSw;
             subSw.setOnCheckedChangeListener((b, on) -> {
                 if (syncing[0]) return;
                 if (idx == 0) Runtime.setMemorySaver(this, on);
                 else if (idx == 1) Runtime.setOptDxvkSlabs(this, on);
-                else if (idx == 2) Runtime.setOptTrimPlugins(this, on);
-                else if (idx == 3) Runtime.setOptSmallShaderCache(this, on);
+                else if (idx == 2) Runtime.setOptSmallShaderCache(this, on);
                 syncSwitches.run();
             });
-            itemTop.addView(subSw);
-            itemRow.addView(itemTop);
-            TextView subDesc = text(subItems[i][1], 11.5f, DIM, false);
-            subDesc.setPadding(0, px(2), 0, 0);
-            itemRow.addView(subDesc);
+            itemRow.addView(subSw);
             itemRow.setOnClickListener(v -> subSw.toggle());
-            optDropdown.addView(itemRow);
+            optDropdown.addView(itemRow, new LinearLayout.LayoutParams(-1, -2));
         }
 
         syncSwitches.run();
@@ -478,6 +507,11 @@ public class PlacesActivity extends Activity {
         optSw.setOnCheckedChangeListener((b, on) -> {
             if (syncing[0]) return;
             Runtime.setAllMemoryOpts(this, on);
+            syncSwitches.run();
+        });
+        trimSw.setOnCheckedChangeListener((b, on) -> {
+            if (syncing[0]) return;
+            Runtime.setOptTrimPlugins(this, on);
             syncSwitches.run();
         });
         sw.setOnCheckedChangeListener((b, on) -> {
