@@ -1006,6 +1006,12 @@ public final class MobileOverlay {
         } else if ("keyboard show".equals(action) || "keyboard hide".equals(action)) {
             // A property, filter or snap field in the touch layout took or lost focus.
             activity.getLorieView().setKeyboardVisible("keyboard show".equals(action));
+        } else if ("multiselect on".equals(action) || "multiselect off".equals(action)) {
+            // Explorer's native Multi-Select button toggled on or off (fill.py /multiselect/on|off).
+            if ("multiselect on".equals(action))
+                player.studiodroid.input.ExplorerMultiSelect.startFromPlugin(activity, selName);
+            else
+                player.studiodroid.input.ExplorerMultiSelect.stopFromPlugin(activity);
         } else if (action.matches("theme (auto|light|dark)")) {
             // The touch layout's File > Theme.
             StudioTheme.choose(activity, action.substring(6));
@@ -3662,7 +3668,7 @@ public final class MobileOverlay {
 
     /** The handle over Studio's splitter between combined Explorer and Properties: shown with them, else away. */
     private static void updateSplitHandle(MainActivity activity) {
-        updateMultiToggle(activity);
+        clearMultiSelectIfAway(activity);
         activity.runOnUiThread(() -> {
             FrameLayout frame = chromeRoot(activity);
             LorieView view = activity.getLorieView();
@@ -4776,152 +4782,36 @@ public final class MobileOverlay {
     private static SplitHandle paneHandle;
     private static float paneDragX, paneDragY, paneDragScale;
 
-    /** Explorer's "select several" toggle (ExplorerMultiSelect): an icon on Explorer's search row, just left of its
-     *  history button, wherever Explorer is shown (its tab, the Explorer/Properties pair, the landscape pane). */
-    private static MultiSelectToggle multiToggle;
-    /** Studio pixels from Explorer's window right edge to the toggle's right edge (history and ⋯ buttons), its size,
-     *  and its top below the window's top: Explorer's search row (28 px). */
-    private static final int MULTI_RIGHT_X = 66, MULTI_SIZE_X = 26, MULTI_TOP_X = 3;
-
-    /** ExplorerMultiSelect turned on or off: the toggle lights up or goes dark. */
-    public static void multiSelectChanged(android.app.Activity activity) {
-        if (activity instanceof MainActivity) updateMultiToggle((MainActivity) activity);
+    /** Tell fill.py when Android itself starts/stops multi-select (Back, tab switch, hold menu) so Explorer's button stays in sync. */
+    public static void syncMultiSelect(boolean on) {
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(
+                        "http://127.0.0.1:8791/multiselect/" + (on ? "on" : "off") + "?sync=1").openConnection();
+                conn.setConnectTimeout(400);
+                conn.setReadTimeout(400);
+                conn.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "multiselect-sync").start();
     }
 
-    private static void updateMultiToggle(MainActivity activity) {
+    /** Stop multi-select mode if Explorer is no longer visible on screen. */
+    private static void clearMultiSelectIfAway(MainActivity activity) {
+        if (!player.studiodroid.input.ExplorerMultiSelect.active()) return;
         activity.runOnUiThread(() -> {
             FrameLayout frame = chromeRoot(activity);
-            LorieView view = activity.getLorieView();
-            // Explorer's window (X pixels) and how it maps to LorieView pixels.
-            int[] win = null;
-            Rect dst = null;
-            int[] src = null;
-            if (frame != null && view != null && paneRegion && paneSrc != null && paneDst != null && paneOn(activity)
-                    && "explorer".equals(paneTab)) {
-                src = paneSrc;
-                dst = paneDst;
-                win = paneTopRect != null ? paneTopRect : paneSrc;
-            } else if (frame != null && view != null && "explorer".equals(chromeTab) && toolCrop != null) {
-                win = toolCrop;
-            } else if (frame != null && view != null && pairTab(chromeTab) && combinedShown(activity)
-                    && combinedTop != null && toolCrop != null) {
-                win = combinedTop;
-            }
-            boolean show = win != null && win[2] > 120 && enabled && !signingIn && !settingsFront()
-                    && !(playStarting && !playReady) && pluginPanel == null && !dialogUp && !panelPopupUp
-                    && !imeShown(frame) && (panelLoading == null || panelLoading.getVisibility() != View.VISIBLE);
-            float[] a = new float[2], b = new float[2];
-            if (show) {
-                float x0 = win[0] + win[2] - MULTI_RIGHT_X - MULTI_SIZE_X, y0 = win[1] + MULTI_TOP_X;
-                float x1 = x0 + MULTI_SIZE_X, y1 = y0 + MULTI_SIZE_X;
-                if (dst != null) {
-                    float k = dst.width() / (float) Math.max(1, src[2]);
-                    a[0] = dst.left + (x0 - src[0]) * k; a[1] = dst.top + (y0 - src[1]) * k;
-                    b[0] = dst.left + (x1 - src[0]) * k; b[1] = dst.top + (y1 - src[1]) * k;
-                } else {
-                    show = view.screenToView(x0, y0, a) && view.screenToView(x1, y1, b);
-                }
-            }
-            if (!show || b[0] - a[0] < 4) {
-                if (multiToggle != null && multiToggle.getVisibility() != View.GONE) multiToggle.setVisibility(View.GONE);
-                // (Explorer gone: selecting several is over too.)
-                if (player.studiodroid.input.ExplorerMultiSelect.active() && frame != null && !dialogUp
-                        && !"explorer".equals(chromeTab) && !pairTab(chromeTab) && !"explorer".equals(paneTab))
-                    player.studiodroid.input.ExplorerMultiSelect.stop(activity);
-                return;
-            }
-            if (multiToggle == null || multiToggle.getParent() != frame) {
-                if (multiToggle != null && multiToggle.getParent() instanceof ViewGroup)
-                    ((ViewGroup) multiToggle.getParent()).removeView(multiToggle);
-                multiToggle = new MultiSelectToggle(activity);
-                multiToggle.setElevation(dp(activity, 2));
-                multiToggle.setContentDescription("Select multiple items");
-                multiToggle.setOnClickListener(v -> {
-                    v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
-                    if (player.studiodroid.input.ExplorerMultiSelect.active())
-                        player.studiodroid.input.ExplorerMultiSelect.stop(activity);
-                    else
-                        player.studiodroid.input.ExplorerMultiSelect.start(activity, selName);
-                });
-                frame.addView(multiToggle, new FrameLayout.LayoutParams(1, 1));
-            }
-            multiToggle.setState(player.studiodroid.input.ExplorerMultiSelect.active(), !Boolean.FALSE.equals(themeDark));
-            int[] viewAt = new int[2], base = new int[2];
-            view.getLocationInWindow(viewAt);
-            frame.getLocationInWindow(base);
-            // At least a finger's size (the icon is drawn at Studio's size in the middle).
-            int side = Math.max(dp(activity, 36), Math.round(b[0] - a[0]));
-            float cx = viewAt[0] - base[0] + (a[0] + b[0]) / 2f, cy = viewAt[1] - base[1] + (a[1] + b[1]) / 2f;
-            multiToggle.setIconSize(Math.round(b[0] - a[0]));
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(side, side, Gravity.TOP | Gravity.START);
-            lp.leftMargin = Math.round(cx - side / 2f);
-            lp.topMargin = Math.round(cy - side / 2f);
-            FrameLayout.LayoutParams old = (FrameLayout.LayoutParams) multiToggle.getLayoutParams();
-            if (old.width != lp.width || old.leftMargin != lp.leftMargin || old.topMargin != lp.topMargin)
-                multiToggle.setLayoutParams(lp);
-            if (multiToggle.getVisibility() != View.VISIBLE) multiToggle.setVisibility(View.VISIBLE);
-            multiToggle.bringToFront();
+            if (player.studiodroid.input.ExplorerMultiSelect.active() && frame != null && !dialogUp
+                    && !"explorer".equals(chromeTab) && !pairTab(chromeTab) && !"explorer".equals(paneTab))
+                player.studiodroid.input.ExplorerMultiSelect.stop(activity);
         });
     }
 
-    /** The toggle's look: a checklist (a ticked box and a line, an empty box and a line), Studio's icon grey, on an
-     *  accent square while selecting several. */
-    private static final class MultiSelectToggle extends View {
-        private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private boolean on, dark = true;
-        private int icon = 26;
-
-        MultiSelectToggle(Context ctx) {
-            super(ctx);
-            setClickable(true);
-        }
-
-        void setState(boolean on, boolean dark) {
-            if (this.on == on && this.dark == dark) return;
-            this.on = on;
-            this.dark = dark;
-            invalidate();
-        }
-
-        void setIconSize(int px) {
-            if (px == icon || px <= 0) return;
-            icon = px;
-            invalidate();
-        }
-
-        @Override protected void onDraw(android.graphics.Canvas c) {
-            float w = getWidth(), h = getHeight(), s = Math.min(icon, Math.min(w, h));
-            float l = (w - s) / 2f, t = (h - s) / 2f;
-            if (on) {
-                paint.setStyle(android.graphics.Paint.Style.FILL);
-                paint.setColor(0xFF335FFF);
-                c.drawRoundRect(l, t, l + s, t + s, s * 0.18f, s * 0.18f, paint);
-            }
-            int fg = on ? android.graphics.Color.WHITE : dark ? 0xFFCCCCCC : 0xFF444444;
-            paint.setColor(fg);
-            paint.setStyle(android.graphics.Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(1.5f, s * 0.075f));
-            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
-            paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
-            float box = s * 0.26f, bx = l + s * 0.16f, lx0 = bx + box + s * 0.12f, lx1 = l + s * 0.86f;
-            float[] rowY = {t + s * 0.33f, t + s * 0.67f};
-            for (int i = 0; i < 2; i++) {
-                float cy = rowY[i];
-                c.drawRoundRect(bx, cy - box / 2, bx + box, cy + box / 2, box * 0.2f, box * 0.2f, paint);
-                c.drawLine(lx0, cy, lx1, cy, paint);
-                if (i == 0) {   // the tick in the first box
-                    android.graphics.Path p = new android.graphics.Path();
-                    p.moveTo(bx + box * 0.22f, cy);
-                    p.lineTo(bx + box * 0.45f, cy + box * 0.24f);
-                    p.lineTo(bx + box * 0.82f, cy - box * 0.26f);
-                    c.drawPath(p, paint);
-                }
-            }
-        }
-    }
-
     private static void updatePaneHandle(MainActivity activity) {
-        updateMultiToggle(activity);
+        clearMultiSelectIfAway(activity);
         activity.runOnUiThread(() -> {
             FrameLayout frame = chromeRoot(activity);
             LorieView view = activity.getLorieView();

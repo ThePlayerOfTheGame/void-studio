@@ -684,6 +684,19 @@ class PlayViewTests(unittest.TestCase):
             self.assertEqual(fill.play_view(both, client=False).id, 9)
             self.assertEqual(fill.play_view(both, client=True).id, 4)
 
+    def test_floating_panel_surface_at_the_top_is_never_the_client(self):
+        with patch.object(fill, 'CLIENT_SURFACE', [None]), patch.dict(fill.TOOL_WINDOW, {'size': None}):
+            panel = window(372, 592, x=2, y=13, id=7)    # an off-screen floating panel's D3D surface
+            # Mid-switch the panel's surface was the only one mapped: not recorded as the Client's.
+            self.assertEqual(fill.play_view([panel]).id, 7)
+            self.assertIsNone(fill.CLIENT_SURFACE[0])
+            server = window(954, 856, x=7, y=73, id=9)
+            client = window(646, 782, x=154, y=136, id=4)
+            small = window(233, 402, x=2, y=13, id=8)
+            tree = [server, small, panel, client]
+            self.assertEqual(fill.play_view(tree, [647, 764], client=True).id, 4)
+            self.assertEqual(fill.play_view(tree, [647, 764], client=False).id, 9)
+
     def test_client_server_client_ignores_combined_explorer_and_preplay_edit_surface(self):
         with patch.object(fill, 'CLIENT_SURFACE', [None]), \
              patch.object(fill, 'EDIT_SURFACE', [9]), \

@@ -131,3 +131,59 @@ class NativeTouchManagerTests(unittest.TestCase):
         self.assertFalse(profile['ready'])
         self.assertEqual(profile['error'], 'unsupported executable')
         self.assertNotIn(self.bridge.token, json.dumps(profile))
+
+    def test_provider_changed_rotates_nonce_and_reauthorizes(self):
+        # Simulate switching Server -> Client: initial token authorizes against the outgoing provider,
+        # then the DLL reports "Play Client provider changed; new nonce required".
+        self.bridge.configure('play1', True)
+        first = self.bridge.token
+        self.bridge.loaded_pid = 42
+        self.bridge.loaded_start = b'100'
+        self.bridge.status.parent.mkdir(parents=True, exist_ok=True)
+        self.bridge.status.write_text(json.dumps({
+            'protocol': 1, 'state': 'listening', 'pid': 42, 'error': ''}))
+
+        authorized = []
+        waits = [0]
+
+        def fake_authorize(tok):
+            authorized.append(tok)
+
+        def fake_wait(timeout=None):
+            waits[0] += 1
+            if waits[0] == 1:
+                # Write a new status file (new inode via replace, like MoveFileExA) with provider-changed error.
+                part = self.bridge.status.with_suffix('.tmp')
+                part.write_text(json.dumps({
+                    'protocol': 1, 'state': 'listening', 'pid': 42,
+                    'error': 'Play Client provider changed; new nonce required'}))
+                os.replace(part, self.bridge.status)
+            elif waits[0] == 2:
+                # Same stale status file still on disk (before DLL flushes): must NOT rotate a second time.
+                pass
+            else:
+                raise StopIteration()
+
+        with patch.object(native, 'process_start', return_value=b'100'), \
+                patch.object(self.bridge, '_authorize', side_effect=fake_authorize), \
+                patch.object(self.bridge.cv, 'wait', side_effect=fake_wait):
+            with self.assertRaises(StopIteration):
+                self.bridge._run()
+
+        self.assertEqual(len(authorized), 2)
+        self.assertEqual(authorized[0], first)
+        self.assertNotEqual(authorized[1], first)
+        self.assertEqual(self.bridge.token, authorized[1])
+        self.assertTrue(self.bridge.profile()['ready'])
+        self.assertEqual(self.bridge.profile()['token'], authorized[1])
+        self.assertEqual(self.bridge.config.read_text(), 'SDT1 %s 1\n' % authorized[1])
+
+    def test_rotate_for_provider_change_ignores_stale_token_or_disabled(self):
+        self.bridge.configure('play1', True)
+        tok = self.bridge.token
+        self.assertFalse(self.bridge._rotate_for_provider_change('wrong' * 16, (1, 1)))
+        self.assertEqual(self.bridge.token, tok)
+        self.bridge.configure('play1', False)
+        disabled_tok = self.bridge.token
+        self.assertFalse(self.bridge._rotate_for_provider_change(disabled_tok, (1, 1)))
+        self.assertEqual(self.bridge.token, disabled_tok)

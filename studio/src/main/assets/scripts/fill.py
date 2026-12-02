@@ -221,6 +221,7 @@ def view_window(tree):
     return best
 
 
+PANEL_SURFACE_TOP = 36    # floating panels' Direct3D surfaces sit at or above this y (under their title bar)
 CLIENT_SURFACE = [None]   # the play test's client view, seen while it was the only surface
 EDIT_SURFACE = [None]     # the editor's 3D view seen before Play (never mistaken for the Client's simulated phone)
 
@@ -231,10 +232,17 @@ def play_view(tree, client_screen=None, client=True, record=True):
     was alone before the first switch; else the one shaped like the client's screen (its emulated phone);
     else the largest. The server's is the other one."""
     found = [w for w in surfaces(tree) if w.viewable and w.w * w.h >= 10000]
+    # A floating panel's surface (Wine keeps it at the screen's top, under its window's title bar, while the
+    # window itself is parked off screen) is never a game view: those are below Studio's ribbon. Client ->
+    # Server -> Client on the emulator, 2026-11-29: a 372x592 panel surface at y=13 was the only one mapped for a
+    # moment, was taken for the Client's, and the app showed that instead of the 646x782 phone.
+    low = [w for w in found if w.y > PANEL_SURFACE_TOP]
+    if low:
+        found = low
     if not found:
         return None
     if len(found) == 1:
-        if client and record:
+        if client and record and found[0].y > PANEL_SURFACE_TOP:
             CLIENT_SURFACE[0] = found[0].id
         return found[0]
     known = [w for w in found if w.id == CLIENT_SURFACE[0]]
@@ -1445,6 +1453,28 @@ def comment_cursor():
 PLUGIN_WAKE = threading.Condition()
 PLUGIN_WAIT_MAX = 5.0
 
+# Explorer multi-select toggle state shared between Explorer's button (/multiselect/on|off, /multiselect?wait=5&have=..)
+# and Android's ExplorerMultiSelect (request("multiselect on|off") and ?sync=1 back from Android).
+MULTISELECT_WAKE = threading.Condition()
+MULTISELECT_ON = [False]
+
+
+def set_multiselect(on, notify_app=True):
+    with MULTISELECT_WAKE:
+        MULTISELECT_ON[0] = bool(on)
+        MULTISELECT_WAKE.notify_all()
+    if notify_app:
+        request('multiselect ' + ('on' if on else 'off'))
+
+
+def wait_multiselect(have=None, wait=0.0):
+    with MULTISELECT_WAKE:
+        cur = 'on' if MULTISELECT_ON[0] else 'off'
+        if have == cur and wait > 0:
+            MULTISELECT_WAKE.wait(timeout=min(10.0, wait))
+            cur = 'on' if MULTISELECT_ON[0] else 'off'
+        return cur
+
 
 def wake_plugin():
     with PLUGIN_WAKE:
@@ -1644,6 +1674,22 @@ class ModeHandler(BaseHTTPRequestHandler):
             # keyboard (Studio can't, it only sees the X display).
             request('keyboard ' + self.path.rsplit('/', 1)[1])
             body = b'ok\n'
+        elif self.path.split('?')[0] in ('/multiselect/on', '/multiselect/off'):
+            # Explorer's native Multi-Select button (or Android syncing back with ?sync=1).
+            base, _, qs = self.path.partition('?')
+            params = parse_qs(qs)
+            sync_only = params.get('sync', ['0'])[0] == '1'
+            set_multiselect(base.endswith('/on'), notify_app=not sync_only)
+            body = b'ok\n'
+        elif self.path.split('?')[0] == '/multiselect':
+            _, _, qs = self.path.partition('?')
+            params = parse_qs(qs)
+            have = params.get('have', [None])[0]
+            try:
+                wait = max(0.0, float(params.get('wait', ['0'])[0]))
+            except ValueError:
+                wait = 0.0
+            body = (wait_multiselect(have, wait) + '\n').encode()
         elif self.path.split('?')[0] in ('/controls/editor', '/controls/server'):
             # ?wait=S: answer as soon as there is input, else after S seconds (long poll). The plugin
             # used to ask 30 times a second even when nothing moved, each request a round trip through

@@ -96,6 +96,7 @@ class NativeTouchBridge:
         self.unsupported_pid = None
         self.attempted_pid = None
         self.retry_at = 0.0
+        self._auth_status_stamp = None
 
     def _write_config(self):  # cv held
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -142,6 +143,32 @@ class NativeTouchBridge:
         if changed:
             print('[studio-droid] native touch: ' + ('ready' if ready else error or 'starting'), flush=True)
             self.on_change()
+
+    def _status_stamp(self):
+        try:
+            st = self.status.stat()
+            return (st.st_ino, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def _rotate_for_provider_change(self, token, stamp):
+        with self.cv:
+            if token != self.token or not self.enabled:
+                return False
+            self.ready = False
+            self.token = secrets.token_hex(32)
+            self._auth_status_stamp = stamp
+            try:
+                self._write_config()
+                self.error = ''
+            except OSError as error:
+                self.enabled = False
+                self.error = str(error)
+                return False
+            self.cv.notify_all()
+        print('[studio-droid] native touch: provider changed; rotating nonce', flush=True)
+        self.on_change()
+        return True
 
     def _authorize(self, token):
         with socket.create_connection(('127.0.0.1', PORT), timeout=0.5) as transport:
@@ -243,17 +270,38 @@ class NativeTouchBridge:
                 if not already_ready:
                     # A single health handshake before advertising readiness; do NOT connect over
                     # an Android client's live stream (it owns the single connection).
+                    stamp = self._status_stamp()
                     self._authorize(token)
+                    self._auth_status_stamp = stamp
                 else:
+                    st = self.status.stat()
                     status = json.loads(self.status.read_text())
                     if status.get('state') != 'listening' or status.get('protocol') != PROTOCOL:
                         raise OSError('native touch is not listening')
-                    if time.time() - self.status.stat().st_mtime > 5:
+                    if time.time() - st.st_mtime > 5:
                         raise OSError('native touch status is stale')
+                    stamp = (st.st_ino, st.st_mtime_ns)
+                    # Switching Server -> Client changes Studio's input provider after the token is issued;
+                    # the DLL blocks that nonce until a fresh one is written to the config file.
+                    if ('new nonce required' in str(status.get('error', ''))
+                            and stamp != self._auth_status_stamp
+                            and self._rotate_for_provider_change(token, stamp)):
+                        continue
                 self._publish(token, True)
             except ValueError as error:
                 self._publish(token, False, str(error))
             except (OSError, subprocess.TimeoutExpired) as error:
+                if 'handshake rejected' in str(error):
+                    try:
+                        st = self.status.stat()
+                        status = json.loads(self.status.read_text())
+                        stamp = (st.st_ino, st.st_mtime_ns)
+                        if ('new nonce required' in str(status.get('error', ''))
+                                and stamp != self._auth_status_stamp
+                                and self._rotate_for_provider_change(token, stamp)):
+                            continue
+                    except (OSError, ValueError):
+                        pass
                 self._publish(token, False, str(error))
             with self.cv:
                 self.cv.wait(1 if self.ready else 2)

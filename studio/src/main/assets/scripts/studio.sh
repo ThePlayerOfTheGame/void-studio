@@ -635,6 +635,22 @@ run)
         done
     fi
     mark "realign"
+    # Void's Explorer plugin is edited (the native Multi-Select button on Explorer's search row) and
+    # carries no Roblox signature, so the built-in plugin loader's signature check is rewritten out once
+    # per Studio version, and the modified plugin put back into the built-in slot (pluginpatch.py): an
+    # update installs a pristine exe and plugin, which would drop the button. The check is found by role,
+    # the way studiomultitouch.dll finds its engine routines; an exe whose check is not found is left
+    # stock (Explorer still loads), and the stock plugin is restored beside it. A stamp in the version
+    # folder keeps the next starts from scanning 225 MB of code. Runs before the cache key below, which
+    # includes the exe's size and time.
+    # /root/.studio-droid-no-pluginpatch turns it off; what was patched stays until the next update.
+    if [ ! -f /root/.studio-droid-no-pluginpatch ]; then
+        pluginpatch_out=$(python3 /opt/studio-droid/scripts/pluginpatch.py install "$dir" 2>&1) || true
+        while read -r line; do
+            [ -n "$line" ] && echo "[studio-droid] $line"
+        done <<< "$pluginpatch_out"
+    fi
+    mark "plugin patch"
     # FEX's translated-code cache (env.sh, FEX_DISKCACHE) is one file for every Studio version, capped
     # at 1 GB, and FEX adds nothing once it is full. On a POCO F1 it filled on 2026-11-07 with code of
     # the builds before; every Studio update since was translated from scratch on each start, and the

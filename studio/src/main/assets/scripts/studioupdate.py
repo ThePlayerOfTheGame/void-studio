@@ -24,6 +24,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pluginpatch  # noqa: E402
 import studioinstall  # noqa: E402
 
 FAILED = '.studio-droid-failed.json'    # in Versions/: the last build that failed, and for which app version
@@ -176,6 +177,14 @@ def update(roblox, app_version):
         return {'state': 'failed', 'latest': version, 'latestName': name, 'installed': have,
                 'installedName': version_name(versions, have) if have else '', 'reason': reason}
     say('build ok: multi-touch wires into %s (%s)' % (name or version, details.get('layout', '')))
+    # Void's modified Explorer plugin has no Roblox signature: rewrite the built-in loader's check now,
+    # before this build is the one Studio starts. Never fatal: if the loader's shape is not recognised the
+    # build still runs, with the stock Explorer plugin (pluginpatch.py says so in its line).
+    try:
+        for line in pluginpatch.install(path):
+            say(line)
+    except (OSError, ValueError, pluginpatch.Unreadable) as error:
+        say('warning: the built-in plugin signature check was not patched (%s)' % error)
     # The one Studio starts from now on (newest, no longer pending). The old one is removed by studio.sh before
     # the next start (prune_versions), not now: a running Studio may still be using it.
     os.remove(os.path.join(path, studioinstall.PENDING))

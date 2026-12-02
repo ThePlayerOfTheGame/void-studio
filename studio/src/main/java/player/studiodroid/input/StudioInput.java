@@ -675,6 +675,11 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
      *  the finger at most BAND_STEP_PX X pixels every BAND_STEP_MS. */
     private static final long BAND_PRESS_MS = 100, BAND_HOLD_MS = 150, BAND_STEP_MS = 30;
     private static final float BAND_STEP_PX = 6;
+    /** Explorer's drag (a hold, then dragged): BAND_STEP_PX for its first EXPLORER_START_PX, while Explorer decides it
+     *  is a drag, then EXPLORER_STEP_PX, so a long drag down the tree keeps up with the finger. */
+    private static final float EXPLORER_START_PX = 24, EXPLORER_STEP_PX = 18;
+    private boolean bandExplorer;
+    private float bandTravel;
     private float[] bandAt, bandTarget;
     private boolean bandStepping, bandReleasing;
     private int bandDragGen;
@@ -691,7 +696,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         }
         float dx = to[0] - at[0], dy = to[1] - at[1], d = (float) Math.hypot(dx, dy);
         if (d > 0.5f) {
-            float k = Math.min(1f, BAND_STEP_PX / d);
+            float step = bandExplorer && bandTravel >= EXPLORER_START_PX ? EXPLORER_STEP_PX : BAND_STEP_PX;
+            float k = Math.min(1f, step / d);
+            bandTravel += d * k;
             bandAt = new float[] {at[0] + dx * k, at[1] + dy * k};
             view.sendMouseEvent(bandAt[0], bandAt[1], InputStub.BUTTON_UNDEFINED, false, false);
             handler.postDelayed(bandStepper, BAND_STEP_MS);
@@ -718,6 +725,12 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         float slop = 10 * activity.getResources().getDisplayMetrics().density;
         switch (action) {
             case MotionEvent.ACTION_DOWN:
+                if (bandStepping) {   // the last stepped drag still on its way: let go where it got to
+                    handler.removeCallbacks(bandStepper);
+                    bandDragGen++;
+                    if (bandAt != null) view.sendMouseEvent(bandAt[0], bandAt[1], InputStub.BUTTON_LEFT, false, false);
+                    bandStepping = bandReleasing = false;
+                }
                 handler.removeCallbacks(fling);   // a finger down stops a fling
                 flingVelocity = 0;
                 wheelAcc = 0;
@@ -774,6 +787,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                         // (small buttons) never started their drag; its big ruler did.
                         scriptGesture = SELECT;
                         final float[] start = toX(scriptDownX, scriptDownY);
+                        bandExplorer = false;
                         handler.removeCallbacks(bandStepper);
                         bandAt = start;
                         bandTarget = toX(event.getX(), event.getY());
@@ -790,13 +804,26 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                         handler.postDelayed(bandStepper, BAND_PRESS_MS + BAND_HOLD_MS);
                     }
                 } else if (scriptGesture == RIGHT_HOLD && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
-                    // Dragged after holding in Explorer: switch to left-button drag-and-drop reparenting.
+                    // Dragged after holding in Explorer: left-button drag-and-drop (reparenting, the whole selection
+                    // when several are selected). Stepped like a band drag (bandStep): pressed and moved to the finger
+                    // in one jump, Explorer never started its drag (emulator, 2026-11-30: nothing outlined, nothing
+                    // moved), and on the POCO the selection was lost to a box select instead.
                     scriptGesture = SELECT;
-                    float[] start = toX(scriptDownX, scriptDownY);
+                    final float[] start = toX(scriptDownX, scriptDownY);
+                    handler.removeCallbacks(bandStepper);
+                    bandAt = start;
+                    bandTarget = toX(event.getX(), event.getY());
+                    bandReleasing = false;
+                    bandStepping = true;
+                    bandExplorer = true;
+                    bandTravel = 0;
+                    bandView = view;
+                    final int gen = ++bandDragGen;
                     view.sendMouseEvent(start[0], start[1], InputStub.BUTTON_UNDEFINED, false, false);
-                    view.sendMouseEvent(start[0], start[1], InputStub.BUTTON_LEFT, true, false);
-                    float[] p = toX(event.getX(), event.getY());
-                    view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
+                    handler.postDelayed(() -> {
+                        if (gen == bandDragGen) view.sendMouseEvent(start[0], start[1], InputStub.BUTTON_LEFT, true, false);
+                    }, BAND_PRESS_MS);
+                    handler.postDelayed(bandStepper, BAND_PRESS_MS + BAND_HOLD_MS);
                 } else if (scriptGesture == SELECT && bandStepping) {
                     bandTarget = toX(event.getX(), event.getY());   // (bandStep gets there)
                 } else if (scriptGesture == SELECT) {

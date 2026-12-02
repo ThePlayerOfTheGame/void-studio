@@ -136,8 +136,6 @@ public final class PluginMenus {
     /** Exact Android screen coordinates where the user triggered a touch right-click (used to anchor depth-1 menus). */
     private static volatile int rightClickX, rightClickY;
     private static volatile long rightClickAt;
-    /** The last touch right-click was on Explorer: its menu gets the app's "Select multiple" row. */
-    private static volatile boolean rightClickExplorer;
     /** Screen rect {x, y, w, h} of the most recently shown popup (anchors depth >= 2 submenus beside their parent). */
     private static int[] lastPopupRect;
 
@@ -146,7 +144,6 @@ public final class PluginMenus {
     }
 
     public static void recordRightClick(int screenX, int screenY, boolean explorer) {
-        rightClickExplorer = explorer;
         rightClickX = screenX;
         rightClickY = screenY;
         rightClickAt = android.os.SystemClock.uptimeMillis();
@@ -799,15 +796,7 @@ public final class PluginMenus {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, qpx(activity, 2), 0, qpx(activity, 2));
         final boolean[] chosen = {false};
-        // Explorer's own context menu (a touch hold on a row): Studio selects several with Ctrl-clicks, which a
-        // finger can't make, so the app adds "Select multiple" at its top.
-        boolean explorerMenu = depth <= 1 && anchor == null && !ours && rightClickExplorer
-                && android.os.SystemClock.uptimeMillis() - rightClickAt < 1500;
         populateMenuRows(activity, list, anchor, title, menu, depth, ours, chosen);
-        if (explorerMenu) {
-            rightClickExplorer = false;
-            addMultiSelectRow(activity, list, depth, chosen);
-        }
         ScrollView scroll = new ScrollView(activity);
         // (Wrapped while it is measured: the rows' own width is the menu's. ScrollView's default is to fill it.)
         scroll.addView(list, new FrameLayout.LayoutParams(-2, -2));
@@ -865,46 +854,6 @@ public final class PluginMenus {
             if (naturalH > maxHeight) { popup.setHeight(maxHeight); scrolls.run(); }
             popup.showAtLocation(root, Gravity.CENTER, 0, 0);
         }
-    }
-
-    /** Explorer's menu: "Select multiple" (ExplorerMultiSelect) above Studio's rows, with a separator. */
-    private static void addMultiSelectRow(MainActivity activity, LinearLayout list, int depth, boolean[] chosen) {
-        float textSp = QPX * 13.5f;
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinimumHeight(qpx(activity, 22));
-        android.graphics.drawable.StateListDrawable hl = new android.graphics.drawable.StateListDrawable();
-        hl.addState(new int[] {android.R.attr.state_pressed}, new ColorDrawable(C_MENU_HOVER));
-        hl.addState(new int[0], new ColorDrawable(0));
-        row.setBackground(hl);
-        TextView tick = text(activity, "", textSp, C_MENU_TEXT);
-        row.addView(tick, new LinearLayout.LayoutParams(qpx(activity, 30), -1));
-        boolean selecting = player.studiodroid.input.ExplorerMultiSelect.active();
-        TextView label = text(activity, selecting ? "Done selecting multiple" : "Select multiple", textSp, C_MENU_TEXT);
-        label.setTypeface(MobileOverlay.uiFont(activity));
-        label.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        row.addView(label, new LinearLayout.LayoutParams(-2, -2));
-        row.setOnClickListener(v -> {
-            if (busy) return;
-            busy = true;
-            chosen[0] = true;
-            dismissPopup();
-            io.execute(() -> {
-                closeAndWait(activity, depth);
-                busy = false;
-                ui.post(() -> {
-                    if (selecting) player.studiodroid.input.ExplorerMultiSelect.stop(activity);
-                    else player.studiodroid.input.ExplorerMultiSelect.start(activity, MobileOverlay.selectionName());
-                });
-            });
-        });
-        list.addView(row, 0, new LinearLayout.LayoutParams(-1, -2));
-        addSeparator(activity, list);
-        // (addSeparator appends: move it under the new row.)
-        View last = list.getChildAt(list.getChildCount() - 1);
-        list.removeView(last);
-        list.addView(last, 1);
     }
 
     /** True if a menu item has a non-empty Studio geometry (filters out hidden 0x0 QActions). */
