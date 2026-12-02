@@ -63,7 +63,8 @@ export SteamGameId=robloxstudio
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS---in-process-gpu --disable-gpu --disable-gpu-compositing --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess}"
 # Wine's touch-keyboard helper tabtip.exe held 85-140 MB for nothing: the phone's own keyboard is used.
 # winemenubuilder.exe spawns background menu/icon sync processes unnecessary on Android.
-WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d;winemenubuilder.exe=d"
+# winedbg.exe is disabled so a crash does not spawn a hanging debugger process under FEX/PRoot.
+WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d;winemenubuilder.exe=d;winedbg.exe=d"
 # Where setup put Microsoft's Fixed Version WebView2 (on ARM, where its usual 32-bit installer
 # cannot run): WebView2's loader uses this folder instead of an installed runtime.
 for d in "$WINEPREFIX"/drive_c/webview2/*/msedgewebview2.exe; do
@@ -178,6 +179,7 @@ if [ "$SD_ENGINE" = fex ]; then
     # SD_FEX_MEMCPYTSO=1 put them back. SD_FEX_DISKCACHE=0 turns the cache off for comparisons; stale entries
     # (code of a Studio build since replaced) are pruned from it.
     export FEX_DISKCACHE=${SD_FEX_DISKCACHE:-1} FEX_X87REDUCEDPRECISION=1 FEX_DISKCACHEPRUNESTALEENTRIES=1
+    export FEX_SILENTLOG=${SD_FEX_SILENTLOG:-1} FEX_MONOHACKS=0
     export FEX_TSOENABLED=1 FEX_VECTORTSOENABLED=${SD_FEX_VECTORTSO:-0} FEX_MEMCPYSETTSOENABLED=${SD_FEX_MEMCPYTSO:-0}
     [ -f /root/.studio-droid-fex-cache-mem ] && export FEX_DISKCACHEMEMORYSIZE=$(cat /root/.studio-droid-fex-cache-mem)
     # On kernels before 4.11 Wine can't read the CPU's ID registers, so FEX takes the phone for a
