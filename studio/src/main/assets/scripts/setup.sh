@@ -150,8 +150,9 @@ components)
         rm -rf /opt/soda/lib/wine/i386-unix.off /opt/soda/lib/wine/i386-windows
     fi
     # wine-mono is turned off (env.sh) and Studio has no .NET code: drop Soda's copy and the one
-    # earlier setups installed into the prefix (C:\windows\mono and its cached .msi).
-    rm -rf /opt/soda/share/wine/mono "$WINEPREFIX/drive_c/windows/mono"
+    # earlier setups installed into the prefix (C:\windows\mono and its cached .msi), plus C headers
+    # and static .a import libs (~423 MB in Soda 11.0-39, only needed for compiling Wine programs).
+    rm -rf /opt/soda/share/wine/mono /opt/soda/include /opt/soda/lib/wine/*/*.a "$WINEPREFIX/drive_c/windows/mono"
     for msi in "$WINEPREFIX"/drive_c/windows/Installer/*.msi; do
         [ -f "$msi" ] && grep -aqi "wine mono" "$msi" && rm -f "$msi"
     done
