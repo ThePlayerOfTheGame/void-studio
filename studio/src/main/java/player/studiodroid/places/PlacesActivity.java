@@ -343,23 +343,56 @@ public class PlacesActivity extends Activity {
 
         final boolean[] syncing = {false};
 
-        // Optional memory optimizations toggle (above the cloud plugins toggle).
+        // Optional memory optimizations row (master toggle + inline dropdown) above the cloud plugins toggle.
         LinearLayout optRow = new LinearLayout(this);
         optRow.setOrientation(LinearLayout.HORIZONTAL);
         optRow.setGravity(Gravity.CENTER_VERTICAL);
-        optRow.addView(text("Memory optimizations", 15, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout optTitleBox = new LinearLayout(this);
+        optTitleBox.setOrientation(LinearLayout.VERTICAL);
+        optTitleBox.addView(text("Memory optimizations", 15, TEXT, true));
+        TextView optSummary = text("", 12, DIM, false);
+        optSummary.setPadding(0, px(2), 0, 0);
+        optTitleBox.addView(optSummary);
+        optRow.addView(optTitleBox, new LinearLayout.LayoutParams(0, -2, 1));
+
+        TextView dropBtn = text("\u25be", 15, TEXT2, true);
+        dropBtn.setGravity(Gravity.CENTER);
+        dropBtn.setPadding(px(8), px(4), px(8), px(4));
+        dropBtn.setBackground(round(RAISE, px(8), LINE));
+        LinearLayout.LayoutParams dropBtnLp = new LinearLayout.LayoutParams(px(34), px(32));
+        dropBtnLp.rightMargin = px(10);
+        optRow.addView(dropBtn, dropBtnLp);
+
         android.widget.Switch optSw = new android.widget.Switch(this);
-        optSw.setChecked(Runtime.allMemoryOptsEnabled(this));
         optRow.addView(optSw);
-        optRow.setOnClickListener(v -> optSw.toggle());
         content.addView(optRow, new LinearLayout.LayoutParams(-1, -2));
 
         TextView optNote = text(Runtime.unsupportedRam(this)
-                ? "Enabled by default for 3 GB or less. Reduces RAM usage with tighter DXVK slabs, fewer background plugins, and a smaller shader cache."
-                : "Optional on 4\u20135 GB devices. Reduces RAM usage with tighter DXVK slabs, fewer background plugins, and a smaller shader cache.",
+                ? "Enabled by default for 3 GB or less. Reduces RAM usage with tighter DXVK slabs, trimmed optional plugins, and a smaller shader cache."
+                : "Optional on 4\u20135 GB devices. Reduces RAM usage with tighter DXVK slabs, trimmed optional plugins, and a smaller shader cache.",
                 12.5f, DIM, false);
-        optNote.setPadding(0, px(4), 0, px(12));
+        optNote.setPadding(0, px(4), 0, px(8));
         content.addView(optNote);
+
+        // Collapsed "..." expander pill between Memory optimizations / Trim optional and Load cloud plugins.
+        TextView dotsExpander = text("\u2022 \u2022 \u2022", 13, DIM, true);
+        dotsExpander.setGravity(Gravity.CENTER);
+        dotsExpander.setPadding(px(12), px(6), px(12), px(6));
+        dotsExpander.setBackground(round(RAISE, px(8), LINE));
+        LinearLayout.LayoutParams dotsLp = new LinearLayout.LayoutParams(-1, -2);
+        dotsLp.bottomMargin = px(12);
+        content.addView(dotsExpander, dotsLp);
+
+        // Inline dropdown panel built into the dialog: opening it grows the dialog window height
+        // to show the rest of the individual optimization toggles.
+        LinearLayout optDropdown = new LinearLayout(this);
+        optDropdown.setOrientation(LinearLayout.VERTICAL);
+        optDropdown.setPadding(px(12), px(8), px(12), px(8));
+        optDropdown.setBackground(round(RAISE, px(10), LINE));
+        LinearLayout.LayoutParams ddLp = new LinearLayout.LayoutParams(-1, -2);
+        ddLp.bottomMargin = px(12);
+        optDropdown.setVisibility(View.GONE);
+        content.addView(optDropdown, ddLp);
 
         // Cloud plugins toggle directly underneath.
         LinearLayout toggleRow = new LinearLayout(this);
@@ -368,7 +401,6 @@ public class PlacesActivity extends Activity {
         TextView label = text("Load cloud plugins", 15, TEXT, true);
         toggleRow.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
         android.widget.Switch sw = new android.widget.Switch(this);
-        sw.setChecked(Runtime.cloudPlugins(this));
         toggleRow.addView(sw);
         toggleRow.setOnClickListener(v -> sw.toggle());
         content.addView(toggleRow, new LinearLayout.LayoutParams(-1, -2));
@@ -377,27 +409,92 @@ public class PlacesActivity extends Activity {
         note.setPadding(0, px(4), 0, 0);
         content.addView(note);
 
+        android.widget.Switch[] subSwitches = new android.widget.Switch[4];
+        Runnable syncSwitches = () -> {
+            syncing[0] = true;
+            int activeCount = (Runtime.memorySaver(this) ? 1 : 0)
+                    + (Runtime.optDxvkSlabs(this) ? 1 : 0)
+                    + (Runtime.optTrimPlugins(this) ? 1 : 0)
+                    + (Runtime.optSmallShaderCache(this) ? 1 : 0)
+                    + (!Runtime.cloudPlugins(this) ? 1 : 0);
+            optSummary.setText(activeCount == 5 ? "All 5 optimizations active"
+                    : activeCount == 0 ? "Normal settings"
+                    : activeCount + " of 5 active");
+            optSw.setChecked(activeCount == 5);
+            sw.setChecked(Runtime.cloudPlugins(this));
+            if (subSwitches[0] != null) subSwitches[0].setChecked(Runtime.memorySaver(this));
+            if (subSwitches[1] != null) subSwitches[1].setChecked(Runtime.optDxvkSlabs(this));
+            if (subSwitches[2] != null) subSwitches[2].setChecked(Runtime.optTrimPlugins(this));
+            if (subSwitches[3] != null) subSwitches[3].setChecked(Runtime.optSmallShaderCache(this));
+            syncing[0] = false;
+        };
+
+        String[][] subItems = {
+                {"Memory saver (low-VRAM)", "Tighter VRAM budget, edit quality 3, single arena."},
+                {"Tight DXVK slabs (16 MB)", "Prevents 128 MB Vulkan slab over-allocation."},
+                {"Trim optional built-in plugins", "Skips 10 heavy optional plugins (Assistant, etc.)."},
+                {"Smaller shader cache (64 MB)", "Caps Mesa shader cache at 64 MB."},
+        };
+        for (int i = 0; i < subItems.length; i++) {
+            final int idx = i;
+            LinearLayout itemRow = new LinearLayout(this);
+            itemRow.setOrientation(LinearLayout.VERTICAL);
+            itemRow.setPadding(0, i == 0 ? px(2) : px(8), 0, px(4));
+            LinearLayout itemTop = new LinearLayout(this);
+            itemTop.setGravity(Gravity.CENTER_VERTICAL);
+            itemTop.addView(text(subItems[i][0], 13.5f, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            android.widget.Switch subSw = new android.widget.Switch(this);
+            subSwitches[i] = subSw;
+            subSw.setOnCheckedChangeListener((b, on) -> {
+                if (syncing[0]) return;
+                if (idx == 0) Runtime.setMemorySaver(this, on);
+                else if (idx == 1) Runtime.setOptDxvkSlabs(this, on);
+                else if (idx == 2) Runtime.setOptTrimPlugins(this, on);
+                else if (idx == 3) Runtime.setOptSmallShaderCache(this, on);
+                syncSwitches.run();
+            });
+            itemTop.addView(subSw);
+            itemRow.addView(itemTop);
+            TextView subDesc = text(subItems[i][1], 11.5f, DIM, false);
+            subDesc.setPadding(0, px(2), 0, 0);
+            itemRow.addView(subDesc);
+            itemRow.setOnClickListener(v -> subSw.toggle());
+            optDropdown.addView(itemRow);
+        }
+
+        syncSwitches.run();
+
+        final boolean[] expanded = {false};
+        View.OnClickListener toggleDropdown = v -> {
+            expanded[0] = !expanded[0];
+            optDropdown.setVisibility(expanded[0] ? View.VISIBLE : View.GONE);
+            dotsExpander.setVisibility(expanded[0] ? View.GONE : View.VISIBLE);
+            dropBtn.setText(expanded[0] ? "\u25b4" : "\u25be");
+        };
+        dropBtn.setOnClickListener(toggleDropdown);
+        optTitleBox.setOnClickListener(toggleDropdown);
+        dotsExpander.setOnClickListener(toggleDropdown);
+
         optSw.setOnCheckedChangeListener((b, on) -> {
             if (syncing[0]) return;
-            syncing[0] = true;
             Runtime.setAllMemoryOpts(this, on);
-            sw.setChecked(Runtime.cloudPlugins(this));
-            syncing[0] = false;
+            syncSwitches.run();
         });
         sw.setOnCheckedChangeListener((b, on) -> {
             if (syncing[0]) return;
-            syncing[0] = true;
             Runtime.setCloudPlugins(this, on);
-            optSw.setChecked(Runtime.allMemoryOptsEnabled(this));
-            syncing[0] = false;
+            syncSwitches.run();
         });
+
+        ScrollView dialogScroll = new ScrollView(this);
+        dialogScroll.addView(content);
 
         int theme = StudioTheme.dark(this)
                 ? android.R.style.Theme_Material_Dialog_Alert
                 : android.R.style.Theme_Material_Light_Dialog_Alert;
         new android.app.AlertDialog.Builder(this, theme)
                 .setTitle("Low device memory")
-                .setView(content)
+                .setView(dialogScroll)
                 .setPositiveButton("Continue", null)
                 .show();
     }
