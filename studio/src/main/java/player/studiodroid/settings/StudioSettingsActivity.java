@@ -314,15 +314,14 @@ public class StudioSettingsActivity extends Activity {
             theme.cat = "General";
             theme.value = theme();
             got.computeIfAbsent("Studio", k -> new ArrayList<>()).add(0, theme);
-            // The app's own memory tier for Studio (Runtime.memorySaver), shown with Studio's settings
-            // because it takes effect the same way: the next time Studio starts.
-            Setting saver = new Setting();
-            saver.section = "Studio";
-            saver.name = MEMORY_SAVER;
-            saver.tag = "memory";
-            saver.cat = "Performance";
-            saver.value = String.valueOf(Runtime.memorySaver(this));
-            got.get("Studio").add(1, saver);
+            // Low-RAM memory optimizations (default ON for <= 3 GB, optional for 4-5 GB, normal for 6 GB+).
+            Setting memOpts = new Setting();
+            memOpts.section = "Studio";
+            memOpts.name = MEMORY_OPTS;
+            memOpts.tag = "memoryopts";
+            memOpts.cat = "Performance";
+            memOpts.value = String.valueOf(Runtime.allMemoryOptsEnabled(this));
+            got.get("Studio").add(1, memOpts);
             // Automatic Roblox cloud plugin loading in mobile mode (Runtime.cloudPlugins).
             Setting cloudPlugins = new Setting();
             cloudPlugins.section = "Studio";
@@ -369,8 +368,9 @@ public class StudioSettingsActivity extends Activity {
         });
     }
 
-    private static final String MEMORY_SAVER = "Memory saver";
+    private static final String MEMORY_OPTS = "Memory optimizations";
     private static final String CLOUD_PLUGINS = "Load cloud plugins";
+    private boolean memoryOptsExpanded;
     private static final String FPS_CAP = "Cap at " + player.studiodroid.overlay.BatteryFrameCap.CAP_FPS
             + " FPS below " + player.studiodroid.overlay.BatteryFrameCap.LOW_PERCENT + "% battery";
     private static final String OFFLINE_MODE = "Offline mode (local files only)";
@@ -827,25 +827,143 @@ public class StudioSettingsActivity extends Activity {
             row.setOnClickListener(x -> sw.toggle());
             return row;
         }
-        if (s.tag.equals("memory")) {
+        if (s.tag.equals("memoryopts")) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.VERTICAL);
             row.setPadding(0, px(8), 0, px(10));
+
             LinearLayout top = new LinearLayout(this);
             top.setGravity(Gravity.CENTER_VERTICAL);
-            top.addView(text(s.name, 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
-            Switch sw = new Switch(this);
-            sw.setChecked(Runtime.memorySaver(this));
-            sw.setOnCheckedChangeListener((b, on) -> {
-                Runtime.setMemorySaver(this, on);
-                Toast.makeText(this, "Memory saver updated. Applies the next time Studio starts.", Toast.LENGTH_SHORT).show();
-            });
-            top.addView(sw);
+            LinearLayout titleBox = new LinearLayout(this);
+            titleBox.setOrientation(LinearLayout.VERTICAL);
+            titleBox.addView(text(s.name, 15, TEXT, false));
+            TextView summary = text("", 12, DIM, false);
+            summary.setPadding(0, px(2), 0, 0);
+            titleBox.addView(summary);
+            top.addView(titleBox, new LinearLayout.LayoutParams(0, -2, 1));
+
+            TextView dropBtn = text(memoryOptsExpanded ? "\u25b4" : "\u25be", 16, TEXT2, true);
+            dropBtn.setGravity(Gravity.CENTER);
+            dropBtn.setPadding(px(10), px(6), px(10), px(6));
+            dropBtn.setBackground(round(RAISE, px(8), LINE));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(px(36), px(34));
+            dlp.rightMargin = px(10);
+            top.addView(dropBtn, dlp);
+
+            Switch master = new Switch(this);
+            top.addView(master);
             row.addView(top);
-            TextView hint = text("Reduces memory use in Studio. Applies the next time Studio starts.", 12, DIM, false);
+
+            String tierNote = Runtime.unsupportedRam(this)
+                    ? "Default ON for 3 GB or less. Applies the next time Studio starts."
+                    : Runtime.veryLowMemoryDevice(this)
+                    ? "Optional on 4\u20135 GB devices. Applies the next time Studio starts."
+                    : "6 GB+ devices run normal settings by default. Applies the next time Studio starts.";
+            TextView hint = text(tierNote, 12, DIM, false);
             hint.setPadding(0, px(5), 0, 0);
             row.addView(hint);
-            row.setOnClickListener(x -> sw.toggle());
+
+            LinearLayout dropdown = new LinearLayout(this);
+            dropdown.setOrientation(LinearLayout.VERTICAL);
+            dropdown.setPadding(px(12), px(8), px(12), px(10));
+            dropdown.setBackground(round(RAISE, px(10), LINE));
+            LinearLayout.LayoutParams ddLp = new LinearLayout.LayoutParams(-1, -2);
+            ddLp.topMargin = px(8);
+            dropdown.setVisibility(memoryOptsExpanded ? View.VISIBLE : View.GONE);
+
+            final boolean[] syncing = {false};
+            Switch[] childSwitches = new Switch[5];
+            Runnable updateSummary = () -> {
+                int count = (Runtime.memorySaver(this) ? 1 : 0)
+                        + (Runtime.optDxvkSlabs(this) ? 1 : 0)
+                        + (Runtime.optTrimPlugins(this) ? 1 : 0)
+                        + (!Runtime.cloudPlugins(this) ? 1 : 0)
+                        + (Runtime.optSmallShaderCache(this) ? 1 : 0);
+                summary.setText(count == 5 ? "All 5 optimizations active"
+                        : count == 0 ? "Normal settings (0 of 5 active)"
+                        : count + " of 5 optimizations active");
+                syncing[0] = true;
+                master.setChecked(count == 5);
+                if (childSwitches[0] != null) childSwitches[0].setChecked(Runtime.memorySaver(this));
+                if (childSwitches[1] != null) childSwitches[1].setChecked(Runtime.optDxvkSlabs(this));
+                if (childSwitches[2] != null) childSwitches[2].setChecked(Runtime.optTrimPlugins(this));
+                if (childSwitches[3] != null) childSwitches[3].setChecked(!Runtime.cloudPlugins(this));
+                if (childSwitches[4] != null) childSwitches[4].setChecked(Runtime.optSmallShaderCache(this));
+                syncing[0] = false;
+            };
+
+            String[][] items = {
+                    {"Memory saver (low-VRAM mode)", "Tighter texture/VRAM budget, edit quality 3, and single malloc arena."},
+                    {"Tight DXVK memory slabs (16 MB)", "Prevents 128 MB Vulkan slab over-allocation (192 MB cap)."},
+                    {"Trim optional built-in plugins", "Skips 10 heavy optional plugins (Assistant, Clothing, Comments, etc.)."},
+                    {"Disable cloud plugins", "Stops auto-loading Roblox cloud plugins (~88\u2013139 MB saved)."},
+                    {"Smaller shader cache (64 MB)", "Caps Mesa shader cache at 64 MB instead of 128 MB."},
+            };
+            for (int i = 0; i < items.length; i++) {
+                final int idx = i;
+                LinearLayout itemRow = new LinearLayout(this);
+                itemRow.setOrientation(LinearLayout.VERTICAL);
+                itemRow.setPadding(0, i == 0 ? px(2) : px(8), 0, px(6));
+                LinearLayout itemTop = new LinearLayout(this);
+                itemTop.setGravity(Gravity.CENTER_VERTICAL);
+                itemTop.addView(text(items[i][0], 14, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+                Switch sw = new Switch(this);
+                childSwitches[i] = sw;
+                sw.setOnCheckedChangeListener((b, on) -> {
+                    if (syncing[0]) return;
+                    if (idx == 0) Runtime.setMemorySaver(this, on);
+                    else if (idx == 1) Runtime.setOptDxvkSlabs(this, on);
+                    else if (idx == 2) Runtime.setOptTrimPlugins(this, on);
+                    else if (idx == 3) Runtime.setCloudPlugins(this, !on);
+                    else if (idx == 4) Runtime.setOptSmallShaderCache(this, on);
+                    updateSummary.run();
+                    if (idx == 3) draw();
+                    Toast.makeText(this, "Memory setting updated. Applies the next time Studio starts.", Toast.LENGTH_SHORT).show();
+                });
+                itemTop.addView(sw);
+                itemRow.addView(itemTop);
+                TextView sub = text(items[i][1], 11.5f, DIM, false);
+                sub.setPadding(0, px(2), 0, 0);
+                itemRow.addView(sub);
+                itemRow.setOnClickListener(x -> sw.toggle());
+                dropdown.addView(itemRow);
+            }
+
+            TextView applyAllBtn = text(Runtime.allMemoryOptsEnabled(this) ? "Reset to normal settings" : "Apply all memory optimizations", 13.5f, Color.WHITE, true);
+            applyAllBtn.setGravity(Gravity.CENTER);
+            applyAllBtn.setPadding(px(12), px(10), px(12), px(10));
+            applyAllBtn.setBackground(round(ACCENT, px(8), 0));
+            LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1, -2);
+            btnLp.topMargin = px(8);
+            applyAllBtn.setOnClickListener(x -> {
+                boolean enableAll = !Runtime.allMemoryOptsEnabled(this);
+                Runtime.setAllMemoryOpts(this, enableAll);
+                draw();
+                Toast.makeText(this, enableAll
+                        ? "All memory optimizations enabled. Applies the next time Studio starts."
+                        : "Normal settings restored. Applies the next time Studio starts.", Toast.LENGTH_SHORT).show();
+            });
+            dropdown.addView(applyAllBtn, btnLp);
+            row.addView(dropdown, ddLp);
+
+            updateSummary.run();
+
+            master.setOnCheckedChangeListener((b, on) -> {
+                if (syncing[0]) return;
+                Runtime.setAllMemoryOpts(this, on);
+                draw();
+                Toast.makeText(this, on
+                        ? "All memory optimizations enabled. Applies the next time Studio starts."
+                        : "Normal settings restored. Applies the next time Studio starts.", Toast.LENGTH_SHORT).show();
+            });
+
+            View.OnClickListener toggleDrop = x -> {
+                memoryOptsExpanded = !memoryOptsExpanded;
+                dropdown.setVisibility(memoryOptsExpanded ? View.VISIBLE : View.GONE);
+                dropBtn.setText(memoryOptsExpanded ? "\u25b4" : "\u25be");
+            };
+            dropBtn.setOnClickListener(toggleDrop);
+            titleBox.setOnClickListener(toggleDrop);
             return row;
         }
         if (s.tag.equals("cloudplugins")) {

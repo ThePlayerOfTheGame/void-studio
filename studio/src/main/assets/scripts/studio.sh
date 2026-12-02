@@ -330,8 +330,10 @@ stash_cloud_plugins() {
 }
 
 trim_mobile_plugins() {
+    local trim_opt="${SD_OPT_TRIM_PLUGINS:-}"
+    [ -n "$trim_opt" ] || { [ "${SD_LOW_MEMORY:-0}" = 2 ] && trim_opt=1 || trim_opt=0; }
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile="13-${SD_LOW_MEMORY:-0}"
+        marker="$1/.studio-droid-mobile-profile" profile="13-${trim_opt}"
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -361,12 +363,12 @@ trim_mobile_plugins() {
                 Toolbox.rbxm|AssetManager.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm|\
                 AnimationClipEditor.rbxm|TerrainEditor.rbxm|\
                 PublishPlaceAs.rbxm|GameSettings.rbxm|CreatorConfig.rbxm) continue ;;
-                # Heavy optional React/Roact built-in plugins: kept on 6 GB+ phones, trimmed on < 5 GB
-                # (SD_LOW_MEMORY=2) so each does not spawn its own Luau VM + UI bundle on constrained RAM.
+                # Heavy optional React/Roact built-in plugins: kept by default on 4 GB+ phones, trimmed
+                # when SD_OPT_TRIM_PLUGINS=1 (default ON for <= 3 GB, optional in Settings for 4 GB+).
                 Assistant.rbxm|PlaceAnnotations.rbxm|LayeredClothingEditor.rbxm|AvatarSettings.rbxm|\
                 StudioCameraUI.rbxm|ConvertToPackage.rbxm|PlaceVersionHistory.rbxm|ManageCollaborators.rbxm|\
                 ConnectionIndicator.rbxm|AssetExport.rbxm)
-                    [ "${SD_LOW_MEMORY:-0}" = 2 ] || continue ;;
+                    [ "$trim_opt" = 1 ] || continue ;;
             esac
             if [ "${f%/*}" = "$src" ]; then
                 batch+=("$f")

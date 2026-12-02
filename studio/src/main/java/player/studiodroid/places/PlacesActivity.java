@@ -327,11 +327,11 @@ public class PlacesActivity extends Activity {
         content.setPadding(px(22), px(12), px(22), px(4));
 
         String warning = Runtime.unsupportedRam(this)
-                ? "This device has " + Runtime.totalRamGb(this) + " GB of RAM. Void Studio needs at least 4 GB: "
-                  + "Roblox Studio may load slowly or be closed by Android, and cloud plugins may be disabled "
-                  + "automatically due to low device memory."
-                : "This device has " + Runtime.totalRamGb(this) + " GB of RAM. Cloud plugins may be disabled "
-                  + "automatically due to low device memory so Roblox Studio stays stable.";
+                ? "This device has " + Runtime.totalRamGb(this) + " GB of RAM. Void Studio may or may not work "
+                  + "on devices with under 4 GB of RAM: memory optimizations are enabled by default and cloud "
+                  + "plugins may be disabled automatically due to low device memory."
+                : "This device has " + Runtime.totalRamGb(this) + " GB of RAM. Memory optimizations are optional "
+                  + "on 4\u20135 GB devices, and cloud plugins may be disabled to save memory if needed.";
         content.addView(text(warning, 14, TEXT2, false));
 
         View divider = new View(this);
@@ -341,6 +341,27 @@ public class PlacesActivity extends Activity {
         dlp.bottomMargin = px(12);
         content.addView(divider, dlp);
 
+        final boolean[] syncing = {false};
+
+        // Optional memory optimizations toggle (above the cloud plugins toggle).
+        LinearLayout optRow = new LinearLayout(this);
+        optRow.setOrientation(LinearLayout.HORIZONTAL);
+        optRow.setGravity(Gravity.CENTER_VERTICAL);
+        optRow.addView(text("Memory optimizations", 15, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
+        android.widget.Switch optSw = new android.widget.Switch(this);
+        optSw.setChecked(Runtime.allMemoryOptsEnabled(this));
+        optRow.addView(optSw);
+        optRow.setOnClickListener(v -> optSw.toggle());
+        content.addView(optRow, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView optNote = text(Runtime.unsupportedRam(this)
+                ? "Enabled by default for 3 GB or less. Reduces RAM usage with tighter DXVK slabs, fewer background plugins, and a smaller shader cache."
+                : "Optional on 4\u20135 GB devices. Reduces RAM usage with tighter DXVK slabs, fewer background plugins, and a smaller shader cache.",
+                12.5f, DIM, false);
+        optNote.setPadding(0, px(4), 0, px(12));
+        content.addView(optNote);
+
+        // Cloud plugins toggle directly underneath.
         LinearLayout toggleRow = new LinearLayout(this);
         toggleRow.setOrientation(LinearLayout.HORIZONTAL);
         toggleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -348,14 +369,28 @@ public class PlacesActivity extends Activity {
         toggleRow.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
         android.widget.Switch sw = new android.widget.Switch(this);
         sw.setChecked(Runtime.cloudPlugins(this));
-        sw.setOnCheckedChangeListener((b, on) -> Runtime.setCloudPlugins(this, on));
         toggleRow.addView(sw);
         toggleRow.setOnClickListener(v -> sw.toggle());
         content.addView(toggleRow, new LinearLayout.LayoutParams(-1, -2));
 
         TextView note = text("Loads your Roblox cloud plugins automatically when Studio starts. Turning this on may use more memory.", 12.5f, DIM, false);
-        note.setPadding(0, px(6), 0, 0);
+        note.setPadding(0, px(4), 0, 0);
         content.addView(note);
+
+        optSw.setOnCheckedChangeListener((b, on) -> {
+            if (syncing[0]) return;
+            syncing[0] = true;
+            Runtime.setAllMemoryOpts(this, on);
+            sw.setChecked(Runtime.cloudPlugins(this));
+            syncing[0] = false;
+        });
+        sw.setOnCheckedChangeListener((b, on) -> {
+            if (syncing[0]) return;
+            syncing[0] = true;
+            Runtime.setCloudPlugins(this, on);
+            optSw.setChecked(Runtime.allMemoryOptsEnabled(this));
+            syncing[0] = false;
+        });
 
         int theme = StudioTheme.dark(this)
                 ? android.R.style.Theme_Material_Dialog_Alert

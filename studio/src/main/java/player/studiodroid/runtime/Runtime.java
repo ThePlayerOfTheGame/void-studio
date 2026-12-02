@@ -86,29 +86,83 @@ public final class Runtime {
     }
 
     /**
-     * "Memory saver" (Studio settings): the strictest trims (SD_LOW_MEMORY=2) on any phone. A 1.8 MB
-     * place with meshes held 2.5 GB in Studio plus 600 MB in WebView2's GPU process on a 6 GB POCO F1
-     * and filled its 3 GB of swap, so large places can need them even on phones that don't get them
-     * automatically.
+     * "Memory saver" (Studio settings): the strictest trims (SD_LOW_MEMORY=2). Default ON for
+     * 3 GB devices and smaller (unsupportedRam); optional (default OFF) for 4-5 GB and 6 GB+ phones.
      */
     public static boolean memorySaver(Context ctx) {
-        return ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getBoolean("memorySaver", false);
+        android.content.SharedPreferences p = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE);
+        if (p.contains("memorySaver"))
+            return p.getBoolean("memorySaver", false);
+        return unsupportedRam(ctx);
     }
 
     public static void setMemorySaver(Context ctx, boolean on) {
         ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("memorySaver", on).apply();
     }
 
+    /** Tighter DXVK Vulkan memory slabs (16 MB chunks, 192 MB cap). Default ON for <= 3 GB, optional for 4 GB+. */
+    public static boolean optDxvkSlabs(Context ctx) {
+        android.content.SharedPreferences p = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE);
+        if (p.contains("optDxvkSlabs"))
+            return p.getBoolean("optDxvkSlabs", false);
+        return unsupportedRam(ctx);
+    }
+
+    public static void setOptDxvkSlabs(Context ctx, boolean on) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("optDxvkSlabs", on).apply();
+    }
+
+    /** Trim 10 heavy optional built-in React/Roact plugins in mobile mode. Default ON for <= 3 GB, optional for 4 GB+. */
+    public static boolean optTrimPlugins(Context ctx) {
+        android.content.SharedPreferences p = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE);
+        if (p.contains("optTrimPlugins"))
+            return p.getBoolean("optTrimPlugins", false);
+        return unsupportedRam(ctx);
+    }
+
+    public static void setOptTrimPlugins(Context ctx, boolean on) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("optTrimPlugins", on).apply();
+    }
+
+    /** Cap Mesa shader cache at 64 MB instead of 128 MB. Default ON for <= 3 GB, optional for 4 GB+. */
+    public static boolean optSmallShaderCache(Context ctx) {
+        android.content.SharedPreferences p = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE);
+        if (p.contains("optSmallShaderCache"))
+            return p.getBoolean("optSmallShaderCache", false);
+        return unsupportedRam(ctx);
+    }
+
+    public static void setOptSmallShaderCache(Context ctx, boolean on) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("optSmallShaderCache", on).apply();
+    }
+
+    /** True when every optional memory optimization is enabled (including cloud plugins disabled). */
+    public static boolean allMemoryOptsEnabled(Context ctx) {
+        return memorySaver(ctx) && optDxvkSlabs(ctx) && optTrimPlugins(ctx)
+                && optSmallShaderCache(ctx) && !cloudPlugins(ctx);
+    }
+
+    /** Apply or clear all memory optimizations at once. */
+    public static void setAllMemoryOpts(Context ctx, boolean on) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit()
+                .putBoolean("memorySaver", on)
+                .putBoolean("optDxvkSlabs", on)
+                .putBoolean("optTrimPlugins", on)
+                .putBoolean("optSmallShaderCache", on)
+                .putBoolean("cloudPlugins", !on)
+                .apply();
+    }
+
     /**
      * Whether Studio loads the user's Roblox cloud plugins automatically in mobile mode.
-     * Enabled by default on 6 GB+ devices; disabled by default on low-RAM (< 5 GB) devices
-     * (where the Places low-memory popup lets the user toggle it on or off).
+     * Enabled by default on 4 GB+ devices; disabled by default on <= 3 GB devices
+     * (where the Places low-memory popup and Settings let the user toggle it on or off).
      */
     public static boolean cloudPlugins(Context ctx) {
         android.content.SharedPreferences p = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE);
         if (p.contains("cloudPlugins"))
             return p.getBoolean("cloudPlugins", true);
-        return !veryLowMemoryDevice(ctx);
+        return !unsupportedRam(ctx);
     }
 
     public static void setCloudPlugins(Context ctx, boolean on) {
@@ -284,8 +338,11 @@ public final class Runtime {
             cmd.addAll(Arrays.asList("-b", "/apex"));
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
-                "SD_LOW_MEMORY=" + (memorySaver(ctx) || veryLowMemoryDevice(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
+                "SD_LOW_MEMORY=" + (memorySaver(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
                 "SD_CLOUD_PLUGINS=" + (cloudPlugins(ctx) ? "1" : "0"),
+                "SD_OPT_DXVK_SLABS=" + (optDxvkSlabs(ctx) ? "1" : "0"),
+                "SD_OPT_TRIM_PLUGINS=" + (optTrimPlugins(ctx) ? "1" : "0"),
+                "SD_OPT_SMALL_SHADER_CACHE=" + (optSmallShaderCache(ctx) ? "1" : "0"),
                 "SD_OFFLINE=" + (offlineMode(ctx) ? "1" : "0"),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,

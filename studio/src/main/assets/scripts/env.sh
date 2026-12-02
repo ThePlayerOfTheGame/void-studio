@@ -109,7 +109,6 @@ elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # - WebView2 (Studio's embedded browser) also runs its network work inside the browser process,
     #   with one renderer (its GPU, audio and storage services are in-process on every phone, above).
     export MALLOC_ARENA_MAX=1 LP_NUM_THREADS=${LP_NUM_THREADS:-4} SD_EDIT_QUALITY=${SD_EDIT_QUALITY:-3}
-    export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-64M}
     # (Tried on the A20 and dropped, no measurable saving at the sign-in page: 4 CPUs through
     # WINE_CPU_TOPOLOGY + BOX64_MAXCPU, BOX64_DYNAREC_PURGE. Studio still
     # reached 2.1 GB: ~900 MB native heap under box64, ~600 MB Studio's own heap, ~320 MB
@@ -122,8 +121,15 @@ elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # Emulator, lavapipe, test place open, 2026-11-12: Studio 1,854 -> 1,587 MB in edit mode (that
     # heap 415 -> 95 MB), Play ~2,160 -> ~2,125 MB. Pipelines are then built when first drawn, which
     # can hitch once per new material. Untested on Turnip.
-    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxvk.maxChunkSize=16;dxgi.maxDeviceMemory=192;dxgi.maxSharedMemory=192;dxvk.enableGraphicsPipelineLibrary=False"
+    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=256;dxgi.maxSharedMemory=256;dxvk.enableGraphicsPipelineLibrary=False"
     export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
+fi
+# Individual optional memory optimizations (default ON for <= 3 GB, toggleable in Settings for 4 GB+):
+if [ "${SD_OPT_DXVK_SLABS:-0}" = 1 ]; then
+    DXVK_CONFIG="$DXVK_CONFIG;dxvk.maxChunkSize=16;dxgi.maxDeviceMemory=192;dxgi.maxSharedMemory=192"
+fi
+if [ "${SD_OPT_SMALL_SHADER_CACHE:-0}" = 1 ]; then
+    export MESA_SHADER_CACHE_MAX_SIZE=64M
 fi
 # lavapipe on any phone: no graphics pipeline libraries (the reason is above: its heap keeps every shader's
 # compiled code twice) and cap software rasterizer threads to bound per-thread LLVM JIT & tile buffers.
