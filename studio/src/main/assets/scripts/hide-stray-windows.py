@@ -121,34 +121,67 @@ def read_visibility(process):
         visibility_snapshot = (time.monotonic(), values)
 
 WS_CAPTION = 0x00C00000
+AWAY = '/tmp/studio-droid-away'
+AWAY_WAIT = 2.0
+
+# Per-window caches keyed by X window id, pruned to root_children on each scan.
+# WM_CLASS and whether a Wine top-level window carries WS_CAPTION do not change after creation;
+# caching them avoids 2 synchronous X11 round trips per window on every 0.5 s scan.
+_studio_cache = {}
+_caption_cache = {}
 
 
 def captioned(display, window, style=None):
     """A window with a title bar (a dialog), not a panel's or a popup's. STYLE: its _WINE_HWND_STYLE, when it was
     read already (scan): not asked of the X server again."""
     if style is None:
+        cached = _caption_cache.get(window)
+        if cached is not None:
+            return cached
         style = prop(display, window, b'_WINE_HWND_STYLE')
+        result = bool(style) and style[0] & WS_CAPTION == WS_CAPTION
+        if style:
+            _caption_cache[window] = result
+        return result
     return bool(style) and style[0] & WS_CAPTION == WS_CAPTION
 
 
 def scan(display, styles=None):
     """Return (Studio windows, strays among them); both are lists of X window ids. STYLES, a dict, gets each Studio
-    window's _WINE_HWND_STYLE (for captioned: one round trip less per window)."""
+    window's _WINE_HWND_STYLE when freshly read (for captioned: no extra round trip)."""
+    kids = root_children(display)
+    live = set(kids)
+    for gone in [w for w in _studio_cache if w not in live]:
+        del _studio_cache[gone]
+    for gone in [w for w in _caption_cache if w not in live]:
+        del _caption_cache[gone]
     studio, strays, areas = [], [], {}
-    for window in root_children(display):
-        style = prop(display, window, b'_WINE_HWND_STYLE')
-        if not style or text_prop(display, window, b'WM_CLASS').split('\0')[0] not in CLASSES:
-            continue  # Not a Studio window.
+    observed, visible = visibility_snapshot
+    fresh = time.monotonic() - observed < 2
+    attrs = Attributes()
+    for window in kids:
+        is_studio = _studio_cache.get(window)
+        if is_studio is False:
+            continue
+        if is_studio is None:
+            style = prop(display, window, b'_WINE_HWND_STYLE')
+            if not style:
+                continue  # Not a Wine window (or not styled yet).
+            cls = text_prop(display, window, b'WM_CLASS').split('\0')[0]
+            if cls not in CLASSES:
+                if cls:
+                    _studio_cache[window] = False
+                continue  # Not a Studio window.
+            _studio_cache[window] = True
+            _caption_cache[window] = style[0] & WS_CAPTION == WS_CAPTION
+            if styles is not None:
+                styles[window] = style
         studio.append(window)
-        if styles is not None:
-            styles[window] = style
-        attrs = Attributes()
         mapped = X.XGetWindowAttributes(display, window, ctypes.byref(attrs)) and attrs.map_state == 2
         areas[window] = attrs.width * attrs.height
-        observed, visible = visibility_snapshot
         # Require a fresh Windows snapshot, including this exact Wine X id. Missing/stale data
         # never hides anything. The X style property alone can remain visible after WM hide.
-        hidden = time.monotonic() - observed < 2 and visible.get(window) is False
+        hidden = fresh and visible.get(window) is False
         # A Studio window no more than 2 px thin shows nothing but a line across the picture (one
         # 350x1 window drew a white line mid-screen while Win32 still called it visible).
         sliver = attrs.width <= 2 or attrs.height <= 2
@@ -201,22 +234,26 @@ def watch(display):
         observed, visible = visibility_snapshot
         fresh = now - observed < 2
         since = {window: since.get(window, now - 1.5 if window in shown else now) for window in strays}
+        dirty = False
         for window, first in since.items():
             if now - first >= 1.5:
                 X.XWithdrawWindow(display, window, X.XDefaultScreen(display))
+                dirty = True
                 shown.discard(window)
                 if fresh and visible.get(window) is False:   # (not a sliver, withdrawn whatever Win32 says)
                     withdrawn.add(window)
         if fresh:
             shown = (shown | {w for w in studio if visible.get(w) is True
-                              and captioned(display, w, styles.get(w))}) & set(studio)
+                              and (w in shown or captioned(display, w, styles.get(w)))}) & set(studio)
         withdrawn &= set(studio)
         if fresh:
             for window in [w for w in withdrawn if visible.get(w) is True]:
                 X.XMapWindow(display, window)
+                dirty = True
                 withdrawn.discard(window)
-        X.XSync(display, 0)
-        time.sleep(0.5)
+        if dirty:
+            X.XSync(display, 0)
+        time.sleep(AWAY_WAIT if not since and os.path.exists(AWAY) else 0.5)
     if process.poll() is None:
         process.terminate()
         try:

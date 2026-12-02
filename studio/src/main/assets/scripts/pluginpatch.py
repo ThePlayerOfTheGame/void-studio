@@ -62,6 +62,7 @@ LEA = re.compile(rb'[\x48\x4c]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d](....)', re.
 GATE = re.compile(rb'\xe8(....)(?:\x84\xc0|\x0c\x01)\x0f\x85(....)', re.S)
 
 STAMP = '.studio-droid-pluginpatch'
+FAST_STAMP = STAMP + '.fast'
 PATCHER = 1                  # bump when the locator or the patched bytes change: stamps are redone
 PLUGIN = os.path.join('Void', 'ExplorerPlugin.rbxm')
 PLUGIN_SLOT = os.path.join('BuiltInStandalonePlugins', 'Optimized_Embedded_Signature', 'ExplorerPlugin.rbxm')
@@ -299,6 +300,26 @@ def _patched_bytes(path, offset):
         return False
 
 
+def _stat_token(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return '-'
+    return '%d:%d' % (st.st_size, int(st.st_mtime))
+
+
+def _fast_stamp_write(version_dir, exe, source, target):
+    path = os.path.join(version_dir, FAST_STAMP)
+    part = path + '.part'
+    token = '%d %s %s %s\n' % (PATCHER, _stat_token(exe), _stat_token(source), _stat_token(target))
+    try:
+        with open(part, 'w') as stream:
+            stream.write(token)
+        os.replace(part, path)
+    except OSError:
+        pass
+
+
 def install(version_dir, plugin=None):
     """Patch VERSION_DIR/RobloxStudioBeta.exe and put the modified Explorer plugin in its slot.
 
@@ -366,6 +387,8 @@ def install(version_dir, plugin=None):
         if os.path.isfile(stock) and os.path.isfile(target) and not _same(stock, target):
             _copy(stock, target)
             lines.append('stock Explorer plugin restored (the loader could not be patched)')
+    if plugin is None and state in ('ok', 'unsupported'):
+        _fast_stamp_write(version_dir, exe, source, target)
     return lines
 
 

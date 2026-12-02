@@ -136,15 +136,17 @@ class Display:
             self.classes[win] = value
         return value
 
-    def window(self, win, depth=0):
-        """WIN's attributes. DEPTH 1: a child of the root, whose position is the root's already (no
-        XTranslateCoordinates round trip). In a walk (DEPTH > 0) an unmapped window gets no name and only a class
-        known from before: nothing looks for one by them (they are all asked for viewable ones), and its two round
-        trips were most of a walk's (Wine keeps many hidden windows)."""
+    def window(self, win, depth=0, origin=None):
+        """WIN's attributes. DEPTH 1 or an explicit ORIGIN (parent's root coordinates): no XTranslateCoordinates
+        round trip. In a walk (DEPTH > 0) an unmapped window gets no name and only a class known from before:
+        nothing looks for one by them (they are all asked for viewable ones), and its two round trips were most
+        of a walk's (Wine keeps many hidden windows). Child windows (DEPTH > 1) carry no ICCCM WM_CLASS."""
         a = Attributes()
         if not X.XGetWindowAttributes(self.d, win, ctypes.byref(a)):
             return None
-        if depth == 1:
+        if origin is not None:
+            x, y = origin[0] + a.x + a.border_width, origin[1] + a.y + a.border_width
+        elif depth == 1:
             x, y = a.x + a.border_width, a.y + a.border_width
         else:
             ax, ay, child = I(), I(), W()
@@ -152,9 +154,10 @@ class Display:
             x, y = ax.value, ay.value
         out = Window()
         if depth > 0 and a.map_state != 2:
-            out.id, out.name, out.cls = win, None, self.classes.get(win, '')
+            out.id, out.name, out.cls = win, None, self.classes.get(win, '') if depth == 1 else ''
         else:
-            out.id, out.name, out.cls = win, self._name(win), self._class(win)
+            out.id, out.name = win, self._name(win)
+            out.cls = '' if depth > 1 else self._class(win)
         out.x, out.y, out.w, out.h = x, y, a.width, a.height
         out.viewable, out.depth = a.map_state == 2, depth
         # Override-redirect: Qt's popups (menus, autocomplete, tooltips), not dialogs a window manager places.
@@ -165,14 +168,14 @@ class Display:
         """Every window below the root, topmost first (as xwininfo -tree lists them), with depth."""
         out = []
 
-        def walk(win, depth):
+        def walk(win, depth, ox, oy):
             for kid in reversed(self._children(win)):
-                w = self.window(kid, depth)
+                w = self.window(kid, depth, (ox, oy))
                 if w:
                     out.append(w)
                     if w.viewable:   # (an unmapped window's children are not on the screen either)
-                        walk(kid, depth + 1)
-        walk(self.root, 1)
+                        walk(kid, depth + 1, w.x, w.y)
+        walk(self.root, 1, 0, 0)
         seen = {w.id for w in out}
         for gone in [k for k in self.classes if k not in seen]:
             del self.classes[gone]

@@ -645,10 +645,15 @@ run)
     # includes the exe's size and time.
     # /root/.studio-droid-no-pluginpatch turns it off; what was patched stays until the next update.
     if [ ! -f /root/.studio-droid-no-pluginpatch ]; then
-        pluginpatch_out=$(python3 /opt/studio-droid/scripts/pluginpatch.py install "$dir" 2>&1) || true
-        while read -r line; do
-            [ -n "$line" ] && echo "[studio-droid] $line"
-        done <<< "$pluginpatch_out"
+        pp_stat() { [ -f "$1" ] && stat -c '%s:%Y' "$1" 2>/dev/null || echo '-'; }
+        pp_roblox="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+        pp_key="1 $(pp_stat "$dir/RobloxStudioBeta.exe") $(pp_stat "$pp_roblox/Void/ExplorerPlugin.rbxm") $(pp_stat "$dir/BuiltInStandalonePlugins/Optimized_Embedded_Signature/ExplorerPlugin.rbxm")"
+        if [ "$(cat "$dir/.studio-droid-pluginpatch.fast" 2>/dev/null)" != "$pp_key" ]; then
+            pluginpatch_out=$(python3 /opt/studio-droid/scripts/pluginpatch.py install "$dir" 2>&1) || true
+            while read -r line; do
+                [ -n "$line" ] && echo "[studio-droid] $line"
+            done <<< "$pluginpatch_out"
+        fi
     fi
     mark "plugin patch"
     # FEX's translated-code cache (env.sh, FEX_DISKCACHE) is one file for every Studio version, capped
@@ -707,25 +712,22 @@ run)
         fi
         rm -f /tmp/studio-droid-offline-proxy.port
     }
+    offline_dirty="$WINEPREFIX/.studio-droid-offline-dirty"
     if [ "$OFFLINE_MODE" = 1 ]; then
         rm -f /tmp/studio-droid-offline-proxy.port /tmp/studio-droid-offline-proxy.log
         python3 /opt/studio-droid/scripts/offline.py prepare-studio "$dir" >/tmp/studio-droid-offline-prep.log 2>&1 || true
+        : > "$offline_dirty" 2>/dev/null || true
         python3 -u /opt/studio-droid/scripts/offline.py proxy \
             --port-file /tmp/studio-droid-offline-proxy.port \
             --log /tmp/studio-droid-offline-proxy.log \
             >/tmp/studio-droid-offline-proxy.err 2>&1 &
         OFFLINE_PROXY_PID=$!
         trap stop_offline_proxy EXIT
-        for _ in $(seq 1 50); do
-            if [ -s /tmp/studio-droid-offline-proxy.port ]; then
-                OFFLINE_PROXY_PORT=$(tr -dc '0-9' < /tmp/studio-droid-offline-proxy.port)
-                [ -n "$OFFLINE_PROXY_PORT" ] && break
-            fi
-            sleep 0.1
-        done
-        say "offline mode: local cache proxy on 127.0.0.1:${OFFLINE_PROXY_PORT:-none}"
     else
-        python3 /opt/studio-droid/scripts/offline.py cleanup-studio "$dir" >/dev/null 2>&1 || true
+        if [ -f "$offline_dirty" ] || grep -q 'STUDIO-DROID OFFLINE CA' "$dir/ssl/cacert.pem" 2>/dev/null; then
+            python3 /opt/studio-droid/scripts/offline.py cleanup-studio "$dir" >/dev/null 2>&1 || true
+            rm -f "$offline_dirty"
+        fi
         if [ -n "$local_place_unix" ] && [ -f "$local_place_unix" ]; then
             (
                 exec 7>/tmp/studio-droid-offline-cache.lock
@@ -736,7 +738,18 @@ run)
     fi
     # MCP backs independent Play controls, as in WebStudio. Its integration lives
     # in Assistant.rbxm, which the mobile profile must keep as well as this setting.
+    # Runs while offline.py proxy is binding its port in offline mode so both overlap.
     python3 /opt/studio-droid/scripts/studiosettings.py "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+    if [ "$OFFLINE_MODE" = 1 ]; then
+        for _ in $(seq 1 50); do
+            if [ -s /tmp/studio-droid-offline-proxy.port ]; then
+                OFFLINE_PROXY_PORT=$(tr -dc '0-9' < /tmp/studio-droid-offline-proxy.port)
+                [ -n "$OFFLINE_PROXY_PORT" ] && break
+            fi
+            sleep 0.1
+        done
+        say "offline mode: local cache proxy on 127.0.0.1:${OFFLINE_PROXY_PORT:-none}"
+    fi
     mark "mcp settings"
     # box64 0.4.4's JIT mistranslates something below Studio's image base (Wine's x86_64 unix
     # libraries live there): Studio's heap gets corrupted and it dies in Qt5Core within 15 s.
