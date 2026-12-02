@@ -249,18 +249,33 @@ restore_mobile_plugins() {
     # Older builds accidentally put the standalone Tutorials plugin directly in the stash root.
     if [ -f "$stash/Tutorials.rbxm" ]; then
         local tutorials="$stash/BuiltInStandalonePlugins/Optimized_Embedded_Signature/Tutorials.rbxm"
-        mkdir -p "$(dirname "$tutorials")"
+        local tdir="${tutorials%/*}"
+        [ -d "$tdir" ] || mkdir -p "$tdir"
         [ -e "$tutorials" ] && rm -f "$stash/Tutorials.rbxm" || mv "$stash/Tutorials.rbxm" "$tutorials"
     fi
-    find "$stash" -type f 2>/dev/null | while read -r f; do
-        local rel="${f#"$stash"/}"
-        local dest
+    # Batch top-level plugin moves per folder (one mv instead of ~100 PRoot forks).
+    local root f rel dest parent
+    for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
+        [ -d "$stash/$root" ] || continue
+        local -a batch=()
+        for f in "$stash/$root"/*.rbxm; do
+            [ -f "$f" ] || continue
+            batch+=("$f")
+        done
+        if [ "${#batch[@]}" -gt 0 ]; then
+            [ -d "$dir/$root" ] || mkdir -p "$dir/$root"
+            mv -t "$dir/$root" "${batch[@]}" 2>/dev/null || true
+        fi
+    done
+    find "$stash" -type f 2>/dev/null | while IFS= read -r f; do
+        rel="${f#"$stash"/}"
         case "$rel" in
             *InstalledPlugins*) dest="$users/$rel" ;;  # legacy cloud-plugin stash
             OTA/*) dest="$users/OTAPlugins/Deployed/${rel#OTA/}" ;;   # (stashed by one build; see set_flags)
             *) dest="$dir/$rel" ;;
         esac
-        mkdir -p "$(dirname "$dest")"
+        parent="${dest%/*}"
+        [ -d "$parent" ] || mkdir -p "$parent"
         [ -e "$f" ] || continue
         mv "$f" "$dest" 2>/dev/null || true
     done
@@ -295,9 +310,12 @@ trim_mobile_plugins() {
     [ "$builtins_trimmed" = 1 ] || for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
         local src="$dir/$root"
         [ -d "$src" ] || continue
+        local -a batch=()
+        local f base rel dest parent
         # Recursive: Studio has nested plugin bundles as well as the top-level rbxm files.
-        find "$src" -type f -name '*.rbxm' | while read -r f; do
-            local base="$(basename "$f")"
+        # Avoid basename/dirname/mkdir/mv per file (~400 PRoot forks); batch top-level moves per root.
+        while IFS= read -r f; do
+            base="${f##*/}"
             case "$base" in
                 LoginPage.rbxm|SystemMenu.rbxm|Dialog.rbxm|CancellableDialog.rbxm|\
                 SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
@@ -307,23 +325,32 @@ trim_mobile_plugins() {
                 PublishPlaceAs.rbxm|ConvertToPackage.rbxm|PlaceVersionHistory.rbxm|ManageCollaborators.rbxm|ConnectionIndicator.rbxm) continue ;;   # online publishing, packages, version notes, and connection status
                 GameSettings.rbxm|AvatarSettings.rbxm|CreatorConfig.rbxm|AssetExport.rbxm) continue ;;   # Game Settings (and its Avatar page), the experience config Publish uses, and File > Export as glTF
             esac
-            local rel="${f#"$dir"/}"
-            local dest="$stash/$rel"
-            mkdir -p "$(dirname "$dest")"
-            mv "$f" "$dest" 2>/dev/null || true
-        done
+            if [ "${f%/*}" = "$src" ]; then
+                batch+=("$f")
+            else
+                rel="${f#"$dir"/}"
+                dest="$stash/$rel"
+                parent="${dest%/*}"
+                [ -d "$parent" ] || mkdir -p "$parent"
+                mv "$f" "$dest" 2>/dev/null || true
+            fi
+        done < <(find "$src" -type f -name '*.rbxm')
+        if [ "${#batch[@]}" -gt 0 ]; then
+            [ -d "$stash/$root" ] || mkdir -p "$stash/$root"
+            mv -t "$stash/$root" "${batch[@]}" 2>/dev/null || true
+        fi
     done
     # Cloud-installed plugins live in every InstalledPlugins folder, including the copies under
     # Versions/version-*. Move all of them into a separate reversible stash.
     # (Not the stash's own copies, which would nest the stash inside itself.) A newer download
     # replaces the stashed copy, so a plugin the user updated comes back updated in desktop mode.
-    installed_plugin_dirs "$users" | while read -r installed; do
+    installed_plugin_dirs "$users" | while IFS= read -r installed; do
         local rel="${installed#"$users"/}"
         local dest="$cloud/$rel"
-        mkdir -p "$dest"
+        [ -d "$dest" ] || mkdir -p "$dest"
         for item in "$installed"/* "$installed"/.[!.]*; do
             [ -e "$item" ] || continue
-            rm -rf "$dest/$(basename "$item")"
+            rm -rf "$dest/${item##*/}"
             mv "$item" "$dest"/ 2>/dev/null || true
         done
     done
@@ -345,10 +372,11 @@ lean_plugins() {
     local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"
     if [ "${SD_LOW_MEMORY:-0}" != 2 ]; then
         [ -d "$stash" ] || return 0
-        find "$stash" -type f -name '*.rbxm' | while read -r f; do
-            local rel="${f#"$stash"/}" dest
+        find "$stash" -type f -name '*.rbxm' | while IFS= read -r f; do
+            local rel="${f#"$stash"/}" dest parent
             case "$rel" in OTA/*) dest="$ota/${rel#OTA/}" ;; *) dest="$dir/$rel" ;; esac
-            mkdir -p "$(dirname "$dest")"
+            parent="${dest%/*}"
+            [ -d "$parent" ] || mkdir -p "$parent"
             mv "$f" "$dest" 2>/dev/null || true
         done
         find "$stash" -depth -type d -empty -delete 2>/dev/null || true
@@ -362,29 +390,41 @@ lean_plugins() {
     local keep=" ${LEAN_KEEP//$'\n'/ } "
     for root in BuiltInPlugins/Optimized_Embedded_Signature BuiltInStandalonePlugins/Optimized_Embedded_Signature; do
         # Set aside before it joined the kept ones (PluginManagement, for Plugins > Manage Plugins): back.
+        local -a back=() out=()
         for f in "$stash/$root"/*.rbxm; do
             [ -e "$f" ] || continue
             name=${f##*/}; name=${name%.rbxm}
-            case "$keep" in *" $name "*) mv "$f" "$dir/$root/" 2>/dev/null || true ;; esac
+            case "$keep" in *" $name "*) back+=("$f") ;; esac
         done
+        if [ "${#back[@]}" -gt 0 ]; then
+            [ -d "$dir/$root" ] || mkdir -p "$dir/$root"
+            mv -t "$dir/$root" "${back[@]}" 2>/dev/null || true
+        fi
         for f in "$dir/$root"/*.rbxm; do
             [ -e "$f" ] || continue
             name=${f##*/}; name=${name%.rbxm}
             case "$keep" in *" $name "*) continue ;; esac
-            mkdir -p "$stash/$root"
-            mv "$f" "$stash/$root/" 2>/dev/null && moved=$((moved + 1))
+            out+=("$f")
         done
+        if [ "${#out[@]}" -gt 0 ]; then
+            [ -d "$stash/$root" ] || mkdir -p "$stash/$root"
+            mv -t "$stash/$root" "${out[@]}" 2>/dev/null && moved=$((moved + ${#out[@]}))
+        fi
     done
     # Studio also installs over-the-air updates of built-in plugins (AssetManager_24921.rbxm ...)
     # under Roblox/OTAPlugins/Deployed and loads them from there.
     for root in BuiltInPlugins BuiltInStandalonePlugins; do
+        local -a ota_out=()
         for f in "$ota/$root"/*.rbxm; do
             [ -e "$f" ] || continue
             name=${f##*/}; name=${name%.rbxm}; name=${name%_*}
             case "$keep" in *" $name "*) continue ;; esac
-            mkdir -p "$stash/OTA/$root"
-            mv "$f" "$stash/OTA/$root/" 2>/dev/null && moved=$((moved + 1))
+            ota_out+=("$f")
         done
+        if [ "${#ota_out[@]}" -gt 0 ]; then
+            [ -d "$stash/OTA/$root" ] || mkdir -p "$stash/OTA/$root"
+            mv -t "$stash/OTA/$root" "${ota_out[@]}" 2>/dev/null && moved=$((moved + ${#ota_out[@]}))
+        fi
     done
     [ "$moved" = 0 ] || say "low memory: $moved built-in plugins set aside"
 }

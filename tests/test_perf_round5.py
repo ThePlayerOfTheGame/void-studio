@@ -1,0 +1,107 @@
+"""Performance round 5: batched plugin stash/restore in studio.sh (avoiding ~400+ PRoot forks)."""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+STUDIO_SH = ROOT / 'studio/src/main/assets/scripts/studio.sh'
+
+
+def _extract_functions():
+    """Extract the plugin stash/restore functions from studio.sh without sourcing env.sh."""
+    lines = STUDIO_SH.read_text().splitlines()
+    start = next(i for i, l in enumerate(lines) if l.startswith('restore_mobile_plugins()'))
+    end = next(i for i in range(start, len(lines)) if l_match(lines[i]))
+    return '\n'.join(lines[start:end])
+
+
+def l_match(line):
+    return line.startswith('install_touch()')
+
+
+class BatchedPluginStashTests(unittest.TestCase):
+    def test_studio_sh_syntax_is_valid(self):
+        res = subprocess.run(['bash', '-n', str(STUDIO_SH)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_trim_and_restore_mobile_plugins_batch_and_nested(self):
+        funcs = _extract_functions()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            vdir = t / 'prefix/drive_c/users/user/AppData/Local/Roblox/Versions/version-1'
+            b1 = vdir / 'BuiltInPlugins/Optimized_Embedded_Signature'
+            b2 = vdir / 'BuiltInStandalonePlugins/Optimized_Embedded_Signature'
+            nested = b1 / 'SubFolder'
+            b1.mkdir(parents=True)
+            b2.mkdir(parents=True)
+            nested.mkdir(parents=True)
+            # Kept plugins
+            (b1 / 'ExplorerPlugin.rbxm').write_bytes(b'keep1')
+            (b2 / 'Toolbox.rbxm').write_bytes(b'keep2')
+            # Stashed plugins (top-level, space in name, and nested)
+            (b1 / 'FooPlugin.rbxm').write_bytes(b'drop1')
+            (b1 / 'Bar Plugin.rbxm').write_bytes(b'drop2')
+            (b2 / 'Ribbon.rbxm').write_bytes(b'drop3')
+            (nested / 'NestedUnused.rbxm').write_bytes(b'drop4')
+
+            script = f"""
+set -u
+WINEPREFIX={t / 'prefix'}
+USER=user
+say() {{ :; }}
+{funcs}
+trim_mobile_plugins "{vdir}"
+"""
+            res = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((b1 / 'ExplorerPlugin.rbxm').is_file())
+            self.assertTrue((b2 / 'Toolbox.rbxm').is_file())
+            self.assertFalse((b1 / 'FooPlugin.rbxm').exists())
+            self.assertFalse((b1 / 'Bar Plugin.rbxm').exists())
+            self.assertFalse((b2 / 'Ribbon.rbxm').exists())
+            self.assertFalse((nested / 'NestedUnused.rbxm').exists())
+
+            restore_script = f"""
+set -u
+WINEPREFIX={t / 'prefix'}
+USER=user
+say() {{ :; }}
+{funcs}
+restore_mobile_plugins "{vdir}"
+"""
+            res2 = subprocess.run(['bash', '-c', restore_script], capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            for p in (b1 / 'FooPlugin.rbxm', b1 / 'Bar Plugin.rbxm', b2 / 'Ribbon.rbxm', nested / 'NestedUnused.rbxm'):
+                self.assertTrue(p.is_file(), f'missing restored {p}')
+
+    def test_lean_plugins_batches_moves(self):
+        funcs = _extract_functions()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            vdir = t / 'prefix/drive_c/users/user/AppData/Local/Roblox/Versions/version-1'
+            b1 = vdir / 'BuiltInPlugins/Optimized_Embedded_Signature'
+            b1.mkdir(parents=True)
+            (b1 / 'Ribbon.rbxm').write_bytes(b'keep')
+            (b1 / 'UnusedA.rbxm').write_bytes(b'dropA')
+            (b1 / 'UnusedB.rbxm').write_bytes(b'dropB')
+
+            script = f"""
+set -u
+WINEPREFIX={t / 'prefix'}
+USER=user
+SD_LOW_MEMORY=2
+say() {{ echo "$*"; }}
+{funcs}
+lean_plugins "{vdir}"
+"""
+            res = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((b1 / 'Ribbon.rbxm').is_file())
+            self.assertFalse((b1 / 'UnusedA.rbxm').exists())
+            self.assertFalse((b1 / 'UnusedB.rbxm').exists())
+            self.assertIn('2 built-in plugins set aside', res.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()
