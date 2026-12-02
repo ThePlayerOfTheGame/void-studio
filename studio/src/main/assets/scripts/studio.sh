@@ -500,6 +500,32 @@ install_sbs() {
     cmp -s "$src" "$dir/StudioDroidSBS.lua" 2>/dev/null || cp -f "$src" "$dir/StudioDroidSBS.lua"
 }
 
+# Modular mobile plugin add-ons (built-in StudioDroid*.luau such as StudioDroidRojo.luau, plus any
+# community .lua/.luau add-ons placed in Roblox/Void/Addons/ or /root/.studio-droid-addons/).
+# See docs/ADDONS.md for the _G.VoidStudioAddons v1 API.
+install_addons() {
+    local dir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Plugins"
+    local community="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/Void/Addons"
+    local src name dest
+    [ -d "$dir" ] || mkdir -p "$dir"
+    for src in /opt/studio-droid/scripts/StudioDroid*.luau; do
+        [ -f "$src" ] || continue
+        name="${src##*/}"
+        case "$name" in
+            StudioDroidTouch.luau|StudioDroidAnimators.luau|StudioDroidSBS.luau) continue ;;
+        esac
+        dest="$dir/${name%.luau}.lua"
+        cmp -s "$src" "$dest" 2>/dev/null || cp -f "$src" "$dest"
+    done
+    for src in "$community"/*.luau "$community"/*.lua /root/.studio-droid-addons/*.luau /root/.studio-droid-addons/*.lua; do
+        [ -f "$src" ] || continue
+        name="${src##*/}"
+        name="${name%.luau}"; name="${name%.lua}"
+        dest="$dir/$name.lua"
+        cmp -s "$src" "$dest" 2>/dev/null || cp -f "$src" "$dest"
+    done
+}
+
 # Classic (2019-2021) Studio icons for the app's bars and the touch plugin, recovered by content
 # from the installed RobloxStudioBeta.exe (classic_icons.py; nothing of Roblox's ships with the app).
 # /root/classic-icons is read by the app; the copy in Studio's content folder is the plugin's
@@ -836,6 +862,7 @@ run)
     install_touch "$dir"
     install_animators
     install_sbs
+    install_addons
     mark "touch plugin"
     start_fill
     mark "fill watchers"

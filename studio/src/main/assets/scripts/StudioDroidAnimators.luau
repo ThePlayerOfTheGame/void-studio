@@ -2159,6 +2159,28 @@ local function cleanup()
 end
 
 _G.__sdAnimatorsCleanup = cleanup
+local addonSpec = {
+	id = "animators",
+	name = "Moon & Eclipse Animators",
+	version = "1.0",
+	excludeCoreGuis = { "StudioDroidAnimatorBar", "MoonAnimator", "Eclipse" },
+	onStateChange = function()
+		if alive and _G.__sdAnimatorsApply then
+			pcall(_G.__sdAnimatorsApply)
+		end
+	end,
+	touchTargets = function()
+		local f = _G.__sdTouchTargets
+		return type(f) == "function" and f() or {}
+	end,
+	cleanup = cleanup,
+}
+if _G.VoidStudioAddons and _G.VoidStudioAddons.register then
+	_G.VoidStudioAddons.register(addonSpec)
+else
+	_G.__sdPendingAddons = _G.__sdPendingAddons or {}
+	table.insert(_G.__sdPendingAddons, addonSpec)
+end
 if plugin then
 	plugin.Unloading:Connect(cleanup)
 end

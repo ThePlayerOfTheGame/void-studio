@@ -351,7 +351,10 @@ local conn = RunService.Heartbeat:Connect(function(dt)
 	pcall(updateLayout)
 end)
 
-_G.__sdSBSCleanup = function()
+local function cleanup()
+	if not alive then
+		return
+	end
 	alive = false
 	if conn then
 		conn:Disconnect()
@@ -364,4 +367,24 @@ _G.__sdSBSCleanup = function()
 		end)
 	end
 	_G.__sdSBSCleanup = nil
+end
+_G.__sdSBSCleanup = cleanup
+
+local addonSpec = {
+	id = "sbs",
+	name = "Studio Build Suite",
+	version = "1.0",
+	excludeCoreGuis = { "StudioDroidSBSBar", "Panel" },
+	onStateChange = function()
+		if alive then
+			pcall(updateLayout)
+		end
+	end,
+	cleanup = cleanup,
+}
+if _G.VoidStudioAddons and _G.VoidStudioAddons.register then
+	_G.VoidStudioAddons.register(addonSpec)
+else
+	_G.__sdPendingAddons = _G.__sdPendingAddons or {}
+	table.insert(_G.__sdPendingAddons, addonSpec)
 end

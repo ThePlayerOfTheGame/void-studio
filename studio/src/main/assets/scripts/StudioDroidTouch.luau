@@ -98,7 +98,107 @@ if not PLAY_DM then
 end
 -- The plugin panel the app shows as its own screen (opened from its Plugins ribbon), and the ribbon's
 -- "a button is being pressed" window (set up by the edit-mode instance below).
-local shownWidget, allowPluginWidgets = nil, function() end
+local shownWidget, shownWidgetOwner, allowPluginWidgets = nil, nil, function() end
+local showWidgetFn = nil
+
+-- Modular mobile addon registry (_G.VoidStudioAddons, v1).
+-- Built-in (Animators, SBS, Rojo) and community addons in Studio's Plugins folder register here so they
+-- receive mobile state/theme updates, declare CoreGui exclusions, supply DockWidgetPluginGui rules
+-- ("allow" | "ignore"), and contribute enlarged touch targets without editing StudioDroidTouch.luau.
+local addons, addonOrder = {}, {}
+local function notifyAddonsState()
+	local state = _G.__sdMobile
+	for _, id in addonOrder do
+		local spec = addons[id]
+		if spec and type(spec.onStateChange) == "function" then
+			task.defer(function() pcall(spec.onStateChange, state) end)
+		end
+	end
+end
+local function addonCoreGuiExcluded(name)
+	for _, id in addonOrder do
+		local spec = addons[id]
+		if spec and type(spec.excludeCoreGuis) == "table" then
+			for _, pat in spec.excludeCoreGuis do
+				if type(pat) == "string" and pat ~= "" and (name == pat or string.find(name, pat, 1, true)) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+local function addonWidgetRule(widget)
+	for _, id in addonOrder do
+		local spec = addons[id]
+		if spec and type(spec.matchWidget) == "function" then
+			local ok, rule = pcall(spec.matchWidget, widget)
+			if ok and (rule == "allow" or rule == "ignore") then
+				return rule, id
+			end
+		end
+	end
+	return nil, nil
+end
+local function unregisterAddon(id)
+	local old = addons[id]
+	if not old then return end
+	addons[id] = nil
+	for i = #addonOrder, 1, -1 do
+		if addonOrder[i] == id then table.remove(addonOrder, i) end
+	end
+	if type(old.cleanup) == "function" then pcall(old.cleanup) end
+end
+local function registerAddon(spec)
+	if type(spec) ~= "table" or type(spec.id) ~= "string" or spec.id == "" then
+		return function() end
+	end
+	local id = spec.id
+	if addons[id] then unregisterAddon(id) end
+	addons[id] = spec
+	table.insert(addonOrder, id)
+	if _G.__sdMobile and type(spec.onStateChange) == "function" then
+		task.defer(function() pcall(spec.onStateChange, _G.__sdMobile) end)
+	end
+	return function() unregisterAddon(id) end
+end
+_G.VoidStudioAddons = {
+	version = 1,
+	register = registerAddon,
+	unregister = unregisterAddon,
+	list = function()
+		local out = {}
+		for _, id in addonOrder do
+			local s = addons[id]
+			if s then table.insert(out, { id = s.id, name = s.name or s.id, version = s.version or "1.0" }) end
+		end
+		return out
+	end,
+	getState = function() return _G.__sdMobile end,
+	markUiTap = function() _G.__sdUiTappedAt = os.clock() end,
+	notifyLayout = function()
+		local f = _G.__sdNotifyLayout
+		if type(f) == "function" then pcall(f) end
+	end,
+	allowWidgets = function(seconds)
+		if allowPluginWidgets then allowPluginWidgets(seconds) end
+	end,
+	showWidget = function(widget, ownerId)
+		if showWidgetFn and typeof(widget) == "Instance" and widget:IsA("DockWidgetPluginGui") then
+			showWidgetFn(widget, ownerId)
+		end
+	end,
+	closeWidget = function(widget)
+		if typeof(widget) == "Instance" and widget:IsA("DockWidgetPluginGui") then
+			pcall(function() widget.Enabled = false end)
+		end
+	end,
+	showMenu = function(...)
+		local f = _G.__sdMenu
+		if type(f) == "function" then return f(...) end
+		return nil
+	end,
+}
 
 -- During a play test: the game's own (touch) UI, plus a Stop button in the client that ends the test
 -- through the server (only a test's server may end it).
@@ -517,6 +617,7 @@ function retheme(name)
 		}
 	end
 	if _G.__sdAnimatorsApply then task.defer(_G.__sdAnimatorsApply) end
+	notifyAddonsState()
 	if retheme_hooks then
 		for _, fn in retheme_hooks do pcall(fn) end
 	end
@@ -601,6 +702,7 @@ function rescale()
 		},
 	}
 	if _G.__sdAnimatorsApply then task.defer(_G.__sdAnimatorsApply) end
+	notifyAddonsState()
 	-- (UIScale scales a frame's size, not its position: the corner stays in GUI pixels.)
 	root.Position = corner
 	root.Size = UDim2.fromOffset(abs.X / s, abs.Y / s)
@@ -3285,10 +3387,24 @@ end
 -- the layout's viewport pixels (as foreignWindows converts a window). The app presses the control's nearest point
 -- for a finger landing in the zone (StudioControls).
 local function touchSnaps(vs)
-	local f = _G.__sdTouchTargets
-	if type(f) ~= "function" then return {} end
-	local ok, list = pcall(f)
-	if not ok or type(list) ~= "table" then return {} end
+	local list = {}
+	for _, id in addonOrder do
+		local spec = addons[id]
+		if spec and type(spec.touchTargets) == "function" then
+			local ok, items = pcall(spec.touchTargets)
+			if ok and type(items) == "table" then
+				for _, item in items do table.insert(list, item) end
+			end
+		end
+	end
+	if #list == 0 then
+		local f = _G.__sdTouchTargets
+		if type(f) == "function" then
+			local ok, items = pcall(f)
+			if ok and type(items) == "table" then list = items end
+		end
+	end
+	if #list == 0 then return {} end
 	local inset = Vector2.zero
 	pcall(function() inset = game:GetService("GuiService"):GetGuiInset() end)
 	local gy, gh = gui.AbsolutePosition.Y, gui.AbsoluteSize.Y
@@ -4846,13 +4962,18 @@ elseif plugin then
 		end)
 		if not ok then finish() end
 	end
-	local function showWidget(g)
+	local function showWidget(g, ownerId)
 		if shownWidget and shownWidget ~= g then
-			local old = shownWidget
-			pcall(function() old.Enabled = false end)
+			-- Keep sibling DockWidgetPluginGuis belonging to the same addon open (e.g. Rojo's sync
+			-- confirmation modal over its main panel); close unrelated previous plugin widgets.
+			if not (ownerId and shownWidgetOwner == ownerId) then
+				local old = shownWidget
+				pcall(function() old.Enabled = false end)
+			end
 		end
 		shownWidget = g
-		allowWidgetsUntil = 0
+		shownWidgetOwner = ownerId
+		if not ownerId then allowWidgetsUntil = 0 end
 		-- Where Studio showed it for a moment before it was taken off screen: the 3D view drawn again there.
 		redrawView()
 		scaleWidget(g, true, function()
@@ -4861,9 +4982,13 @@ elseif plugin then
 			signal("pluginui " .. title:gsub("[\r\n]", " "))
 		end)
 	end
+	showWidgetFn = showWidget
 	local function hideWidget(g)
 		if appMobile and g:IsA("DockWidgetPluginGui") and g.Enabled and g ~= shownWidget then
-			if os.clock() < allowWidgetsUntil then showWidget(g) return end
+			local rule, ownerId = addonWidgetRule(g)
+			if rule == "ignore" then return end
+			if rule == "allow" then showWidget(g, ownerId) return end
+			if os.clock() < allowWidgetsUntil then showWidget(g, nil) return end
 			hiddenWidgets[g] = true
 			pcall(function() g.Enabled = false end)
 		end
@@ -4873,6 +4998,7 @@ elseif plugin then
 		on(g:GetPropertyChangedSignal("Enabled"), function()
 			if g == shownWidget and not g.Enabled then
 				shownWidget = nil
+				shownWidgetOwner = nil
 				signal("pluginui0")
 			end
 			hideWidget(g)
@@ -4881,7 +5007,13 @@ elseif plugin then
 	end
 	-- (30 s: a big plugin, Moon Animator, builds its window for longer than that under FEX on a phone; with 8 its
 	-- window was hidden the moment it came.)
-	allowPluginWidgets = function() allowWidgetsUntil = os.clock() + 30 end
+	allowPluginWidgets = function(seconds) allowWidgetsUntil = os.clock() + (tonumber(seconds) or 30) end
+	-- Flush any addons that loaded before StudioDroidTouch.lua and queued into _G.__sdPendingAddons.
+	if type(_G.__sdPendingAddons) == "table" then
+		local pending = _G.__sdPendingAddons
+		_G.__sdPendingAddons = nil
+		for _, spec in pending do registerAddon(spec) end
+	end
 	local function syncWidgets()
 		local ok, guis = pcall(function() return game:GetService("PluginGuiService"):GetChildren() end)
 		if not ok then return end
@@ -4911,7 +5043,8 @@ elseif plugin then
 			if appMobile and os.clock() < allowWidgetsUntil and g:IsA("ScreenGui") and g ~= gui
 				and g.Name ~= "StudioDroidAnimatorBar"
 				and not string.find(g.Name, "MoonAnimator", 1, true)
-				and not string.find(g.Name, "Eclipse", 1, true) then
+				and not string.find(g.Name, "Eclipse", 1, true)
+				and not addonCoreGuiExcluded(g.Name) then
 				scaledGuis[g] = true
 				scaleWidget(g, true)
 			end
