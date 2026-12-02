@@ -476,7 +476,7 @@ public class HomeActivity extends Activity {
         // multi-process memory spike on constrained phones (and in offline mode); the selected place starts directly.
         if (!Runtime.lowMemoryDevice(this) && !Runtime.offlineMode(this) && !RuntimeService.studioRunning())
             startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_STUDIO));
-        toPlaces(new Intent(this, PlacesActivity.class), displayIntent());
+        toPlaces(new Intent(this, PlacesActivity.class), null);
     }
 
     private final Runnable tick = new Runnable() {

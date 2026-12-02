@@ -384,8 +384,11 @@ public class PlacesActivity extends Activity {
             return;
         }
         // Without a place open there is nothing to go back to in mobile mode: back to the app's home.
-        Log.i(TAG, "places: back, studio running " + RuntimeService.studioRunning() + ", at home " + MobileOverlay.atHome);
-        if (!RuntimeService.studioRunning() || (MobileOverlay.atHome && MobileOverlay.opening == null))
+        boolean hasOpenPlace = RuntimeService.studioRunning()
+                && (MobileOverlay.opening != null || (MobileOverlay.uiReady && !MobileOverlay.atHome));
+        Log.i(TAG, "places: back, studio running " + RuntimeService.studioRunning()
+                + ", at home " + MobileOverlay.atHome + ", uiReady " + MobileOverlay.uiReady);
+        if (!hasOpenPlace)
             startActivity(new Intent(this, HomeActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
         else
             startActivity(new Intent(this, com.termux.x11.MainActivity.class)
