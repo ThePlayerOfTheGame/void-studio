@@ -2592,6 +2592,12 @@ public final class MobileOverlay {
             // back, 2026-11-15). (A tab: the whole of it, its Close button too, even when its shape is not quite the
             // room's.)
             float k = Math.min((room.width() - 2f * m) / src[2], (room.height() - 2f * m) / src[3]);
+            // On tablets, cap floating modal dialogs (like Auto Recovery) to a comfortable card size
+            // so small prompts don't blow up to fill the entire 11" screen.
+            if (!tab && Runtime.isTablet(activity)) {
+                float maxW = dp(activity, 540), maxH = dp(activity, 440);
+                k = Math.min(k, Math.min(maxW / src[2], maxH / src[3]));
+            }
             // A small window as a tab (About) at the scale of the others, not zoomed until it fills the width.
             int tabWidth = tab ? tabRoomWidth(dialogInfo) : 0;
             if (tabWidth > 0) k = Math.min(k, room.width() / (float) tabWidth);
