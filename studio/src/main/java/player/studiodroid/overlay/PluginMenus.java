@@ -1109,7 +1109,7 @@ public final class PluginMenus {
         boolean mapped = false;
         // Docked Output and the landscape side pane are drawn as separate renderer regions outside the main crop:
         // map menus opened from them through their region rectangle so the popup opens right at the tapped button.
-        for (int[] region : new int[][] {MobileOverlay.outputInputForSource(x, y), MobileOverlay.paneInput()}) {
+        for (int[] region : new int[][] {MobileOverlay.outputInputForSource(x, y), MobileOverlay.paneInput(), MobileOverlay.leftPaneInput()}) {
             if (region != null && region[2] > 0 && region[3] > 0 && region[6] > region[4] && region[7] > region[5]
                     && x >= region[0] - 8 && x <= region[0] + region[2] + 8
                     && y >= region[1] - 8 && y <= region[1] + region[3] + 8) {

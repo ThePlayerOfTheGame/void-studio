@@ -530,6 +530,20 @@ public class LorieView extends SurfaceView implements InputStub {
         return extraRightInset;
     }
 
+    /** Room reserved at the left the same way: Void Studio's left side pane (Toolbox on tablets / landscape). */
+    private int extraLeftInset;
+
+    public void setExtraLeftInset(int left) {
+        if (extraLeftInset == left)
+            return;
+        extraLeftInset = left;
+        updateViewport();
+    }
+
+    public int getExtraLeftInset() {
+        return extraLeftInset;
+    }
+
     public void setContentInsets(int left, int top, int right, int bottom) {
         if (contentInsets.left == left && contentInsets.top == top && contentInsets.right == right && contentInsets.bottom == bottom)
             return;
@@ -545,8 +559,9 @@ public class LorieView extends SurfaceView implements InputStub {
         // Views the insets reserve room for are hidden while the dimensions are frozen.
         Rect insets = dimensionsFrozen ? NO_INSETS : contentInsets;
         int extraTop = dimensionsFrozen ? 0 : extraTopInset;
-        int availableLeft = insets.left, availableTop = insets.top + extraTop;
-        int availableW = Math.max(0, surfaceW - insets.left - insets.right - (dimensionsFrozen ? 0 : extraRightInset));
+        int extraLeft = dimensionsFrozen ? 0 : extraLeftInset;
+        int availableLeft = insets.left + extraLeft, availableTop = insets.top + extraTop;
+        int availableW = Math.max(0, surfaceW - insets.left - insets.right - extraLeft - (dimensionsFrozen ? 0 : extraRightInset));
         int extra = dimensionsFrozen ? 0 : extraBottomInset;
         int availableH = Math.max(0, surfaceH - insets.top - insets.bottom - extra - extraTop);
 

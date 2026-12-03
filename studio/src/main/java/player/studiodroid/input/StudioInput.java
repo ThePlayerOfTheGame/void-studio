@@ -438,12 +438,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             int[] pane = !play && !onOut ? player.studiodroid.overlay.MobileOverlay.paneInput() : null;
             boolean onPane = pane != null && event.getX() >= pane[4] && event.getX() < pane[6]
                     && event.getY() >= pane[5] && event.getY() < pane[7];
-            if (onOut || onPane || paneMap != null) handler.removeCallbacks(fling);
+            int[] leftPane = !play && !onOut && !onPane ? player.studiodroid.overlay.MobileOverlay.leftPaneInput() : null;
+            boolean onLeftPane = leftPane != null && event.getX() >= leftPane[4] && event.getX() < leftPane[6]
+                    && event.getY() >= leftPane[5] && event.getY() < leftPane[7];
+            if (onOut || onPane || onLeftPane || paneMap != null) handler.removeCallbacks(fling);
             lastTapOutput = onOut;
-            paneMap = onOut ? out : onPane ? pane : null;
-            paneGesture = onOut || onPane;
+            paneMap = onOut ? out : onPane ? pane : onLeftPane ? leftPane : null;
+            paneGesture = onOut || onPane || onLeftPane;
             paneLuau = onOut ? player.studiodroid.overlay.MobileOverlay.outputLuau()
-                    : onPane && player.studiodroid.overlay.MobileOverlay.paneLuauAt(toX(event.getX(), event.getY())[1]);
+                    : onLeftPane || (onPane && player.studiodroid.overlay.MobileOverlay.paneLuauAt(toX(event.getX(), event.getY())[1]));
             bandDragGen++;
             if (bandStepping) {   // the last band drag still on its way: let go where it got to
                 handler.removeCallbacks(bandStepper);

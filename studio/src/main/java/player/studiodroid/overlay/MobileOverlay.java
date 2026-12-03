@@ -956,6 +956,7 @@ public final class MobileOverlay {
             view.setDim(255);
             view.setExtraTopInset(0);
             view.setExtraBottomInset(0);
+            view.setExtraLeftInset(0);
             view.setExtraRightInset(0);
             view.setCrop(0, 0, 0, 0, new android.graphics.Rect());
             setResolution(activity, null);
@@ -3217,7 +3218,7 @@ public final class MobileOverlay {
         }
         String key = scriptTabsText + "|" + placeName + "|" + themeDark + "|" + openPanels + "|" + chromeTab + "|" + tabTapped
                 + "|" + settings + "|" + settingsInFront + "|" + settingsKind + "|" + combinedShown(activity)
-                + "|" + outputDocked(activity) + "|" + paneOn(activity) + paneOpen(activity);
+                + "|" + outputDocked(activity) + "|" + paneOn(activity) + paneOpen(activity) + "|" + leftPaneOn(activity);
         if (tabStrip != null && tabStrip.getParent() == frame && key.equals(tabStripKey))
             return;
         boolean created = tabStrip == null;
@@ -3232,6 +3233,7 @@ public final class MobileOverlay {
             tabStrip.addView(row, new FrameLayout.LayoutParams(-2, -1));
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, dp(activity, STRIP_DP), Gravity.TOP);
             lp.topMargin = pictureTop(activity);
+            lp.leftMargin = activity.getLorieView() != null ? activity.getLorieView().getExtraLeftInset() : 0;
             lp.rightMargin = activity.getLorieView() != null ? activity.getLorieView().getExtraRightInset() : 0;
             frame.addView(tabStrip, lp);
             tabStrip.setElevation(dp(activity, 2));
@@ -3380,7 +3382,7 @@ public final class MobileOverlay {
         boolean groupedPair = combinedShown(activity);
         LinearLayout pairPill = null;
         for (String panel : panels) {
-            if (inPane(activity, panel) || ("output".equals(panel) && outputInGroup)) continue;
+            if (inPane(activity, panel) || inLeftPane(activity, panel) || ("output".equals(panel) && outputInGroup)) continue;
             if (testing && !openPanels.contains(panel)) continue;
             boolean open = openPanels.contains(panel);
             boolean inGroup = groupedPair && pairTab(panel) && open;
@@ -3540,7 +3542,7 @@ public final class MobileOverlay {
         }
     }
 
-    /** Keep COMBINED_FILE in sync with every panel the app sizes/combines itself (Explorer/Properties and Output). */
+    /** Keep COMBINED_FILE in sync with every panel the app sizes/combines itself (Explorer/Properties, Terrain, Toolbox, Output). */
     private static void syncCombinedFlag() {
         java.util.List<String> names = new java.util.ArrayList<>();
         if (combinedMade || paneMade) {
@@ -3550,7 +3552,11 @@ public final class MobileOverlay {
                 names.add(panelName("explorer"));
                 names.add(panelName("properties"));
             }
+            if (paneMade && openPanels.contains("terrain") && !names.contains(panelName("terrain")))
+                names.add(panelName("terrain"));
         }
+        if (leftPaneMade && !names.contains(panelName("toolbox")))
+            names.add(panelName("toolbox"));
         names.addAll(dockMade);
         writeCombinedFlag(names.isEmpty() ? null : String.join("|", names));
     }
@@ -3939,6 +3945,12 @@ public final class MobileOverlay {
             applyPaneInset(activity);
             tab = "view";
             switchedScript = switchOffScriptTab(activity);
+        } else if ("toolbox".equals(tab) && inLeftPane(activity, tab)) {
+            leftPaneWanted = null;
+            leftPaneRechecked.clear();
+            applyPaneInset(activity);
+            tab = "view";
+            switchedScript = switchOffScriptTab(activity);
         } else if ("output".equals(tab) && outputInDock(activity)) {
             tab = "view";
             switchedScript = switchOffScriptTab(activity);
@@ -4034,6 +4046,7 @@ public final class MobileOverlay {
         if (wasCombined) splitPanels(activity);   // (the other one stays, on its own)
         boolean inDock = dockPanels(activity).contains(tab);
         boolean wasInPane = inPane(activity, tab);
+        boolean wasInLeftPane = inLeftPane(activity, tab);
         boolean wasOutDock = inDock && dockPanels(activity).size() == 1;
         if (dockOnly(tab)) closeDockOnly(tab);
         else if ("terrain".equals(tab)) {
@@ -4045,6 +4058,8 @@ public final class MobileOverlay {
                 if (r != null && r.optBoolean("checked")) PluginMenus.ask("qaction toggleTerrainToolsDockAction");
                 PluginMenus.ask("tool hide " + panelName("terrain"));
             });
+        } else if ("toolbox".equals(tab) && wasInLeftPane) {
+            TOOL_WINDOWS.execute(() -> PluginMenus.ask("tool hide " + panelName("toolbox")));
         } else if ("plugins".equals(tab)) {
             // Through its action, never Qtitan's close ("tool close" hung Studio's main thread with this panel).
             TOOL_WINDOWS.execute(() -> {
@@ -4054,9 +4069,15 @@ public final class MobileOverlay {
             });
         }
         openPanels.remove(tab);
-        if (wasInPane) {
-            paneWanted = null;
-            paneRechecked.clear();
+        if (wasInPane || wasInLeftPane) {
+            if (wasInPane) {
+                paneWanted = null;
+                paneRechecked.clear();
+            }
+            if (wasInLeftPane) {
+                leftPaneWanted = null;
+                leftPaneRechecked.clear();
+            }
             applyPaneInset(activity);
         }
         if (wasOutDock) {
@@ -4517,7 +4538,202 @@ public final class MobileOverlay {
         return frame == null ? 0 : Math.round(frame.getWidth() * paneWidthFrac(activity));
     }
 
-    /** The picture's right side given to the pane (or back), the main tabs fitted beside it. */
+    /** Left side pane for Toolbox in wide / tablet landscape layouts. */
+    private static FrameLayout leftPaneView;
+    private static String leftPaneViewKey;
+    private static volatile int[] leftPaneSrc;
+    private static volatile Rect leftPaneDst;
+    private static String leftPaneWanted;
+    private static boolean leftPaneRegion, leftPaneMade;
+    private static final java.util.Set<String> leftPaneRechecked = new java.util.HashSet<>();
+    private static final float LEFT_PANE_WIDTH_FRAC = 0.28f;
+
+    private static boolean leftPaneOn(MainActivity activity) {
+        return enabled && !signingIn && uiReady && !playReady && !playStarting && wideBars(activity)
+                && openPanels.contains("toolbox");
+    }
+
+    private static boolean inLeftPane(MainActivity activity, String tab) {
+        return "toolbox".equals(tab) && leftPaneOn(activity);
+    }
+
+    private static int leftPaneWidth(MainActivity activity) {
+        FrameLayout frame = chromeRoot(activity);
+        return frame == null ? 0 : Math.round(frame.getWidth() * LEFT_PANE_WIDTH_FRAC);
+    }
+
+    private static int[] leftPaneBox(MainActivity activity) {
+        FrameLayout frame = chromeRoot(activity);
+        LorieView view = activity.getLorieView();
+        if (frame == null || view == null) return null;
+        Rect area = view.getAvailableRect();
+        int[] viewAt = new int[2], base = new int[2];
+        view.getLocationInWindow(viewAt);
+        frame.getLocationInWindow(base);
+        int top = viewAt[1] - base[1] + area.top;
+        if (tabStrip != null && tabStrip.getParent() == frame && tabStrip.getHeight() > 0) top = tabStrip.getTop();
+        int bottom = viewAt[1] - base[1] + area.bottom + toolsBand(activity);
+        return new int[] {0, top, leftPaneWidth(activity), bottom};
+    }
+
+    private static void leftPaneOff(MainActivity activity) {
+        leftPaneSrc = null;
+        leftPaneDst = null;
+        leftPaneWanted = null;
+        if (leftPaneMade) {
+            leftPaneMade = false;
+            syncCombinedFlag();
+            toolRects.clear();
+            toolWanted = null;
+            applyMode(activity);
+        }
+        if (leftPaneView != null) leftPaneView.setVisibility(View.GONE);
+        leftPaneViewKey = null;
+    }
+
+    private static void updateLeftPane(MainActivity activity) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            handler.post(() -> updateLeftPane(activity));
+            return;
+        }
+        FrameLayout frame = chromeRoot(activity);
+        if ((frame != null && frame.isInLayout()) || (leftPaneView != null && leftPaneView.isInLayout())) {
+            handler.post(() -> updateLeftPane(activity));
+            return;
+        }
+        if (!leftPaneOn(activity) || frame == null) {
+            if (leftPaneView != null && leftPaneView.getVisibility() != View.GONE) leftPaneView.setVisibility(View.GONE);
+            return;
+        }
+        int[] box = leftPaneBox(activity);
+        if (box == null) return;
+        if (leftPaneView == null || leftPaneView.getParent() != frame) {
+            if (leftPaneView != null && leftPaneView.getParent() instanceof ViewGroup)
+                ((ViewGroup) leftPaneView.getParent()).removeView(leftPaneView);
+            leftPaneView = new FrameLayout(activity);
+            leftPaneView.setElevation(dp(activity, 2));
+            frame.addView(leftPaneView, new FrameLayout.LayoutParams(1, 1));
+        }
+        String viewKey = java.util.Arrays.toString(box) + themeDark;
+        if (viewKey.equals(leftPaneViewKey) && leftPaneView.getVisibility() == View.VISIBLE) {
+            syncLeftPaneWindow(activity, box);
+            return;
+        }
+        leftPaneViewKey = viewKey;
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(box[2] - box[0], dp(activity, STRIP_DP), Gravity.TOP | Gravity.START);
+        lp.leftMargin = box[0];
+        lp.topMargin = box[1];
+        leftPaneView.setLayoutParams(lp);
+        leftPaneView.setVisibility(View.VISIBLE);
+        leftPaneView.removeAllViews();
+        android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(activity);
+        strip.setHorizontalScrollBarEnabled(false);
+        strip.setFillViewport(true);
+        strip.setBackgroundColor(C_TABBAR);
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        strip.addView(row, new FrameLayout.LayoutParams(-2, -1));
+        View tab = documentTab(activity, panelTitle("toolbox"), "@toolbox", true, v -> {
+            leftPaneWanted = null;
+            leftPaneRechecked.clear();
+            updateLeftPane(activity);
+        }, v -> closePanelTab(activity, "toolbox"));
+        tab.setTag("doctab:panel:toolbox");
+        row.addView(tab);
+        leftPaneView.addView(strip, new FrameLayout.LayoutParams(-1, -1));
+        View edge = new View(activity);
+        edge.setBackgroundColor(C_BORDER);
+        leftPaneView.addView(edge, new FrameLayout.LayoutParams(dp(activity, 1), -1, Gravity.END));
+        syncLeftPaneWindow(activity, box);
+    }
+
+    private static void syncLeftPaneWindow(MainActivity activity, int[] box) {
+        int[] size = toolSize;
+        LorieView view = activity.getLorieView();
+        if (size == null || view == null || !leftPaneOn(activity)) return;
+        float dstW = box[2] - box[0] - dp(activity, 1), dstH = box[3] - box[1] - dp(activity, STRIP_DP);
+        if (dstW < 50 || dstH < 50) return;
+        int rows = size.length > 5 ? size[5] : 1;
+        // Place Toolbox in col 3 row 0 (slot 6) when 2-row tablet strip is active so it never overlaps
+        // Terrain Editor (col 2 row 1), Output (col 1-2 row 0), or Script (col 3 row 1).
+        int slotIdx = rows > 1 ? 6 : panelPlace("toolbox");
+        int x = size[2] + slotIdx / rows * size[3];
+        int y = 4 + slotIdx % rows * (size.length > 4 ? size[4] : 0);
+        int maxH = rows > 1 && size.length > 4 && size[4] > 0 ? Math.max(320, size[4] - 12) : 900;
+        int baseW = Math.min(380, size[3] - 8);
+        int h = Math.min(maxH, Math.max(300, Math.round(baseW * dstH / dstW)));
+        int w = Math.max(260, Math.min(size[3] - 8, Math.round(h * dstW / dstH)));
+        String names = panelName("toolbox");
+        String key = names + " " + w + " " + h + " " + x + " " + y;
+        int[] viewAt = new int[2], base = new int[2];
+        view.getLocationInWindow(viewAt);
+        FrameLayout frame = chromeRoot(activity);
+        if (frame != null) frame.getLocationInWindow(base);
+        int left = box[0] - (viewAt[0] - base[0]), top = box[1] + dp(activity, STRIP_DP) - (viewAt[1] - base[1]);
+        Rect room = new Rect(left, top, left + Math.round(dstW), top + Math.round(dstH));
+        if (key.equals(leftPaneWanted)) {
+            if (leftPaneSrc != null) placeLeftPaneRegion(activity, room);
+            return;
+        }
+        leftPaneWanted = key;
+        TOOL_WINDOWS.execute(() -> {
+            if (!key.equals(leftPaneWanted)) return;
+            if (!leftPaneMade) {
+                leftPaneMade = true;
+                syncCombinedFlag();
+            }
+            org.json.JSONObject r = PluginMenus.ask("tool show " + x + " " + y + " " + w + " " + h + " " + names);
+            org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
+            if (rect != null && rect.length() == 4
+                    && (Math.abs(rect.optInt(2) - w) > 24 || Math.abs(rect.optInt(3) - h) > 40)) {
+                org.json.JSONObject r2 = PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + h + " " + names);
+                if (r2 != null && r2.optBoolean("ok") && r2.optJSONArray("rect") != null) {
+                    r = r2;
+                    rect = r2.optJSONArray("rect");
+                }
+            }
+            int[] got = rect != null && rect.length() == 4 && rect.optInt(2) > 100
+                    ? new int[] {rect.optInt(0), rect.optInt(1), rect.optInt(2), rect.optInt(3)} : null;
+            handler.post(() -> {
+                if (!key.equals(leftPaneWanted)) return;
+                leftPaneSrc = got;
+                if (got == null) {
+                    leftPaneWanted = null;
+                    handler.postDelayed(() -> updateLeftPane(activity), 1000);
+                    return;
+                }
+                placeLeftPaneRegion(activity, room);
+                applyCrop(activity);
+                if (leftPaneRechecked.add(key)) {
+                    for (int delay : new int[] {1200, 4000, 10000}) handler.postDelayed(() -> {
+                        if (key.equals(leftPaneWanted) && leftPaneOn(activity)) {
+                            leftPaneWanted = null;
+                            updateLeftPane(activity);
+                        }
+                    }, delay);
+                }
+            });
+        });
+    }
+
+    private static void placeLeftPaneRegion(MainActivity activity, Rect room) {
+        int[] src = leftPaneSrc;
+        if (src == null || src[2] <= 0 || src[3] <= 0) return;
+        float k = Math.min(room.width() / (float) src[2], room.height() / (float) src[3]);
+        int w = Math.round(src[2] * k), h = Math.round(src[3] * k);
+        leftPaneDst = new Rect(room.left + (room.width() - w) / 2, room.top, room.left + (room.width() - w) / 2 + w, room.top + h);
+    }
+
+    /** For StudioInput / PluginMenus: left Toolbox pane region {srcX, srcY, srcW, srcH, left, top, right, bottom}. */
+    public static int[] leftPaneInput() {
+        MainActivity activity = themeActivity;
+        int[] src = leftPaneSrc;
+        Rect dst = leftPaneDst;
+        if (activity == null || src == null || dst == null || !leftPaneRegion || !leftPaneOn(activity)) return null;
+        return new int[] {src[0], src[1], src[2], src[3], dst.left, dst.top, dst.right, dst.bottom};
+    }
+
+    /** The picture's right and left sides given to the side panes (or back), the main tabs fitted between them. */
     private static void applyPaneInset(MainActivity activity) {
         // (Called from applyToolsInset, which also runs on the app's watcher threads: the pane's views are added and
         // removed here, and changed off the main thread during a layout that crashed the app as a play test began.)
@@ -4526,26 +4742,40 @@ public final class MobileOverlay {
             return;
         }
         boolean on = paneOn(activity);
+        boolean leftOn = leftPaneOn(activity);
         LorieView view = activity.getLorieView();
         if (view == null) return;
         int want = on ? paneWidth(activity) : 0;
-        if (on && pairTab(chromeTab) && inPane(activity, chromeTab)) {   // (its window is the pane's now)
+        int leftWant = leftOn ? leftPaneWidth(activity) : 0;
+        if ((on && pairTab(chromeTab) && inPane(activity, chromeTab))
+                || (leftOn && "toolbox".equals(chromeTab))) {   // (its window is the pane's now)
             chromeTab = "view";
             sendCommand(activity, "tab:view");
         }
+        boolean changed = false;
         if (view.getExtraRightInset() != want) {
             view.setExtraRightInset(want);
+            if (!on) paneOff(activity);
+            changed = true;
+        }
+        if (view.getExtraLeftInset() != leftWant) {
+            view.setExtraLeftInset(leftWant);
+            if (!leftOn) leftPaneOff(activity);
+            changed = true;
+        }
+        if (changed) {
             if (tabStrip != null && tabStrip.getLayoutParams() instanceof FrameLayout.LayoutParams) {
                 FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) tabStrip.getLayoutParams();
+                lp.leftMargin = leftWant;
                 lp.rightMargin = want;
                 tabStrip.setLayoutParams(lp);
             }
-            if (!on) paneOff(activity);
             tabStripKey = null;
             applyMode(activity);
             applyCrop(activity);
         }
         updatePane(activity);
+        updateLeftPane(activity);
     }
 
     /** The pane gone (upright, or its last tab moved out): its panels fill.py's to place again, apart unless the main
@@ -4731,19 +4961,24 @@ public final class MobileOverlay {
         if (dstW < 50 || dstH < 50) return;
         boolean both = pairOpen && pairTab(paneTab) && paneStacks(box, activity);
         String names = both ? panelName("explorer") + "|" + panelName("properties") : panelName(paneTab);
-        int baseW = isTerrain ? 480 : PANE_X_WIDTH;
-        int h = Math.max(both ? PANE_X_MIN_H : 300, Math.round(baseW * dstH / dstW));
-        int shapeKey = Math.round(dstW) * 10000 + Math.round(dstH);
-        if (shapeKey != paneShapeKey) {
-            paneShapeKey = shapeKey;
-            paneAskH = 0;
-        }
-        int w = Math.max(baseW, Math.min(size[3] - 8, Math.round(h * dstW / dstH)));
         int rows = size.length > 5 ? size[5] : 1;
         // (Explorer or Properties alone, the pair split: each at its own slot, so the other one is never under it.)
         int slotIdx = isTerrain ? panelPlace("terrain") : pairOpen && !both ? panelPlace(paneTab) : 0;
         int x = size[2] + slotIdx / rows * size[3];
         int y = 4 + slotIdx % rows * (size.length > 4 ? size[4] : 0);
+        int maxH = rows > 1 && size.length > 4 && size[4] > 0
+                ? Math.max(320, rows * size[4] - y - 12) : 1200;
+        int baseW = isTerrain ? Math.min(380, size[3] - 8) : PANE_X_WIDTH;
+        int rawH = Math.max(both ? PANE_X_MIN_H : 300, Math.round(baseW * dstH / dstW));
+        int h = isTerrain ? Math.min(rawH, maxH) : rawH;
+        int shapeKey = Math.round(dstW) * 10000 + Math.round(dstH);
+        if (shapeKey != paneShapeKey) {
+            paneShapeKey = shapeKey;
+            paneAskH = 0;
+        }
+        int w = isTerrain
+                ? Math.max(260, Math.min(size[3] - 8, Math.round(h * dstW / dstH)))
+                : Math.max(baseW, Math.min(size[3] - 8, Math.round(h * dstW / dstH)));
         String key = names + " " + w + " " + h + " " + x + " " + y;
         // Where the region goes (LorieView pixels): the pane under its strip.
         int[] viewAt = new int[2], base = new int[2];
@@ -4814,7 +5049,15 @@ public final class MobileOverlay {
                     int ox = size[2] + place / rows * size[3], oy = 4 + place % rows * (size.length > 4 ? size[4] : 0);
                     PluginMenus.ask("tool size " + ox + " " + oy + " " + size[0] + " " + size[1] + " " + panelName(other));
                 }
-                r = PluginMenus.ask((isTerrain ? "tool park " : "tool size ") + x + " " + y + " " + w + " " + h + " " + names);
+                r = PluginMenus.ask((isTerrain ? "tool show " : "tool size ") + x + " " + y + " " + w + " " + h + " " + names);
+                if (isTerrain && r != null && r.optBoolean("ok")) {
+                    org.json.JSONArray tr = r.optJSONArray("rect");
+                    if (tr != null && tr.length() == 4
+                            && (Math.abs(tr.optInt(2) - w) > 24 || Math.abs(tr.optInt(3) - h) > 40)) {
+                        org.json.JSONObject r2 = PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + h + " " + names);
+                        if (r2 != null && r2.optBoolean("ok") && r2.optJSONArray("rect") != null) r = r2;
+                    }
+                }
             }
             org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
             org.json.JSONArray a = r != null ? r.optJSONArray("top") : null, b = r != null ? r.optJSONArray("bottom") : null;
@@ -5074,35 +5317,40 @@ public final class MobileOverlay {
         }
         int[] src = paneSrc;
         Rect dst = paneDst;
+        int[] lSrc = leftPaneSrc;
+        Rect lDst = leftPaneDst;
         Rect oDst = outputDst;
         int[] oSrc = outputSrcCrop(outputSrc, oDst);
         showDockLoading(activity, view, oDst, oDst != null && outputSrc == null && !dialogRegion && !settingsWaiting
                 && enabled && !signingIn);
+        boolean showLeft = leftPaneOn(activity) && lSrc != null && lDst != null && !dialogRegion;
         boolean showPane = paneOn(activity) && src != null && dst != null && !dialogRegion;
         boolean showOut = outputDockedView(activity) && oSrc != null && oDst != null && !dialogRegion;
         int[] outRegs = showOut ? outputBandRegions(activity, outputSrc, oSrc, oDst) : null;
         outputRegions = outRegs;
-        if (showPane && outRegs != null) {
-            int[] all = new int[8 + outRegs.length];
-            all[0] = src[0]; all[1] = src[1]; all[2] = src[2]; all[3] = src[3];
-            all[4] = dst.left; all[5] = dst.top; all[6] = dst.width(); all[7] = dst.height();
-            System.arraycopy(outRegs, 0, all, 8, outRegs.length);
+        int totalInts = (showLeft ? 8 : 0) + (showPane ? 8 : 0) + (outRegs != null ? outRegs.length : 0);
+        if (totalInts > 0) {
+            int[] all = new int[totalInts];
+            int pos = 0;
+            if (showLeft) {
+                all[pos++] = lSrc[0]; all[pos++] = lSrc[1]; all[pos++] = lSrc[2]; all[pos++] = lSrc[3];
+                all[pos++] = lDst.left; all[pos++] = lDst.top; all[pos++] = lDst.width(); all[pos++] = lDst.height();
+            }
+            if (showPane) {
+                all[pos++] = src[0]; all[pos++] = src[1]; all[pos++] = src[2]; all[pos++] = src[3];
+                all[pos++] = dst.left; all[pos++] = dst.top; all[pos++] = dst.width(); all[pos++] = dst.height();
+            }
+            if (outRegs != null) {
+                System.arraycopy(outRegs, 0, all, pos, outRegs.length);
+            }
             view.setRegions(all);
             view.setRegionCornerRadius(0);
-            paneRegion = true;
-            outputRegion = true;
-        } else if (showPane) {
-            view.setRegions(new int[] {src[0], src[1], src[2], src[3], dst.left, dst.top, dst.width(), dst.height()});
-            view.setRegionCornerRadius(0);
-            paneRegion = true;
-            outputRegion = false;
-        } else if (outRegs != null) {
-            view.setRegions(outRegs);
-            view.setRegionCornerRadius(0);
-            paneRegion = false;
-            outputRegion = true;
-        } else if ((paneRegion || outputRegion) && !dialogRegion) {
+            leftPaneRegion = showLeft;
+            paneRegion = showPane;
+            outputRegion = outRegs != null;
+        } else if ((leftPaneRegion || paneRegion || outputRegion) && !dialogRegion) {
             view.setRegions(null);
+            leftPaneRegion = false;
             paneRegion = false;
             outputRegion = false;
         }
@@ -6971,6 +7219,9 @@ public final class MobileOverlay {
     }
 
     private static void clearSharedSlotPeer(MainActivity activity, String tab) {
+        // In wide / tablet landscape, Toolbox lives in the left pane (col 3 row 0) while Terrain Editor
+        // lives in the right pane (col 2 row 1), so they do not share a slot and can stay open together.
+        if (wideBars(activity) && ("toolbox".equals(tab) || "terrain".equals(tab))) return;
         String peer = sharedSlotPeer(tab);
         if (peer == null) return;
         String peerName = panelName(peer);
@@ -7007,6 +7258,10 @@ public final class MobileOverlay {
                     paneTab = tab;
                     paneWanted = null;
                     paneRechecked.clear();
+                    applyPaneInset(activity);
+                } else if ("toolbox".equals(tab) && wideBars(activity)) {
+                    leftPaneWanted = null;
+                    leftPaneRechecked.clear();
                     applyPaneInset(activity);
                 }
                 reopenStudioPanel(tab);
@@ -7058,6 +7313,10 @@ public final class MobileOverlay {
             paneTab = tab;
             paneWanted = null;
             paneRechecked.clear();
+            applyPaneInset(activity);
+        } else if ("toolbox".equals(tab) && wideBars(activity)) {
+            leftPaneWanted = null;
+            leftPaneRechecked.clear();
             applyPaneInset(activity);
         }
         reopenStudioPanel(tab);
@@ -7153,6 +7412,12 @@ public final class MobileOverlay {
                 if (pressStudioAction(action)) waitPanel(name, 12000, tab);
             } finally {
                 dockOpening.remove(tab);
+                if ("terrain".equals(tab) && themeActivity != null) {
+                    handler.post(() -> {
+                        paneWanted = null;
+                        updatePane(themeActivity);
+                    });
+                }
             }
         });
     }
@@ -7221,6 +7486,12 @@ public final class MobileOverlay {
                     break;
                 }
             }
+            if ("toolbox".equals(tab) && themeActivity != null) {
+                handler.post(() -> {
+                    leftPaneWanted = null;
+                    updateLeftPane(themeActivity);
+                });
+            }
         });
     }
 
@@ -7244,7 +7515,7 @@ public final class MobileOverlay {
     private static boolean waitPanel(String name, long ms, String tab) {
         long end = android.os.SystemClock.uptimeMillis() + ms;
         while (android.os.SystemClock.uptimeMillis() < end) {
-            if (tab != null && !tab.equals(chromeTab) && !((dockOnly(tab) || "terrain".equals(tab)) && openPanels.contains(tab))) return false;
+            if (tab != null && !tab.equals(chromeTab) && !((dockOnly(tab) || "terrain".equals(tab) || "toolbox".equals(tab)) && openPanels.contains(tab))) return false;
             org.json.JSONObject r = PluginMenus.ask("tool move 0 0 " + name);
             // (Its rectangle: shown, floating or docked, wherever Studio put it.)
             if (r != null && r.optJSONArray("rect") != null) return true;
@@ -7503,7 +7774,7 @@ public final class MobileOverlay {
                 LorieView view = activity.getLorieView();
                 if (view != null) {
                     Rect a = view.getAvailableRect();
-                    int fullW = a.width() + view.getExtraRightInset();
+                    int fullW = a.width() + view.getExtraLeftInset() + view.getExtraRightInset();
                     int fullH = a.height() + Math.max(0, lastToolsInset) + Math.max(0, lastBottomInset);
                     if (fullW > 0 && fullH > 0) { playW = fullW; playH = fullH; }
                 }
