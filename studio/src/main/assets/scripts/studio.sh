@@ -92,9 +92,10 @@ flags['FIntStudioLoginPageRolloutPercent4'] = 100
 version_dir = os.path.dirname(os.path.dirname(path))
 roblox_root = os.path.dirname(os.path.dirname(version_dir))
 cloud_plugins = os.environ.get('SD_CLOUD_PLUGINS', '1') != '0'
-deny = set('''AutomaticRun.rbxm,AvatarImporter.rbxm,CageMeshMigrationTool.rbxm,DeveloperInspector.rbxm,
-DeveloperStorybook.rbxm,DynamicHeadExportTool.rbxm,Flipbook.rbxm,InternalAvatarTools.rbxm,
-NestedPackagePublisher.rbxm,RoduxDevtools.rbxm,SuperTemplate.rbxm,UserInputPlayback.rbxm'''.replace('\n', '').split(','))
+deny = set('''AutomaticRun.rbxm,AvatarImporter.rbxm,CageMeshMigrationTool.rbxm,CollectionDebugger.rbxm,
+DeveloperInspector.rbxm,DeveloperStorybook.rbxm,DynamicHeadExportTool.rbxm,Flipbook.rbxm,
+InternalAvatarTools.rbxm,NestedPackagePublisher.rbxm,RoduxDevtools.rbxm,SuperTemplate.rbxm,
+UserInputPlayback.rbxm'''.replace('\n', '').split(','))
 try:
     remote = json.load(open(os.path.join(roblox_root, 'ClientSettings', 'StudioAppSettings.json')))
     deny.update(filter(None, str(remote.get('FStringExternalUserPluginLoadDenyList', '')).split(',')))
