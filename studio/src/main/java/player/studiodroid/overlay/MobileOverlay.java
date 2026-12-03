@@ -1352,26 +1352,31 @@ public final class MobileOverlay {
             toolCrop = null;
             applyCrop(activity);
         }
-        // The combined window is made the room's shape: its panels' answer is checked against it below.
-        float[] room = pair ? panelRoom(activity) : null;
+        // Size panel windows to match the room's aspect ratio so tab windows fill edge-to-edge without black bars.
+        float[] room = panelRoom(activity);
         float roomShape = room != null && room[2] > room[0] ? (room[3] - room[1]) / (room[2] - room[0]) : 0;
         // Combined Explorer+Properties owns both rows of column 0 (slots 0 & 1), so size it at the same density-based
         // width as Output (~462 px on 1080 px / 2.75x) to match Explorer & Properties text to the app UI.
         int reqW = size[0];
         int maxPairH = rows > 1 && size[4] > 0 ? rows * size[4] - 8 : size[1];
+        int maxSlotH = rows > 1 && size[4] > 0 ? Math.max(300, size[4] - 12) : Math.max(size[1], 900);
+        int maxSlotW = size.length > 3 && size[3] > 0 ? size[3] - 8 : size[0];
         if (pair && room != null && roomShape > 0.2f) {
             float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
             int targetW = Math.round((room[2] - room[0]) / (density * 0.98f));
             int byHeight = Math.round((maxPairH - 24) / roomShape);
-            reqW = Math.max(size[0], Math.min(size[3] - 8, Math.min(targetW, byHeight)));
+            reqW = Math.max(size[0], Math.min(maxSlotW, Math.min(targetW, byHeight)));
+        } else if (!pair && room != null && roomShape > 0.2f && wideBars(activity)) {
+            int byHeight = Math.round((maxSlotH - 24) / roomShape);
+            reqW = Math.max(260, Math.min(maxSlotW, byHeight));
         }
         // Manage Plugins' rows need ~400 Studio pixels: as wide as other panels they ran off its left edge, drawn four
         // times larger. Wider within its strip column (fill.py panel_window_size), and so shown smaller.
         if ("plugins".equals(chromeTab) && size.length > 3 && size[3] > 0)
-            reqW = Math.min(size[3] - 12, Math.round(size[0] * 1.65f));
-        final int askW = reqW;
+            reqW = Math.min(size[3] - 12, Math.max(reqW, Math.round(size[0] * 1.65f)));
+        final int askW0 = reqW;
         final int propFontPx = pair && room != null && (room[2] - room[0]) > 100
-                ? Math.max(9, Math.min(16, Math.round(36f * askW / (room[2] - room[0])))) : 0;
+                ? Math.max(9, Math.min(16, Math.round(36f * askW0 / (room[2] - room[0])))) : 0;
         final boolean pluginDock = "animation".equals(chromeTab) || "accessory".equals(chromeTab);
         TOOL_WINDOWS.execute(() -> {
             int[] next = null;
@@ -1380,8 +1385,11 @@ public final class MobileOverlay {
                 combinedMade = true;
                 syncCombinedFlag();
             }
+            int askW = askW0;
             int askH = pair && combinedH > 100 ? combinedH
-                    : (pair && roomShape > 0 ? Math.max(size[1], Math.min(maxPairH, Math.round(askW * roomShape) + 20)) : size[1]);
+                    : (pair && roomShape > 0 ? Math.max(size[1], Math.min(maxPairH, Math.round(askW * roomShape) + 20))
+                    : (!pair && roomShape > 0 && wideBars(activity)
+                            ? Math.max(240, Math.min(maxSlotH, Math.round(askW * roomShape) + 20)) : size[1]));
             // The Animation Editor and Accessory Fitting Tool are plugin dock widgets that Studio docks into the main
             // window when their action opens them: "tool show" left the Accessory Fitting Tool docked there (the tab
             // showed the place); "tool float", the DLL's plugin-panel variant, floats it (emulator, 2026-11-25).
@@ -1407,6 +1415,23 @@ public final class MobileOverlay {
                     return;
                 }
                 r = PluginMenus.ask("tool combine " + x + " " + y + " " + askW + " " + askH + " " + want);
+            }
+            // Single center-tab panel on wide/tablet layouts: match content aspect ratio to the center room.
+            for (int round = 0; !pair && !pluginDock && roomShape > 0.2f && wideBars(activity) && round < 2; round++) {
+                org.json.JSONArray got = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
+                if (got == null || got.length() != 4 || got.optInt(2) < 100 || got.optInt(3) < 100) break;
+                int idealH = Math.round(got.optInt(2) * roomShape), off = idealH - got.optInt(3);
+                if (Math.abs(off) <= 4) break;
+                if (askH + off >= 220 && askH + off <= maxSlotH) {
+                    askH += off;
+                } else {
+                    int nextW = Math.max(240, Math.min(maxSlotW, Math.round(got.optInt(3) / roomShape)));
+                    if (Math.abs(nextW - askW) <= 4) break;
+                    askW = nextW;
+                }
+                org.json.JSONObject r2 = PluginMenus.ask("tool size " + x + " " + y + " " + askW + " " + askH + " " + want);
+                if (r2 == null || !r2.optBoolean("ok")) break;
+                r = r2;
             }
             if (pair) {   // where Studio's splitter is (between them): the app's handle over it
                 org.json.JSONArray a = r != null ? r.optJSONArray("top") : null, b = r != null ? r.optJSONArray("bottom") : null;
@@ -3964,6 +3989,8 @@ public final class MobileOverlay {
         updateChrome(activity);
         syncToolWindow(activity);
         updateTabStrip(activity);
+        if (paneOn(activity)) updatePane(activity);
+        if (leftPaneOn(activity)) updateLeftPane(activity);
         if (outputDocked(activity)) applyMode(activity);
         applyCrop(activity);
         if ("comments".equals(tab)) watchCommentCursor(activity);
@@ -4770,15 +4797,28 @@ public final class MobileOverlay {
                 leftPaneMade = true;
                 syncCombinedFlag();
             }
-            org.json.JSONObject r = PluginMenus.ask("tool show " + x + " " + y + " " + w + " " + h + " " + names);
+            int askW = w, askH = Math.min(maxH, h + 18);
+            float shape = dstH / dstW;
+            org.json.JSONObject r = PluginMenus.ask("tool show " + x + " " + y + " " + askW + " " + askH + " " + names);
             org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
-            if (rect != null && rect.length() == 4
-                    && (Math.abs(rect.optInt(2) - w) > 24 || Math.abs(rect.optInt(3) - h) > 40)) {
-                org.json.JSONObject r2 = PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + h + " " + names);
+            for (int round = 0; round < 2 && rect != null && rect.length() == 4 && rect.optInt(2) > 100 && rect.optInt(3) > 100; round++) {
+                int idealH = Math.round(rect.optInt(2) * shape), off = idealH - rect.optInt(3);
+                boolean sizeOff = Math.abs(rect.optInt(2) - askW) > 24 || Math.abs(off) > 4;
+                if (!sizeOff) break;
+                if (Math.abs(off) > 4) {
+                    if (askH + off >= 260 && askH + off <= maxH) {
+                        askH += off;
+                    } else {
+                        int nextW = Math.max(260, Math.min(size[3] - 8, Math.round(rect.optInt(3) / shape)));
+                        if (Math.abs(nextW - askW) <= 4 && Math.abs(rect.optInt(2) - askW) <= 24) break;
+                        askW = nextW;
+                    }
+                }
+                org.json.JSONObject r2 = PluginMenus.ask("tool size " + x + " " + y + " " + askW + " " + askH + " " + names);
                 if (r2 != null && r2.optBoolean("ok") && r2.optJSONArray("rect") != null) {
                     r = r2;
                     rect = r2.optJSONArray("rect");
-                }
+                } else break;
             }
             int[] got = rect != null && rect.length() == 4 && rect.optInt(2) > 100
                     ? new int[] {rect.optInt(0), rect.optInt(1), rect.optInt(2), rect.optInt(3)} : null;
@@ -5150,15 +5190,27 @@ public final class MobileOverlay {
                     int ox = size[2] + place / rows * size[3], oy = 4 + place % rows * (size.length > 4 ? size[4] : 0);
                     PluginMenus.ask("tool size " + ox + " " + oy + " " + size[0] + " " + size[1] + " " + panelName(other));
                 }
-                r = PluginMenus.ask((isTerrain ? "tool show " : "tool size ") + x + " " + y + " " + w + " " + h + " " + names);
+                int askW = w, askH = isTerrain ? Math.min(maxH, h + 18) : h;
+                r = PluginMenus.ask((isTerrain ? "tool show " : "tool size ") + x + " " + y + " " + askW + " " + askH + " " + names);
                 if (!isTerrain && propFontPx > 0) PluginMenus.ask("tool font " + propFontPx + " Properties");
-                if (isTerrain && r != null && r.optBoolean("ok")) {
+                for (int round = 0; round < 2 && r != null && r.optBoolean("ok"); round++) {
                     org.json.JSONArray tr = r.optJSONArray("rect");
-                    if (tr != null && tr.length() == 4
-                            && (Math.abs(tr.optInt(2) - w) > 24 || Math.abs(tr.optInt(3) - h) > 40)) {
-                        org.json.JSONObject r2 = PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + h + " " + names);
-                        if (r2 != null && r2.optBoolean("ok") && r2.optJSONArray("rect") != null) r = r2;
+                    if (tr == null || tr.length() != 4 || tr.optInt(2) < 100 || tr.optInt(3) < 100) break;
+                    int idealH = Math.round(tr.optInt(2) * shape), off = idealH - tr.optInt(3);
+                    boolean sizeOff = Math.abs(tr.optInt(2) - askW) > 24 || Math.abs(off) > 4;
+                    if (!sizeOff) break;
+                    if (Math.abs(off) > 4) {
+                        if (askH + off >= 260 && askH + off <= maxH) {
+                            askH += off;
+                        } else {
+                            int nextW = Math.max(260, Math.min(size[3] - 8, Math.round(tr.optInt(3) / shape)));
+                            if (Math.abs(nextW - askW) <= 4 && Math.abs(tr.optInt(2) - askW) <= 24) break;
+                            askW = nextW;
+                        }
                     }
+                    org.json.JSONObject r2 = PluginMenus.ask("tool size " + x + " " + y + " " + askW + " " + askH + " " + names);
+                    if (r2 != null && r2.optBoolean("ok") && r2.optJSONArray("rect") != null) r = r2;
+                    else break;
                 }
             }
             org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
