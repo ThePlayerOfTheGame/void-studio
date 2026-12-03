@@ -48,18 +48,25 @@ layout or use the full desktop window. No root needed.
   - **x86 translation:** FEX (ARM64EC) on ARMv8.1+ CPUs, and box64 on older ARMv8.0 chips.
   - **Graphics:** Turnip Vulkan on Adreno GPUs, and Mesa's software Vulkan (lavapipe) on Mali,
     PowerVR and emulators.
-  - **Memory:** phones under 6 GB of RAM run with leaner settings.
+  - **Memory:** tiered **Memory optimizations** menu (auto-enabled on ≤ 3 GB devices, optional on
+    4–5 GB devices, normal settings on 6 GB+), with an expandable dropdown in Studio Settings and
+    in the Places low-memory popup so you can toggle all optimizations or individual trims.
 - **Has two ways to edit:**
-  - **Mobile mode:** Studio's 3D view with a touch layout, a script editor, plugin menus and
-    multi-touch in Play. Studio's own dialogs open over the place, as on a desktop, or as the
-    app's own sheet. Explorer, Properties, Output, the Toolbox, the Asset Manager, Comments and
-    the Assistant are tabs. Their lists scroll with the finger, pixel for pixel, and a panel that
-    is still being made shows Studio's own three-square loading mark instead of a black screen.
-  - **Animator add-on:** Moon Animator 2 and Eclipse Animator are laid out for a phone, with the
-    timeline along the top and touch buttons for play, frame steps, increments and move/rotate.
-  - **Studio Build Suite add-on:** when SBS is open, its toolbar gets finger-sized buttons, sits
-    below the tab strip, and can collapse to a small tab or scroll when the screen is short. The
-    plugin itself is not changed, and its layout is restored when you leave mobile mode.
+  - **Mobile mode:** Studio's 3D view with a touch layout, a script editor, plugin menus, automatic
+    Roblox cloud plugin loading (toggleable in Settings or the Places popup), and multi-touch in
+    Play. Studio's own dialogs open over the place, as on a desktop, or as the app's own sheet.
+    Explorer, Properties, Output, the Toolbox, the Asset Manager, Comments and the Assistant are
+    tabs. Their lists scroll with the finger, pixel for pixel, and a panel that is still being made
+    shows Studio's own three-square loading mark instead of a black screen.
+  - **Modular mobile add-ons (`_G.VoidStudioAddons`):** a versioned add-on framework so built-in
+    and community plugin add-ons can adapt desktop plugins to the phone layout without modifying
+    the plugins themselves ([`docs/ADDONS.md`](docs/ADDONS.md)). Shipped add-ons include:
+    - **Moon Animator 2 & Eclipse Animator:** timeline along the top and touch buttons for play,
+      frame steps, increments and move/rotate.
+    - **Studio Build Suite (SBS):** finger-sized toolbar below the tab strip that can collapse to
+      a small tab or scroll on short screens, restored when leaving mobile mode.
+    - **Rojo:** floating connection panel with automatic IME keyboard anchoring so the port/connect
+      controls stay visible while typing, plus live connect/disconnect feedback.
   - **Native Beta Features:** Studio's Beta Features window is shown as a phone-sized tab with
     search, filters, the Auto-Enable switch, and Save/Cancel that go through Studio.
   - **Creator Hub pages:** Studio's web panels need WebView2, which is too heavy for a phone. Manage
@@ -77,7 +84,7 @@ layout or use the full desktop window. No root needed.
 |---|---|
 | Android | 8.0 or newer (API 26+) |
 | CPU | 64-bit ARM (arm64-v8a), or an x86_64 emulator |
-| RAM | **4 GB or more.** On 3 GB phones setup works, but Studio usually runs out of memory at sign-in. Warning provided for those with less than adequate memory. |
+| RAM | **4 GB or more recommended.** Devices under 4 GB show a low-memory warning on the Home screen and enable Memory optimizations by default; light places can open on 2.2–3 GB with zram, while heavy places are swap-bound. |
 | Storage | Several GB free. Setup checks the space before each big download and says how much it needs. |
 | Network | Needed for the first setup and for Studio itself |
 
@@ -85,8 +92,10 @@ The project has been tested on these:
 
 | Device | Hardware | Result |
 |---|---|---|
-| POCO F1 | Snapdragon 845, 6 GB | FEX + Turnip; works |
-| Android emulator | x86_64 with lavapipe, 4 GB | Works |
+| POCO F1 | Snapdragon 845, 6 GB | FEX + Turnip; works (~55 fps turning camera) |
+| Android emulator | x86_64 with lavapipe, 4–8 GB | Works cleanly (Soda 11.0-39 + DXVK 2.3.1) |
+| Android emulator | x86_64 with lavapipe, 3 GB | Works for light editing (~495 MB RAM headroom, ~33 fps) |
+| Android emulator | x86_64 with lavapipe, 2.2 GB | Opens light places in ~54 s (~31 fps); heavy templates (e.g. Racing) open but saturate zram |
 | Galaxy A20 | Exynos 7904, Mali, 3 GB | box64 + lavapipe; reaches sign-in, runs out of memory |
 
 ## Performance
@@ -97,9 +106,10 @@ to work hard. What the app does to keep it usable:
 | | |
 |---|---|
 | **Rest when idle** | After 20 s without a touch, and whenever the app leaves the screen, Studio is told it lost the focus, which starts its own render throttle. When the app leaves the screen Studio is also told the monitor went off, so it stops drawing until you come back (on software rendering, about 1.5 cores down to a third of one). An idle Studio otherwise kept a POCO F1's big cores busy until they overheated and dropped to half speed. |
-| **GPU path** | Turnip draws straight to memory (no tile flicker), frames are presented with MAILBOX so none tears, and the X server's copy reads cached buffers. About 55 frames/s while turning the camera on a Snapdragon 845. |
-| **Memory tiers** | Under 6 GB, or with *Memory saver* on: fewer DXVK and software-rendering threads, a small video-memory budget, single-process WebView2, a plainer edit view and a lean built-in plugin set. |
-| **Less to load** | Mobile mode sets aside Studio's built-in plugins it never shows, and Studio's crash uploader is stopped once Studio is up (about 100 MB). |
+| **GPU path** | Turnip draws straight to memory (no tile flicker), frames are presented with MAILBOX so none tears, DXVK tracks pipeline lifetimes & defragments memory across sessions, and the X server's copy reads cached buffers. About 55 frames/s while turning the camera on a Snapdragon 845. |
+| **Wine 11 (Soda 11.0-39)** | Upgraded Soda Wine reduces Studio RSS by ~686 MB compared to Soda 11.0-10 while improving frame pacing; unused C headers and static libraries are stripped during setup (~423 MB saved on disk). |
+| **Tiered Memory optimizations** | Auto-enabled on ≤ 3 GB phones, optional on 4–5 GB, and off by default on 6 GB+ (configurable via the expandable **Memory optimizations** menu in Studio Settings and the Places popup): low-VRAM mode, tighter 16 MB DXVK slabs (192 MB cap), trimming 10 heavy optional built-in plugins, optional cloud-plugin disable, and a 64 MB shader cache. |
+| **Lean helpers & fast startup** | Mobile mode batches plugin stashing, trims `fill.py`'s heap (`malloc_trim`) after scanning plugin icons, wakes `studiowin.exe` instantly on resize via `FindFirstChangeNotificationA`, and stops Studio's crash uploader once Studio is up (~100 MB). |
 | **No hidden browser** | The Toolbox's Creator Store web page is switched off on the phone: it started a WebView2 browser of about 1.1 GB as a place opened, swapped a 6 GB phone for half a minute, and always failed to load. The Toolbox shows its regular asset list instead. |
 | **Panels when needed** | The Toolbox, Asset Manager, Comments and Assistant are made the first time their tab is opened, not as every place opens; each one made at startup was another window and another resize of the 3D view. |
 | **Turning the phone** | The panel strip beside Studio's window is sized for both orientations, so rotating only reshapes the 3D view: about 0.6 s to landscape and 2 s back, where Studio's window used to be relaid out twice (8 to 11 s). |
