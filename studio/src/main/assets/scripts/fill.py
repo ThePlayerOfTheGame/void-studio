@@ -2496,9 +2496,9 @@ TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measu
 # windows wide (emulator: a 2912 x 1299 X screen for a 1408-wide Studio); stacked it is two (2160 x 1299,
 # a quarter fewer pixels for the X server, Wine and DXVK to hold).
 STRIP_ROWS = 2
-# The widest a panel's window is made (X pixels). 688: four columns of them (a 2816 strip, STRIP_MAX) leave Studio's
-# window room on a 4096 screen whichever way the phone is turned (760 made a 3104 strip, too wide to share).
-PANEL_MAX_W = 688
+# The widest a panel's window is made (X pixels). 460: keeps four columns (<= 1904 strip) well inside
+# the screen even on 2560x1600 tablets (where 688 made a 4072x1300 framebuffer and pushed col 2 past 2560).
+PANEL_MAX_W = 460
 # The strip's slot width last seen upright ("tall") and turned ("wide"), kept across runs. The strip is made wide enough
 # for both, so turning the phone changes neither its width nor Studio's window: only the simulated phone is reshaped.
 # Sized for one shape only, each turn wrote the new strip width before the screen had grown for it, Studio's window
@@ -2514,7 +2514,7 @@ def strip_slots():
         STRIP_SLOTS['loaded'] = 1
         try:
             with open(STRIP_FILE) as f:
-                STRIP_SLOTS.update({k: int(v) for k, v in json.load(f).items() if k in ('tall', 'wide')})
+                STRIP_SLOTS.update({k: min(PANEL_MAX_W + 16, int(v)) for k, v in json.load(f).items() if k in ('tall', 'wide')})
         except (OSError, ValueError, TypeError, AttributeError):
             pass
     return STRIP_SLOTS

@@ -111,6 +111,8 @@ public class HomeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (Runtime.isTablet(this))
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         applyTheme();
         MobileOverlay.install();
         StudioAudio.install(this);   // installs set up before Studio had sound

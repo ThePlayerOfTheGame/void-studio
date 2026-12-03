@@ -866,6 +866,8 @@ public final class MobileOverlay {
     }
 
     private static void attach(MainActivity activity, FrameLayout root) {
+        if (Runtime.isTablet(activity))
+            activity.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         com.termux.x11.input.TouchInputHandler.backHook = down -> {
             if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return onBack(activity, down);
             handler.post(() -> onBack(activity, down));

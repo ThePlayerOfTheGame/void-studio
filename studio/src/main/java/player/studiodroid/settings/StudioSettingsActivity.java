@@ -133,6 +133,8 @@ public class StudioSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (Runtime.isTablet(this))
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         StudioTheme.syncPending(this);
         applyTheme();
         requestWindowFeature(Window.FEATURE_NO_TITLE);

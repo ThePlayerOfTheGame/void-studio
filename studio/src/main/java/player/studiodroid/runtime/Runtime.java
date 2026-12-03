@@ -221,8 +221,15 @@ public final class Runtime {
         return String.format(java.util.Locale.US, "%.1f", info.totalMem / (1024.0 * 1024.0 * 1024.0));
     }
 
+    /** True on tablets (smallest width >= 600 dp). Used to lock landscape and keep tablet scaling snappy. */
+    public static boolean isTablet(Context ctx) {
+        return ctx.getResources().getConfiguration().smallestScreenWidthDp >= 600;
+    }
+
     /** Internal X11 size for mobile mode; the renderer scales this back to the phone's full view. */
     public static int mobilePixels(Context ctx, int pixels) {
+        if (isTablet(ctx))
+            return Math.max(1, Math.round(pixels * 0.50f));
         return lowMemoryDevice(ctx) ? Math.max(1, Math.round(pixels * 0.60f)) : pixels;
     }
 

@@ -118,6 +118,29 @@ public final class SignInLayer extends View {
     }
 
     private void layout(LorieView view, int[] card, Rect area) {
+        // On landscape screens (tablets or landscape phones), Studio's two-column sign-in card fits
+        // naturally side-by-side; stacking it vertically overflows the short height and cuts off the title.
+        if (area.width() > area.height()) {
+            float margin = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 24, getResources().getDisplayMetrics());
+            float k = Math.min((area.width() - 2 * margin) / Math.max(1f, (float) card[2]),
+                    (area.height() - 2 * margin) / Math.max(1f, (float) card[3]));
+            int w = Math.max(1, Math.round(card[2] * k)), h = Math.max(1, Math.round(card[3] * k));
+            int left = Math.round(area.left + (area.width() - w) / 2f);
+            int top = Math.round(area.top + (area.height() - h) / 2f);
+            src[0] = new Rect(card[0], card[1], card[0] + card[2], card[1] + card[3]);
+            dst[0] = new Rect(left, top, left + w, top + h);
+            for (int i = 1; i < dst.length; i++) {
+                src[i] = null;
+                dst[i] = null;
+            }
+            leftDst.setEmpty();
+            view.setClearColor(CARD);
+            view.setRegions(null);
+            view.setCrop(card[0], card[1], card[2], card[3], dst[0]);
+            view.setCursorHidden(true);
+            invalidate();
+            return;
+        }
         float u = card[2] / 880f;   // X pixels per card unit
         float column = COLUMN[1] - COLUMN[0];
         float gap = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 52, getResources().getDisplayMetrics());
