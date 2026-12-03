@@ -4540,13 +4540,23 @@ public final class MobileOverlay {
 
     /** Left side pane for Toolbox in wide / tablet landscape layouts. */
     private static FrameLayout leftPaneView;
+    private static View leftPaneEdgeHandle;
+    private static Float leftPaneWidthFrac;
+    private static float leftPaneEdgeStartFrac, leftPaneEdgeStartRawX;
     private static String leftPaneViewKey;
     private static volatile int[] leftPaneSrc;
     private static volatile Rect leftPaneDst;
     private static String leftPaneWanted;
     private static boolean leftPaneRegion, leftPaneMade;
     private static final java.util.Set<String> leftPaneRechecked = new java.util.HashSet<>();
-    private static final float LEFT_PANE_WIDTH_FRAC = 0.28f;
+
+    private static float leftPaneWidthFrac(Context ctx) {
+        if (leftPaneWidthFrac == null) {
+            float saved = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getFloat("leftPaneWidthFrac", 0.28f);
+            leftPaneWidthFrac = Math.max(0.18f, Math.min(0.50f, saved));
+        }
+        return leftPaneWidthFrac;
+    }
 
     private static boolean leftPaneOn(MainActivity activity) {
         return enabled && !signingIn && uiReady && !playReady && !playStarting && wideBars(activity)
@@ -4559,7 +4569,7 @@ public final class MobileOverlay {
 
     private static int leftPaneWidth(MainActivity activity) {
         FrameLayout frame = chromeRoot(activity);
-        return frame == null ? 0 : Math.round(frame.getWidth() * LEFT_PANE_WIDTH_FRAC);
+        return frame == null ? 0 : Math.round(frame.getWidth() * leftPaneWidthFrac(activity));
     }
 
     private static int[] leftPaneBox(MainActivity activity) {
@@ -4588,7 +4598,78 @@ public final class MobileOverlay {
             applyMode(activity);
         }
         if (leftPaneView != null) leftPaneView.setVisibility(View.GONE);
+        if (leftPaneEdgeHandle != null) leftPaneEdgeHandle.setVisibility(View.GONE);
         leftPaneViewKey = null;
+    }
+
+    /** Vertical drag handle along the right edge of the left Toolbox pane to resize its width. */
+    private static void updateLeftPaneEdgeHandle(MainActivity activity, int[] box) {
+        FrameLayout frame = chromeRoot(activity);
+        if (frame == null) return;
+        boolean show = box != null && enabled && !signingIn && leftPaneOn(activity) && !dialogRegion && !imeShown(frame)
+                && !panelPopupUp && !panelPopupAsked;
+        if (!show) {
+            if (leftPaneEdgeHandle != null && leftPaneEdgeHandle.getVisibility() != View.GONE)
+                leftPaneEdgeHandle.setVisibility(View.GONE);
+            return;
+        }
+        if (leftPaneEdgeHandle == null || leftPaneEdgeHandle.getParent() != frame) {
+            if (leftPaneEdgeHandle != null && leftPaneEdgeHandle.getParent() instanceof ViewGroup)
+                ((ViewGroup) leftPaneEdgeHandle.getParent()).removeView(leftPaneEdgeHandle);
+            FrameLayout handle = new FrameLayout(activity);
+            handle.setContentDescription("Resize Toolbox width");
+            handle.setElevation(dp(activity, 4));
+            View pill = new View(activity);
+            pill.setBackground(round(0xff8e9299, dp(activity, 2), 0, 0));
+            handle.addView(pill, new FrameLayout.LayoutParams(dp(activity, 3), dp(activity, 36), Gravity.CENTER));
+            handle.setOnTouchListener((v, e) -> {
+                FrameLayout root = chromeRoot(activity);
+                int fw = root != null ? root.getWidth() : 0;
+                if (fw <= 0) return false;
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        leftPaneEdgeStartFrac = leftPaneWidthFrac(activity);
+                        leftPaneEdgeStartRawX = e.getRawX();
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                        return true;
+                    case android.view.MotionEvent.ACTION_MOVE: {
+                        float dx = e.getRawX() - leftPaneEdgeStartRawX;
+                        float next = Math.max(0.18f, Math.min(0.50f, leftPaneEdgeStartFrac + dx / fw));
+                        float clampedDx = (next - leftPaneEdgeStartFrac) * fw;
+                        v.setTranslationX(clampedDx);
+                        leftPaneWidthFrac = next;
+                        return true;
+                    }
+                    case android.view.MotionEvent.ACTION_UP:
+                    case android.view.MotionEvent.ACTION_CANCEL: {
+                        v.setTranslationX(0);
+                        float frac = leftPaneWidthFrac(activity);
+                        activity.getSharedPreferences("runtime", Context.MODE_PRIVATE)
+                                .edit().putFloat("leftPaneWidthFrac", frac).apply();
+                        leftPaneWanted = null;
+                        leftPaneRechecked.clear();
+                        leftPaneViewKey = null;
+                        applyPaneInset(activity);
+                        return true;
+                    }
+                }
+                return false;
+            });
+            frame.addView(handle, new FrameLayout.LayoutParams(1, 1));
+            leftPaneEdgeHandle = handle;
+        }
+        int stripH = dp(activity, STRIP_DP);
+        int w = dp(activity, 20);
+        int top = box[1] + stripH;
+        int h = Math.max(dp(activity, 48), box[3] - top);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h, Gravity.TOP | Gravity.START);
+        lp.leftMargin = Math.max(0, box[2] - w / 2);
+        lp.topMargin = top;
+        FrameLayout.LayoutParams old = (FrameLayout.LayoutParams) leftPaneEdgeHandle.getLayoutParams();
+        if (old.width != lp.width || old.height != lp.height || old.leftMargin != lp.leftMargin || old.topMargin != lp.topMargin)
+            leftPaneEdgeHandle.setLayoutParams(lp);
+        leftPaneEdgeHandle.setTranslationX(0);
+        if (leftPaneEdgeHandle.getVisibility() != View.VISIBLE) leftPaneEdgeHandle.setVisibility(View.VISIBLE);
     }
 
     private static void updateLeftPane(MainActivity activity) {
@@ -4603,6 +4684,8 @@ public final class MobileOverlay {
         }
         if (!leftPaneOn(activity) || frame == null) {
             if (leftPaneView != null && leftPaneView.getVisibility() != View.GONE) leftPaneView.setVisibility(View.GONE);
+            if (leftPaneEdgeHandle != null && leftPaneEdgeHandle.getVisibility() != View.GONE)
+                leftPaneEdgeHandle.setVisibility(View.GONE);
             return;
         }
         int[] box = leftPaneBox(activity);
@@ -4617,6 +4700,7 @@ public final class MobileOverlay {
         String viewKey = java.util.Arrays.toString(box) + themeDark;
         if (viewKey.equals(leftPaneViewKey) && leftPaneView.getVisibility() == View.VISIBLE) {
             syncLeftPaneWindow(activity, box);
+            updateLeftPaneEdgeHandle(activity, box);
             return;
         }
         leftPaneViewKey = viewKey;
@@ -4645,6 +4729,7 @@ public final class MobileOverlay {
         edge.setBackgroundColor(C_BORDER);
         leftPaneView.addView(edge, new FrameLayout.LayoutParams(dp(activity, 1), -1, Gravity.END));
         syncLeftPaneWindow(activity, box);
+        updateLeftPaneEdgeHandle(activity, box);
     }
 
     private static void syncLeftPaneWindow(MainActivity activity, int[] box) {
@@ -4655,12 +4740,15 @@ public final class MobileOverlay {
         if (dstW < 50 || dstH < 50) return;
         int rows = size.length > 5 ? size[5] : 1;
         // Place Toolbox in col 3 row 0 (slot 6) when 2-row tablet strip is active so it never overlaps
-        // Terrain Editor (col 2 row 1), Output (col 1-2 row 0), or Script (col 3 row 1).
+        // Terrain Editor (col 2), Output (col 1-2 row 0), or Script (col 3 row 1 when a script is open).
         int slotIdx = rows > 1 ? 6 : panelPlace("toolbox");
         int x = size[2] + slotIdx / rows * size[3];
         int y = 4 + slotIdx % rows * (size.length > 4 ? size[4] : 0);
-        int maxH = rows > 1 && size.length > 4 && size[4] > 0 ? Math.max(320, size[4] - 12) : 900;
-        int baseW = Math.min(380, size[3] - 8);
+        int maxH = rows > 1 && size.length > 4 && size[4] > 0
+                ? (scriptOpen ? Math.max(320, size[4] - 12) : Math.max(320, rows * size[4] - 16)) : 900;
+        float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
+        int targetW = Math.round(dstW / (density * 0.85f));
+        int baseW = Math.max(280, Math.min(size[3] - 8, targetW));
         int h = Math.min(maxH, Math.max(300, Math.round(baseW * dstH / dstW)));
         int w = Math.max(260, Math.min(size[3] - 8, Math.round(h * dstW / dstH)));
         String names = panelName("toolbox");
@@ -4965,10 +5053,17 @@ public final class MobileOverlay {
         // (Explorer or Properties alone, the pair split: each at its own slot, so the other one is never under it.)
         int slotIdx = isTerrain ? panelPlace("terrain") : pairOpen && !both ? panelPlace(paneTab) : 0;
         int x = size[2] + slotIdx / rows * size[3];
-        int y = 4 + slotIdx % rows * (size.length > 4 ? size[4] : 0);
+        // On 2-row tablet strips, start Terrain Editor right below Output's top band (y = 360) so it gets
+        // ~920 px of vertical room instead of 632 px and renders at crisp ~1:1 tablet scale without wrapping.
+        int y = isTerrain && rows > 1 && size.length > 4 && size[4] > 400
+                ? Math.min(360, size[4])
+                : 4 + slotIdx % rows * (size.length > 4 ? size[4] : 0);
         int maxH = rows > 1 && size.length > 4 && size[4] > 0
                 ? Math.max(320, rows * size[4] - y - 12) : 1200;
-        int baseW = isTerrain ? Math.min(380, size[3] - 8) : PANE_X_WIDTH;
+        float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
+        int baseW = isTerrain
+                ? Math.max(340, Math.min(size[3] - 8, Math.round(dstW / (density * 0.72f))))
+                : PANE_X_WIDTH;
         int rawH = Math.max(both ? PANE_X_MIN_H : 300, Math.round(baseW * dstH / dstW));
         int h = isTerrain ? Math.min(rawH, maxH) : rawH;
         int shapeKey = Math.round(dstW) * 10000 + Math.round(dstH);
@@ -4977,9 +5072,14 @@ public final class MobileOverlay {
             paneAskH = 0;
         }
         int w = isTerrain
-                ? Math.max(260, Math.min(size[3] - 8, Math.round(h * dstW / dstH)))
+                ? Math.max(320, Math.min(size[3] - 8, Math.round(h * dstW / dstH)))
                 : Math.max(baseW, Math.min(size[3] - 8, Math.round(h * dstW / dstH)));
-        String key = names + " " + w + " " + h + " " + x + " " + y;
+        // Match Properties font size to Explorer's ~13 dp text in the side pane (fill.py sizes Properties
+        // for full phone width, which made it tiny at 9 px inside a narrower tablet side pane).
+        final boolean hasProps = both || "properties".equals(paneTab);
+        final int propFontPx = hasProps && dstW > 100
+                ? Math.max(10, Math.min(20, Math.round(13f * density * w / dstW))) : 0;
+        String key = names + " " + w + " " + h + " " + x + " " + y + (propFontPx > 0 ? " f" + propFontPx : "");
         // Where the region goes (LorieView pixels): the pane under its strip.
         int[] viewAt = new int[2], base = new int[2];
         view.getLocationInWindow(viewAt);
@@ -5009,6 +5109,7 @@ public final class MobileOverlay {
             if (both) {
                 int askH = paneAskH > 100 ? paneAskH : h;
                 r = PluginMenus.ask("tool combine " + x + " " + y + " " + w + " " + askH + " " + names);
+                if (propFontPx > 0) PluginMenus.ask("tool font " + propFontPx + " Properties");
                 for (int round = 0; round < 3; round++) {   // the two panels the pane's shape (as syncToolWindow)
                     org.json.JSONArray got = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
                     if (got == null || got.length() != 4 || got.optInt(2) < 100) break;
@@ -5050,6 +5151,7 @@ public final class MobileOverlay {
                     PluginMenus.ask("tool size " + ox + " " + oy + " " + size[0] + " " + size[1] + " " + panelName(other));
                 }
                 r = PluginMenus.ask((isTerrain ? "tool show " : "tool size ") + x + " " + y + " " + w + " " + h + " " + names);
+                if (!isTerrain && propFontPx > 0) PluginMenus.ask("tool font " + propFontPx + " Properties");
                 if (isTerrain && r != null && r.optBoolean("ok")) {
                     org.json.JSONArray tr = r.optJSONArray("rect");
                     if (tr != null && tr.length() == 4
