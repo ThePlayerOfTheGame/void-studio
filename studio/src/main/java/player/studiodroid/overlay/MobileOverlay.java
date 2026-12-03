@@ -4808,7 +4808,7 @@ public final class MobileOverlay {
                     int ox = size[2] + place / rows * size[3], oy = 4 + place % rows * (size.length > 4 ? size[4] : 0);
                     PluginMenus.ask("tool size " + ox + " " + oy + " " + size[0] + " " + size[1] + " " + panelName(other));
                 }
-                r = PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + h + " " + names);
+                r = PluginMenus.ask((isTerrain ? "tool park " : "tool size ") + x + " " + y + " " + w + " " + h + " " + names);
             }
             org.json.JSONArray rect = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
             org.json.JSONArray a = r != null ? r.optJSONArray("top") : null, b = r != null ? r.optJSONArray("bottom") : null;
@@ -5496,7 +5496,8 @@ public final class MobileOverlay {
             if ("output".equals(panel)) outputDockMade = true;
             if (dockMade.add(name)) syncCombinedFlag();
             int askH = h;
-            org.json.JSONObject r = PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + askH + " " + name);
+            String cmd = dockSeen.contains(name) ? "tool size " : "tool park ";
+            org.json.JSONObject r = PluginMenus.ask(cmd + x + " " + y + " " + w + " " + askH + " " + name);
             org.json.JSONArray got = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
             if (got != null && got.length() == 4 && got.optInt(2) > 100 && got.optInt(3) > 40) {
                 int targetH = animCompact
