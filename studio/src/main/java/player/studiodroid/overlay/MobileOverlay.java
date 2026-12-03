@@ -5453,7 +5453,10 @@ public final class MobileOverlay {
         int w0;
         if ("output".equals(panel)) {
             float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
-            w0 = Math.max(260, Math.min(slotW, Math.round(outArea.width() / (density * 0.98f))));
+            // On tablets, Output spans col 1+2 of row 0 (Comments/Animation are never visible alongside it)
+            // so a 1873 px wide dock isn't stretched 4x from a single 464 px strip column.
+            int maxOutW = Runtime.isTablet(activity) ? Math.min(slotW * 2, 920) : slotW;
+            w0 = Math.max(260, Math.min(maxOutW, Math.round(outArea.width() / (density * 0.98f))));
         } else if ("animation".equals(panel)) {
             w0 = Math.min(slotW, 660);
         } else if ("terrain".equals(panel)) {
