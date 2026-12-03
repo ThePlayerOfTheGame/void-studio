@@ -5103,7 +5103,7 @@ public final class MobileOverlay {
         float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
         int baseW = isTerrain
                 ? Math.max(340, Math.min(size[3] - 8, Math.round(dstW / (density * 0.72f))))
-                : PANE_X_WIDTH;
+                : Math.max(260, Math.min(size[3] - 8, Math.round(dstW / density)));
         int rawH = Math.max(both ? PANE_X_MIN_H : 300, Math.round(baseW * dstH / dstW));
         int h = isTerrain ? Math.min(rawH, maxH) : rawH;
         int shapeKey = Math.round(dstW) * 10000 + Math.round(dstH);
@@ -5114,11 +5114,10 @@ public final class MobileOverlay {
         int w = isTerrain
                 ? Math.max(320, Math.min(size[3] - 8, Math.round(h * dstW / dstH)))
                 : Math.max(baseW, Math.min(size[3] - 8, Math.round(h * dstW / dstH)));
-        // Match Properties font size to Explorer's ~13 dp text in the side pane (fill.py sizes Properties
-        // for full phone width, which made it tiny at 9 px inside a narrower tablet side pane).
+        // Match Properties font size to Output's ~10.5 dp text in the side pane.
         final boolean hasProps = both || "properties".equals(paneTab);
         final int propFontPx = hasProps && dstW > 100
-                ? Math.max(10, Math.min(20, Math.round(13f * density * w / dstW))) : 0;
+                ? Math.max(9, Math.min(18, Math.round(10.5f * density * w / dstW))) : 0;
         String key = names + " " + w + " " + h + " " + x + " " + y + (propFontPx > 0 ? " f" + propFontPx : "");
         // Where the region goes (LorieView pixels): the pane under its strip.
         int[] viewAt = new int[2], base = new int[2];
