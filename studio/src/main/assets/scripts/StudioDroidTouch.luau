@@ -1017,6 +1017,19 @@ local function setDeviceWithRetry(sim, name)
 		task.wait(0.4)
 	end
 end
+-- The last two simulator slots double as a bounded cache. During a turn the view report
+-- still describes the previous orientation. Reuse the matching scale until the new view arrives.
+sdEditorSlots = {}
+-- A scale correction can overwrite the opposite device slot. Remember its scale separately.
+sdEditorScales = {}
+function editorK(area)
+	local v = sdEditView
+	if v and v.Y > 0 and math.abs(v.X / v.Y - area.X / area.Y) <= 0.02 * area.X / area.Y then
+		return deviceK(area)
+	end
+	local previous = sdEditorScales[area.X > area.Y]
+	return previous and previous.area == area and previous.k or 1
+end
 function enableEditorTouch()
 	if not appMobile or not RunService:IsEdit() or configuringEditorTouch then return end
 	local forPlay = testing
@@ -1027,7 +1040,7 @@ function enableEditorTouch()
 		-- device, or Studio letterboxes the old one and the app crops the view's sides off.
 		if not editorDeviceArea or editorDeviceArea.Y < 1
 			or (math.abs(area.X / area.Y - editorDeviceArea.X / editorDeviceArea.Y) < 0.01
-				and math.abs(deviceK(area) - sdDeviceK) < 0.01) then return end
+				and math.abs(editorK(area) - sdDeviceK) < 0.01) then return end
 	else
 		-- Always our own device at the app's current shape, even when touch is already on: Studio keeps
 		-- the last simulated device across sessions, and one of another shape is letterboxed (a strip of
@@ -1050,19 +1063,26 @@ function enableEditorTouch()
 				-- so Roblox's simulated device sees the true Android dp size instead of oversized UI.
 				scale *= math.clamp(math.min(area.X / displayArea.X, area.Y / displayArea.Y), 0.35, 1.0)
 			end
-			local k = deviceK(area)
-			-- A new shape is a second device switched to, the old one removed after: removed first, Studio
-			-- showed its whole viewport for a few frames in between (the picture jumped, zoomed in), and the
-			-- switch took a call longer.
+			local k = editorK(area)
 			local old = editorDeviceName
 			local name = old == DEVICE and DEVICE .. "2" or DEVICE
-			pcall(function() sim:RemoveDeviceAsync(name) end)
-			sim:CreateDeviceAsync({ Name = name, Width = math.round(area.X * k), Height = math.round(area.Y * k),
-				PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = form })
-			setDeviceWithRetry(sim, name)
+			local slot = sdEditorSlots[name]
+			-- Switch straight to the inactive device on a return turn. Studio can discard a
+			-- device, so a failed switch follows the same create-and-retry path as a new size.
+			if not (slot and slot.area == area and slot.scale == scale and slot.form == form
+				and math.abs(slot.k - k) < 0.01 and pcall(function() sim:SetDeviceAsync(name) end)) then
+				sdEditorSlots[name] = nil
+				pcall(function() sim:RemoveDeviceAsync(name) end)
+				sim:CreateDeviceAsync({ Name = name, Width = math.round(area.X * k), Height = math.round(area.Y * k),
+					PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = form })
+				setDeviceWithRetry(sim, name)
+				sdEditorSlots[name] = { area = area, scale = scale, form = form, k = k }
+			else
+				k = slot.k
+			end
+			sdEditorScales[area.X > area.Y] = sdEditorSlots[name]
 			editorDeviceName, sdDeviceK = name, k
 			if not old then sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow) end
-			task.defer(function() pcall(function() sim:RemoveDeviceAsync(old or DEVICE .. "2") end) end)
 		end)
 		if cam and view and focus then
 			for _ = 1, 3 do -- the reset can land a frame or two after the switch
@@ -1104,6 +1124,7 @@ function play(area)
 	local k = deviceK(vs)
 	editorDeviceArea = vs
 	editorDeviceName = DEVICE
+	sdEditorSlots = {}
 	local simulated = pcall(function()
 		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
 		pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
@@ -1124,6 +1145,7 @@ function play(area)
 	testing = false
 	signal("playend")
 	drawPlay()
+	sdEditorSlots = {}
 	editorTouchAttempted, editorDeviceName = false, nil
 	enableEditorTouch()
 	rescale()
@@ -3016,6 +3038,7 @@ on(RunService.RenderStepped, function(dt)
 	if appMobile and gui.Enabled and math.abs(cameraZoomPending) > 0.00001 then
 		local amount = cameraZoomPending * (1 - math.exp(-math.min(dt, 0.1) * 18))
 		cameraZoomPending -= amount
+		if math.abs(cameraZoomPending) <= 0.00001 then cameraZoomPending = 0 end
 		local c = cam()
 		local distance = math.max((c.Focus.Position - c.CFrame.Position).Magnitude, 10)
 		local step = c.CFrame.LookVector * distance * amount
@@ -3507,6 +3530,24 @@ local function touchSnaps(vs)
 	return out
 end
 
+-- Only visible controls can intercept a camera drag. Skip hidden menus and the
+-- entire stick subtree before reading geometry. Share the walk across all three
+-- layouts so opening a menu has the same hit targets in Edit, Server and Client.
+function appendTouchBlocks(blocks, vs, parent)
+	for _, o in parent:GetChildren() do
+		if #blocks >= 120 then return end
+		if o == stick or (o:IsA("GuiObject") and not o.Visible) then continue end
+		if o ~= cameraSurface and (o:IsA("GuiButton") or o:IsA("ScrollingFrame")) then
+			local size = o.AbsoluteSize
+			if size.X >= 8 and size.Y >= 8 and size.X * size.Y < vs.X * vs.Y * 0.5 then
+				local pos = o.AbsolutePosition
+				table.insert(blocks, { pos.X, pos.Y, size.X, size.Y })
+			end
+		end
+		appendTouchBlocks(blocks, vs, o)
+	end
+end
+
 -- PREV: the last layout, for a grips-only update (the camera or the handles moved; nothing in the UI did): its blocks
 -- are kept instead of walking the whole layout and CoreGui's plugin windows again.
 function editLayout(prev)
@@ -3522,20 +3563,7 @@ function editLayout(prev)
 		return layout
 	end
 	local blocks = {}
-	for _, o in root:GetDescendants() do
-		if #blocks >= 120 then break end
-		-- Buttons and menus only; never a layout container spanning the view, or every finger is a tap.
-		if (o:IsA("GuiButton") or o:IsA("ScrollingFrame")) and o ~= cameraSurface and o ~= stick
-			and not o:IsDescendantOf(stick) and o.AbsoluteSize.X >= 8 and o.AbsoluteSize.Y >= 8
-			and o.AbsoluteSize.X * o.AbsoluteSize.Y < vs.X * vs.Y * 0.5 then
-			local shown, at = true, o
-			while at and at ~= root do
-				if at:IsA("GuiObject") and not at.Visible then shown = false; break end
-				at = at.Parent
-			end
-			if shown then table.insert(blocks, rect(o)) end
-		end
-	end
+	appendTouchBlocks(blocks, vs, root)
 	-- Other plugins' windows in the 3D view (ScreenGuis in CoreGui: Moon Animator, Archimedes): touches on them are
 	-- theirs, not the camera's (each window as one block, so no gap between its buttons turns the camera).
 	if active then foreignWindows(blocks, vs) end
@@ -3670,10 +3698,13 @@ if not PLAY_DM then task.spawn(function()
 				if type(m) == "table" and not stickHeld then
 					local a = Vector2.new(tonumber(m[1]) or 0, tonumber(m[2]) or 0)
 					if a.Magnitude > 1 then a = a.Unit end
-					if a ~= appStick.axis then movedCam = true end
-					appStick.axis, appStick.at = a, os.clock()
-					stickKnob.Position = UDim2.fromScale(0.5 + a.X * 0.35, 0.5 + a.Y * 0.35)
-					appStick.centered = false
+					appStick.at = os.clock()
+					if a ~= appStick.axis then
+						movedCam = true
+						appStick.axis = a
+						stickKnob.Position = UDim2.fromScale(0.5 + a.X * 0.35, 0.5 + a.Y * 0.35)
+						appStick.centered = a == Vector2.zero
+					end
 				end
 				if type(l) == "table" then
 					local dx, dy = tonumber(l[1]) or 0, tonumber(l[2]) or 0
@@ -4106,19 +4137,28 @@ function mount()
 	-- place has loaded. Hide only loading/splash/intro GUIs, never the touch layout itself.
 	-- Never in a play test: those are the game's own loading screens.
 	if not PLAY_DM then task.spawn(function()
+		-- Scan each tree once. During the startup window only revisit ScreenGuis:
+		-- a plugin can add, rename or re-enable one after it was first seen.
+		local screens, watchers = {}, {}
+		local function track(obj)
+			if obj ~= gui and obj:IsA("ScreenGui") then screens[obj] = true end
+		end
+		for _, container in {CoreGui, game:GetService("ReplicatedFirst"), game:GetService("StarterGui")} do
+			table.insert(watchers, container.DescendantAdded:Connect(track))
+			table.insert(watchers, container.DescendantRemoving:Connect(function(obj) screens[obj] = nil end))
+			for _, obj in container:GetDescendants() do track(obj) end
+		end
 		for _ = 1, 20 do
-			for _, root in ipairs({CoreGui, game:GetService("ReplicatedFirst"), game:GetService("StarterGui")}) do
-				for _, obj in ipairs(root:GetDescendants()) do
-					if obj:IsA("ScreenGui") and obj ~= gui then
-						local n = obj.Name:lower()
-						if n:find("load") or n:find("splash") or n:find("intro") then
-							obj.Enabled = false
-						end
-					end
+			if not alive or not gui.Parent or testing then break end
+			for obj in screens do
+				local n = obj.Name:lower()
+				if obj.Enabled and (n:find("load") or n:find("splash") or n:find("intro")) then
+					obj.Enabled = false
 				end
 			end
 			task.wait(0.5)
 		end
+		for _, watcher in watchers do watcher:Disconnect() end
 	end) end
 	rescale()
 	setTab("view")
@@ -4577,22 +4617,7 @@ if plugin and PLAY_DM then
 					return copy
 				end
 				local blocks = {}
-				if gui.Parent then
-					local function rect(o) return { o.AbsolutePosition.X, o.AbsolutePosition.Y, o.AbsoluteSize.X, o.AbsoluteSize.Y } end
-					for _, o in root:GetDescendants() do
-						if #blocks >= 120 then break end
-						if (o:IsA("GuiButton") or o:IsA("ScrollingFrame")) and o ~= cameraSurface and o ~= stick
-							and not o:IsDescendantOf(stick) and o.AbsoluteSize.X >= 8 and o.AbsoluteSize.Y >= 8
-							and o.AbsoluteSize.X * o.AbsoluteSize.Y < vs.X * vs.Y * 0.5 then
-							local okVis, at = true, o
-							while at and at ~= root do
-								if at:IsA("GuiObject") and not at.Visible then okVis = false; break end
-								at = at.Parent
-							end
-							if okVis then table.insert(blocks, rect(o)) end
-						end
-					end
-				end
+				if gui.Parent then appendTouchBlocks(blocks, vs, root) end
 				local menuOpen = fileMenu.Visible or colorMenu.Visible or insertMenu.Visible or modeMenu.Visible
 					or partMenu.Visible or objectMenu.Visible or (paletteMenu and paletteMenu.Visible) or false
 				if not menuOpen and lateMenus then
@@ -4859,21 +4884,7 @@ if plugin and PLAY_DM then
 					end
 				end
 				local uiOn = gui.Parent ~= nil and gui.Enabled
-				if uiOn then
-					for _, o in root:GetDescendants() do
-						if #blocks >= 120 then break end
-						if (o:IsA("GuiButton") or o:IsA("ScrollingFrame")) and o ~= cameraSurface and o ~= stick
-							and not o:IsDescendantOf(stick) and o.AbsoluteSize.X >= 8 and o.AbsoluteSize.Y >= 8
-							and o.AbsoluteSize.X * o.AbsoluteSize.Y < vs.X * vs.Y * 0.5 then
-							local okVis, at = true, o
-							while at and at ~= root do
-								if at:IsA("GuiObject") and not at.Visible then okVis = false; break end
-								at = at.Parent
-							end
-							if okVis then addBlock(o) end
-						end
-					end
-				end
+				if uiOn then appendTouchBlocks(blocks, vs, root) end
 				if playerGui then
 					for _, o in playerGui:GetDescendants() do
 						if #blocks >= 128 then break end
@@ -5331,7 +5342,6 @@ elseif plugin then
 				local view = vw and Vector2.new(tonumber(vw), tonumber(vh)) or nil
 				local viewChanged = view ~= sdEditView
 				sdEditView = view
-				if viewChanged and area and appMobile and mobile then enableEditorTouch() end
 				if mobile ~= appMobile or area ~= appArea or display ~= displayArea or coverChanged then
 					displayArea = display
 					appArea, appMobile = area, mobile
@@ -5340,6 +5350,8 @@ elseif plugin then
 					else
 						update()
 					end
+				elseif viewChanged and area and mobile then
+					enableEditorTouch()
 				end
 				warned = false
 			elseif not warned then

@@ -1,5 +1,6 @@
 """Regression coverage for memory bounds and readiness during mode transitions."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -567,6 +568,53 @@ class RecoveryPromptTests(unittest.TestCase):
 
 
 class ScriptWindowTests(unittest.TestCase):
+    def test_slow_float_keeps_script_until_focus_report_catches_up(self):
+        tabs = '[{"id":"a","name":"Script","active":false},{"id":"b","name":"Script","active":false}]'
+        with patch.multiple(fill, TABS=tabs, SCRIPT=True, NOSCRIPT_AT=[10.0]), \
+                patch.dict(fill.SCRIPT_WINDOW, busy=True, active_id='b'):
+            self.assertFalse(fill.script_focus_lost(16.9))
+            fill.SCRIPT_WINDOW.update(busy=False, rect=[800, 4, 640, 900])
+            fill.update_script_tabs(tabs, True)
+            self.assertFalse(fill.script_focus_lost(17.1))
+            self.assertEqual([t['active'] for t in json.loads(fill.displayed_tabs())], [False, True])
+            self.assertEqual(fill.TABS, tabs)
+            self.assertFalse(fill.script_focus_lost(30.0))  # focus alone never closes a floating tab
+            fill.NOSCRIPT_AT[0] = None
+            self.assertFalse(fill.script_focus_lost(18.0))
+
+    def test_user_switch_or_close_wins_during_float(self):
+        tabs = '[{"id":"a","name":"Script","active":true},{"id":"b","name":"Script","active":false}]'
+        with patch.multiple(fill, TABS=tabs, SCRIPT=True, NOSCRIPT_AT=[10.0]), \
+                patch.dict(fill.SCRIPT_WINDOW, busy=True, active_id='b', opening=True):
+            fill.update_script_tabs(tabs, True)
+            self.assertEqual(fill.SCRIPT_WINDOW['active_id'], 'a')
+            self.assertEqual(json.loads(fill.displayed_tabs()), json.loads(tabs))
+            fill.SCRIPT_WINDOW['active_id'] = None
+            fill.SCRIPT_WINDOW['view_at'] = 10.5
+            self.assertTrue(fill.script_focus_lost(11.0))
+            fill.SCRIPT_WINDOW['view_at'] = 0
+            fill.update_script_tabs(tabs, True)
+            fill.update_script_tabs('[]', True)
+            self.assertIsNone(fill.SCRIPT_WINDOW['active_id'])
+            self.assertTrue(fill.script_focus_lost(11.0))
+            self.assertEqual(fill.displayed_tabs(), '[]')
+
+    def test_first_float_waits_for_the_editor_then_reactivates(self):
+        def answer(cmd, **kwargs):
+            if cmd == 'scriptwindow':
+                return {'rect': None}
+            return {'ok': True}
+
+        with patch.dict(fill.SCRIPT_WINDOW, busy=True, opening=True, target='EarlierScript', target_at=1), \
+                patch.object(fill.MENUS, 'ask', side_effect=answer) as ask, \
+                patch.object(fill, 'script_size', return_value=(800, 4, 640, 900)), \
+                patch.object(fill, 'editor_settled', return_value=None), patch.object(fill, 'place_floated', return_value=False), \
+                patch.object(fill, 'log_timing'), patch.object(fill.time, 'sleep'):
+            fill.arrange_script_window((648, 946), 1080, (2128, 1040), 'Script')
+            self.assertFalse(fill.SCRIPT_WINDOW['opening'])
+            self.assertFalse(fill.SCRIPT_WINDOW['busy'])
+            ask.assert_any_call('showplace Script', timeout=6)
+
     def test_editor_is_the_area_under_the_tab_strip(self):
         # POCO F1: 440 dpi, the app's area 1080 px wide shown as 648 X pixels; the strip is 34 dp.
         with patch.dict(os.environ, SD_DENSITY='440'):

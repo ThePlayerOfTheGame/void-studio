@@ -1114,12 +1114,13 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
             + ('caption %s\n' % PLACE_CAPTION[0] if page == 'place' and PLACE_CAPTION[0] else '')
             + ('settings away %s\n' % (SETTINGS['kind'] or 'studio') if SETTINGS['away'] and SETTINGS['id'] else '')
             + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
+            + ('scriptpending 1\n' if SCRIPT and SCRIPT_WINDOW.get('opening') and not PLAY and not TESTING else '')
             + ('sel %s\n' % PLUGIN_STATE['sel'] if PLUGIN_STATE['sel'] and not PLAY and not TESTING else '')
             + ('selscript 1\n' if PLUGIN_STATE['selscript'] and not PLAY and not TESTING else '')
             + ('snap %s\n' % PLUGIN_STATE['snap'] if PLUGIN_STATE['snap'] and not PLAY and not TESTING else '')
             + ('people %s\n' % PLUGIN_STATE['people'] if PLUGIN_STATE['people'] and not PLAY and not TESTING else '')
             + ('published\n' if PLUGIN_STATE['published'] and not PLAY and not TESTING else '')
-            + ('tabs %s\n' % TABS if TABS and TABS != '[]' and not PLAY and not TESTING else '')
+            + ('tabs %s\n' % displayed_tabs() if TABS and TABS != '[]' and not PLAY and not TESTING else '')
             + ('pluginui %s\n' % (PLUGIN_UI or FLOATER[0]) if (PLUGIN_UI or FLOATER[0]) and not PLAY and not TESTING else '')
             # toolsize W H X SLOT ROW ROWS: the panels' size and the strip's grid (strip_place). In a play test too:
             # the Server view's panels.
@@ -2334,6 +2335,46 @@ def tab_specs():
     return [(name if seen[name] == 1 else '%s#%d' % (name, k), t) for name, k, t in out]
 
 
+def update_script_tabs(text, mobile):
+    """In mobile mode the selected document can remain open while Qt moves
+    focus to the place. Keep its id until a tab click, close or different script.
+    Captions alone cannot distinguish two newly inserted scripts."""
+    global TABS
+    TABS = text
+    tabs = tab_specs()
+    active = next((t.get('id') for _, t in tabs if t.get('active')), None)
+    selected = SCRIPT_WINDOW.get('active_id')
+    if not mobile or PLAY or TESTING:
+        SCRIPT_WINDOW['active_id'] = None
+    elif active or not any(t.get('id') == selected for _, t in tabs):
+        SCRIPT_WINDOW['active_id'] = active
+    if active and SCRIPT:
+        SCRIPT_WINDOW['want'] = True
+
+
+def displayed_tabs():
+    """Keep the tab highlight and the displayed document in sync without
+    changing the raw focus report used to manage Studio's windows."""
+    tab_id = SCRIPT_WINDOW.get('active_id')
+    if not SCRIPT or not tab_id or NOSCRIPT_AT[0] is None:
+        return TABS
+    tabs = [t for _, t in tab_specs()]
+    for tab in tabs:
+        if tab.get('id') == tab_id:
+            tab['active'] = True
+            return json.dumps(tabs, separators=(',', ':'))
+    return TABS
+
+
+def script_focus_lost(now):
+    since = NOSCRIPT_AT[0]
+    if since is None or now - since < NOSCRIPT_SETTLE:
+        return False
+    if SCRIPT_WINDOW.get('active_id') and (SCRIPT_WINDOW.get('opening') or SCRIPT_WINDOW['rect']):
+        return False
+    return not SCRIPT_WINDOW['busy'] or no_open_scripts() or SCRIPT_WINDOW.get('view_at', 0) >= since
+
+
 def script_name(active):
     """The script to float, by name: ACTIVE, else the tabs' report's active script, else its newest one still in
     Studio's window. Waited for (2 s at most) rather than floated without a name: the DLL then floats Qtitan's focus,
@@ -2384,7 +2425,8 @@ def arrange_script_window(target, phone_w, screen, active, m=None):
     started = time.monotonic()
 
     def wanted():
-        return active and SCRIPT_WINDOW.get('view_at', 0) < started and SCRIPT_WINDOW.get('target') in (None, active)
+        return active and SCRIPT_WINDOW.get('view_at', 0) < started and (
+            SCRIPT_WINDOW.get('target_at', 0) < started or SCRIPT_WINDOW.get('target') == active)
 
     def reactivate():
         # Floated, the script is no longer Studio's active one ("noscript": the app went back to the 3D view,
@@ -2419,7 +2461,7 @@ def arrange_script_window(target, phone_w, screen, active, m=None):
             return   # an older studiomenu.dll: scripts stay in the main window
         active = script_name(active)
         if not active:
-            SCRIPT_WINDOW['want'] = True   # (the tabs' report is not in yet: the next turn of the main loop)
+            SCRIPT_WINDOW['want'] = NOSCRIPT_AT[0] is None   # wait for tabs unless the document closed
             return
         sx, sy, ww, wh = script_size(target, phone_w, screen, m)
         if info.get('rect') is not None:
@@ -2482,6 +2524,7 @@ def arrange_script_window(target, phone_w, screen, active, m=None):
             MENUS.ask('showscript', timeout=6)
         SCRIPT_WINDOW['rect'] = info.get('rect')
     finally:
+        SCRIPT_WINDOW['opening'] = False
         SCRIPT_WINDOW['busy'] = False
 
 
@@ -2565,6 +2608,8 @@ def script_window_step(m, size):
     if time.monotonic() - SCRIPT_WINDOW['place_at'] < 3:
         return
     mobile = bool(m and m[0] == 'mobile' and SIDE)
+    if not mobile or PLAY or TESTING:
+        SCRIPT_WINDOW['active_id'] = None
     if mobile and SCRIPT_WINDOW['dock'] and not SCRIPT and not SCRIPT_WINDOW['busy'] and not PLAY and not TESTING \
             and no_open_scripts():
         SCRIPT_WINDOW['dock'], SCRIPT_WINDOW['busy'] = False, True
@@ -2603,9 +2648,11 @@ def script_window_step(m, size):
         target, phone_w = content_target(m), int(m[3])
     except ValueError:
         return
-    active = next((spec for spec, t in tab_specs() if t.get('active')), None)
+    active = next((spec for spec, t in tab_specs() if t.get('active') or
+                   (t.get('id') and t.get('id') == SCRIPT_WINDOW.get('active_id'))), None)
     if SCRIPT_WINDOW.get('target') and time.monotonic() - SCRIPT_WINDOW.get('target_at', 0) < 3:
         active = SCRIPT_WINDOW['target']   # a script tab just tapped: Studio's report may still name the one before
+    SCRIPT_WINDOW['opening'] = True
     SCRIPT_WINDOW['want'], SCRIPT_WINDOW['busy'] = False, True
     threading.Thread(target=arrange_script_window, args=(target, phone_w, size, active, m),
                      name='script window', daemon=True).start()
@@ -2978,7 +3025,7 @@ def show_place(caption, x, y):
     """The app's place tab: the floated script back in the main window and the place's document made active
     (studiomenu.dll), so nothing floats over the 3D view; else a click on Studio's own place tab above the
     editor of the main window."""
-    if SCRIPT_WINDOW['rect'] and caption:
+    if caption and (SCRIPT_WINDOW['rect'] or SCRIPT_WINDOW.get('opening')):
         # The script window stays in its place in the panel strip (the app shows the 3D view at once).
         if (MENUS.ask('showplace ' + caption, timeout=6) or {}).get('ok'):
             return
@@ -3098,6 +3145,7 @@ def tab_commands():
                 x, y = (int(v) for v in cmd.split()[1:3])
             except ValueError:
                 x = y = -1
+            SCRIPT_WINDOW['active_id'] = None
             SCRIPT_WINDOW['target'], SCRIPT_WINDOW['view_at'] = None, time.monotonic()
             show_place(PLACE_CAPTION[0], x, y)
         elif cmd:
@@ -3431,7 +3479,7 @@ def start_stray_watcher(wine_cmd, stop_event):
 
 
 def main():
-    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI, TABS
+    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
@@ -3523,8 +3571,8 @@ def main():
                 MENUS_CHECK_OK[0], MENUS_CHECK[0] = False, 0.0   # its DLL is loaded afresh
                 PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
                 NOSCRIPT_AT[0] = None
-            if NOSCRIPT_AT[0] is not None and time.monotonic() - NOSCRIPT_AT[0] >= NOSCRIPT_SETTLE \
-                    and b'script' not in events and not SCRIPT_WINDOW['busy']:   # (not while it is being floated)
+                update_script_tabs('', False)
+            if b'script' not in events and script_focus_lost(time.monotonic()):   # (not while it is being floated)
                 SCRIPT, NOSCRIPT_AT[0] = False, None
                 SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
             for what in events:
@@ -3541,8 +3589,7 @@ def main():
                     elif not SCRIPT:
                         SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
                 elif what.startswith(b'tabs '):
-                    TABS = what[5:].decode(errors='replace').strip()
-                    SCRIPT_WINDOW['want'] = SCRIPT_WINDOW['want'] or SCRIPT
+                    update_script_tabs(what[5:].decode(errors='replace').strip(), m[0] == 'mobile')
                 elif what == b'pluginui0' or what.startswith(b'pluginui '):
                     PLUGIN_UI = what[9:].decode(errors='replace').strip()
                 elif what == b'signedin':

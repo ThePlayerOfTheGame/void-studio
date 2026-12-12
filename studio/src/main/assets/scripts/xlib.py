@@ -77,6 +77,61 @@ _ignore = ctypes.CFUNCTYPE(I, D, D)(lambda d, e: 0)
 X.XSetErrorHandler(_ignore)
 
 
+# Xlib normally waits for each child's attributes, geometry, title and children in
+# turn. XCB can queue a whole level on the same connection before waiting. Xlib
+# retains event ownership. Use checked replies so a disappearing window is local
+# to that request. Keep the Xlib walk for images without the optional bridge.
+try:
+    _bridge = ctypes.CDLL('libX11-xcb.so.1')
+    _bridge.XGetXCBConnection.argtypes = [D]
+    _bridge.XGetXCBConnection.restype = D
+    _xcb = ctypes.CDLL('libxcb.so.1')
+    _free = ctypes.CDLL(None).free
+    _free.argtypes = [D]
+    _free.restype = None
+
+    class _Cookie(ctypes.Structure):
+        _fields_ = [('sequence', U)]
+
+    def _request(name, *args):
+        send = getattr(_xcb, 'xcb_' + name)
+        send.argtypes, send.restype = [D, *args], _Cookie
+        receive = getattr(_xcb, 'xcb_' + name + '_reply')
+        receive.argtypes, receive.restype = [D, _Cookie, D], D
+        return send, receive
+
+    _attrs, _attrs_reply = _request('get_window_attributes', U)
+    _geom, _geom_reply = _request('get_geometry', U)
+    _query, _query_reply = _request('query_tree', U)
+    _prop, _prop_reply = _request('get_property', ctypes.c_ubyte, U, U, U, U, U)
+except (OSError, AttributeError):
+    _bridge = None
+
+
+def _property(connection, cookie):
+    reply = _prop_reply(connection, cookie, None)
+    if not reply:
+        return None
+    try:
+        # xcb_get_property_reply_t: format, then value_len bytes for STRING.
+        fmt, length = struct.unpack_from('=xB14xI', ctypes.string_at(reply, 20))
+        if fmt == 8:
+            return ctypes.string_at(reply + 32, length).split(b'\0', 1)[0].decode(errors='replace')
+    finally:
+        _free(reply)
+
+
+def _children_reply(connection, cookie):
+    reply = _query_reply(connection, cookie, None)
+    if not reply:
+        return ()
+    try:
+        count = ctypes.c_uint16.from_address(reply + 16).value
+        return (U * count).from_address(reply + 32)[::-1]
+    finally:
+        _free(reply)
+
+
 class Window:
     __slots__ = ('id', 'name', 'cls', 'x', 'y', 'w', 'h', 'viewable', 'depth', 'popup')
 
@@ -93,6 +148,7 @@ class Display:
         self.wm_class = X.XInternAtom(self.d, b'WM_CLASS', 0)
         # WM_CLASS by window id: Wine sets it once, before the window is mapped; tree() drops the ids that are gone.
         self.classes = {}
+        self.batch = _bridge.XGetXCBConnection(self.d) if _bridge else None
 
     def close(self):
         if self.d:
@@ -164,6 +220,65 @@ class Display:
         out.popup = bool(a.override_redirect)
         return out
 
+    def _batch_windows(self, recurse):
+        c = self.batch
+        # Keep the original topmost-first, depth-first order for dialog selection.
+        children = {}
+        level = [(self.root, 0, 0, reversed(self._children(self.root)))]
+        depth = 0
+        while level:
+            depth += 1
+            pending = []
+            for parent, ox, oy, ids in level:
+                children[parent] = []
+                for win in ids:
+                    pending.append((parent, ox, oy, win, _attrs(c, win), _geom(c, win)))
+            visible = []
+            for parent, ox, oy, win, ac, gc in pending:
+                a = _attrs_reply(c, ac, None)
+                g = _geom_reply(c, gc, None)
+                try:
+                    if not a or not g:
+                        continue
+                    # map_state and override_redirect in xcb_get_window_attributes_reply_t,
+                    # then relative x/y, width, height and border in xcb_get_geometry_reply_t.
+                    mapped, popup = ctypes.string_at(a + 26, 2)
+                    x, y, width, height, border = struct.unpack('=hhHHH', ctypes.string_at(g + 12, 10))
+                finally:
+                    _free(a)
+                    _free(g)
+                w = Window()
+                w.id, w.depth, w.viewable, w.popup = win, depth, mapped == 2, bool(popup)
+                w.x, w.y, w.w, w.h = ox + x + border, oy + y + border, width, height
+                w.cls, w.name = self.classes.get(win, '') if depth == 1 else '', None
+                children[parent].append(w)
+                if w.viewable:
+                    visible.append(w)
+            # Only mapped windows need names and children. Atom 39 is XA_WM_NAME.
+            details = [(w, _prop(c, 0, w.id, 39, 0, 0, 65536),
+                        _prop(c, 0, w.id, self.wm_class, 0, 0, 256) if depth == 1 and not w.cls else None,
+                        _query(c, w.id) if recurse else None) for w in visible]
+            level = []
+            for w, name, cls, query in details:
+                w.name = _property(c, name)
+                if cls is not None:
+                    w.cls = _property(c, cls) or ''
+                    if w.cls:
+                        self.classes[w.id] = w.cls
+                if query is not None:
+                    ids = _children_reply(c, query)
+                    if ids:
+                        level.append((w.id, w.x, w.y, ids))
+
+        out = []
+        def flatten(parent):
+            for w in children.get(parent, ()):
+                out.append(w)
+                if w.viewable:
+                    flatten(w.id)
+        flatten(self.root)
+        return out
+
     def tree(self):
         """Every window below the root, topmost first (as xwininfo -tree lists them), with depth."""
         out = []
@@ -175,7 +290,10 @@ class Display:
                     out.append(w)
                     if w.viewable:   # (an unmapped window's children are not on the screen either)
                         walk(kid, depth + 1, w.x, w.y)
-        walk(self.root, 1, 0, 0)
+        if getattr(self, 'batch', None):
+            out = self._batch_windows(True)
+        else:
+            walk(self.root, 1, 0, 0)
         seen = {w.id for w in out}
         for gone in [k for k in self.classes if k not in seen]:
             del self.classes[gone]
@@ -183,6 +301,8 @@ class Display:
 
     def top_level(self):
         """The root's children only (depth 1), topmost first: one query instead of tree()'s walk of every window."""
+        if getattr(self, 'batch', None):
+            return self._batch_windows(False)
         return [w for w in (self.window(k, 1) for k in reversed(self._children(self.root))) if w]
 
     def viewable(self, win):

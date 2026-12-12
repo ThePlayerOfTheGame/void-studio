@@ -149,6 +149,8 @@ public final class MobileOverlay {
     /** A script just opened: until this (uptime ms) the app waits for its floated window (the loading mark meanwhile)
      *  instead of showing Studio's own editor, docked in its window at another scale, for the moment before. */
     private static long editorWaitUntil, editorClosedAt;
+    // The floating editor can take longer than the fallback timeout on a busy phone.
+    private static volatile boolean editorPending;
     /** The room changed (the ribbon folded or opened): fill.py resizes the script window, and until this the app looks
      *  for its new rectangle often (at the 2 s poll, a black band stayed under the editor until the next one). */
     private static long editorFastUntil;
@@ -374,6 +376,7 @@ public final class MobileOverlay {
         pairWide = portraitChat = false;
         centerWide = null;
         combinedMade = false;
+        pairPrepared = false;
         combinedH = 0;
         splitCentered = false;
         splitCenterAttempts = 0;
@@ -394,6 +397,10 @@ public final class MobileOverlay {
         outputRechecked.clear();
         writeCombinedFlag(null);
         scriptTabsText = null;
+        scriptShownNow = null;
+        editorPending = false;
+        editorCrop = null;
+        shownScripts.clear();
         settingsWant = null;
         settingsShown = settingsWaiting = settingsAway = false;
         settingsKind = null;
@@ -519,6 +526,8 @@ public final class MobileOverlay {
     private static String cropText, inputText;
     private static View.OnLayoutChangeListener sizeWatch;
     private static Runnable pendingLayout;
+    private static Runnable pendingMode;
+    private static String queuedMode;
     private static Runnable studioWatch;
     private static String lastMode = "";
     private static android.os.PowerManager.WakeLock loading;
@@ -753,6 +762,7 @@ public final class MobileOverlay {
         if (pendingLayout != null) {
             handler.removeCallbacks(pendingLayout);
             pendingLayout = null;
+            cancelPendingMode();
         }
         if (coverLine != null) {
             coverLine.cancel();
@@ -981,6 +991,7 @@ public final class MobileOverlay {
         if (pendingLayout != null)
             handler.removeCallbacks(pendingLayout);
 
+        cancelPendingMode();
         if (enabled) {
             // Put the cover in the decor before changing X11's resolution. The preference change can
             // trigger a relayout immediately, so the first intermediate Studio frame must already be masked.
@@ -1380,7 +1391,11 @@ public final class MobileOverlay {
                 // wakes it), and one ask at a time (two can take 7 s when Studio is slow to answer).
                 // (Without a window yet it is asked anyway: left to a resting Studio, the app showed no editor.)
                 boolean fast = android.os.SystemClock.uptimeMillis() < editorFastUntil;
-                if (!enabled || asking || (StudioIdle.resting() && editorCrop != null && !fast)) {
+                if (asking) {
+                    handler.postDelayed(this, editorCrop == null ? 150 : 2000);
+                    return;
+                }
+                if (!enabled || (StudioIdle.resting() && editorCrop != null && !fast)) {
                     handler.postDelayed(this, 2000);
                     return;
                 }
@@ -1390,7 +1405,7 @@ public final class MobileOverlay {
                     // else the editor in Studio's main window, where the keyboard focus is.
                     org.json.JSONObject e = PluginMenus.ask("scripteditor");
                     org.json.JSONArray r = e != null ? e.optJSONArray("rect") : null;
-                    boolean waiting = android.os.SystemClock.uptimeMillis() < editorWaitUntil;
+                    boolean waiting = editorPending || android.os.SystemClock.uptimeMillis() < editorWaitUntil;
                     if (r == null && !waiting) {
                         org.json.JSONObject f = PluginMenus.ask("focus");
                         r = f != null && f.optInt("role") == 42 ? f.optJSONArray("rect") : null;
@@ -1399,11 +1414,12 @@ public final class MobileOverlay {
                             ? new int[] {r.optInt(0), r.optInt(1), r.optInt(2), r.optInt(3)} : null;
                     handler.post(() -> {
                         asking = false;
-                        if (next != null && scriptOpen) {
+                        if (editorWatch != this || !scriptOpen) return;
+                        if (next != null) {
                             String shown = activeScriptId();
                             if (shown != null) shownScripts.add(shown);
                         }
-                        if (next != null && !java.util.Arrays.equals(next, editorCrop) && scriptOpen) {
+                        if (next != null && !java.util.Arrays.equals(next, editorCrop)) {
                             editorCrop = next;
                             editorWaitUntil = 0;
                             applyCrop(activity);
@@ -2353,6 +2369,12 @@ public final class MobileOverlay {
      * orientation and resolution settings as soon as they change.
      */
     private static void applyMode(MainActivity activity) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            handler.post(() -> {
+                if (activity == themeActivity && !activity.isDestroyed()) applyMode(activity);
+            });
+            return;
+        }
         // The extra-keys bar sits below the picture instead of over it, so the picture is what can be seen.
         // Only changed values are written: a write re-lays the view out, which calls this again.
         SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(activity);
@@ -2392,7 +2414,30 @@ public final class MobileOverlay {
                 // And the ribbon's height (phone pixels): with it folded the panels' room is that much taller, and
                 // fill.py makes their windows taller by as much, their width kept (a black band under them otherwise).
                 + " " + dp(activity, TOOLS_DP) : "desktop";
-        recordMode(activity, mode);
+        // A turn can change the surface before the rails, or the rails before the surface.
+        // The intermediate area can last only a frame, but Studio spends seconds simulating it.
+        // Coalesce distinct live sizes at the writer, regardless of which listener ran first.
+        if (mode.equals(queuedMode)) return;
+        cancelPendingMode();
+        if (mode.equals(lastMode)) return;
+        if (!enabled || signingIn || !uiReady) {
+            recordMode(activity, mode);
+            return;
+        }
+        queuedMode = mode;
+        pendingMode = () -> {
+            pendingMode = null;
+            queuedMode = null;
+            if (enabled && !signingIn && !activity.isDestroyed() && activity == themeActivity)
+                recordMode(activity, mode);
+        };
+        handler.postDelayed(pendingMode, 96);
+    }
+
+    private static void cancelPendingMode() {
+        if (pendingMode != null) handler.removeCallbacks(pendingMode);
+        pendingMode = null;
+        queuedMode = null;
     }
 
     /** fill.py's report: "screen W H" (the X screen size it needs) and "crop X Y W H" or "crop off". */
@@ -2432,7 +2477,7 @@ public final class MobileOverlay {
         String tabs = null;
         int[] tool = null;
         int aeBorder = 0;
-        boolean settingsReading = false, settingsBehind = false;
+        boolean settingsReading = false, settingsBehind = false, pendingScript = false;
         for (String line : text.split("\n")) {
             if (line.startsWith("dialogread settings")) {   // a settings window being laid out for the phone (fill.py):
                 settingsReading = true;                      // "dialogread settings studio|assistant" names which
@@ -2539,6 +2584,8 @@ public final class MobileOverlay {
                     playStarting = f[1].equals("1");
                 else if (f.length == 2 && f[0].equals("studio") && f[1].equals("stopped"))
                     stopped = true;
+                else if (f[0].equals("scriptpending") && f.length == 2)
+                    pendingScript = f[1].equals("1");
                 else if (f[0].equals("script") && f.length == 2)
                     script = f[1].equals("1");
                 else if (f[0].equals("behind") && f.length == 5)
@@ -2622,6 +2669,7 @@ public final class MobileOverlay {
         // its tab covered the dialog, and the insert waited on it unseen. The place is shown, with the dialog.
         if (dialog && !settingsRead && !waiting && ("toolbox".equals(chromeTab) || "assets".equals(chromeTab)))
             selectTab(activity, "view");
+        editorPending = pendingScript;
         scriptTabsText = tabs;
         takePluginState(activity, sel, scriptSelected, snapLine);
         takePeople(activity, people, published);
@@ -2638,6 +2686,8 @@ public final class MobileOverlay {
         }
         int[] prevToolSize = toolSize;
         toolSize = tool != null && tool[0] > 100 && tool[1] > 100 ? tool : null;
+        if (!pairPrepared && uiReady && toolSize != null && toolSize[2] >= 480 && !atHome)
+            preparePanelPair(activity, toolSize);
         if (prevToolSize != null && toolSize != null && toolSize[2] != prevToolSize[2]
                 && combinedMade && !paneOn(activity) && !pairTab(chromeTab)) {
             // Strip X shifted (e.g. viewport grew after closing/opening another panel): move the parked combined
@@ -2771,7 +2821,7 @@ public final class MobileOverlay {
         // A panel's tab whose panel Studio is still making: Studio's loading mark in its place, not the place or black.
         showPanelLoading(activity, view, ((isPanelTab(chromeTab) && toolCrop == null && pluginPanel == null)
                 || (scriptOpen && editorCrop == null && !isPanelTab(chromeTab) && !playReady
-                        && android.os.SystemClock.uptimeMillis() < editorWaitUntil))
+                        && (editorPending || editorWaitUntil != 0)))
                 && dialogCrop == null && !settingsWaiting && enabled && !signingIn);
         // (The Explorer/Properties handles are put away while a popup is up: they were drawn across Insert Object's list.)
         if (popups.isEmpty() == panelPopupUp) {
@@ -3511,6 +3561,7 @@ public final class MobileOverlay {
         StudioIdle.touched();   // rotating counts as user activity so Studio doesn't stay paced during relayout
         MainActivity activity = themeActivity;
         if (activity == null || activity.isDestroyed() || !enabled || signingIn) return;
+        showRibbonTabs(activity);   // (the width can cross 600 dp with wideBars unchanged: a tablet, a split screen)
         boolean wide = wideBars(activity);
         if (lastWideBars != null && lastWideBars == wide) return;
         lastWideBars = wide;
@@ -3687,8 +3738,8 @@ public final class MobileOverlay {
         View.OnClickListener openPlace = v -> {
             leaveSettings(activity);
             if (!onDocument || !"view".equals(chromeTab)) selectTab(activity, "view");
-            if (!testing && (fromScript || scriptOpen) && editorCrop != null) {
-                sendCommand(activity, "viewtab " + editorCrop[0] + " " + editorCrop[1]);
+            if (!testing && (fromScript || scriptOpen) && (editorCrop != null || editorPending)) {
+                sendCommand(activity, editorCrop == null ? "viewtab -1 -1" : "viewtab " + editorCrop[0] + " " + editorCrop[1]);
                 tapTab(activity, "");
                 showDocumentNow(activity, false);
             }
@@ -3929,6 +3980,32 @@ public final class MobileOverlay {
     private static Boolean panelsCombined;
     /** Combined in this Studio already (the next place's Studio starts with them apart). */
     private static boolean combinedMade;
+    private static boolean pairPrepared;
+
+    /** Both orientations use the same pair. Float it once with the other startup panels,
+     *  inside column zero, so the first turn need only switch the simulated phone. */
+    private static void preparePanelPair(MainActivity activity, int[] size) {
+        pairPrepared = true;
+        if (combinedMade || paneMade || wideBars(activity) || Runtime.isTablet(activity)
+                || !edit() || playStarting || !"view".equals(chromeTab)
+                || !paneMerged(activity) || !combinedShown(activity)) return;
+        int width = Math.min(size[0], size[3] - 8);
+        int height = size.length > 5 && size[5] == 2 ? size[4] * 2 - 16 : size[1];
+        if (width < 200 || height < 400) return;
+        combinedMade = true;
+        syncCombinedFlag();
+        int generation = splitCenterGen;
+        TOOL_WINDOWS.execute(() -> {
+            if (!combinedMade || generation != splitCenterGen || activity.isDestroyed()) return;
+            org.json.JSONObject answer = PluginMenus.ask("tool combine " + size[2] + " 4 " + width + " " + height
+                    + " " + panelName("explorer") + "|" + panelName("properties"));
+            if (answer == null || !answer.optBoolean("ok")) handler.post(() -> {
+                if (generation != splitCenterGen || !combinedMade || paneMade || pairTab(chromeTab)) return;
+                combinedMade = false;
+                syncCombinedFlag();
+            });
+        });
+    }
     private static final String COMBINED_FILE = "studio-droid-combined";
 
     private static boolean combined(Context ctx) {
@@ -5720,8 +5797,8 @@ public final class MobileOverlay {
         View.OnClickListener openPlace = v -> {
             leaveSettings(activity);
             if (!onDocument || !"view".equals(chromeTab)) selectTab(activity, "view");
-            if (!testing && (fromScript || scriptOpen) && editorCrop != null) {
-                sendCommand(activity, "viewtab " + editorCrop[0] + " " + editorCrop[1]);
+            if (!testing && (fromScript || scriptOpen) && (editorCrop != null || editorPending)) {
+                sendCommand(activity, editorCrop == null ? "viewtab -1 -1" : "viewtab " + editorCrop[0] + " " + editorCrop[1]);
                 tapTab(activity, "");
                 showDocumentNow(activity, false);
             }
@@ -5986,9 +6063,13 @@ public final class MobileOverlay {
         paneSplitDragging = false;
         paneSplitSyncing = false;
         if (paneMade) {
+            // Transfer the shared window to the portrait tabs before handing any slots
+            // back to fill.py. Parking Properties separately undocks it through the main
+            // window, resizing the viewport on both this turn and the next one.
+            combinedMade = paneCombinedMade && combinedShown(activity);
             paneMade = false;
             syncCombinedFlag();
-            if (paneCombinedMade && !combinedShown(activity)) {
+            if (paneCombinedMade && !combinedMade) {
                 paneCombinedMade = false;
                 int[] size = toolSize;
                 if (size != null) {
@@ -6003,7 +6084,6 @@ public final class MobileOverlay {
                 }
             }
             paneCombinedMade = false;
-            combinedMade = false;
             toolRects.clear();
             toolWanted = null;
             applyMode(activity);
@@ -8051,41 +8131,36 @@ public final class MobileOverlay {
         bar.addView(file);
 
         // Studio's ribbon tabs: inline on wide/tablet screens (>= 600 dp), or a single dropdown switcher on phones
-        // so the top bar stays uncluttered and ready for additional tabs (Avatar, UI, Script, Model, ...).
-        float widthDp = activity.getResources().getDisplayMetrics().widthPixels
-                / activity.getResources().getDisplayMetrics().density;
-        boolean inlineTabs = widthDp >= 600f;
-        if (inlineTabs) {
-            ribbonTabPicker = null;
-            ribbonTabArrow = null;
-            for (int i = 0; i < RIBBON_TABS.length; i++) {
-                final String tab = RIBBON_TABS[i];
-                TextView t = classicText(activity, tab.toUpperCase(java.util.Locale.ROOT), 12, C_TAB_TEXT);
-                t.setSingleLine(true);
-                t.setPadding(dp(activity, 10), 0, dp(activity, 10), 0);
-                t.setContentDescription(tab + " tab");
-                t.setOnClickListener(v -> onRibbonTab(activity, tab));
-                ribbonTabViews[i] = t;
-                bar.addView(t, new LinearLayout.LayoutParams(-2, -1));
-            }
-        } else {
-            // The open tab is a tab like the wide screen's (tap: fold the ribbon away and back); the arrow beside
-            // it, outside the tab's marker, lists the other tabs.
-            for (int i = 0; i < ribbonTabViews.length; i++) ribbonTabViews[i] = null;
-            TextView picker = classicText(activity, ribbonTabLabel(ribbonTab).toUpperCase(java.util.Locale.ROOT),
-                    12, C_TAB_TEXT);
-            picker.setSingleLine(true);
-            picker.setPadding(dp(activity, 10), 0, dp(activity, 10), 0);
-            picker.setContentDescription(ribbonTab + " tab");
-            picker.setOnClickListener(v -> onRibbonTab(activity, ribbonTab));
-            ribbonTabPicker = picker;
-            bar.addView(picker, new LinearLayout.LayoutParams(-2, -1));
-            ImageView arrow = studioButton(activity, "more", "Ribbon tabs", v -> showRibbonTabMenu(activity, picker));
-            arrow.setPadding(dp(activity, 3), dp(activity, 10), dp(activity, 3), dp(activity, 10));
-            arrow.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 20), dp(activity, TOP_DP)));
-            ribbonTabArrow = arrow;
-            bar.addView(arrow);
+        // so the top bar stays uncluttered and ready for additional tabs (Avatar, UI, Script, Model, ...). Both are
+        // built, the one for the screen's width now shown (showRibbonTabs): chosen once here, a phone turned upright
+        // kept the inline row (Undo, Play and Stop pushed off the bar's end) and turned on its side the picker,
+        // in every mode (POCO, 2026-12-12).
+        for (int i = 0; i < RIBBON_TABS.length; i++) {
+            final String tab = RIBBON_TABS[i];
+            TextView t = classicText(activity, tab.toUpperCase(java.util.Locale.ROOT), 12, C_TAB_TEXT);
+            t.setSingleLine(true);
+            t.setPadding(dp(activity, 10), 0, dp(activity, 10), 0);
+            t.setContentDescription(tab + " tab");
+            t.setOnClickListener(v -> onRibbonTab(activity, tab));
+            ribbonTabViews[i] = t;
+            bar.addView(t, new LinearLayout.LayoutParams(-2, -1));
         }
+        // The open tab is a tab like the wide screen's (tap: fold the ribbon away and back); the arrow beside
+        // it, outside the tab's marker, lists the other tabs.
+        TextView picker = classicText(activity, ribbonTabLabel(ribbonTab).toUpperCase(java.util.Locale.ROOT),
+                12, C_TAB_TEXT);
+        picker.setSingleLine(true);
+        picker.setPadding(dp(activity, 10), 0, dp(activity, 10), 0);
+        picker.setContentDescription(ribbonTab + " tab");
+        picker.setOnClickListener(v -> onRibbonTab(activity, ribbonTab));
+        ribbonTabPicker = picker;
+        bar.addView(picker, new LinearLayout.LayoutParams(-2, -1));
+        ImageView arrow = studioButton(activity, "more", "Ribbon tabs", v -> showRibbonTabMenu(activity, picker));
+        arrow.setPadding(dp(activity, 3), dp(activity, 10), dp(activity, 3), dp(activity, 10));
+        arrow.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 20), dp(activity, TOP_DP)));
+        ribbonTabArrow = arrow;
+        bar.addView(arrow);
+        showRibbonTabs(activity);
         // The place's name in the gap between the tabs and the quick-access buttons, as Studio's title bar has it
         // (refreshChrome); cut short with "…" when the row is full.
         chromeTitle = classicText(activity, "", 12, C_TITLE_TEXT);
@@ -8190,6 +8265,25 @@ public final class MobileOverlay {
         top.addView(name, new LinearLayout.LayoutParams(-1, dp(activity, NAME_DP)));
         ribbonBuilt = null;
         return top;
+    }
+
+    /** Studio's ribbon tabs in a row: the screen 600 dp wide or more (else the open tab and its list arrow). */
+    private static boolean ribbonTabsInline(Context ctx) {
+        android.util.DisplayMetrics m = ctx.getResources().getDisplayMetrics();
+        return m.widthPixels / m.density >= 600f;
+    }
+
+    /** The top bar's ribbon tabs as the screen's width has them now (ribbonTabsInline): both kinds are built. */
+    private static void showRibbonTabs(Context ctx) {
+        boolean inline = ribbonTabsInline(ctx);
+        for (TextView t : ribbonTabViews)
+            if (t != null) t.setVisibility(inline ? View.VISIBLE : View.GONE);
+        if (ribbonTabPicker != null) ribbonTabPicker.setVisibility(inline ? View.GONE : View.VISIBLE);
+        if (ribbonTabArrow != null) ribbonTabArrow.setVisibility(inline ? View.GONE : View.VISIBLE);
+        if (inline && ribbonTabPopup != null) {   // (its list belongs to the picker, gone now)
+            ribbonTabPopup.dismiss();
+            ribbonTabPopup = null;
+        }
     }
 
     /** The name bar's height: none (the place and selection names are not shown; the bar is kept, hidden). */
@@ -9806,6 +9900,7 @@ public final class MobileOverlay {
         boolean view = bars && "view".equals(chromeTab);
         // Room in the row for Stop and Client/Server: Redo, unavailable in a test anyway, steps aside.
         chromeRedo.setVisibility(test ? View.GONE : View.VISIBLE);
+        showRibbonTabs(activity);
         if (ribbonTabPicker != null) {
             ribbonTabPicker.setText(ribbonTabLabel(ribbonTab).toUpperCase(java.util.Locale.ROOT));
             ribbonTabPicker.setContentDescription(ribbonTab + " tab");
@@ -9816,17 +9911,16 @@ public final class MobileOverlay {
             }
             ribbonTabPicker.setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
             if (ribbonTabArrow != null) ribbonTabArrow.setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
-        } else {
-            for (int i = 0; i < RIBBON_TABS.length; i++) {
-                if (ribbonTabViews[i] == null) continue;
-                boolean on = shown && RIBBON_TABS[i].equals(ribbonTab);
-                if (restyle(ribbonTabViews[i], on)) {
-                    ribbonTabViews[i].setTextColor(on ? C_TAB_TEXT_SELECTED : C_TAB_TEXT);
-                    ribbonTabViews[i].setBackground(on ? tabMarker(C_TAB_SELECTED, activity)
-                            : new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
-                }
-                ribbonTabViews[i].setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
+        }
+        for (int i = 0; i < RIBBON_TABS.length; i++) {   // (both kept up to date: either may be shown after a turn)
+            if (ribbonTabViews[i] == null) continue;
+            boolean on = shown && RIBBON_TABS[i].equals(ribbonTab);
+            if (restyle(ribbonTabViews[i], on)) {
+                ribbonTabViews[i].setTextColor(on ? C_TAB_TEXT_SELECTED : C_TAB_TEXT);
+                ribbonTabViews[i].setBackground(on ? tabMarker(C_TAB_SELECTED, activity)
+                        : new RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null));
             }
+            ribbonTabViews[i].setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
         }
         boolean plugins = shown && "plugins".equals(ribbonTab);
         if (!shown || plugins) snapMode = false;
