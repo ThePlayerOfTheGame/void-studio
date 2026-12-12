@@ -3293,14 +3293,38 @@ def handle_command(tree):
         # the app has one command file, and a second command right after "server" would have replaced it.
         play_panel('showui' if cmd == 'server' else 'hideui')
         SERVER_VISIBLE[0] = None   # (each play test's server is a new plugin instance: told again)
-        # Studio's own switch, Test > Toggle Client View (the ribbon's "Current: Client/Server"); the app's
-        # button alternates with it. (Clicking the Client/Server document tabs by position stopped working
-        # when Studio drew the device bar above the view without an X window of its own to find them by.)
-        # Studio names it after the side on screen: Toggle Client View, or Toggle Server View on the server.
-        threading.Thread(target=click_studio_menu, args=(('Toggle Client View', 'Toggle Server View'), 'Test'),
-                         name='client/server',
-                         daemon=True).start()
+        threading.Thread(target=switch_play_view, args=(cmd,), name='client/server', daemon=True).start()
     clear_command()
+
+
+def play_view_panel(side):
+    """The play test's document for SIDE ('client' or 'server') as studiomenu.dll's showplace names it ("Server#0"),
+    or None. With the Server viewport on (Studio's "Show / Hide Server Viewport", on by default since 2026), a test
+    shows each side in a document of its own, "Client" then "Server", made together and listed one after the other:
+    the pair is found as that, so a script called "Server" or "Client" is never the one taken (#K: the K-th
+    document of that name, as showplace counts them). The last such pair: scripts opened in the test come after."""
+    panels = (MENUS.ask('docpanels', timeout=15) or {}).get('panels') or []
+    names = [p.get('caption') for p in panels]
+    for i in range(len(names) - 2, -1, -1):
+        if names[i] == 'Client' and names[i + 1] == 'Server':
+            at = i if side == 'client' else i + 1
+            return '%s#%d' % (names[at], names[:at].count(names[at]))
+    return None
+
+
+def switch_play_view(side):
+    """The play test's Client or Server view in front. Its own document made active when the test has one for each
+    side: Studio disables its Test > Toggle Client View then ({"ok":false,"enabled":false}: the app's Client/Server
+    button changed nothing on the POCO, 2026-12-12). Else that switch (the ribbon's "Current: Client/Server"),
+    which Studio names after the side on screen: Toggle Client View, or Toggle Server View on the server. (Clicking
+    the document tabs by position stopped working when Studio drew the device bar above the view without an X
+    window of its own to find them by.)"""
+    panel = play_view_panel(side)
+    if panel and (MENUS.ask('showplace ' + panel, timeout=15) or {}).get('ok'):
+        log_timing('play view: %s' % panel)
+        CONTROLS.redraw()
+        return
+    click_studio_menu(('Toggle Client View', 'Toggle Server View'), 'Test')
 
 
 FIT_FITTED = [False]

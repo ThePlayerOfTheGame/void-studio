@@ -193,6 +193,8 @@ public final class MobileOverlay {
     /** The script the script window last showed (the active tab then): tapping its tab again shows it at once. */
     private static String lastScriptTab;
     private static volatile String toolWanted, toolShown;
+    /** The tab panel last brought into sight by syncToolWindow, null once no tab shows one (paneRevive). */
+    private static volatile String toolLive;
     /** "tool show" asks left for the wanted panel: it goes unanswered at times in a play test (Studio answers the
      * DLL slowly then, and switching to the Server view clicks Studio's menu through it), and was never asked again. */
     private static int toolRetries;
@@ -1483,6 +1485,7 @@ public final class MobileOverlay {
             if (!wideBars(activity)) TOOL_WINDOWS.execute(() -> PluginMenus.ask("tool hide " + panelName("explorer")));
         }
         if (want == null) {
+            toolLive = null;   // (its window put away: revived when a tab shows it again)
             if (wideTablet(activity) && scriptOpen && !centerTabMade.isEmpty()) {
                 // On tablets, scripts share col 1+2 below Output with slot-3 center panels; hide any
                 // open center panel and ensure the script window is shown when switching to a script.
@@ -1682,6 +1685,10 @@ public final class MobileOverlay {
                 next = new int[] {rect.optInt(0), rect.optInt(1), rect.optInt(2), rect.optInt(3)};
             toolShown = next != null ? want : null;
             if (next != null) toolRects.put(key, next); else toolRects.remove(key);
+            if (next != null && !pluginDock && !want.equals(toolLive)) {   // (back from off the screen: paneRevive)
+                toolLive = want;
+                paneRevive(() -> key.equals(toolWanted), (pair ? "tool combine " : "tool size ") + x + " " + y + " " + askW + " ", askH, want);
+            }
             final int[] crop = next;
             handler.post(() -> {
                 if (!java.util.Objects.equals(key, toolWanted)) return;   // another tab since
@@ -2376,7 +2383,7 @@ public final class MobileOverlay {
         // The tabs lie over the view's top, except in a play test's Client view with the ribbon open: there the
         // view starts below them (applyToolsInset), and the Client's menus (Part, Material...) opened a strip's
         // height under them.
-        boolean stripAbove = (playReady || playStarting) && chromeClient && ribbonShown() && playTabs();
+        boolean stripAbove = (playReady || playStarting) && chromeClient && ribbonShown() && playTabs() && !railsShown(activity);
         int coverDp = tabStrip != null && !stripAbove ? STRIP_DP : 0;
         String mode = enabled ? "mobile " + Runtime.mobilePixels(activity, area.width()) + " "
                 + Runtime.mobilePixels(activity, viewH) + " " + area.width() + " " + viewH
@@ -3101,6 +3108,7 @@ public final class MobileOverlay {
                 if (lastPlaceCaption != null && (placeLeft || !caption.equals(lastPlaceCaption))) {
                     outputWanted = null;   // the band and the tabs' panels placed again (syncOutputDock, syncToolWindow)
                     toolShown = null;
+                    toolLive = null;
                     toolRects.clear();
                     toolRechecked.clear();
                 }
@@ -3533,7 +3541,8 @@ public final class MobileOverlay {
         int ribbonH = ribbonShown() ? dp(activity, TOOLS_DP) : 0;
         // In Play Client, unfolding Home/Plugins also shows the document tab strip right below the ribbon; include
         // both in the top inset so the simulated-phone viewport readjusts cleanly below them (never covering Roblox's top bar).
-        int toolsInset = ribbonH + (clientTest && ribbonShown() && playTabs() ? dp(activity, STRIP_DP) : 0);
+        // (Under the rails there is no strip: its height left over the game was a black band.)
+        int toolsInset = ribbonH + (clientTest && ribbonShown() && playTabs() && !railsShown(activity) ? dp(activity, STRIP_DP) : 0);
         if (bottomInset != lastBottomInset) {
             lastBottomInset = bottomInset;
             activity.getLorieView().setExtraBottomInset(bottomInset);
@@ -3989,7 +3998,7 @@ public final class MobileOverlay {
     /** Keep COMBINED_FILE in sync with every panel the app sizes/combines itself (Explorer/Properties, Terrain, Toolbox, Output). */
     private static void syncCombinedFlag() {
         java.util.Set<String> names = new java.util.LinkedHashSet<>();
-        boolean rails = themeActivity != null && railsShown(themeActivity);
+        boolean rails = themeActivity != null && railPaneShown(themeActivity);   // (beside the game too: the rest left as placed)
         if (rails) {   // (each pane shows one at a time: the others stay where it put them, fill.py leaves them)
             for (String t : RIGHT_RAIL)
                 if (openPanels.contains(t) && (railPlaced.contains(t) || (paneMade && t.equals(railRight)))) names.add(panelName(t));
@@ -5051,7 +5060,8 @@ public final class MobileOverlay {
     private static java.util.List<String> paneOpen(Context ctx) {
         java.util.List<String> out = new java.util.ArrayList<>();
         if (railMode(ctx)) {   // (under the rails: the one the right rail shows, if open; merged, both)
-            if (railsShown(ctx) && railRight != null && openPanels.contains(railRight)) {
+            // (Beside the Client's game too, as the rail left it: toggled off there, it stays closed.)
+            if (railPaneShown(ctx) && railRight != null && openPanels.contains(railRight)) {
                 if (pairTab(railRight) && paneMerged(ctx) && openPanels.contains("explorer") && openPanels.contains("properties")) {
                     out.add("explorer");
                     out.add("properties");
@@ -5070,7 +5080,7 @@ public final class MobileOverlay {
 
     private static boolean paneOn(MainActivity activity) {
         return enabled && !signingIn && uiReady && !(playStarting && !playReady)
-                && (!playReady || (wideTablet(activity) && playTabs())) && wideBars(activity)
+                && (!playReady || (wideTablet(activity) && playTabs()) || railMode(activity)) && wideBars(activity)
                 && !paneOpen(activity).isEmpty();
     }
 
@@ -5226,6 +5236,7 @@ public final class MobileOverlay {
         leftPaneSrc = null;
         leftPaneDst = null;
         leftPaneWanted = null;
+        leftPaneLive = null;   // (its window put off the screen: revived when shown again)
         if (leftPaneMade) {
             leftPaneMade = false;
             syncCombinedFlag();
@@ -5465,6 +5476,8 @@ public final class MobileOverlay {
             }
             int[] got = rect != null && rect.length() == 4 && rect.optInt(0) >= -100 && rect.optInt(2) > 100
                     ? new int[] {rect.optInt(0), rect.optInt(1), rect.optInt(2), rect.optInt(3)} : null;
+            String reviveCmd = "tool size " + x + " " + y + " " + askW + " ";
+            int reviveH = askH;
             handler.post(() -> {
                 if (!key.equals(leftPaneWanted)) return;
                 leftPaneSrc = got;
@@ -5475,6 +5488,10 @@ public final class MobileOverlay {
                 }
                 placeLeftPaneRegion(activity, room);
                 applyCrop(activity);
+                if (!names.equals(leftPaneLive)) {   // (brought back into sight: paneRevive)
+                    leftPaneLive = names;
+                    paneRevive(() -> key.equals(leftPaneWanted), reviveCmd, reviveH, names);
+                }
                 if (leftPaneRechecked.add(key)) {
                     for (int delay : new int[] {1200, 4000, 10000}) handler.postDelayed(() -> {
                         if (key.equals(leftPaneWanted) && leftPaneOn(activity)) {
@@ -5529,9 +5546,27 @@ public final class MobileOverlay {
         return wideBars(ctx) && !Runtime.isTablet(ctx);
     }
 
-    /** The rails are up: a phone on its side, editing (a play test keeps the strip and the tools row it had). */
+    /** The rails are up: a phone on its side, editing, or in a play test while the side's tools and tabs are (the
+     *  Server view, or the Client's unfolded: playTabs), as the strip and the tools row are upright. (A test kept the
+     *  upright strip, band and tools row on its side until 2026-12-12: Output a strip column wide was stretched
+     *  across the screen, the game a sliver between them.) Not while a test starts, nor over the Client's game. */
     private static boolean railsShown(Context ctx) {
-        return ctx != null && enabled && !signingIn && uiReady && !playReady && !playStarting && railMode(ctx);
+        return ctx != null && enabled && !signingIn && uiReady && railMode(ctx)
+                && ((!playReady && !playStarting) || playTabs());
+    }
+
+    /** A play test's Client game on a phone on its side, its tools and tabs folded: no rails (the game alone, as
+     *  upright), the right pane left as the rail had it, its panel beside the game or closed. (Output was put there
+     *  whenever it was open until 2026-12-12: toggled off in the rail, or another tab in front, folding the top bar
+     *  brought it back.) */
+    private static boolean gamePane(Context ctx) {
+        return ctx != null && enabled && !signingIn && uiReady && railMode(ctx) && playReady && !playTabs();
+    }
+
+    /** The right pane laid out as the rails have it (no header, its panels at their own slots): the rails up, or
+     *  beside the Client's game (gamePane). */
+    private static boolean railPaneShown(Context ctx) {
+        return railsShown(ctx) || gamePane(ctx);
     }
 
     private static int railW(Context ctx) {
@@ -5545,9 +5580,9 @@ public final class MobileOverlay {
         return 0;
     }
 
-    /** The side panes' header (their tab strip): none under the rails, which switch them. */
+    /** The side panes' header (their tab strip): none under the rails, which switch them (nor beside the game). */
     private static int paneHeadH(MainActivity activity) {
-        return railsShown(activity) ? 0 : dp(activity, STRIP_DP);
+        return railPaneShown(activity) ? 0 : dp(activity, STRIP_DP);
     }
 
     /** A rail's toggle tapped: its panel shown in the pane (opened first if closed), or the pane folded if it was. */
@@ -5583,18 +5618,22 @@ public final class MobileOverlay {
         int top = pictureTop(activity);
         boolean dark = !Boolean.FALSE.equals(themeDark);
         boolean view = "view".equals(chromeTab) && !settingsFront();
+        // In a play test: the side's tools and panels, as the strip has them then (no scripts, Settings, or the
+        // panels Studio's plugins blank while a test runs; the left pane is the editor's alone).
+        boolean testing = playReady || playStarting;
         // Left: its panels, then the tools.
-        String leftKey = top + "|" + dark + "|" + railLeft + leftPaneOn(activity) + "|" + openPanels + "|" + chromeTool + view;
+        String leftKey = top + "|" + dark + "|" + railLeft + leftPaneOn(activity) + "|" + openPanels + "|" + chromeTool + view
+                + "|" + testing;
         if (leftRail == null || leftRail.getParent() != frame || !leftKey.equals(leftRailKey)) {
             Log.w("SDRAIL", "left rail " + leftKey);   // DEBUG
             leftRailKey = leftKey;
             LinearLayout col = railFrame(activity, frame, true, top);
-            for (String panel : LEFT_RAIL) {
+            for (String panel : testing ? new String[0] : LEFT_RAIL) {
                 boolean open = openPanels.contains(panel), front = inLeftPane(activity, panel);
                 col.addView(railItem(activity, studioIcon(activity, panel), null, panelTitle(panel), open, front, false,
                         v -> railToggle(activity, panel), open ? () -> closePanelTab(activity, panel) : null));
             }
-            col.addView(railSeparator(activity));
+            if (!testing) col.addView(railSeparator(activity));
             for (int i = 0; i < TOOLS.length; i++) {
                 final String tool = TOOLS[i];
                 col.addView(railItem(activity, studioIcon(activity, tool), null, TOOL_LABELS[i], true,
@@ -5603,10 +5642,10 @@ public final class MobileOverlay {
         }
         // Right: its panels, then the documents.
         settleTabTapped(null);
-        boolean settings = settingsOpen(), settingsInFront = settings && settingsFront();
+        boolean settings = settingsOpen() && !testing, settingsInFront = settings && settingsFront();
         String rightKey = top + "|" + dark + "|" + railRight + paneOn(activity) + paneMerged(activity) + "|" + openPanels + "|" + chromeTab + "|"
                 + scriptTabsText + "|" + tabTapped + "|" + placeName + "|" + settings + settingsInFront + settingsKind + "|"
-                + dockPanels(activity) + dockFront + "|" + scriptOpen;
+                + dockPanels(activity) + dockFront + "|" + scriptOpen + "|" + testing;
         if (rightRail == null || rightRail.getParent() != frame || !rightKey.equals(rightRailKey)) {
             Log.w("SDRAIL", "right rail " + rightKey);   // DEBUG
             rightRailKey = rightKey;
@@ -5669,17 +5708,19 @@ public final class MobileOverlay {
         } catch (org.json.JSONException e) {
             tabs = null;
         }
-        if (tabs == null) tabs = new org.json.JSONArray();
+        // (In a play test its scripts are the edit DataModel's: not listed, as the strip leaves them out then.)
+        boolean testing = playReady || playStarting;
+        if (tabs == null || testing) tabs = new org.json.JSONArray();
         boolean scriptShown = false;
         for (int i = 0; i < tabs.length(); i++)
             scriptShown |= tabs.optJSONObject(i) != null && tabs.optJSONObject(i).optBoolean("active");
-        if (tabTapped != null) scriptShown = !tabTapped.isEmpty();
+        if (tabTapped != null && !testing) scriptShown = !tabTapped.isEmpty();
         final boolean fromScript = scriptShown;
         boolean onDocument = !isPanelTab(chromeTab) && !settingsInFront;
         View.OnClickListener openPlace = v -> {
             leaveSettings(activity);
             if (!onDocument || !"view".equals(chromeTab)) selectTab(activity, "view");
-            if ((fromScript || scriptOpen) && editorCrop != null) {
+            if (!testing && (fromScript || scriptOpen) && editorCrop != null) {
                 sendCommand(activity, "viewtab " + editorCrop[0] + " " + editorCrop[1]);
                 tapTab(activity, "");
                 showDocumentNow(activity, false);
@@ -5710,7 +5751,7 @@ public final class MobileOverlay {
             }, () -> sendCommand(activity, "closetab " + id)));
         }
         for (String panel : new java.util.ArrayList<>(openPanels)) {
-            if (railSide(panel) != 0) continue;
+            if (railSide(panel) != 0 || (testing && disabledInPlay(panel))) continue;
             boolean band = dockPanelNow(activity, panel);
             boolean front = band ? panel.equals(dockShown(activity)) && onDocument && !scriptShown : panel.equals(chromeTab);
             col.addView(railItem(activity, studioIcon(activity, panel), band ? dockTitle(panel) : panelTitle(panel),
@@ -5940,6 +5981,7 @@ public final class MobileOverlay {
         paneSrc = null;
         paneDst = null;
         paneWanted = null;
+        paneLive = null;   // (its windows put off the screen: revived when shown again)
         paneAskH = 0;
         paneSplitDragging = false;
         paneSplitSyncing = false;
@@ -6017,7 +6059,7 @@ public final class MobileOverlay {
         }
         java.util.List<String> open0 = paneOpen(activity);
         if (!open0.contains(paneTab)) paneTab = open0.get(0);
-        if (railsShown(activity)) {
+        if (railPaneShown(activity)) {
             // The right rail switches it: no header, the panel from the pane's top. Only the line down its left edge
             // (the 1 dp the picture leaves for it was a black line against the 3D view without it).
             String railKey = "rail " + java.util.Arrays.toString(box) + themeDark;
@@ -6172,7 +6214,7 @@ public final class MobileOverlay {
     }
 
     private static boolean paneStacks(int[] box, MainActivity activity) {
-        if (railsShown(activity)) return true;
+        if (railPaneShown(activity)) return true;
         float w = box[2] - box[0] - dp(activity, 1), h = box[3] - box[1] - paneHeadH(activity);
         return h >= w * 1.1f;
     }
@@ -6192,17 +6234,44 @@ public final class MobileOverlay {
      * pixel taller and back, each on its own, stopped it every time, and the app's picture of it does not move.
      */
     private static void paneSettle(String key, int x, int y, int w, int h, String names) {
+        nudgeWindow(() -> key.equals(paneWanted), "tool size " + x + " " + y + " " + w + " ", h, names);
+    }
+
+    /**
+     * NAMES' window (CMD: the ask that placed it, up to its height) a pixel taller and back, each on its own, while
+     * CURRENT holds. Studio redraws a Luau panel's window (Explorer, Properties, the Toolbox...) only when it is
+     * resized, not when the same size is asked again (paneSettle, paneRevive).
+     */
+    private static void nudgeWindow(java.util.function.BooleanSupplier current, String cmd, int h, String names) {
         TOOL_WINDOWS.execute(() -> {
-            if (!key.equals(paneWanted)) return;
-            PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + (h + 1) + " " + names);
+            if (!current.getAsBoolean()) return;
+            PluginMenus.ask(cmd + (h + 1) + " " + names);
             try {
                 Thread.sleep(700);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
             // (Back to its size even if the pane changed meanwhile: its next ask is queued behind this one.)
-            PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + h + " " + names);
+            PluginMenus.ask(cmd + h + " " + names);
         });
+    }
+
+    /** The panels each side pane last brought into sight (their names), null after it was put away: a panel it shows
+     *  again since had its window off the screen meanwhile, and is revived (paneRevive). */
+    private static String paneLive, leftPaneLive;
+
+    /**
+     * A side pane's panel back from off the screen ("tool hide" puts its window ~28000 px away while the pane is
+     * folded, upright, or showing another tab) drawn again, a moment after it is shown: nudgeWindow. Studio's engine
+     * draws these Luau panels itself, and one it had to redraw while away (a hover ending as a finger went to the 3D
+     * view, the Server's tree changing in a play test) came back a still frame for good: it took taps and scrolls,
+     * Properties followed them, but its picture never changed until it was resized or the test switched sides
+     * (POCO, 2026-12-12: Explorer in a test's Server view, after a turn, the pane folded and opened, or a tab
+     * switched). Not Output: a Qt widget, it draws itself.
+     */
+    private static void paneRevive(java.util.function.BooleanSupplier current, String cmd, int h, String names) {
+        if (cmd == null || h <= 100 || names.equals(panelName("output"))) return;
+        handler.postDelayed(() -> nudgeWindow(current, cmd, h, names), 400);
     }
 
     /** The pane's panels' window: the pane's shape at Explorer's place (or Terrain Editor's slot when selected). */
@@ -6222,7 +6291,7 @@ public final class MobileOverlay {
         String names = both ? panelName("explorer") + "|" + panelName("properties") : panelName(paneTab);
         int rows = size.length > 5 ? size[5] : 1;
         // (Explorer or Properties alone, the pair split: each at its own slot, so the other one is never under it.)
-        boolean railPane = railsShown(activity);
+        boolean railPane = railPaneShown(activity);
         int slotIdx = both ? 0 : isTerrain || railPane || pairOpen ? panelPlace(paneTab) : 0;   // (both: Explorer's place)
         int x = size[2] + slotIdx / rows * size[3];
         int y0 = 4 + slotIdx % rows * (size.length > 4 ? size[4] : 0);
@@ -6301,6 +6370,8 @@ public final class MobileOverlay {
         TOOL_WINDOWS.execute(() -> {
             if (!key.equals(paneWanted)) return;
             int[] settleAsk = new int[2];   // (Explorer's last size asked, for paneSettle)
+            String[] reviveCmd = new String[1];   // (the ask that placed the window, up to its height: paneRevive)
+            int[] reviveH = new int[1];
             if (!paneMade) {
                 paneMade = true;
                 if (combinedMade) {
@@ -6364,6 +6435,8 @@ public final class MobileOverlay {
                     r = PluginMenus.ask("tool combine " + x + " " + y + " " + w + " " + askH + " " + names);
                 }
                 paneCombinedMade = true;
+                reviveCmd[0] = "tool combine " + x + " " + y + " " + w + " ";
+                reviveH[0] = askH;
             } else {
                 if (!isTerrain && paneCombinedMade) {   // (one of Explorer/Properties moved out: split first)
                     paneCombinedMade = false;
@@ -6421,6 +6494,10 @@ public final class MobileOverlay {
                     if (r2 != null && r2.optBoolean("ok") && r2.optJSONArray("rect") != null) r = r2;
                     else break;
                 }
+                if (!(tablet && isTerrain)) {   // ("tool show" places the tablet's Terrain Editor: never asked again)
+                    reviveCmd[0] = "tool size " + x + " " + y + " " + askW + " ";
+                    reviveH[0] = askH;
+                }
                 org.json.JSONArray fr = shaping && r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
                 if (fr != null && fr.length() == 4 && fr.optInt(2) >= 100 && fr.optInt(3) >= 100) {
                     paneChrome.put(names, new int[] {askW - fr.optInt(2), askH - fr.optInt(3)});
@@ -6461,6 +6538,11 @@ public final class MobileOverlay {
                 }
                 placePaneRegion(activity, room);
                 applyCrop(activity);
+                // Brought back into sight (not a pane resized): drawn again (paneRevive).
+                if (!names.equals(paneLive)) {
+                    paneLive = names;
+                    paneRevive(() -> key.equals(paneWanted), reviveCmd[0], reviveH[0], names);
+                }
                 // Asked once more a moment later (Qt lays the window out after the answer), once per shape; then
                 // Explorer resized a pixel and back (paneSettle), once that settled too.
                 if (paneRechecked.add(key)) {
@@ -6485,7 +6567,7 @@ public final class MobileOverlay {
         int[] src = paneSrc;
         if (src == null || src[2] <= 0 || src[3] <= 0) return;
         float kx = room.width() / (float) src[2], ky = room.height() / (float) src[3];
-        if (railsShown(activity) && Math.abs(kx / ky - 1f) <= PANE_FILL_SLACK) {
+        if (railPaneShown(activity) && Math.abs(kx / ky - 1f) <= PANE_FILL_SLACK) {
             // Under the rails: the window's shape within a pixel or two of the pane's (its size asked to it, Qt's
             // answer rounded) is drawn over the whole pane, never a black sliver beside it at the rail.
             paneDst = new Rect(room);
@@ -6974,9 +7056,10 @@ public final class MobileOverlay {
         return !dockPanels(ctx).isEmpty();
     }
 
-    /** Output is grouped with the viewport and open. */
+    /** Output is grouped with the viewport and open. Never on a phone on its side: Output is the right rail's there
+     *  (in a play test too: in the band its window, a strip column wide, was stretched ~6x across the screen). */
     private static boolean outputInDock(Context ctx) {
-        return enabled && !signingIn && outputGrouped(ctx) && openPanels.contains("output") && !railsShown(ctx);
+        return enabled && !signingIn && outputGrouped(ctx) && openPanels.contains("output") && !railMode(ctx);
     }
 
     /** Panels that only ever live in the band under the place: they work on what is in it (a rig, an accessory),

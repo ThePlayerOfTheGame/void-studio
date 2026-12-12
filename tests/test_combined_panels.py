@@ -114,9 +114,9 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
         self.assertIn('updateTabStrip(activity);', body)
 
     def test_play_client_ribbon_and_output_resize_simulated_viewport(self):
-        inset = OVERLAY[OVERLAY.index('private static void applyToolsInset'):][:1400]
+        inset = OVERLAY[OVERLAY.index('private static void applyToolsInset'):][:1600]
         self.assertIn('int ribbonH = ribbonShown() ? dp(activity, TOOLS_DP) : 0;', inset)
-        self.assertIn('int toolsInset = ribbonH + (clientTest && ribbonShown() && playTabs() ? dp(activity, STRIP_DP) : 0);', inset)
+        self.assertIn('int toolsInset = ribbonH + (clientTest && ribbonShown() && playTabs() && !railsShown(activity) ? dp(activity, STRIP_DP) : 0);', inset)
         self.assertIn('int wantTop = dp(activity, TOP_DP + nameDp()) + ribbonH;', inset)
         ptop = OVERLAY[OVERLAY.index('private static int pictureTop'):][:200]
         self.assertIn('(ribbonShown() ? dp(activity, TOOLS_DP) : 0)', ptop)
