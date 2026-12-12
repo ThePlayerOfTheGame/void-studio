@@ -33,7 +33,6 @@ needed.
 <p align="center">
   <img src="docs/images/home.png" width="270" alt="Void Studio's home screen on a phone: the Void Studio mark, 'Ready to create · v0.749', the Open Studio button, and the Desktop mode, Terminal and Repair Void links">
   &nbsp;&nbsp;
-  <img src="docs/images/handoff.gif" width="270" alt="Opening Studio: the mark hops to the middle of the screen, swivels and punches through its ring into Studio's start page">
 </p>
 
 <p align="center">
