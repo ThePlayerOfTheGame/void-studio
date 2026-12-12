@@ -105,7 +105,7 @@ public class HomeActivity extends Activity {
             setFraction(pendingFraction);
         }
     };
-    private boolean showLog, openedForSignIn;
+    private boolean showLog, openedForSignIn, wasInstalling;
     private String lastActionsKey = "";
 
     @Override
@@ -117,8 +117,10 @@ public class HomeActivity extends Activity {
         MobileOverlay.install();
         StudioAudio.install(this);   // installs set up before Studio had sound
         // A sign-in left over from a killed app process must not disable stray-window cleanup forever.
-        //noinspection ResultOfMethodCallIgnored
-        new File(XServerService.tmpDir(this), "studio-droid-signin").delete();
+        MobileOverlay.syncModeFromPrefs(this);
+        if (!MobileOverlay.isSigningIn())
+            //noinspection ResultOfMethodCallIgnored
+            new File(XServerService.tmpDir(this), "studio-droid-signin").delete();
         StudioTheme.systemBars(this, BG);
 
         box = new LinearLayout(this);
@@ -222,7 +224,9 @@ public class HomeActivity extends Activity {
         actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.VERTICAL);
         actions.setGravity(Gravity.CENTER_HORIZONTAL);
-        LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, -2);
+        int actionsW = Runtime.isTablet(this) ? dp(440) : -1;
+        LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(actionsW, -2);
+        actionsLp.gravity = Gravity.CENTER_HORIZONTAL;
         actionsLp.topMargin = dp(12);
         box.addView(actions, actionsLp);
 
@@ -471,14 +475,28 @@ public class HomeActivity extends Activity {
 
     /** Mobile mode warms Studio while the place picker shows the cached list. */
     private void openMobile() {
-        MobileOverlay.enabled = true;
-        MobileOverlay.uiReady = false;
+        if (!RuntimeService.studioRunning())
+            MobileOverlay.prepareMobileMode(this);
+        else {
+            MobileOverlay.setMobileMode(this, true);
+            MobileOverlay.uiReady = false;
+        }
         MobileOverlay.keepAwake(this, 5 * 60_000);
         // The empty start page creates WebView2 before the user has chosen a place. Avoid that
         // multi-process memory spike on constrained phones (and in offline mode); the selected place starts directly.
         if (!Runtime.lowMemoryDevice(this) && !Runtime.offlineMode(this) && !RuntimeService.studioRunning())
             startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_STUDIO));
         toPlaces(new Intent(this, PlacesActivity.class), null);
+    }
+
+    /** Returns to the running Studio display, or to Places when mobile mode has no active place or sign-in. */
+    private void returnToStudio() {
+        if (MobileOverlay.enabled && !MobileOverlay.isSigningIn() && !MobileOverlay.hasActivePlace()
+                && !RuntimeService.placePending()) {
+            toPlaces(new Intent(this, PlacesActivity.class), null);
+            return;
+        }
+        openDisplay();
     }
 
     private final Runnable tick = new Runnable() {
@@ -528,6 +546,12 @@ public class HomeActivity extends Activity {
         boolean busy = RuntimeService.busy();
         boolean running = RuntimeService.studioRunning();
         boolean installing = running && !installed;
+        if (installing)
+            wasInstalling = true;
+        else if (!busy && !running) {
+            wasInstalling = false;
+            openedForSignIn = false;
+        }
         if (busy || installing)   // the progress is what the user is watching; don't let the screen sleep on it
             MobileOverlay.keepAwake(this, 60_000);
         String setupLog = tail(Runtime.logFile(this, "setup"), 60000);
@@ -538,6 +562,8 @@ public class HomeActivity extends Activity {
         String lastAction = getSharedPreferences("runtime", MODE_PRIVATE)
                 .getString("lastSetupAction", RuntimeService.ACTION_SETUP_RUNTIME);
         boolean withStudio = RuntimeService.ACTION_SETUP.equals(lastAction) || installing;
+        if (busy && withStudio)
+            wasInstalling = true;
         int total = withStudio ? STEPS.length : STEPS.length - 1;
 
         boolean zen = !busy && !installing && !failed && ready && installed;
@@ -602,7 +628,7 @@ public class HomeActivity extends Activity {
             } else if (running) {
                 // Back in the Studio display comes here with Studio still running (MobileOverlay.goHome):
                 // the display is one tap away (or Recents), closing it is a separate, confirmed choice.
-                action("Return to Studio", 0, v -> openDisplay());
+                action("Return to Studio", 0, v -> returnToStudio());
                 secondaryRow(
                         new String[] {"Terminal", "Close Studio", "Repair Void"},
                         new int[] {DIM, DANGER, DIM},
@@ -620,10 +646,14 @@ public class HomeActivity extends Activity {
             }
         }
 
-        // After the install Studio starts for the sign-in: show it.
-        if (installing && studioLog.contains(" installed") && !openedForSignIn) {
+        // After the install Studio starts in mobile sign-in mode (or mobile Places if already signed in).
+        if (wasInstalling && installed && running && !openedForSignIn) {
             openedForSignIn = true;
-            openDisplay();
+            wasInstalling = false;
+            if (MobileOverlay.isSigningIn())
+                openDisplay();
+            else
+                toPlaces(new Intent(this, PlacesActivity.class), null);
         }
 
         detailsToggle.setText(showLog ? "Hide details" : "Show details");

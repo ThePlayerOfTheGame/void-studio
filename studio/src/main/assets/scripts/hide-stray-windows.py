@@ -19,6 +19,7 @@ import threading
 os.environ.setdefault('DISPLAY', ':0')
 X = ctypes.CDLL('libX11.so.6')
 X.XOpenDisplay.restype = ctypes.c_void_p
+X.XCloseDisplay.argtypes = [ctypes.c_void_p]
 X.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
 X.XInternAtom.restype = ctypes.c_ulong
 X.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
@@ -28,6 +29,7 @@ X.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
 X.XFree.argtypes = [ctypes.c_void_p]
 X.XDefaultScreen.argtypes = [ctypes.c_void_p]
 X.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+X.XDisplayWidth.argtypes = X.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
 X.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
     ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint)]
 
@@ -121,6 +123,7 @@ def read_visibility(process):
         visibility_snapshot = (time.monotonic(), values)
 
 WS_CAPTION = 0x00C00000
+WS_MINIMIZE = 0x20000000
 AWAY = '/tmp/studio-droid-away'
 AWAY_WAIT = 2.0
 
@@ -156,9 +159,11 @@ def scan(display, styles=None):
     for gone in [w for w in _caption_cache if w not in live]:
         del _caption_cache[gone]
     studio, strays, areas = [], [], {}
+    lost = []
     observed, visible = visibility_snapshot
     fresh = time.monotonic() - observed < 2
     attrs = Attributes()
+    screen = (X.XDisplayWidth(display, 0), X.XDisplayHeight(display, 0)) if display else (1 << 30, 1 << 30)
     for window in kids:
         is_studio = _studio_cache.get(window)
         if is_studio is False:
@@ -187,29 +192,59 @@ def scan(display, styles=None):
         sliver = attrs.width <= 2 or attrs.height <= 2
         if mapped and (hidden or sliver):
             strays.append(window)  # Windows hides it (or it is a sliver), X still shows it.
+        elif (not mapped and fresh and visible.get(window) is True and not sliver
+              and attrs.x < screen[0] and attrs.y < screen[1]
+              and attrs.x + attrs.width > 0 and attrs.y + attrs.height > 0):
+            lost.append(window)  # Windows shows it on the screen, X does not (see lost_windows).
     # Wine reports the main window as hidden while it is still resizing/painting during startup.
     # Withdrawing it leaves the whole Studio session unmapped, so always keep the largest window.
     if strays and areas:
         main = max(areas, key=areas.get)
         strays = [window for window in strays if window != main]
+    lost_windows[:] = lost
     return studio, strays
 
 
-def watch(display):
+# Studio windows Win32 calls visible, on the X screen, that X has unmapped (filled by scan). A tablet's Explorer +
+# Properties pane window was floated, parked (tool park: SW_HIDE) and shown again by tool combine
+# (SWP_SHOWWINDOW, WS_VISIBLE set), yet stayed unmapped: the side pane was black until the window was mapped by hand
+# (Pixel Tablet emulator, 2026-12-08). Off-screen windows (parked panels) are left alone: Wine keeps those unmapped
+# on purpose.
+lost_windows = []
+
+
+def watch(display, wine=None, stop_event=None):
     runtime = os.environ.get('XDG_RUNTIME_DIR', '/tmp')
     lock = open(os.path.join(runtime, 'roblox-studio-stray-watch.lock'), 'a')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lock.close()
         return 0  # Another watcher already covers every Studio window.
-    wine = sys.argv[sys.argv.index('--watch') + 1:] or ['/opt/soda/bin/wine']
+    if wine is None:
+        wine = sys.argv[sys.argv.index('--watch') + 1:] if '--watch' in sys.argv else []
+    wine = list(wine) or ['/opt/soda/bin/wine']
+    _atoms.clear()
     # A helper that cannot start would otherwise leave only a silent missing window snapshot.
     log = open(os.path.join(runtime, 'studiowin-watch.log'), 'w')
-    process = subprocess.Popen(wine + [STUDIOWIN, 'visibility-watch',
-                                       r'Z:\tmp\studio-droid-screen'],
-                               stdout=subprocess.PIPE, stderr=log, text=True)
-    threading.Thread(target=read_visibility, args=(process,), daemon=True).start()
+    process = None
+
+    def ensure_helper():
+        nonlocal process
+        if process is None:
+            process = subprocess.Popen(wine + [STUDIOWIN, 'visibility-watch',
+                                               r'Z:\tmp\studio-droid-screen'],
+                                       stdout=subprocess.PIPE, stderr=log, text=True)
+            threading.Thread(target=read_visibility, args=(process,), daemon=True).start()
+
+    def pause(seconds):
+        if stop_event is not None:
+            stop_event.wait(seconds)
+        else:
+            time.sleep(seconds)
+
     since = {}  # A window being shown is briefly "hidden" too: wait before acting.
+    lost_since = {}  # Lost windows (scan) by when they were first seen lost.
     # Windows withdrawn here. Studio keeps some dialogs and shows the same window again (Studio Settings): Wine took
     # the window for still mapped, Win32 called it shown, and it never came back on the X screen (the File menu's
     # Studio Settings did nothing a second time, emulator, 2026-11-14). Mapped again once Win32 shows it.
@@ -219,50 +254,72 @@ def watch(display):
     # show again as they are docked and floated: they wait as before.
     shown = set()
     idle_until = time.monotonic() + 180  # Studio takes a while to open its first window.
-    while time.monotonic() < idle_until and process.poll() is None:
-        styles = {}
-        studio, strays = scan(display, styles)
-        now = time.monotonic()
-        if studio:
-            idle_until = now + 60
-        # Studio's sign-in page lives in the main window while Win32 reports it hidden; withdrawing it
-        # would leave the mobile sign-in display black. Leave every window alone during sign-in.
-        if os.path.exists('/tmp/studio-droid-signin'):
-            since = {}
-            time.sleep(0.5)
-            continue
-        observed, visible = visibility_snapshot
-        fresh = now - observed < 2
-        since = {window: since.get(window, now - 1.5 if window in shown else now) for window in strays}
-        dirty = False
-        for window, first in since.items():
-            if now - first >= 1.5:
-                X.XWithdrawWindow(display, window, X.XDefaultScreen(display))
-                dirty = True
-                shown.discard(window)
-                if fresh and visible.get(window) is False:   # (not a sliver, withdrawn whatever Win32 says)
-                    withdrawn.add(window)
-        if fresh:
-            shown = (shown | {w for w in studio if visible.get(w) is True
-                              and (w in shown or captioned(display, w, styles.get(w)))}) & set(studio)
-        withdrawn &= set(studio)
-        if fresh:
-            for window in [w for w in withdrawn if visible.get(w) is True]:
-                X.XMapWindow(display, window)
-                dirty = True
-                withdrawn.discard(window)
-        if dirty:
-            X.XSync(display, 0)
-        time.sleep(AWAY_WAIT if not since and os.path.exists(AWAY) else 0.5)
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-    log.write('helper exited with %s\n' % process.poll())
-    log.close()
+    try:
+        while (stop_event is None or not stop_event.is_set()) and time.monotonic() < idle_until \
+                and (process is None or process.poll() is None):
+            styles = {}
+            studio, strays = scan(display, styles)
+            now = time.monotonic()
+            if studio:
+                idle_until = now + 60
+            # Studio's sign-in page lives in the main window while Win32 reports it hidden; withdrawing it
+            # would leave the mobile sign-in display black. Leave every window alone during sign-in, and
+            # avoid spawning studiowin.exe until sign-in finishes (~100 MB saved on low-RAM phones).
+            if os.path.exists('/tmp/studio-droid-signin'):
+                since = {}
+                pause(0.5)
+                continue
+            ensure_helper()
+            if process.poll() is not None:
+                break
+            observed, visible = visibility_snapshot
+            fresh = now - observed < 2
+            since = {window: since.get(window, now - 1.5 if window in shown else now) for window in strays}
+            dirty = False
+            for window, first in since.items():
+                if now - first >= 1.5:
+                    X.XWithdrawWindow(display, window, X.XDefaultScreen(display))
+                    dirty = True
+                    shown.discard(window)
+                    if fresh and visible.get(window) is False:   # (not a sliver, withdrawn whatever Win32 says)
+                        withdrawn.add(window)
+            if fresh:
+                shown = (shown | {w for w in studio if visible.get(w) is True
+                                  and (w in shown or captioned(display, w, styles.get(w)))}) & set(studio)
+            withdrawn &= set(studio)
+            if fresh:
+                for window in [w for w in withdrawn if visible.get(w) is True]:
+                    X.XMapWindow(display, window)
+                    dirty = True
+                    withdrawn.discard(window)
+            # Lost windows (scan): mapped again once Win32 has called them visible for 1.5 s (Wine maps a window it shows
+            # itself well within that), unless minimized (Wine unmaps an iconic window, and IsWindowVisible stays true).
+            lost_since = {window: lost_since.get(window, now) for window in lost_windows if window not in withdrawn}
+            for window, first in list(lost_since.items()):
+                if now - first < 1.5:
+                    continue
+                del lost_since[window]
+                style = prop(display, window, b'_WINE_HWND_STYLE')
+                if style and not style[0] & WS_MINIMIZE:
+                    X.XMapWindow(display, window)
+                    dirty = True
+                    log.write('mapped lost window %#x\n' % window)
+                    log.flush()
+            if dirty:
+                X.XSync(display, 0)
+            pause(AWAY_WAIT if not since and os.path.exists(AWAY) else 0.5)
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            log.write('helper exited with %s\n' % process.poll())
+        log.close()
+        lock.close()
     return 0
 
 
@@ -272,25 +329,28 @@ def main():
     if not display.value:
         print('Cannot open the X display (set DISPLAY and XAUTHORITY).', file=sys.stderr)
         return 1
-    if '--watch' in sys.argv[1:]:
-        return watch(display)
-    wine = [arg for arg in sys.argv[1:] if arg != '-n'] or ['/opt/soda/bin/wine']
-    result = subprocess.run(wine + [STUDIOWIN, 'visibility'],
-                            stdout=subprocess.PIPE, text=True, timeout=10, check=True)
-    # Reuse the stream reader for one complete authoritative snapshot.
-    import io
-    class Snapshot:
-        stdout = io.StringIO(result.stdout)
-    read_visibility(Snapshot())
-    strays = scan(display)[1]
-    for window in strays:
-        print(('Stray ' if dry else 'Withdrew ') + hex(window) + ' style=' + str(prop(display, window, b'_WINE_HWND_STYLE')), flush=True)
-        if not dry:
-            X.XWithdrawWindow(display, window, X.XDefaultScreen(display))
-    X.XSync(display, 0)
-    if not strays:
-        print('No stray windows.')
-    return 0
+    try:
+        if '--watch' in sys.argv[1:]:
+            return watch(display)
+        wine = [arg for arg in sys.argv[1:] if arg != '-n'] or ['/opt/soda/bin/wine']
+        result = subprocess.run(wine + [STUDIOWIN, 'visibility'],
+                                stdout=subprocess.PIPE, text=True, timeout=10, check=True)
+        # Reuse the stream reader for one complete authoritative snapshot.
+        import io
+        class Snapshot:
+            stdout = io.StringIO(result.stdout)
+        read_visibility(Snapshot())
+        strays = scan(display)[1]
+        for window in strays:
+            print(('Stray ' if dry else 'Withdrew ') + hex(window) + ' style=' + str(prop(display, window, b'_WINE_HWND_STYLE')), flush=True)
+            if not dry:
+                X.XWithdrawWindow(display, window, X.XDefaultScreen(display))
+        X.XSync(display, 0)
+        if not strays:
+            print('No stray windows.')
+        return 0
+    finally:
+        X.XCloseDisplay(display)
 
 
 if __name__ == '__main__':

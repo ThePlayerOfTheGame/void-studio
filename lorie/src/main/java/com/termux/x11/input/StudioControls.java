@@ -448,7 +448,8 @@ public final class StudioControls {
         // Roblox's default: 66 units in from the screen's left edge and 56 up from its bottom, wherever the
         // stick region is (the editor's pad is smaller than the game's). Without a screen size, the region's.
         float bottom = screenHeight > 0 ? screenHeight : stick.y + stick.h;
-        return new float[] {66 * unit, bottom - 56 * unit, 74 * unit, 36 * unit};
+        float left = stick.x > 40 ? stick.x : 0;
+        return new float[] {left + 66 * unit, bottom - 56 * unit, 74 * unit, 36 * unit};
     }
 
     public boolean jumpDown() {

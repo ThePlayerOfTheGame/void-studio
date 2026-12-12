@@ -1,5 +1,7 @@
 package player.studiodroid.runtime;
 
+import player.studiodroid.overlay.MobileOverlay;
+
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
@@ -34,7 +36,7 @@ public final class StudioAudio {
     private static final int BUFFER = RATE * FRAME / 5, PREFILL = RATE * FRAME / 16;   // 200 ms, 62 ms
 
     /** Silence this long pauses the track (samples within SILENT_LEVEL of 0 count as silence: dither). */
-    private static final int SILENCE_MS = 1500, SILENT_LEVEL = 4;
+    private static final int SILENCE_MS = 1500, SILENCE_RELEASE_MS = 10000, SILENT_LEVEL = 4;
 
     private static Thread player, installer;
     /** The app is off the screen (StudioIdle "idle 2"): no reader, no track. */
@@ -101,6 +103,19 @@ public final class StudioAudio {
         installer.start();
     }
 
+    private static AudioTrack createTrack() {
+        int min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        return new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                .setBufferSizeInBytes(Math.max(min * 2, BUFFER))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+    }
+
     private static void play(Context ctx) {
         // Audio priority: at the default one, a busy phone (Studio loading, FEX compiling) left the track to run dry.
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
@@ -117,6 +132,12 @@ public final class StudioAudio {
                 }
             }
             if (!RuntimeService.studioRunning()) break;
+            boolean lowMem = Runtime.memorySaver(ctx);
+            if ((Runtime.veryLowMemoryDevice(ctx) && MobileOverlay.isSigningIn())
+                    || (lowMem && (MobileOverlay.isSigningIn() || (MobileOverlay.enabled && !MobileOverlay.uiReady)))) {
+                sleep(2000);
+                continue;
+            }
             Process reader = null;
             AudioTrack track = null;
             try {
@@ -127,21 +148,21 @@ public final class StudioAudio {
                         .redirectError(Runtime.logFile(ctx, "audio")).start();
                 reading = reader;
                 if (away) throw new IOException("the app went off the screen");
-                int min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-                track = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                        .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                        .setBufferSizeInBytes(Math.max(min * 2, BUFFER))
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .build();
+                // On SD_LOW_MEMORY=2 (memorySaver), defer AudioTrack allocation until non-silent audio arrives
+                // and run at background priority while silent so idle edit mode doesn't hold AudioFlinger open.
+                boolean highPrio = !lowMem;
+                if (lowMem) {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                } else {
+                    track = createTrack();
+                }
                 long written = 0, quiet = 0;
                 boolean playing = false;
                 final long silenceBytes = (long) RATE * FRAME * SILENCE_MS / 1000;
+                final long releaseBytes = (long) RATE * FRAME * SILENCE_RELEASE_MS / 1000;
                 InputStream in = reader.getInputStream();
-                byte[] buf = new byte[RATE * FRAME / 100 + FRAME];   // 10 ms, and room to finish a split frame
+                // Larger 50 ms read chunks on memorySaver cut Java/PRoot pipe wakeups by 5x.
+                byte[] buf = new byte[RATE * FRAME / (lowMem ? 20 : 100) + FRAME];
                 int n, rest = 0;
                 while ((n = in.read(buf, rest, buf.length - rest)) > 0) {
                     int total = rest + n;
@@ -163,18 +184,37 @@ public final class StudioAudio {
                     }
                     // A long silence: the track is paused and emptied, the PCM still read (and dropped) until sound
                     // comes again, which is written and played as at the start (after PREFILL).
-                    quiet = silent(buf, whole) ? quiet + whole : 0;
+                    boolean isSilent = silent(buf, whole);
+                    quiet = isSilent ? quiet + whole : 0;
+                    if (lowMem && track == null && isSilent) {
+                        rest = total - whole;
+                        System.arraycopy(buf, whole, buf, 0, rest);
+                        continue;
+                    }
                     if (quiet >= silenceBytes) {
-                        if (playing) {
+                        if (playing && track != null) {
                             track.pause();
                             track.flush();
                             playing = false;
                             written = 0;
                         }
+                        if (lowMem && track != null && quiet >= releaseBytes) {
+                            track.release();
+                            track = null;
+                        }
+                        if (lowMem && highPrio) {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                            highPrio = false;
+                        }
                         rest = total - whole;
                         System.arraycopy(buf, whole, buf, 0, rest);
                         continue;
                     }
+                    if (!highPrio) {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+                        highPrio = true;
+                    }
+                    if (track == null) track = createTrack();
                     for (int offset = 0; offset < whole;) {
                         int wrote = track.write(buf, offset, whole - offset);
                         if (wrote <= 0) throw new IOException("AudioTrack write failed: " + wrote);

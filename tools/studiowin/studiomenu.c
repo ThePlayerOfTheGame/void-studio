@@ -284,6 +284,11 @@ static const void *qtn_manager_meta;
 static const void *qtn_document_meta, *qt_list_null, *qt_object_meta;
 typedef const char *(*ClassNameFn)(const void *);             /* QMetaObject::className() const */
 static ClassNameFn qt_class_name;
+typedef struct { double x, y; } QPointF;
+typedef void (*MouseEventCtorFn)(void *, int, const QPointF *, const QPointF *, const QPointF *, int, int, int);
+typedef void (*MouseEventDtorFn)(void *);
+static MouseEventCtorFn qt_mouse_ctor;
+static MouseEventDtorFn qt_mouse_dtor;
 
 /* QAccessibleInterface's virtual functions (Qt 5.15, MSVC x64: the destructor is slot 0). Members that
  * return a class return it through a hidden pointer passed after this. */
@@ -1156,7 +1161,7 @@ static void *panel_by_name(const char *spec, int prefer_docked)
 }
 
 /* A panel's widget rectangle on screen (Qt's accessibility), and whether it is shown at all. */
-static int panel_rect(void *panel, int r[4])
+static int panel_bounds(void *panel, int r[4])
 {
     void *w = qtn_widget_of ? qtn_widget(panel) : NULL;
     void *wi = w ? qt_query(w) : NULL;
@@ -1165,7 +1170,30 @@ static int panel_rect(void *panel, int r[4])
     VCALL(wi, V_RECT, RectFn)(wi, r);
     r[2] = r[2] - r[0] + 1;
     r[3] = r[3] - r[1] + 1;
-    return r[2] > 100 && r[3] > 100;
+    return r[2] > 100 && r[3] > 0;
+}
+
+static int panel_rect(void *panel, int r[4])
+{
+    return panel_bounds(panel, r) && r[3] > 100;
+}
+
+/* A splitter can leave either child shorter than 100 px (91 px on rotation).
+   Validate height on the complete window. The children must still be visible. */
+static int stacked_bounds(void *upper, void *lower, int a[4], int b[4])
+{
+    return panel_bounds(upper, a) && panel_bounds(lower, b)
+        && b[1] >= a[1] && b[1] + b[3] - a[1] > 100;
+}
+
+static void emit_stack(const int a[4], const int b[4])
+{
+    int left = a[0] < b[0] ? a[0] : b[0], up = a[1] < b[1] ? a[1] : b[1];
+    int right = a[0] + a[2] > b[0] + b[2] ? a[0] + a[2] : b[0] + b[2];
+    int down = a[1] + a[3] > b[1] + b[3] ? a[1] + a[3] : b[1] + b[3];
+    emit("{\"ok\":true,\"combined\":true,\"rect\":[%d,%d,%d,%d],\"top\":[%d,%d,%d,%d],"
+             "\"bottom\":[%d,%d,%d,%d]}\n", left, up, right - left, down - up,
+             a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
 }
 
 /* Whether WIDGET is ANCESTOR or inside it. */
@@ -1385,11 +1413,25 @@ static void monitor_power(int on)
     if (monitor_sent) monitor_off = !on;
 }
 
+static int is_glow_window(HWND hwnd)
+{
+    char cls[32];
+    return hwnd && GetClassNameA(hwnd, cls, sizeof(cls)) > 0 && !strcmp(cls, "QtitanTitleBarGlowWindow");
+}
+
 static BOOL CALLBACK hide_menu_window(HWND hwnd, LPARAM unused)
 {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == GetCurrentProcessId() && hwnd != main_window && IsWindowVisible(hwnd)) hide_if_menu(hwnd);
+    if (pid == GetCurrentProcessId() && hwnd != main_window && IsWindowVisible(hwnd)) {
+        if (is_glow_window(hwnd)) {
+            RECT r;
+            if (GetWindowRect(hwnd, &r) && r.left > OFF_SCREEN / 2)
+                SetWindowPos(hwnd, NULL, OFF_SCREEN, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return TRUE;
+        }
+        hide_if_menu(hwnd);
+    }
     return TRUE;
 }
 
@@ -1578,9 +1620,29 @@ static void CALLBACK popup_tick(HWND unused, UINT msg, UINT_PTR id, DWORD time)
     if (widget) qt_widget_move(widget, popup_at);
 }
 
+/* While switching Studio's theme via SettingsDialog, keep RobloxSettingsDialog parked off-screen
+   (AUDIENCE_AWAY_X) before it ever paints a frame so fill.py never crops to it and the user never sees it flash. */
+static DWORD silent_settings_until;
+
+static int is_silent_settings(HWND hwnd)
+{
+    if (!silent_settings_until || (int)(silent_settings_until - GetTickCount()) <= 0) return 0;
+    if (!hwnd || !qt_find || !qt_class_name) return 0;
+    void *w = qt_find((uintptr_t)hwnd);
+    if (!w) return 0;
+    const void *meta = ((const void *(*)(const void *))((*(void ***)w)[0]))(w);
+    return meta && !strcmp(qt_class_name(meta), "SettingsDialog::RobloxSettingsDialog");
+}
+
 static void studio_widget_move(void *widget, const int *at)
 {
     const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
+    if (silent_settings_until && (int)(silent_settings_until - GetTickCount()) > 0 && meta && qt_class_name
+            && !strcmp(qt_class_name(meta), "SettingsDialog::RobloxSettingsDialog")) {
+        int away[2] = {5600, at ? at[1] : 0};
+        qt_widget_move(widget, away);
+        return;
+    }
     int frame[4];
     LONG x, y;
     /* (Only as its own window: in another one, its point is in that window, and winId would make it a native one.) */
@@ -1838,13 +1900,32 @@ static int manage_audience(HWND hwnd)
 static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
 {
     CWPSTRUCT *m = (CWPSTRUCT *)lp;
-    if (code == HC_ACTION && hide_menus && m->message == WM_WINDOWPOSCHANGING) {
+    /* Park Qtitan's 4 px drop-shadow windows (WS_EX_LAYERED) off-screen unconditionally (even on
+       SWP_NOMOVE / initial CreateWindowEx(WS_VISIBLE)) so no black halo ever paints on non-composited X11. */
+    if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGING && is_glow_window(m->hwnd)) {
         WINDOWPOS *p = (WINDOWPOS *)m->lParam;
+        if (p) {
+            RECT r;
+            int on_screen = !(p->flags & SWP_NOMOVE) ? (p->x > OFF_SCREEN / 2)
+                    : (GetWindowRect(m->hwnd, &r) && r.left > OFF_SCREEN / 2);
+            if (on_screen) {
+                p->x = OFF_SCREEN;
+                p->flags &= ~SWP_NOMOVE;
+                p->flags |= SWP_NOACTIVATE;
+            }
+        }
+        return CallNextHookEx(window_pre_hook, code, wp, lp);
+    }
+    if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGING) {
+        WINDOWPOS *p = (WINDOWPOS *)m->lParam;
+        int silent = is_silent_settings(m->hwnd);
+        int audience = !silent && hide_menus && manage_audience(m->hwnd);
         /* (Every move that would bring it on screen, not only its show: Qt centres it on Studio right after.) */
         if (p && (!(p->flags & SWP_NOMOVE) || (p->flags & SWP_SHOWWINDOW)) && m->hwnd != main_window
-                && manage_audience(m->hwnd)) {
+                && (audience || silent)) {
             RECT r;
-            audience_window = m->hwnd;
+            if (audience) audience_window = m->hwnd;
+            else p->flags |= SWP_NOACTIVATE;
             if (!(p->flags & SWP_NOMOVE)) {
                 if (!IS_AWAY(p->x)) p->x = AUDIENCE_AWAY_X;
             } else if (GetWindowRect(m->hwnd, &r) && !IS_AWAY(r.left)) {
@@ -1881,14 +1962,25 @@ static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
 {
     CWPRETSTRUCT *m = (CWPRETSTRUCT *)lp;
-    /* (Qt gives the window its title after showing it: caught as the title is set, or as it is shown.) */
-    if (code == HC_ACTION && hide_menus && m->hwnd != main_window
-            && (m->message == WM_SETTEXT || m->message == WM_WINDOWPOSCHANGED)
-            && manage_audience(m->hwnd)) {
+    if (code == HC_ACTION && m->hwnd != main_window
+            && (m->message == WM_SHOWWINDOW || m->message == WM_WINDOWPOSCHANGED)
+            && is_glow_window(m->hwnd)) {
         RECT r;
-        audience_window = m->hwnd;
-        if (GetWindowRect(m->hwnd, &r) && !IS_AWAY(r.left))
-            SetWindowPos(m->hwnd, NULL, AUDIENCE_AWAY_X, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (GetWindowRect(m->hwnd, &r) && r.left > OFF_SCREEN / 2)
+            SetWindowPos(m->hwnd, NULL, OFF_SCREEN, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        return CallNextHookEx(window_hook, code, wp, lp);
+    }
+    /* (Qt gives the window its title after showing it: caught as the title is set, or as it is shown.) */
+    if (code == HC_ACTION && m->hwnd != main_window
+            && (m->message == WM_SETTEXT || m->message == WM_WINDOWPOSCHANGED || m->message == WM_SHOWWINDOW)) {
+        int silent = is_silent_settings(m->hwnd);
+        int audience = !silent && hide_menus && manage_audience(m->hwnd);
+        if (audience || silent) {
+            RECT r;
+            if (audience) audience_window = m->hwnd;
+            if (GetWindowRect(m->hwnd, &r) && !IS_AWAY(r.left))
+                SetWindowPos(m->hwnd, NULL, AUDIENCE_AWAY_X, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
     if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGED && fit_area[2] > 0 && frameless_popup(m->hwnd)
             && !(((WINDOWPOS *)m->lParam)->flags & SWP_HIDEWINDOW)) {
@@ -2367,19 +2459,78 @@ typedef LONG (*VkUnixDispatchFn)(uint64_t handle, unsigned int code, void *args)
 static VkUnixDispatchFn orig_vk_dispatcher;
 static CRITICAL_SECTION lvp_queue_cs;
 static uint64_t lvp_lock_bits[64];   /* bitset for unix call codes 0..4095 */
-static volatile LONG lvp_sync_hits;
+static unsigned int lvp_code_props1 = ~0u, lvp_code_props2 = ~0u, lvp_code_props2khr = ~0u;
+static unsigned int lvp_code_create_swapchain = ~0u;
+static int lvp_spoof_gpu;
+static volatile LONG lvp_sync_hits, lvp_spoof_hits, lvp_swapchain_clamps;
 static int lvp_sync_done, lvp_sync_hooked, lvp_sync_codes;
+
+static int lvp_spoof_gpu_needed(void)
+{
+    char buf[16] = "";
+    DWORD n = GetEnvironmentVariableA("SD_LVP_SPOOF_GPU", buf, sizeof buf);
+    return n > 0 && n < sizeof buf && buf[0] == '1';
+}
+
+static void lvp_spoof_props(uint8_t *props)
+{
+    if (!props) return;
+    uint32_t *vendor = (uint32_t *)(props + 8);
+    uint32_t *device = (uint32_t *)(props + 12);
+    uint32_t *dtype  = (uint32_t *)(props + 16);
+    char *name = (char *)(props + 20);
+    if (*dtype == 4u || *vendor == 0x10005u || strstr(name, "llvmpipe") != NULL) {
+        *dtype = 1u;          /* VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU */
+        *vendor = 0x8086u;    /* Intel integrated */
+        *device = 0x5917u;
+        lstrcpynA(name, "Mesa Vulkan GPU", 256);
+        InterlockedIncrement(&lvp_spoof_hits);
+    }
+}
 
 static LONG lvp_sync_dispatcher(uint64_t handle, unsigned int code, void *args)
 {
+    /* On SD_LOW_MEMORY=2 + lavapipe (lvp_spoof_gpu), Studio creates 13+ Vulkan swapchains for its
+       viewport and dock/dialog widgets, all requesting 3 images (triple-buffered). Clamping minImageCount
+       to 2 saves ~33% of swapchain framebuffer RAM/zram; fall back to the original create info if the
+       driver rejects it. */
+    if (lvp_spoof_gpu && code == lvp_code_create_swapchain && args) {
+        const uint8_t *orig_ci = *(const uint8_t **)((uint8_t *)args + 8);
+        if (orig_ci && *(const uint32_t *)orig_ci == 1000001000u) {
+            uint32_t min_imgs = *(const uint32_t *)(orig_ci + 32);
+            if (min_imgs >= 3u && min_imgs <= 8u) {
+                uint8_t copy[104];
+                memcpy(copy, orig_ci, sizeof copy);
+                *(uint32_t *)(copy + 32) = 2u;
+                *(const void **)((uint8_t *)args + 8) = copy;
+                LONG st = orig_vk_dispatcher(handle, code, args);
+                *(const void **)((uint8_t *)args + 8) = orig_ci;
+                if (st == 0 && *(int32_t *)((uint8_t *)args + 32) == 0) {
+                    InterlockedIncrement(&lvp_swapchain_clamps);
+                    return st;
+                }
+            }
+        }
+    }
+    LONG status;
     if (code < 4096 && (lvp_lock_bits[code >> 6] & (1ULL << (code & 63)))) {
         EnterCriticalSection(&lvp_queue_cs);
         InterlockedIncrement(&lvp_sync_hits);
-        LONG status = orig_vk_dispatcher(handle, code, args);
+        status = orig_vk_dispatcher(handle, code, args);
         LeaveCriticalSection(&lvp_queue_cs);
-        return status;
+    } else {
+        status = orig_vk_dispatcher(handle, code, args);
     }
-    return orig_vk_dispatcher(handle, code, args);
+    if (lvp_spoof_gpu && args) {
+        if (code == lvp_code_props1) {
+            lvp_spoof_props(*(uint8_t **)((uint8_t *)args + 8));
+        } else if (code == lvp_code_props2 || code == lvp_code_props2khr) {
+            uint8_t *props2 = *(uint8_t **)((uint8_t *)args + 8);
+            if (props2 && *(uint32_t *)(props2 + 0) == 1000059001u)
+                lvp_spoof_props(props2 + 16);
+        }
+    }
+    return status;
 }
 
 static int lvp_sync_needed(void)
@@ -2423,7 +2574,9 @@ static int lvp_sync_install(void)
 {
     if (lvp_sync_done) return lvp_sync_hooked;
     if (!lvp_sync_needed()) { lvp_sync_done = 1; return 0; }
+    int want_spoof = lvp_spoof_gpu_needed();
     HMODULE vk = GetModuleHandleW(L"winevulkan.dll");
+    if (!vk && want_spoof) vk = LoadLibraryW(L"winevulkan.dll");
     if (!vk) return 0;   /* retry lazily once DXVK loads winevulkan.dll */
     static const char *const targets[] = {
         "vkQueueSubmit", "vkQueueSubmit2", "vkQueuePresentKHR", "vkQueueWaitIdle", "vkDeviceWaitIdle",
@@ -2433,6 +2586,9 @@ static int lvp_sync_install(void)
     uint64_t bits[64] = {0};
     int count = 0, got_submit = 0, got_reset = 0;
     for (size_t i = 0; i < sizeof targets / sizeof *targets; i++) {
+        /* Under native Vulkan (SD_LVP_SPOOF_GPU=1), vkQueuePresentKHR calls Win32 WSI on Qt's HWND;
+           holding lvp_queue_cs across it can AB-BA deadlock with MainThread. Keep it locked for DXVK. */
+        if (want_spoof && i == 2) continue;
         const unsigned char *fn = (const unsigned char *)(void *)GetProcAddress(vk, targets[i]);
         void **slot = NULL;
         unsigned int code = 0;
@@ -2448,6 +2604,27 @@ static int lvp_sync_install(void)
         if (common_slot && !*common_slot) return 0;   /* dispatcher not populated yet */
         lvp_sync_done = 1;
         return 0;
+    }
+    if (want_spoof) {
+        static const char *const prop_names[3] = {
+            "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR"
+        };
+        unsigned int *prop_out[3] = { &lvp_code_props1, &lvp_code_props2, &lvp_code_props2khr };
+        for (int i = 0; i < 3; i++) {
+            const unsigned char *fn = (const unsigned char *)(void *)GetProcAddress(vk, prop_names[i]);
+            void **slot = NULL;
+            unsigned int code = 0;
+            if (fn && parse_vk_thunk(fn, &slot, &code) && slot == common_slot)
+                *prop_out[i] = code;
+        }
+        {
+            const unsigned char *fn = (const unsigned char *)(void *)GetProcAddress(vk, "vkCreateSwapchainKHR");
+            void **slot = NULL;
+            unsigned int code = 0;
+            if (fn && parse_vk_thunk(fn, &slot, &code) && slot == common_slot)
+                lvp_code_create_swapchain = code;
+        }
+        lvp_spoof_gpu = (lvp_code_props1 != ~0u || lvp_code_props2 != ~0u);
     }
     InitializeCriticalSection(&lvp_queue_cs);
     memcpy(lvp_lock_bits, bits, sizeof lvp_lock_bits);
@@ -2468,7 +2645,8 @@ static int lvp_sync_install(void)
 static int needs_windows(const char *cmd)
 {
     static const char *const without[] = {"idle ", "framecap ", "imfocus", "scrollby ", "moveto ", "closewin ",
-                                          "assistsize ", "popupat ", "tabfit ", "modeless ", "qchecked ", "hide 0", "wheel "};
+                                          "assistsize ", "popupat ", "tabfit ", "modeless ", "qchecked ", "hide 0",
+                                          "wheel ", "settheme "};
     if (!strncmp(cmd, "hide 1", 6) && hide_menus) return 0;   /* already on: nothing to look for */
     for (size_t i = 0; i < sizeof without / sizeof *without; i++)
         if (!strncmp(cmd, without[i], strlen(without[i]))) return 0;
@@ -2897,12 +3075,24 @@ static void run(const char *cmd)
              tool bar H NAME         its own title bar at least H pixels tall, its text larger to match (dragged
                                      with a finger); dragged, it no longer docks into the main window
            NAME is the caption's start: Properties is "Properties - Part "Baseplate"" with a selection. */
-        char op[8] = {0}, name[128] = {0}, lower_name[128] = {0};
+        char op[12] = {0}, name[128] = {0}, lower_name[128] = {0};
         int x = 0, y = 0, w = 0, h = 0, n = 0, lazy = 0;
         int fresh = !strncmp(cmd + 5, "float ", 6);   /* a plugin's panel: Studio closes it with the plugin */
         if (!strncmp(cmd + 5, "show ", 5) || fresh) {
             n = sscanf(cmd + (fresh ? 11 : 10), "%d %d %d %d %127[^\n]", &x, &y, &w, &h, name) == 5;
             strcpy(op, "show");
+        } else if (!strncmp(cmd + 5, "splitpos ", 9)) {
+            /* tool splitpos Y TOP|BOTTOM: move the Qtitan::DockPanelSplitter between TOP and BOTTOM
+               directly to screen coordinate Y via Qt events (deterministic, no Wine/X11 hover races). */
+            n = sscanf(cmd + 14, "%d %127[^\n]", &y, name) == 2;
+            char *bar = n ? strchr(name, '|') : NULL;
+            if (bar) {
+                *bar = 0;
+                snprintf(lower_name, sizeof lower_name, "%s", bar + 1);
+            } else {
+                n = 0;
+            }
+            strcpy(op, "splitpos");
         } else if (!strncmp(cmd + 5, "bar ", 4)) {
             n = sscanf(cmd + 9, "%d %127[^\n]", &h, name) == 2;
             strcpy(op, "bar");
@@ -3039,9 +3229,9 @@ static void run(const char *cmd)
             HWND placed = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
             if (placed && top_slot >= 0 && frame_off[top_slot].x > -10000)
                 SetWindowPos(placed, HWND_TOP, x + frame_off[top_slot].x, y + frame_off[top_slot].y, 0, 0,
-                             SWP_NOSIZE | SWP_NOACTIVATE);
+                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             else if (placed)
-                SetWindowPos(placed, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(placed, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             /* BOTTOM's title bar ("Properties - Part ...", its x) put away BEFORE repainting: the app's thin handle
                over the splitter is what moves and separates them, and hiding after RedrawWindow briefly painted a
                stale duplicate Filter Properties bar on the first frame. */
@@ -3053,16 +3243,102 @@ static void run(const char *cmd)
             if (combined) RedrawWindow(combined, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             /* What the app shows: from TOP's panel down to BOTTOM's (the splitter between them included). */
             int a[4], b[4];
-            int both = top && qtn_top_window(lower) == top && panel_rect(panel, a) && panel_rect(lower, b);
-            int left = a[0] < b[0] ? a[0] : b[0], up = a[1] < b[1] ? a[1] : b[1];
-            int right = a[0] + a[2] > b[0] + b[2] ? a[0] + a[2] : b[0] + b[2];
-            int down = a[1] + a[3] > b[1] + b[3] ? a[1] + a[3] : b[1] + b[3];
-            if (both)   /* (and each panel's: the splitter is between TOP's bottom and BOTTOM's top) */
-                emit("{\"ok\":true,\"combined\":true,\"rect\":[%d,%d,%d,%d],\"top\":[%d,%d,%d,%d],"
-                     "\"bottom\":[%d,%d,%d,%d]}\n", left, up, right - left, down - up,
-                     a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
-            else
-                emit("{\"ok\":false,\"combined\":%s}\n", top && qtn_top_window(lower) == top ? "true" : "false");
+            int combined_pair = top && qtn_top_window(lower) == top;
+            if (!combined_pair || !stacked_bounds(panel, lower, a, b)) {
+                emit("{\"ok\":false,\"combined\":%s}\n", combined_pair ? "true" : "false");
+                return;
+            }
+            emit_stack(a, b);
+            return;
+        } else if (!strcmp(op, "splitpos")) {
+            void *lower = NULL;
+            for (int i = 0; i < count && !lower; i++)
+                if (panels[i] != panel && caption_starts(panels[i], lower_name)) lower = panels[i];
+            void *top = panel ? qtn_top_window(panel) : NULL;
+            int a[4], b[4];
+            if (!lower || !top || qtn_top_window(lower) != top || !stacked_bounds(panel, lower, a, b)
+                    || !qt_find_children || !qt_widget_meta || !qt_null_string || !qt_class_name
+                    || !qt_mouse_ctor || !qt_mouse_dtor || !im_send_event) {
+                emit("{\"ok\":false}\n");
+                return;
+            }
+            /* Find the visible horizontal Qtitan::DockPanelSplitter widget between TOP and BOTTOM. */
+            int gap_y = (a[1] + a[3] + b[1]) / 2;
+            const void *any = qt_null_string;
+            ListData *list = (ListData *)qt_list_null;
+            qt_find_children(top, &any, qt_widget_meta, &list, 1 /* Qt::FindChildrenRecursively */);
+            void *splitter = NULL;
+            int sr[4] = {0}, best_dist = 100000;
+            for (int k = list->begin; k < list->end; k++) {
+                void *cw = list->array[k];
+                const void *meta = (*(const void *(*)(const void *))(*(void ***)cw)[0])(cw);
+                const char *cname = meta ? qt_class_name(meta) : NULL;
+                if (!cname || strcmp(cname, "Qtitan::DockPanelSplitter")) continue;
+                void *ci = qt_query(cw);
+                if (!ci) continue;
+                int cr[4] = {0};
+                VCALL(ci, V_RECT, RectFn)(ci, cr);
+                int cw_w = cr[2] - cr[0] + 1, cw_h = cr[3] - cr[1] + 1;
+                if (cw_w <= 40 || cw_h <= 0 || cw_h > cw_w) continue;
+                int cy = (cr[1] + cr[3]) / 2;
+                int dist = cy > gap_y ? cy - gap_y : gap_y - cy;
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    splitter = cw;
+                    memcpy(sr, cr, sizeof sr);
+                }
+            }
+            list_release(list);
+            if (!splitter || best_dist > 40) {
+                emit("{\"ok\":false,\"splitter\":false}\n");
+                return;
+            }
+            int wr[4] = {0};
+            if (qt_frame_geometry) qt_frame_geometry(top, wr);
+            int min_y = a[1] + 44, max_y = b[1] + b[3] - 44;
+            int ty = y < min_y ? min_y : (y > max_y ? max_y : y);
+            double sx = (sr[0] + sr[2]) * 0.5, sy = (sr[1] + sr[3]) * 0.5;
+            double wx = wr[0], wy = wr[1];
+            POINT old_pt = {0, 0};
+            BOOL had_pt = GetCursorPos(&old_pt);
+            unsigned char ev[256] __attribute__((aligned(16)));
+            QPointF lp0 = { sx - sr[0], sy - sr[1] };
+            QPointF wp0 = { sx - wx, sy - wy };
+            QPointF gp0 = { sx, sy };
+            SetCursorPos((int)sx, (int)sy);
+            memset(ev, 0, sizeof ev);
+            qt_mouse_ctor(ev, 2 /* MouseButtonPress */, &lp0, &wp0, &gp0, 1 /* Left */, 1 /* Left */, 0);
+            im_send_event(splitter, ev);
+            qt_mouse_dtor(ev);
+            /* Move in 3 steps to ensure Qtitan's drag handler processes motion cleanly. */
+            for (int step = 1; step <= 3; step++) {
+                double my = sy + (ty - sy) * (step / 3.0);
+                QPointF lp = { sx - sr[0], my - sr[1] };
+                QPointF wp = { sx - wx, my - wy };
+                QPointF gp = { sx, my };
+                SetCursorPos((int)sx, (int)my);
+                memset(ev, 0, sizeof ev);
+                qt_mouse_ctor(ev, 5 /* MouseMove */, &lp, &wp, &gp, 0 /* NoButton */, 1 /* Left */, 0);
+                im_send_event(splitter, ev);
+                qt_mouse_dtor(ev);
+            }
+            QPointF lp1 = { sx - sr[0], (double)ty - sr[1] };
+            QPointF wp1 = { sx - wx, (double)ty - wy };
+            QPointF gp1 = { sx, (double)ty };
+            memset(ev, 0, sizeof ev);
+            qt_mouse_ctor(ev, 3 /* MouseButtonRelease */, &lp1, &wp1, &gp1, 1 /* Left */, 0 /* NoButton */, 0);
+            im_send_event(splitter, ev);
+            qt_mouse_dtor(ev);
+            if (had_pt) SetCursorPos(old_pt.x, old_pt.y);
+            void *lower_bar = qtn_title_bar ? qtn_title_bar(lower) : NULL;
+            if (lower_bar && qt_hide) qt_hide(lower_bar);
+            HWND combined = qt_win_id ? (HWND)qt_win_id(top) : NULL;
+            if (combined) RedrawWindow(combined, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            if (!stacked_bounds(panel, lower, a, b)) {
+                emit("{\"ok\":false,\"combined\":true}\n");
+                return;
+            }
+            emit_stack(a, b);
             return;
         } else if (!strcmp(op, "size")) {
             /* tool size X Y W H NAME: NAME's own window made W x H at X, Y (the app's landscape side pane: tall and
@@ -3081,14 +3357,17 @@ static void run(const char *cmd)
                 int rect[4] = {x, y, x + w - 1, y + h - 1};
                 qt_set_geometry(top, rect);
                 HWND placed = qt_win_id ? (HWND)qt_win_id(top) : NULL;
+                RECT cur;
                 if (placed && slot >= 0 && frame_off[slot].x > -10000)
                     SetWindowPos(placed, HWND_TOP, x + frame_off[slot].x, y + frame_off[slot].y, 0, 0,
-                                 SWP_NOSIZE | SWP_NOACTIVATE);
+                                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                else if (placed && GetWindowRect(placed, &cur) && (cur.left <= OFF_SCREEN / 2 || cur.left >= AWAY_X - 100))
+                    SetWindowPos(placed, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 if (slot >= 0) made_size[slot][0] = w, made_size[slot][1] = h;
                 if (qt_show) qt_show(top);
                 if (qt_raise) qt_raise(top);
                 if (placed) {
-                    SetWindowPos(placed, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(placed, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                     RedrawWindow(placed, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
                 }
             }
@@ -3183,8 +3462,9 @@ static void run(const char *cmd)
         } else if (!strcmp(op, "font")) {
             /* tool font PX NAME: the panel's text drawn at PX pixels (its own style sheet "* { font-size }"; Qt lays
                its rows out again for it). The same size again does nothing: fill.py repeats it at every park, and
-               each new style sheet re-polishes the whole panel. */
-            ok = h >= 8 && h <= 96 && qt_set_style_sheet && qt_from_utf8;
+               each new style sheet re-polishes the whole panel. For Output, also set QFont pixel size on child
+               widgets because Qt item/log views ignore inherited stylesheet font-size when a QFont is set. */
+            ok = h >= 5 && h <= 96 && qt_set_style_sheet && qt_from_utf8;
             char css[512];
             snprintf(css, sizeof css, "* { font-size: %dpx; }\n", h);
             if (ok && qt_style_sheet) {
@@ -3201,6 +3481,17 @@ static void run(const char *cmd)
                 qt_from_utf8(&str, css, -1);
                 qt_set_style_sheet(widget, &str);
                 qt_string_dtor(&str);
+                if (!strcmp(name, "Output")) {
+                    set_font_pixels(widget, h);
+                    if (qt_find_children && qt_widget_meta && qt_null_string) {
+                        const void *any = qt_null_string;
+                        ListData *list = (ListData *)qt_list_null;
+                        qt_find_children(widget, &any, qt_widget_meta, &list, 1 /* Qt::FindChildrenRecursively */);
+                        for (int k = list->begin; k < list->end; k++)
+                            set_font_pixels(list->array[k], h);
+                        list_release(list);
+                    }
+                }
             }
         } else if (!strcmp(op, "dock")) {
             if (qtn_set_allow_docking) qtn_set_allow_docking(manager, 1);
@@ -3235,15 +3526,15 @@ static void run(const char *cmd)
                 for (int i = 0; i < 8 && slot < 0; i++)
                     if (!painted_panels[i]) painted_panels[slot = i] = panel;
             int sized = slot >= 0 && made_size[slot][0] == w && made_size[slot][1] == h;
-            /* Only its height new (the app's ribbon folded or opened): resized where it is, below, not remade. */
-            int taller = slot >= 0 && painted && !sized && made_size[slot][0] == w && made_size[slot][1] > 100;
+            /* Rotation changes both dimensions. Moving a painted panel without resizing
+               left Assistant at landscape width in its portrait slot. */
+            int resize = slot >= 0 && painted && !sized;
             if (slot >= 0) made_size[slot][0] = w, made_size[slot][1] = h;   /* made (again) for it below if not */
             RECT away;
-            (void)sized;   /* another size is shown as it is (the app fits it); "tool park" remakes it out of sight */
             if (hwnd && painted && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &away)) {
                 /* (Also one already shown: the strip moves when the screen changes size.) */
                 /* Moved away by "tool hide" (or made away by "tool park"): at X, Y (the panel strip), on top. */
-                if (frame_off[slot].x > -10000 && taller && own && qt_set_geometry) {
+                if (frame_off[slot].x > -10000 && resize && own && qt_set_geometry) {
                     int rect[4] = {x, y, x + w - 1, y + h - 1};
                     qt_set_geometry(own, rect);
                     SetWindowPos(hwnd, HWND_TOP, x + frame_off[slot].x, y + frame_off[slot].y, 0, 0,
@@ -3282,6 +3573,10 @@ static void run(const char *cmd)
             ok = top != NULL;
             /* Painted before the answer: the app shows the window once it has it, never its blank first frame. */
             HWND shown_hwnd = top && qt_win_id ? (HWND)qt_win_id(top) : NULL;
+            RECT shown_at;
+            if (shown_hwnd && GetWindowRect(shown_hwnd, &shown_at)
+                    && (shown_at.left <= OFF_SCREEN / 2 || shown_at.left >= AWAY_X - 100))
+                SetWindowPos(shown_hwnd, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if (shown_hwnd) RedrawWindow(shown_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         } else if (!strcmp(op, "park") && app_shown(panel) && hwnd && own && qt_set_geometry && w > 100 && h > 100
                    && panel_slot(panel) >= 0 && frame_off[panel_slot(panel)].x > -10000
@@ -4170,6 +4465,128 @@ static void run(const char *cmd)
             qt_button_click(bp.save_btn);
             emit("{\"ok\":true,\"toggled\":%d}\n", toggled);
         }
+    } else if (!strncmp(cmd, "settheme ", 9)) {
+        /* settheme [close ]Dark|Light | settheme abort: switch Roblox Studio's live UI theme via
+           SettingsDialog::SettingsTreeWidget on the Qt UI thread (no restart needed). With "close", moves the
+           dialog off-screen and closes it after applying. "abort" closes any off-screen SettingsDialog and clears
+           silent interception if retries timed out. */
+        const char *want = cmd + 9;
+        int close_after = 0;
+        int abort_only = !strcmp(want, "abort");
+        if (!abort_only && !strncmp(want, "close ", 6)) {
+            close_after = 1;
+            want += 6;
+        }
+        HMODULE widgets = GetModuleHandleW(L"Qt5Widgets.dll");
+        HMODULE core = GetModuleHandleW(L"Qt5Core.dll");
+        const char *(*cls_name)(const void *) = (const char *(*)(const void *))(void *)GetProcAddress(core, "?className@QMetaObject@@QEBAPEBDXZ");
+        int (*tw_count)(const void *) = (int (*)(const void *))(void *)GetProcAddress(widgets, "?topLevelItemCount@QTreeWidget@@QEBAHXZ");
+        void *(*tw_top)(const void *, int) = (void *(*)(const void *, int))(void *)GetProcAddress(widgets, "?topLevelItem@QTreeWidget@@QEBAPEAVQTreeWidgetItem@@H@Z");
+        int (*ti_ccount)(const void *) = (int (*)(const void *))(void *)GetProcAddress(widgets, "?childCount@QTreeWidgetItem@@QEBAHXZ");
+        void *(*ti_child)(const void *, int) = (void *(*)(const void *, int))(void *)GetProcAddress(widgets, "?child@QTreeWidgetItem@@QEBAPEAV1@H@Z");
+        void *(*ti_text)(const void *, void *, int) = (void *(*)(const void *, void *, int))(void *)GetProcAddress(widgets, "?text@QTreeWidgetItem@@QEBA?AVQString@@H@Z");
+        void (*tw_edit_item)(void *, void *, int) = (void (*)(void *, void *, int))(void *)GetProcAddress(widgets, "?editItem@QTreeWidget@@QEAAXPEAVQTreeWidgetItem@@H@Z");
+        int (*cb_find_text)(const void *, const void *, int) = (int (*)(const void *, const void *, int))(void *)GetProcAddress(widgets, "?findText@QComboBox@@QEBAHAEBVQString@@V?$QFlags@W4MatchFlag@Qt@@@@@Z");
+        void (*cb_set_index)(void *, int) = (void (*)(void *, int))(void *)GetProcAddress(widgets, "?setCurrentIndex@QComboBox@@QEAAXH@Z");
+        void (*cb_act_int)(void *, int) = (void (*)(void *, int))(void *)GetProcAddress(widgets, "?activated@QComboBox@@QEAAXH@Z");
+        void (*cb_act_str)(void *, const void *) = (void (*)(void *, const void *))(void *)GetProcAddress(widgets, "?activated@QComboBox@@QEAAXAEBVQString@@@Z");
+        HWND dlg_hwnd = NULL;
+        void *dlg = NULL;
+        if (cls_name && qt_find) {
+            for (HWND h = GetTopWindow(NULL); h; h = GetWindow(h, GW_HWNDNEXT)) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(h, &pid);
+                if (pid != GetCurrentProcessId() || !IsWindowVisible(h)) continue;
+                void *w = qt_find((uintptr_t)h);
+                if (!w) continue;
+                const void *(*gm)(const void *) = (const void *(*)(const void *))((*(void ***)w)[0]);
+                const void *mo = gm(w);
+                if (mo && !strcmp(cls_name(mo), "SettingsDialog::RobloxSettingsDialog")) {
+                    dlg_hwnd = h;
+                    dlg = w;
+                    if (close_after) SetWindowPos(h, NULL, AUDIENCE_AWAY_X, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    break;
+                }
+            }
+        }
+        int found = dlg != NULL;
+        if (abort_only) {
+            if (dlg_hwnd && IsWindow(dlg_hwnd)) PostMessageW(dlg_hwnd, WM_CLOSE, 0, 0);
+            silent_settings_until = 0;
+            emit("{\"ok\":true,\"found\":%s,\"aborted\":true}\n", found ? "true" : "false");
+        } else {
+        /* Arm silent off-screen interception before Java triggers qaction settingsAction. */
+        if (!found && !close_after) silent_settings_until = GetTickCount() + 5000;
+        int ok = 0, combo_idx = -1;
+        if (dlg && tw_count && tw_top && ti_ccount && ti_child && ti_text && tw_edit_item
+                && cb_find_text && cb_set_index
+                && qt_find_children && qt_object_meta && qt_null_string && qt_from_utf8 && qt_utf16 && qt_string_dtor) {
+            const void *any = qt_null_string;
+            ListData *list = (ListData *)qt_list_null;
+            qt_find_children(dlg, &any, qt_object_meta, &list, 1);
+            void *tree = NULL;
+            for (int k = list->begin; k < list->end; k++) {
+                void *o = list->array[k];
+                const void *(*gm)(const void *) = (const void *(*)(const void *))((*(void ***)o)[0]);
+                const void *mo = gm(o);
+                if (mo && !strcmp(cls_name(mo), "SettingsDialog::SettingsTreeWidget")) { tree = o; break; }
+            }
+            list_release(list);
+            if (tree) {
+                /* Iterative DFS over QTreeWidgetItems looking for text(0) == "Theme". */
+                void *stack[512];
+                int sp = 0;
+                int top_n = tw_count(tree);
+                for (int i = top_n - 1; i >= 0 && sp < 512; i--) stack[sp++] = tw_top(tree, i);
+                while (sp > 0) {
+                    void *it = stack[--sp];
+                    if (!it) continue;
+                    void *s0 = NULL;
+                    ti_text(it, &s0, 0);
+                    const wchar_t *u = qt_utf16(&s0);
+                    int is_theme = u && !wcscmp(u, L"Theme");
+                    qt_string_dtor(&s0);
+                    if (is_theme) {
+                        /* Open the delegate's QComboBox editor on column 1 and pick Light/Dark so Studio's
+                           SettingsTreeWidget commits the change through ThemeManager immediately. */
+                        tw_edit_item(tree, it, 1);
+                        ListData *clist = (ListData *)qt_list_null;
+                        qt_find_children(tree, &any, qt_object_meta, &clist, 1);
+                        void *combo = NULL;
+                        for (int k = clist->begin; k < clist->end; k++) {
+                            void *o = clist->array[k];
+                            void *(*cast)(void *, const char *) = (void *(*)(void *, const char *))((*(void ***)o)[1]);
+                            if (cast(o, "QComboBox")) { combo = o; break; }
+                        }
+                        list_release(clist);
+                        if (combo) {
+                            void *qs = NULL;
+                            qt_from_utf8(&qs, want, -1);
+                            combo_idx = cb_find_text(combo, &qs, 0);
+                            if (combo_idx >= 0) {
+                                cb_set_index(combo, combo_idx);
+                                if (cb_act_int) cb_act_int(combo, combo_idx);
+                                if (cb_act_str) cb_act_str(combo, &qs);
+                                /* Commit editor: clearFocus triggers QAbstractItemView::commitData + closeEditor. */
+                                void (*w_clear_focus)(void *) = (void (*)(void *))(void *)GetProcAddress(widgets, "?clearFocus@QWidget@@QEAAXXZ");
+                                if (w_clear_focus) w_clear_focus(combo);
+                                ok = 1;
+                            }
+                            qt_string_dtor(&qs);
+                        }
+                        break;
+                    }
+                    int cc = ti_ccount(it);
+                    for (int j = cc - 1; j >= 0 && sp < 512; j--) stack[sp++] = ti_child(it, j);
+                }
+            }
+        }
+        if (close_after && ok && dlg_hwnd && IsWindow(dlg_hwnd)) {
+            PostMessageW(dlg_hwnd, WM_CLOSE, 0, 0);
+            silent_settings_until = 0;
+        }
+        emit("{\"ok\":%s,\"found\":%s,\"idx\":%d,\"theme\":\"%s\"}\n", ok ? "true" : "false", found ? "true" : "false", combo_idx, want);
+        }
     } else if (!strcmp(cmd, "betacancel")) {
         BetaFound bf = {0};
         EnumWindows(beta_enum_cb, (LPARAM)&bf);
@@ -4254,9 +4671,9 @@ static int request(const char *cmd)
     if (!strcmp(cmd, "lvpsync")) {
         outlen = 0;
         out[0] = 0;
-        emit("{\"needed\":%s,\"hooked\":%s,\"codes\":%d,\"hits\":%ld}\n",
+        emit("{\"needed\":%s,\"hooked\":%s,\"spoof\":%s,\"spoof_hits\":%ld,\"codes\":%d,\"hits\":%ld}\n",
              lvp_sync_needed() ? "true" : "false", lvp_sync_hooked ? "true" : "false",
-             lvp_sync_codes, (long)lvp_sync_hits);
+             lvp_spoof_gpu ? "true" : "false", (long)lvp_spoof_hits, lvp_sync_codes, (long)lvp_sync_hits);
         return 1;
     }
     if (!strcmp(cmd, "popupfitinfo")) {
@@ -4471,6 +4888,9 @@ static int resolve(void)
         "?value@QInputMethodQueryEvent@@QEBA?AVQVariant@@W4InputMethodQuery@Qt@@@Z");
     im_query_dtor = (QueryDtorFn)(void *)GetProcAddress(gui, "??1QInputMethodQueryEvent@@UEAA@XZ");
     im_send_event = (SendEventFn)(void *)GetProcAddress(core, "?sendEvent@QCoreApplication@@SA_NPEAVQObject@@PEAVQEvent@@@Z");
+    qt_mouse_ctor = (MouseEventCtorFn)(void *)GetProcAddress(gui,
+        "??0QMouseEvent@@QEAA@W4Type@QEvent@@AEBVQPointF@@11W4MouseButton@Qt@@V?$QFlags@W4MouseButton@Qt@@@@V?$QFlags@W4KeyboardModifier@Qt@@@@@Z");
+    qt_mouse_dtor = (MouseEventDtorFn)(void *)GetProcAddress(gui, "??1QMouseEvent@@UEAA@XZ");
     im_variant_bool = (VariantBoolFn)(void *)GetProcAddress(core, "?toBool@QVariant@@QEBA_NXZ");
     im_variant_dtor = (VariantDtorFn)(void *)GetProcAddress(core, "??1QVariant@@QEAA@XZ");
     qt_weak_ref = (WeakRef *(*)(const void *))(void *)GetProcAddress(core,
@@ -4483,8 +4903,12 @@ static int resolve(void)
 static DWORD WINAPI serve(LPVOID unused)
 {
     WSADATA wsa;
+    lvp_sync_install();
     done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) || !resolve() || !done_event) return 1;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) || !done_event) return 1;
+    int resolved = 0;
+    for (int i = 0; i < 120 && !(resolved = resolve()); i++) Sleep(500);
+    if (!resolved) return 1;
     lvp_sync_install();
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in at = {0};

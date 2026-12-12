@@ -85,6 +85,17 @@ try:
 except (OSError, ValueError):
     flags = {}
 flags['FIntStudioLoginPageRolloutPercent4'] = 100
+# Under Wine/box64/FEX (especially on low-RAM phones), Studio's startup auth checks can time out
+# while main-thread init and DNS/TLS run (defaults in 0.749: 3 s cookie check, 25 s token refresh).
+# When AuthenticateOnStartup times out, Studio deletes the user's security cookies and forces a
+# fresh login. Both flags are registered as static FInt in RobloxStudioBeta.exe.
+flags['FIntStudioLoginAccessTokenRefreshTimeoutMs'] = 180000
+flags['FIntStudioValidateCookieOnCachedLoginTimeoutMs'] = 30000
+# HttpService's budget (default 500 a minute, shared by every plugin): the touch plugin talks to the app over
+# 127.0.0.1 only, and a camera drag in edit mode is a request a frame (/controls/editor). About 20 s into a
+# drag the budget was spent: the camera then moved 2-3 times a second, and the app's other channels (mode,
+# commands) failed with "Number of requests exceeded limit" until it refilled.
+flags['DFIntUserHttpRequestsPerMinuteLimit'] = 20000
 # Cloud plugins (cloud_<asset id>): loaded automatically when SD_CLOUD_PLUGINS=1 (the default on
 # 6 GB+ devices, or when toggled on in Settings / the Places low-memory popup). When SD_CLOUD_PLUGINS=0,
 # every cloud ID in the stash and InstalledPlugins is added to FStringExternalUserPluginLoadDenyList
@@ -111,15 +122,36 @@ else:
             deny.update('cloud_' + d for d in dirs if d.isdigit() and d != '0')
     for pattern in ('*/InstalledPlugins', 'Versions/*/InstalledPlugins', 'Versions/*/*/InstalledPlugins'):
         for folder in glob.glob(os.path.join(roblox_root, pattern)):
-            try:
-                entries = os.listdir(folder)
-            except OSError:
-                continue
-            for e in entries:
-                if e.isdigit() and e != '0':
-                    deny.add('cloud_' + e)
-                elif e.startswith('cloud_') and e[6:].isdigit() and e[6:] != '0':
-                    deny.add(e)
+            for walk_root, dirs, _ in os.walk(folder):
+                rel_depth = os.path.relpath(walk_root, folder)
+                depth = 0 if rel_depth == '.' else rel_depth.count(os.sep) + 1
+                if depth > 2:
+                    dirs[:] = []
+                    continue
+                for e in dirs:
+                    if e.isdigit() and e != '0':
+                        deny.add('cloud_' + e)
+                    elif e.startswith('cloud_') and e[6:].isdigit() and e[6:] != '0':
+                        deny.add(e)
+    # Also harvest cloud_<id> names from the newest Studio log so any cloud plugins Studio tried to
+    # download on a fresh install are denied on the very next launch even if their folder wasn't kept.
+    try:
+        logs = sorted(glob.glob(os.path.join(roblox_root, 'logs', '*_Studio_*_last.log')),
+                      key=os.path.getmtime, reverse=True)
+        if logs:
+            import re
+            for lp in logs[:5]:
+                try:
+                    with open(lp, 'r', encoding='utf-8', errors='ignore') as lf:
+                        text = lf.read(1048576)
+                        for cid in re.findall(r'\bcloud_(\d+)\b|type=Cloud\s+assetId=(\d+)', text):
+                            cid = cid[0] or cid[1]
+                            if cid and cid != '0':
+                                deny.add('cloud_' + cid)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 flags['FStringExternalUserPluginLoadDenyList'] = ','.join(sorted(deny))
 # Phones under 6 GB: Studio refuses to start below MininumRequiredMemoryInMB (Roblox's spelling;
 # 2560 MB in 0.745/0.746), showing "This system does not meet the minimum requirements" behind the
@@ -129,9 +161,63 @@ flags['FStringExternalUserPluginLoadDenyList'] = ','.join(sorted(deny))
 if os.environ.get('SD_LOW_MEMORY') == '2':
     flags['FIntMininumRequiredMemoryInMB'] = 0
     flags['DFIntMininumRequiredMemoryInMB'] = 0
+    flags['FIntMaxCloudAssetDimension'] = 256
+    # Bypass DXVK (D3D11 -> Vulkan translation) and talk straight to Vulkan (llvmpipe/Turnip),
+    # force Voxel lighting + lowest FRM quality, disable Future-is-Bright shadows / post-FX / grass /
+    # wind / telemetry, and cap render FPS so llvmpipe does not starve Studio's Qt UI / MainThread.
+    flags['FFlagDebugGraphicsPreferVulkan'] = True
+    flags['FFlagDebugGraphicsDisableDirect3D11'] = True
+    flags['DFFlagDebugRenderForceTechnologyVoxel'] = True
+    flags['FFlagLightingDefaultTechnologyFuture'] = False
+    flags['DFIntDebugFRMQualityLevelOverride'] = 1
+    flags['FIntDebugForceMSAASamples'] = 1
+    flags['DFFlagTextureQualityOverrideEnabled'] = True
+    flags['DFIntTextureQualityOverride'] = 1
+    flags['FIntRenderShadowIntensity'] = 0
+    flags['FFlagRenderNoLowFrmBloom'] = True
+    flags['FFlagDisablePostFx'] = True
+    flags['FFlagGlobalWindRendering'] = False
+    flags['FIntFRMMinGrassDistance'] = 0
+    flags['FIntFRMMaxGrassDistance'] = 0
+    flags['FIntRenderGrassDetailStrands'] = 0
+    flags['DFIntCSGLevelOfDetailSwitchingDistance'] = 0
+    flags['DFIntCSGLevelOfDetailSwitchingDistanceL12'] = 0
+    flags['DFIntCSGLevelOfDetailSwitchingDistanceL23'] = 0
+    flags['DFIntCSGLevelOfDetailSwitchingDistanceL34'] = 0
+    flags['DFIntTaskSchedulerTargetFps'] = 20
+    flags['FFlagDebugDisableTelemetryEphemeralCounter'] = True
+    flags['FFlagDebugDisableTelemetryEphemeralStat'] = True
+    flags['FFlagDebugDisableTelemetryEventIngest'] = True
+    flags['FFlagDebugDisableTelemetryPoint'] = True
+    flags['FFlagDebugDisableTelemetryV2Counter'] = True
+    flags['FFlagDebugDisableTelemetryV2Event'] = True
+    flags['FFlagDebugDisableTelemetryV2Stat'] = True
+    flags['DFFlagEnableLightstepReporting2'] = False
+    flags['DFIntLightstepHTTPReportCollectorEnablePercent2'] = 0
+    flags['DFFlagBaseNetworkMetrics'] = False
+    flags['FIntStudioResendTelemetryIntervalSeconds'] = 86400
 else:
-    flags.pop('FIntMininumRequiredMemoryInMB', None)
-    flags.pop('DFIntMininumRequiredMemoryInMB', None)
+    for _k in (
+        'FIntMininumRequiredMemoryInMB', 'DFIntMininumRequiredMemoryInMB',
+        'FIntMaxCloudAssetDimension',
+        'FFlagDebugGraphicsPreferVulkan', 'FFlagDebugGraphicsDisableDirect3D11',
+        'DFFlagDebugRenderForceTechnologyVoxel', 'FFlagLightingDefaultTechnologyFuture',
+        'DFIntDebugFRMQualityLevelOverride', 'FIntDebugForceMSAASamples',
+        'DFFlagTextureQualityOverrideEnabled', 'DFIntTextureQualityOverride',
+        'FIntRenderShadowIntensity',
+        'FFlagRenderNoLowFrmBloom', 'FFlagDisablePostFx', 'FFlagGlobalWindRendering',
+        'FIntFRMMinGrassDistance', 'FIntFRMMaxGrassDistance', 'FIntRenderGrassDetailStrands',
+        'DFIntCSGLevelOfDetailSwitchingDistance', 'DFIntCSGLevelOfDetailSwitchingDistanceL12',
+        'DFIntCSGLevelOfDetailSwitchingDistanceL23', 'DFIntCSGLevelOfDetailSwitchingDistanceL34',
+        'DFIntTaskSchedulerTargetFps',
+        'FFlagDebugDisableTelemetryEphemeralCounter', 'FFlagDebugDisableTelemetryEphemeralStat',
+        'FFlagDebugDisableTelemetryEventIngest', 'FFlagDebugDisableTelemetryPoint',
+        'FFlagDebugDisableTelemetryV2Counter', 'FFlagDebugDisableTelemetryV2Event',
+        'FFlagDebugDisableTelemetryV2Stat',
+        'DFFlagEnableLightstepReporting2', 'DFIntLightstepHTTPReportCollectorEnablePercent2',
+        'DFFlagBaseNetworkMetrics', 'FIntStudioResendTelemetryIntervalSeconds',
+    ):
+        flags.pop(_k, None)
 # Mobile mode: built-in plugins Studio delivers over the air (OTAPlugins/Deployed) load from the version
 # folder instead, where mobile mode has set them aside (trim_mobile_plugins). Studio deploys them again
 # on every start, so moving the OTA copies is not enough. The Toolbox docked beside the 3D view, which
@@ -147,12 +233,16 @@ except OSError:
     mobile = False
 if mobile:
     # And every plugin trim_mobile_plugins set aside: its OTA copy would load it again (and it is updated over
-    # the air now and then, which brought trimmed ones back).
-    ota_off = {'Toolbox', 'AssetManager', 'SuperTemplate', 'DeviceSimulatorToolbar'}
+    # the air now and then, which brought trimmed ones back). Gen3d and AssetImporter are OTA-delivered React
+    # bundles that are not part of the mobile profile and took 5+ s and significant RAM on 3 GB phones.
+    ota_off = {'Toolbox', 'AssetManager', 'SuperTemplate', 'DeviceSimulatorToolbar', 'Gen3d', 'AssetImporter'}
     stash = os.path.join(version_dir, '.studio-droid-mobile-plugins')
     for root, _, files in os.walk(stash):
         ota_off.update(f[:-5] for f in files if f.endswith('.rbxm') and '/OTA' not in root[len(stash):])
     flags['FStringDisableOTAForPlugins'] = ','.join(sorted(ota_off))
+    flags['FIntStudioPluginOTARolloutPercent'] = 0
+    flags['FIntStudioPluginOTAAllUserRolloutPercent'] = 0
+    flags['FIntStudioPluginOTAInternalUserRolloutPercent'] = 0
     # Studio warms an embedded browser (WebView2) up front and preloads Creator Store pages in it
     # (FStringWebBrowserMultiPreloadPaths "/store/models,/studio"). On the POCO (2026-11-21) that
     # browser started as the place appeared, ran translated beside it for ~90 s and then failed
@@ -173,6 +263,9 @@ if mobile:
     flags['FFlagDebugWebViewMockUnsupported'] = True
 else:
     flags.pop('FStringDisableOTAForPlugins', None)
+    flags.pop('FIntStudioPluginOTARolloutPercent', None)
+    flags.pop('FIntStudioPluginOTAAllUserRolloutPercent', None)
+    flags.pop('FIntStudioPluginOTAInternalUserRolloutPercent', None)
     for name in WEB_WARMUP + ('FFlagToolboxRemoveWebViewIxp', 'FFlagCreatorStoreWVEnableABTest2',
                               'FFlagDebugWebViewMockUnsupported'):
         flags.pop(name, None)
@@ -303,6 +396,10 @@ installed_plugin_dirs() {
 restore_cloud_plugins() {
     local cloud="$1/.studio-droid-mobile-cloud"
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+    local p
+    for p in "$users"/*/InstalledPlugins "$users"/Versions/*/InstalledPlugins "$users"/Versions/*/*/InstalledPlugins; do
+        [ -f "$p" ] && rm -f "$p" 2>/dev/null || true
+    done
     [ -d "$cloud" ] || return 0
     local f rel dest parent
     find "$cloud" -type f 2>/dev/null | while IFS= read -r f; do
@@ -310,7 +407,8 @@ restore_cloud_plugins() {
         dest="$users/$rel"
         parent="${dest%/*}"
         [ -d "$parent" ] || mkdir -p "$parent"
-        [ -e "$dest" ] || mv "$f" "$dest" 2>/dev/null || true
+        # Overwrite any 17-byte empty <roblox></roblox> stub planted by stash_cloud_plugins.
+        mv -f "$f" "$dest" 2>/dev/null || true
     done
     rm -rf "$cloud"
 }
@@ -318,23 +416,44 @@ restore_cloud_plugins() {
 stash_cloud_plugins() {
     local cloud="$1/.studio-droid-mobile-cloud"
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+    local p f rel dest parent
+    for p in "$users"/*/InstalledPlugins "$users"/Versions/*/InstalledPlugins "$users"/Versions/*/*/InstalledPlugins; do
+        [ -f "$p" ] && rm -f "$p" 2>/dev/null || true
+    done
+    # Move each real Plugin.rbxm into the stash and leave a 17-byte empty <roblox></roblox> stub
+    # in its place. Leaving the file missing makes RunnableCloudPluginsSource re-download it in a
+    # loop over HTTP; the empty XML model loads in <1 ms with 0 scripts and 0 memory overhead.
     installed_plugin_dirs "$users" | while IFS= read -r installed; do
-        local rel="${installed#"$users"/}"
-        local dest="$cloud/$rel"
-        [ -d "$dest" ] || mkdir -p "$dest"
-        for item in "$installed"/* "$installed"/.[!.]*; do
-            [ -e "$item" ] || continue
-            rm -rf "$dest/${item##*/}"
-            mv "$item" "$dest"/ 2>/dev/null || true
+        find "$installed" -type f -name '*.rbxm*' -size +32c 2>/dev/null | while IFS= read -r f; do
+            rel="${f#"$users"/}"
+            dest="$cloud/$rel"
+            parent="${dest%/*}"
+            [ -d "$parent" ] || mkdir -p "$parent"
+            mv -f "$f" "$dest" 2>/dev/null || true
+            printf '<roblox></roblox>' > "$f" 2>/dev/null || true
         done
     done
+    # Ensure every previously-stashed Plugin.rbxm also has its empty stub in place.
+    if [ -d "$cloud" ]; then
+        find "$cloud" -type f -name '*.rbxm*' 2>/dev/null | while IFS= read -r f; do
+            rel="${f#"$cloud"/}"
+            dest="$users/$rel"
+            [ -f "$dest" ] && continue
+            parent="${dest%/*}"
+            [ -d "$parent" ] || mkdir -p "$parent"
+            printf '<roblox></roblox>' > "$dest" 2>/dev/null || true
+        done
+    fi
 }
 
 trim_mobile_plugins() {
     local trim_opt="${SD_OPT_TRIM_PLUGINS:-}"
     [ -n "$trim_opt" ] || { [ "${SD_LOW_MEMORY:-0}" = 2 ] && trim_opt=1 || trim_opt=0; }
+    local ultra_trim=0 signin=0
+    [ "${SD_LOW_MEMORY:-0}" = 2 ] && [ "$trim_opt" = 1 ] && ultra_trim=1
+    [ -f /tmp/studio-droid-signin ] && signin=1
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile="13-${trim_opt}"
+        marker="$1/.studio-droid-mobile-profile" profile="17-${trim_opt}-${ultra_trim}-${signin}"
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -359,11 +478,24 @@ trim_mobile_plugins() {
         while IFS= read -r f; do
             base="${f##*/}"
             case "$base" in
-                LoginPage.rbxm|SystemMenu.rbxm|Dialog.rbxm|CancellableDialog.rbxm|\
+                Dialog.rbxm|CancellableDialog.rbxm|\
                 SelectDragger.rbxm|MoveDragger.rbxm|ScaleDragger.rbxm|RotateDragger.rbxm|TransformDragger.rbxm|\
-                Toolbox.rbxm|AssetManager.rbxm|ExplorerPlugin.rbxm|PluginManagement.rbxm|\
+                ExplorerPlugin.rbxm|\
+                ViewSelector.rbxm) continue ;;   # (the orientation cube: the ribbon's View Cube button; 56 KB)
+                # Standalone React bundles loaded twice (Standalone + Edit) that are unused once signed in
+                # (LoginPage) or hidden in mobile mode (SystemMenu). Kept on 4 GB+ devices (and LoginPage
+                # during sign-in); trimmed on <= 3 GB memory-saver devices.
+                LoginPage.rbxm)
+                    [ "$ultra_trim" = 1 ] && [ "$signin" = 0 ] || continue ;;
+                SystemMenu.rbxm)
+                    [ "$ultra_trim" = 1 ] || continue ;;
+                # Heavy React built-in panel plugins: kept on 4 GB+ devices, trimmed on <= 3 GB memory-saver
+                # devices where loading them into both Standalone and Edit DataModels added ~250 MB RSS and
+                # triggered Android's lmkd during place open.
+                Toolbox.rbxm|AssetManager.rbxm|PluginManagement.rbxm|\
                 AnimationClipEditor.rbxm|TerrainEditor.rbxm|\
-                PublishPlaceAs.rbxm|GameSettings.rbxm|CreatorConfig.rbxm) continue ;;
+                PublishPlaceAs.rbxm|GameSettings.rbxm|CreatorConfig.rbxm)
+                    [ "$ultra_trim" = 1 ] || continue ;;
                 # Heavy optional React/Roact built-in plugins: kept by default on 4 GB+ phones, trimmed
                 # when SD_OPT_TRIM_PLUGINS=1 (default ON for <= 3 GB, optional in Settings for 4 GB+).
                 Assistant.rbxm|PlaceAnnotations.rbxm|LayeredClothingEditor.rbxm|AvatarSettings.rbxm|\
@@ -505,7 +637,9 @@ install_touch() {
     local theme=
     [ -f /tmp/studio-droid-theme ] && read -r theme _ < /tmp/studio-droid-theme || true
     [ "$theme" = light ] || theme=dark
-    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$theme|q$quality"
+    local lowmem=${SD_LOW_MEMORY:-0}
+    case "$lowmem" in ''|*[!0-9]*) lowmem=0 ;; esac
+    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$theme|q$quality|lm$lowmem"
     local have_stamp=
     [ -f "$stamp" ] && IFS= read -r have_stamp < "$stamp" || true
     if [ -f "$dir/StudioDroidTouch.lua" ] && [ "$have_stamp" = "$key" ]; then
@@ -514,7 +648,7 @@ install_touch() {
     # (Only now: a Python start through FEX/PRoot just for this division, on every launch, was most of the
     # cached path's cost.)
     scale=$(python3 -c "print(round(${SD_DENSITY:-160} / 160 / (${SD_DPI:-96} / 96), 3))")
-    sed -e "s/--\[\[SD_CLASSIC\]\] nil/$classic/" -e "s/--\[\[SD_EDIT_QUALITY\]\] nil/$quality/" -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
+    sed -e "s/--\[\[SD_CLASSIC\]\] nil/$classic/" -e "s/--\[\[SD_EDIT_QUALITY\]\] nil/$quality/" -e "s/--\[\[SD_LOW_MEMORY\]\] nil/$lowmem/" -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
         -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" -e "s/--\[\[SD_THEME\]\] nil/\"$theme\"/" "$base" > "$dir/StudioDroidTouch.lua.part" \
         && mv "$dir/StudioDroidTouch.lua.part" "$dir/StudioDroidTouch.lua"
     printf '%s' "$key" > "$stamp"
@@ -553,6 +687,10 @@ install_addons() {
         name="${src##*/}"
         case "$name" in
             StudioDroidTouch.luau|StudioDroidAnimators.luau|StudioDroidSBS.luau) continue ;;
+            # The desktop-only build's play plugin (install_touch removes it from Plugins), left in the scripts
+            # folder by that build installed over this one: copied back as an add-on, it forced Studio's device
+            # emulation over the touch layout's ("no device is active", Pixel emulator, 2026-12-08).
+            StudioDroidPlay.luau) rm -f "$src" "$dir/StudioDroidPlay.lua"; continue ;;
         esac
         dest="$dir/${name%.luau}.lua"
         cmp -s "$src" "$dest" 2>/dev/null || cp -f "$src" "$dest"
@@ -611,9 +749,8 @@ start_fill() {
     local helper=(python3)
     if command -v ionice >/dev/null 2>&1; then helper=(ionice -c3 "${helper[@]}"); fi
     if command -v nice >/dev/null 2>&1; then helper=(nice -n 10 "${helper[@]}"); fi
-    # Same Wine hidden-window cleanup as the desktop bottle, adapted for X without a WM.
-    # The watcher has its own singleton lock and waits before hiding transient windows.
-    "${helper[@]}" /opt/studio-droid/scripts/hide-stray-windows.py --watch $WINE >/dev/null 2>&1 &
+    # fill.py also runs hide-stray-windows.py's visibility watcher in a daemon thread (one python3
+    # process instead of two) using the Wine command passed on its command line.
     pgrep -f '[f]ill.py' >/dev/null || "${helper[@]}" -u /opt/studio-droid/scripts/fill.py $WINE >/tmp/studio-droid-fill.log 2>&1 &
 }
 
@@ -621,6 +758,7 @@ start_fill() {
 # stalls when nothing reads it). The app records the sink's monitor (studio.sh audio) into Android's
 # AudioTrack. No shared memory: memfd/shm segments do not cross PRoot's process boundaries reliably.
 launch_audio_bg() {
+    [ "${SD_LOW_MEMORY:-0}" = 2 ] && [ -f /tmp/studio-droid-signin ] && return 0
     command -v pulseaudio >/dev/null 2>&1 || return 0
     [ -S /tmp/pulse/native ] && pactl info >/dev/null 2>&1 && return 0
     [ -d /tmp/pulse ] || mkdir -p /tmp/pulse
@@ -631,6 +769,7 @@ launch_audio_bg() {
 }
 
 start_audio() {
+    [ "${SD_LOW_MEMORY:-0}" = 2 ] && [ -f /tmp/studio-droid-signin ] && return 0
     command -v pulseaudio >/dev/null 2>&1 || return 0
     [ -S /tmp/pulse/native ] && pactl info >/dev/null 2>&1 && return 0
     pgrep -x pulseaudio >/dev/null 2>&1 || launch_audio_bg
@@ -774,6 +913,7 @@ run)
     if [ ! -f /root/.studio-droid-no-pluginpatch ]; then
         pp_stat() { [ -f "$1" ] && stat -c '%s:%Y' "$1" 2>/dev/null || echo '-'; }
         pp_roblox="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
+        python3 /opt/studio-droid/scripts/explorer_model.py "$dir" || true
         pp_key="1 $(pp_stat "$dir/RobloxStudioBeta.exe") $(pp_stat "$pp_roblox/Void/ExplorerPlugin.rbxm") $(pp_stat "$dir/BuiltInStandalonePlugins/Optimized_Embedded_Signature/ExplorerPlugin.rbxm")"
         if [ "$(cat "$dir/.studio-droid-pluginpatch.fast" 2>/dev/null)" != "$pp_key" ]; then
             pluginpatch_out=$(python3 /opt/studio-droid/scripts/pluginpatch.py install "$dir" 2>&1) || true
@@ -965,7 +1105,11 @@ audio)
     # A short record latency keeps the sound close to the picture; the app drops what piles up. Wine's
     # PULSE_LATENCY_MSEC (env.sh) would override --latency-msec.
     unset PULSE_LATENCY_MSEC
-    exec parec --raw --format=s16le --rate=48000 --channels=2 --latency-msec=40 -d studio.monitor
+    # On <= 3 GB devices (SD_LOW_MEMORY=2), a larger record period (160 ms vs 40 ms) cuts PulseAudio /
+    # parec / PRoot wakeups 4x and avoids null-sink asyncq overruns during software-Vulkan stalls.
+    audio_latency=40
+    [ "${SD_LOW_MEMORY:-0}" = 2 ] && audio_latency=160
+    exec parec --raw --format=s16le --rate=48000 --channels=2 --latency-msec="$audio_latency" -d studio.monitor
     ;;
 close)
     # Close Studio like its close button (it asks about unsaved changes first). fill.py mirrors the

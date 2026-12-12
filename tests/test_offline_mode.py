@@ -207,10 +207,10 @@ class OfflineCaAndCredentialsTests(unittest.TestCase):
                 narrow = types.SimpleNamespace(id=1, x=-4, y=-34, w=840, h=1092, geometry=lambda: (-4, -34, 840, 1092))
                 self.assertEqual(fill.signin_card(None, narrow), 'signin loading\n')
                 full = types.SimpleNamespace(id=1, x=0, y=0, w=1920, h=1080, geometry=lambda: (0, 0, 1920, 1080))
-                self.assertEqual(fill.signin_card(None, full), 'signin 520 286 880 534\n')
+                self.assertEqual(fill.signin_card(None, full), 'signin 520 306 880 494\n')
 
                 # When a docked panel (e.g. Collection Debugger) shrinks the central login surface,
-                # centre the 880x534 card inside that surface and lower 100x100 black fallback windows.
+                # centre the 880x494 card inside that surface and lower 100x100 black fallback windows.
                 main = types.SimpleNamespace(id=10, x=-4, y=-34, w=1928, h=1092, depth=1, viewable=True,
                                              name='Roblox Studio', cls='steam_proton',
                                              geometry=lambda: (-4, -34, 1928, 1092))
@@ -227,16 +227,32 @@ class OfflineCaAndCredentialsTests(unittest.TestCase):
                 with mock.patch.object(fill, 'display', return_value=fake_dpy):
                     self.assertEqual(
                         fill.signin_card([junk, main, login_surf, dock_surf], main),
-                        'signin 431 260 880 534\n',
+                        'signin 431 280 880 494\n',
                     )
                     fake_dpy.lower.assert_called_once_with(20)
                     fake_dpy.lower.reset_mock()
                     # Once lowered below main, do not issue redundant XLowerWindow calls.
                     self.assertEqual(
                         fill.signin_card([main, login_surf, dock_surf, junk], main),
-                        'signin 431 260 880 534\n',
+                        'signin 431 280 880 494\n',
                     )
                     fake_dpy.lower.assert_not_called()
+
+                    # Hold the loading cover while Studio's sign-in surface is still blank grey (#191a1f)
+                    # on slow box64/llvmpipe phones, and reveal once the white lockup pixels are painted.
+                    fill.SIGNIN_PAINTED = False
+                    fill.SIGNIN_READY_AT = fill.time.monotonic() - 1.0
+                    fake_dpy.pixels.return_value = [[(25, 26, 31)] * 60 for _ in range(10)]
+                    self.assertEqual(fill.signin_card([main, login_surf, dock_surf, junk], main), 'signin loading\n')
+                    fake_dpy.pixels.return_value = [[(240, 240, 240)] * 60 for _ in range(10)]
+                    self.assertEqual(
+                        fill.signin_card([main, login_surf, dock_surf, junk], main),
+                        'signin 431 280 880 494\n',
+                    )
+
+        studio_sh = (ROOT / 'studio/src/main/assets/scripts/studio.sh').read_text()
+        self.assertIn("flags['FIntStudioLoginAccessTokenRefreshTimeoutMs'] = 180000", studio_sh)
+        self.assertIn("flags['FIntStudioValidateCookieOnCachedLoginTimeoutMs'] = 30000", studio_sh)
 
 
 class OfflineProxyDispatchTests(unittest.TestCase):

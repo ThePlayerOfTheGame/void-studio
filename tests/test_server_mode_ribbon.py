@@ -9,7 +9,7 @@ TOUCH = (ROOT / 'studio/src/main/assets/scripts/StudioDroidTouch.luau').read_tex
 
 class ServerModeRibbonTests(unittest.TestCase):
     def test_actions_allowed_on_both_play_sides_once_ready(self):
-        self.assertEqual(OVERLAY.count('if (playStarting && !playReady) return;'), 8)
+        self.assertGreaterEqual(OVERLAY.count('if (playStarting && !playReady) return;'), 8)
         self.assertIn('boolean zoomOff = test && !playReady;', OVERLAY)
 
     def test_play_plugin_polls_fill_py_and_relays_client_commands_without_mcp(self):

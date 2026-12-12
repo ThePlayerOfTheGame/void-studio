@@ -73,6 +73,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private boolean enabled, play, sendingStates, sendingCamera;
     /** Whether the latest touch began inside docked Output (lets Output lift above the IME for Filter...). */
     private static volatile boolean lastTapOutput;
+    private static volatile boolean lastTapLeftPane;
     public static boolean lastTapWasOutput() { return lastTapOutput; }
     /** Null until the view has been told which touch→mouse mode it should use. */
     private Boolean touchEmulation;
@@ -277,7 +278,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     // The Luau pad is only the small resting icon, not the dynamic stick's touch region.
                     // Accept a comfortable lower-left area while keeping the ring and sensitivity unchanged.
                     float top = Math.min(stick.y, height * 0.65f);
-                    stick = new StudioControls.Rect(0, top, Math.max(stick.x + stick.w, width * 0.4f), height - top);
+                    float left = stick.x > 40 ? stick.x : 0;
+                    stick = new StudioControls.Rect(left, top, Math.max(stick.w, width * 0.4f - left), height - top);
                 }
                 jumpRect = data.has("jump") ? rect(data.getJSONArray("jump")) : null;
                 // The editor's camera stick behaves like Play's dynamic stick, only the camera moves.
@@ -393,6 +395,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             });
         }
         if (visuals == null) return;
+        visuals.setClipProvider(() -> visualsView != null ? visualsView.getInputViewport() : null);
         if (show && visuals.getParent() != parent) {
             if (visuals.getParent() instanceof android.view.ViewGroup)
                 ((android.view.ViewGroup) visuals.getParent()).removeView(visuals);
@@ -435,14 +438,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             int[] out = player.studiodroid.overlay.MobileOverlay.outputInputAt(event.getX(), event.getY());
             boolean onOut = out != null && event.getX() >= out[4] && event.getX() < out[6]
                     && event.getY() >= out[5] && event.getY() < out[7];
-            int[] pane = !play && !onOut ? player.studiodroid.overlay.MobileOverlay.paneInput() : null;
+            int[] pane = !onOut ? player.studiodroid.overlay.MobileOverlay.paneInput() : null;
             boolean onPane = pane != null && event.getX() >= pane[4] && event.getX() < pane[6]
                     && event.getY() >= pane[5] && event.getY() < pane[7];
-            int[] leftPane = !play && !onOut && !onPane ? player.studiodroid.overlay.MobileOverlay.leftPaneInput() : null;
+            int[] leftPane = !onOut && !onPane ? player.studiodroid.overlay.MobileOverlay.leftPaneInput() : null;
             boolean onLeftPane = leftPane != null && event.getX() >= leftPane[4] && event.getX() < leftPane[6]
                     && event.getY() >= leftPane[5] && event.getY() < leftPane[7];
             if (onOut || onPane || onLeftPane || paneMap != null) handler.removeCallbacks(fling);
             lastTapOutput = onOut;
+            lastTapLeftPane = onLeftPane;
             paneMap = onOut ? out : onPane ? pane : onLeftPane ? leftPane : null;
             paneGesture = onOut || onPane || onLeftPane;
             paneLuau = onOut ? player.studiodroid.overlay.MobileOverlay.outputLuau()
@@ -454,7 +458,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 bandStepping = bandReleasing = false;
             }
             bandEditor = onOut && paneLuau;
-            if (onOut || (onPane && !paneLuau)) explorerActive = false;
+            if (onOut || onLeftPane || (onPane && !paneLuau)) explorerActive = false;
         }
         if (paneGesture) {
             scriptTouch(activity, event, view, action);
@@ -624,7 +628,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         // Explorer (tab or landscape side pane): hold & lift opens the right-click context menu, while hold & drag
         // presses BUTTON_LEFT on first movement so drag-and-drop reparenting continues to work seamlessly.
         boolean editorSurface = editorSurface();
-        boolean onExplorer = this.paneMap != null ? this.paneLuau
+        boolean onExplorer = this.paneMap != null ? (!lastTapOutput && !lastTapLeftPane && MobileOverlay.paneExplorerAt(p[1]))
                 : (!editorSurface && !pluginGesture && MobileOverlay.explorerAt(p[1]));
         if (onExplorer) {
             scriptGesture = RIGHT_HOLD;
@@ -841,7 +845,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     }
                 }
                 if (scriptGesture == SCROLL) {
-                    scrollBy(activity, view, event.getX(), event.getY(), event.getY() - scriptLastY);
+                    // Anchor wheel events to where the scroll started so dragging past a stacked panel's
+                    // divider or edge (e.g. Explorer/Properties, Output) keeps scrolling the original panel.
+                    scrollBy(activity, view, scriptDownX, scriptDownY, event.getY() - scriptLastY);
                     scriptLastY = event.getY();
                 }
                 break;
@@ -850,7 +856,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 if (scriptGesture == TAP) {
                     float[] p = toX(event.getX(), event.getY());
                     boolean editorSurface = editorSurface();
-                    boolean onExplorer = this.paneMap != null ? this.paneLuau
+                    boolean onExplorer = this.paneMap != null ? (!lastTapOutput && !lastTapLeftPane && MobileOverlay.paneExplorerAt(p[1]))
                             : (!editorSurface && !pluginGesture && MobileOverlay.explorerAt(p[1]));
                     if (onExplorer) explorerActive = true;
                     view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
@@ -879,7 +885,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                         final float cx = p[0], cy = p[1];
                         // The Terrain Editor turns a tool back on only after a press in the 3D view: a middle click
                         // there first (MobileOverlay.terrainPrimePoint), then the tap.
-                        final int[] prime = paneGesture ? MobileOverlay.terrainPrimePoint(lastTapOutput) : null;
+                        final int[] prime = paneGesture && !lastTapLeftPane ? MobileOverlay.terrainPrimePoint(lastTapOutput) : null;
                         long at = 10;
                         if (prime != null) {
                             view.sendMouseEvent(prime[0], prime[1], InputStub.BUTTON_UNDEFINED, false, false);
@@ -919,8 +925,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     float v = scrollVelocity.getYVelocity();
                     if (Math.abs(v) > 300 * activity.getResources().getDisplayMetrics().density) {
                         flingVelocity = v;
-                        flingX = event.getX();
-                        flingY = event.getY();
+                        flingX = scriptDownX;
+                        flingY = scriptDownY;
                         flingLast = android.os.SystemClock.uptimeMillis();
                         handler.postDelayed(fling, 16);
                     }

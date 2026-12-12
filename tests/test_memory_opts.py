@@ -66,8 +66,8 @@ class EnvMemoryDefaultsTests(unittest.TestCase):
             self.assertEqual(log_lvl, 'none')
             self.assertEqual(log_path, 'none')
             self.assertEqual(cache_max, '128M')
-            # No /dev/kgsl-3d0 in host tests -> lavapipe capped to 4 threads on all tiers.
-            self.assertEqual(lp_threads, '4')
+            # No /dev/kgsl-3d0 in host tests -> lavapipe capped to 4 threads; 1 with the memory saver (tier 2).
+            self.assertEqual(lp_threads, '1' if tier == '2' else '4')
             if tier in ('1', '2'):
                 self.assertIn('--renderer-process-limit=1', webview)
                 self.assertIn('NetworkServiceInProcess', webview)
@@ -330,6 +330,184 @@ class StaticMemoryOptTests(unittest.TestCase):
         ntc = (JAVA / 'input/NativeTouchClient.java').read_text()
         self.assertIn('EMPTY_POINTS', ntc)
         self.assertIn('encodeInto', ntc)
+
+
+class MergedStrayWatcherAndSafeRamTests(unittest.TestCase):
+    def test_studio_sh_runs_only_fill_py_not_separate_hide_stray_windows(self):
+        script = (SCRIPTS / 'studio.sh').read_text()
+        start_fill = script[script.index('start_fill() {'):script.index('launch_audio_bg() {')]
+        self.assertIn('fill.py $WINE', start_fill)
+        self.assertNotIn('hide-stray-windows.py --watch', start_fill)
+
+    def test_watch_accepts_wine_and_stop_event_and_releases_lock(self):
+        hsw = load('hsw_merged_test', 'hide-stray-windows.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            spawned = []
+
+            class FakeProc:
+                def __init__(self, cmd):
+                    spawned.append(cmd)
+                    self.stdout = iter([])
+                    self._rc = None
+
+                def poll(self):
+                    return self._rc
+
+                def terminate(self):
+                    self._rc = 0
+
+                def wait(self, timeout=None):
+                    self._rc = 0
+                    return 0
+
+                def kill(self):
+                    self._rc = -9
+
+            stop = threading.Event()
+
+            def fake_scan(display, styles=None):
+                stop.set()
+                return ([], [])
+
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp}), \
+                    mock.patch.object(hsw, 'scan', side_effect=fake_scan), \
+                    mock.patch.object(hsw.subprocess, 'Popen', side_effect=lambda cmd, **kw: FakeProc(cmd)), \
+                    mock.patch.object(hsw.os.path, 'exists', return_value=False):
+                rc = hsw.watch(1, wine=['/opt/custom/wine'], stop_event=stop)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0][0], '/opt/custom/wine')
+                self.assertIn('visibility-watch', spawned[0])
+                log_text = (Path(tmp) / 'studiowin-watch.log').read_text()
+                self.assertIn('helper exited with 0', log_text)
+
+                # Lock was released on exit so a second watch() call acquires it cleanly.
+                stop2 = threading.Event()
+                stop2.set()
+                self.assertEqual(hsw.watch(1, wine=['/opt/custom/wine'], stop_event=stop2), 0)
+
+    def test_fill_start_stray_watcher_opens_own_display_and_restarts(self):
+        opened, closed, watched = [], [], []
+        stop = threading.Event()
+
+        class FakeX:
+            def XOpenDisplay(self, name):
+                val = 100 + len(opened)
+                opened.append(val)
+                return val
+
+            def XCloseDisplay(self, disp):
+                closed.append(disp.value)
+
+        fake_hsw = types.SimpleNamespace(X=FakeX())
+
+        def fake_watch(disp, wine=None, stop_event=None):
+            watched.append((disp.value, list(wine or [])))
+            if len(watched) >= 2:
+                stop_event.set()
+            return 0
+
+        fake_hsw.watch = fake_watch
+        with mock.patch.object(fill, '_load_stray_watcher', return_value=fake_hsw), \
+                mock.patch.object(fill, 'studio_running', return_value=True):
+            t = fill.start_stray_watcher(['/opt/soda/bin/wine'], stop)
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(len(watched), 2)
+        self.assertEqual(watched[0][1], ['/opt/soda/bin/wine'])
+        self.assertEqual(opened, closed)
+
+    def test_env_malloc_arena_max_and_spoolsv_and_box64_daemons(self):
+        if not shutil.which('bash'):
+            self.skipTest('no bash')
+        with tempfile.TemporaryDirectory() as tmp:
+            text = (SCRIPTS / 'env.sh').read_text().replace('/root/', tmp + '/root/')
+            Path(tmp, 'env.sh').write_text(text)
+            for tier, expected_arena in (('0', '4'), ('1', '2'), ('2', '1')):
+                full = dict(os.environ, SD_ENGINE='native', SD_WINEFSYNC='0', SD_LOW_MEMORY=tier)
+                full.pop('MALLOC_ARENA_MAX', None)
+                out = subprocess.run(
+                    ['bash', '-c', '. "$1" >/dev/null 2>&1; printf "%s\\n%s\\n" "$MALLOC_ARENA_MAX" "$WINEDLLOVERRIDES"',
+                     'env', str(Path(tmp, 'env.sh'))],
+                    capture_output=True, text=True, env=full, timeout=60, check=True)
+                arena, dlls = out.stdout.splitlines()
+                self.assertEqual(arena, expected_arena)
+                self.assertIn('spoolsv.exe=d', dlls)
+                self.assertIn('winemenubuilder.exe=d', dlls)
+
+        rc = (SCRIPTS / 'box64-daemons.rc').read_text()
+        for helper in ('spoolsv.exe', 'termsv.exe', 'tabtip.exe', 'winemenubuilder.exe',
+                       'winedbg.exe', 'winebrowser.exe', 'regedit.exe'):
+            self.assertIn(f'[{helper}]\nBOX64_DYNAREC=0', rc)
+        self.assertNotIn('[RobloxStudioBeta.exe]', rc)
+        self.assertNotIn('[wineserver]', rc)
+
+    def test_env_box64_low_memory_jit_knobs_only_on_tier2(self):
+        if not shutil.which('bash'):
+            self.skipTest('no bash')
+        with tempfile.TemporaryDirectory() as tmp:
+            text = (SCRIPTS / 'env.sh').read_text().replace('/root/', tmp + '/root/')
+            Path(tmp, 'env.sh').write_text(text)
+            for tier in ('0', '1', '2'):
+                full = dict(os.environ, SD_ENGINE='box64', SD_WINEFSYNC='0', SD_LOW_MEMORY=tier)
+                for k in ('BOX64_DYNAREC_BIGBLOCK', 'BOX64_DYNAREC_FORWARD', 'BOX64_DYNAREC_CALLRET',
+                          'BOX64_DYNAREC_STRONGMEM', 'BOX64_DYNAREC_WEAKBARRIER', 'BOX64_DYNAREC_SAFEFLAGS',
+                          'BOX64_DYNAREC_FASTNAN', 'BOX64_DYNAREC_FASTROUND', 'BOX64_DYNAREC_X87DOUBLE',
+                          'BOX64_DYNAREC_PURGE', 'BOX64_DYNAREC_PURGE_AGE', 'BOX64_DYNACACHE', 'BOX64_AVX'):
+                    full.pop(k, None)
+                out = subprocess.run(
+                    ['bash', '-c', '. "$1" >/dev/null 2>&1; printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n" '
+                     '"$BOX64_DYNAREC_BIGBLOCK" "$BOX64_DYNAREC_FORWARD" "$BOX64_DYNAREC_CALLRET" '
+                     '"$BOX64_DYNAREC_STRONGMEM" "$BOX64_DYNAREC_WEAKBARRIER" "$BOX64_DYNAREC_SAFEFLAGS" '
+                     '"$BOX64_DYNAREC_FASTNAN" "$BOX64_DYNAREC_FASTROUND" "$BOX64_DYNAREC_X87DOUBLE" '
+                     '"$BOX64_DYNAREC_PURGE" "$BOX64_DYNAREC_PURGE_AGE" "$BOX64_DYNACACHE" "$BOX64_AVX"',
+                     'env', str(Path(tmp, 'env.sh'))],
+                    capture_output=True, text=True, env=full, timeout=60, check=True)
+                line = out.stdout.strip()
+                if tier == '2':
+                    self.assertEqual(line, '1|64|1|0|2|1|1|1|0|1|10|0|0')
+                else:
+                    self.assertEqual(line, '||||||||||||')
+
+    def test_studiotheme_parses_split_64_foundation_tokens(self):
+        import tarfile
+        tgz = ROOT / 'studio/src/main/assets/webstudio.tgz'
+        with tempfile.TemporaryDirectory() as tmp:
+            with tarfile.open(tgz, 'r:gz') as tf:
+                tf.extract('./studiotheme.py', tmp)
+            # Build a minimal 6.4+ split RbxDesignFoundations layout
+            rdf = Path(tmp) / 'RbxDesignFoundations'
+            (rdf / 'Default').mkdir(parents=True)
+            (rdf / 'Default' / 'Dark.lua').write_text(
+                'return function(scale)\n'
+                '  local shared = Shared.Tokens(scale)\n'
+                '  return {\n'
+                '    Assets = { App = { BackgroundImage = nil :: string? } },\n'
+                '    Color = Shared.withExtended(Colors.Dark()),\n'
+                '    Radius = shared.Radius,\n'
+                '  }\n'
+                'end\n'
+            )
+            (rdf / 'Default' / 'Colors.lua').write_text(
+                'local function createDark()\n'
+                '  return { Surface = { Surface_0 = { Color3 = Color3.fromRGB(18, 18, 21), Transparency = 0 } } }\n'
+                'end\n'
+            )
+            (rdf / 'Shared.lua').write_text(
+                'local function createTokens(scale)\n'
+                '  return { Radius = { Small = 4 * scale } }\n'
+                'end\n'
+                'local function createTypography(scale)\n'
+                '  return {}\n'
+                'end\n'
+            )
+            spec = importlib.util.spec_from_file_location('studiotheme_test64', Path(tmp) / 'studiotheme.py')
+            mod = importlib.util.module_from_spec(spec)
+            with mock.patch.dict(sys.modules, {'places': types.ModuleType('places')}):
+                spec.loader.exec_module(mod)
+            parsed = mod.parse_theme(rdf / 'Default' / 'Dark.lua')
+            self.assertEqual(parsed['Color']['Surface']['Surface_0']['Color3'], ('rgb', 18, 18, 21))
+            self.assertEqual(parsed['Radius']['Small'], 4.0)
 
 
 if __name__ == '__main__':

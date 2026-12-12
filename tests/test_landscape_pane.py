@@ -19,7 +19,9 @@ class LandscapePaneTests(unittest.TestCase):
         self.assertIn('view.setExtraRightInset(want);', OVERLAY)
 
     def test_pane_window_drawn_as_region_and_touches_mapped_into_it(self):
-        self.assertIn('view.setRegions(new int[] {src[0], src[1], src[2], src[3], dst.left, dst.top, dst.width(), dst.height()});', OVERLAY)
+        pane_reg = OVERLAY[OVERLAY.index('private static void applyPaneRegion('):][:4500]
+        self.assertIn('view.setRegions(all);', pane_reg)
+        self.assertIn('all[pos++] = src[0]; all[pos++] = src[1]; all[pos++] = src[2]; all[pos++] = src[3];', pane_reg)
         self.assertIn('MobileOverlay.paneInput()', INPUT)
         self.assertIn('int[] m = paneMap;', INPUT)
 
@@ -50,12 +52,12 @@ if __name__ == '__main__':
 class PaneDividerTests(unittest.TestCase):
     def test_pane_has_the_divider_and_it_drags_studios_splitter(self):
         self.assertIn('paneHandle = new SplitHandle(activity);', OVERLAY)
-        self.assertIn('view.sendMouseEvent(paneDragX, paneDragY, InputStub.BUTTON_LEFT, true, false);', OVERLAY)
+        self.assertIn('PluginMenus.ask("tool splitpos " + targetY + " " + pairNames);', OVERLAY)
         self.assertIn('updatePaneHandle(activity);', OVERLAY)
 
 
 class DeviceShapeTests(unittest.TestCase):
     def test_shape_change_during_a_device_switch_is_not_lost(self):
         touch = (ROOT / 'studio/src/main/assets/scripts/StudioDroidTouch.luau').read_text()
-        body = touch[touch.index('function enableEditorTouch()'):][:4000]
+        body = touch[touch.index('function enableEditorTouch()'):touch.index('function play(area)')]
         self.assertIn('task.defer(enableEditorTouch)', body)

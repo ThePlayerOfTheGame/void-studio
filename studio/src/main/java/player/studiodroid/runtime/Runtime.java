@@ -279,7 +279,7 @@ public final class Runtime {
         return p;
     }
 
-    static int studioDpi(Context ctx) {
+    public static int studioDpi(Context ctx) {
         int density = ctx.getResources().getDisplayMetrics().densityDpi;
         int dpi = Math.max(96, Math.min(240, Math.round(96f * density / 160 * 0.6f / 24) * 24));
         // Smaller Windows surfaces reduce Studio's UI texture and backing-store footprint. The
@@ -353,6 +353,7 @@ public final class Runtime {
                 "SD_OFFLINE=" + (offlineMode(ctx) ? "1" : "0"),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
+                "SD_TABLET=" + (isTablet(ctx) ? "1" : "0"),
                 "SD_DISPLAY_W=" + realSize(ctx).x, "SD_DISPLAY_H=" + realSize(ctx).y,
                 "SD_KERNEL=" + kernelRelease(),
                 "/bin/bash", "/opt/studio-droid/scripts/" + script));

@@ -31,6 +31,8 @@ local CLASSIC = --[[SD_CLASSIC]] nil
 local CLASS_INDEX = --[[SD_CLASSINDEX]] nil
 local UI_SCALE = --[[SD_UISCALE]] nil   -- Android dp per Studio GUI unit
 local DPI = --[[SD_DPI]] nil            -- Studio's DPI (a GUI unit is DPI / 96 pixels)
+local DISPLAY = --[[SD_DISPLAY]] nil    -- Full Android display pixels { W, H }
+SD_LOW_MEM = tonumber(--[[SD_LOW_MEMORY]] nil) or 0
 
 local CoreGui = game:GetService("CoreGui")
 local Selection = game:GetService("Selection")
@@ -686,9 +688,16 @@ function rescale()
 	local coverPx = appTopCover * dpScale
 	-- For StudioDroidAnimators.lua (Moon/Eclipse Animator laid out for the phone): mobile or not, the top under the
 	-- app's document tabs, GUI units per dp, orientation and current theme palette.
+	local rawScale = (UI_SCALE or 1) * ((DPI or 96) / 96)
+	local fullW = type(DISPLAY) == "table" and tonumber(DISPLAY[1]) or 0
+	local fullH = type(DISPLAY) == "table" and tonumber(DISPLAY[2]) or 0
+	local isTablet = (fullW > 0 and fullH > 0 and (math.min(fullW, fullH) / math.max(0.5, rawScale)) >= 580)
+		or (displayArea and displayArea.X > 0 and displayArea.Y > 0
+			and (math.min(displayArea.X, displayArea.Y) / math.max(0.5, rawScale)) >= 580)
 	_G.__sdMobile = {
 		ctrl = ctrlEvent,
 		mobile = appMobile,
+		tablet = isTablet == true,
 		top = corner.Y.Offset + coverPx,
 		dp = s,
 		coverUnits = coverPx / s,
@@ -990,6 +999,24 @@ function deviceK(area)
 	if math.abs(v.X / v.Y - want) > want * 0.02 then return 1 end
 	return math.clamp(v.X / area.X, 0.5, 4)
 end
+local function isTabletDisplay(rawScale)
+	local d = math.max(0.5, rawScale)
+	local fullW = type(DISPLAY) == "table" and tonumber(DISPLAY[1]) or 0
+	local fullH = type(DISPLAY) == "table" and tonumber(DISPLAY[2]) or 0
+	if fullW > 0 and fullH > 0 and math.min(fullW, fullH) / d >= 580 then return true end
+	return displayArea ~= nil and displayArea.X > 0 and displayArea.Y > 0
+		and math.min(displayArea.X, displayArea.Y) / d >= 580
+end
+local function setDeviceWithRetry(sim, name)
+	-- Studio 0.749 can answer "device not found" for the device it has just made (Pixel emulator,
+	-- 2026-12-08): asked again a moment later, not left without a phone until the area changes shape.
+	for attempt = 1, 5 do
+		local set, setErr = pcall(function() sim:SetDeviceAsync(name) end)
+		if set then return end
+		if attempt == 5 then error(setErr, 0) end
+		task.wait(0.4)
+	end
+end
 function enableEditorTouch()
 	if not appMobile or not RunService:IsEdit() or configuringEditorTouch then return end
 	local forPlay = testing
@@ -1015,7 +1042,14 @@ function enableEditorTouch()
 		local view, focus = cam and cam.CFrame, cam and cam.Focus
 		local ok, err = pcall(function()
 			local sim = game:GetService("StudioDeviceSimulatorService")
-			local scale = (UI_SCALE or 1) * ((DPI or 96) / 96)
+			local rawScale = (UI_SCALE or 1) * ((DPI or 96) / 96)
+			local scale = rawScale
+			local form = isTabletDisplay(rawScale) and Enum.DeviceForm.Tablet or Enum.DeviceForm.Phone
+			if displayArea and displayArea.X > 0 and displayArea.Y > 0 and area.X > 0 and area.Y > 0 then
+				-- Cancel Android's reduced framebuffer magnification (0.50x on tablets, 0.60x on low-RAM phones)
+				-- so Roblox's simulated device sees the true Android dp size instead of oversized UI.
+				scale *= math.clamp(math.min(area.X / displayArea.X, area.Y / displayArea.Y), 0.35, 1.0)
+			end
 			local k = deviceK(area)
 			-- A new shape is a second device switched to, the old one removed after: removed first, Studio
 			-- showed its whole viewport for a few frames in between (the picture jumped, zoomed in), and the
@@ -1024,8 +1058,8 @@ function enableEditorTouch()
 			local name = old == DEVICE and DEVICE .. "2" or DEVICE
 			pcall(function() sim:RemoveDeviceAsync(name) end)
 			sim:CreateDeviceAsync({ Name = name, Width = math.round(area.X * k), Height = math.round(area.Y * k),
-				PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = Enum.DeviceForm.Phone })
-			sim:SetDeviceAsync(name)
+				PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = form })
+			setDeviceWithRetry(sim, name)
 			editorDeviceName, sdDeviceK = name, k
 			if not old then sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow) end
 			task.defer(function() pcall(function() sim:RemoveDeviceAsync(old or DEVICE .. "2") end) end)
@@ -1061,7 +1095,12 @@ function play(area)
 	local sim = game:GetService("StudioDeviceSimulatorService")
 	-- The game area the app shows (its mode report): the phone's picture the game fills, so its aspect is the phone's.
 	local vs = area or appArea or (workspace.CurrentCamera.ViewportSize * ((DPI or 96) / 96))
-	local scale = (UI_SCALE or 1) * ((DPI or 96) / 96)   -- device pixels per point (density / 160)
+	local rawScale = (UI_SCALE or 1) * ((DPI or 96) / 96)   -- device pixels per point (density / 160)
+	local scale = rawScale
+	local form = isTabletDisplay(rawScale) and Enum.DeviceForm.Tablet or Enum.DeviceForm.Phone
+	if displayArea and displayArea.X > 0 and displayArea.Y > 0 and vs.X > 0 and vs.Y > 0 then
+		scale *= math.clamp(math.min(vs.X / displayArea.X, vs.Y / displayArea.Y), 0.35, 1.0)
+	end
 	local k = deviceK(vs)
 	editorDeviceArea = vs
 	editorDeviceName = DEVICE
@@ -1069,8 +1108,8 @@ function play(area)
 		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
 		pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
 		sim:CreateDeviceAsync({ Name = DEVICE, Width = math.round(vs.X * k), Height = math.round(vs.Y * k),
-			PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = Enum.DeviceForm.Phone })
-		sim:SetDeviceAsync(DEVICE)
+			PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = form })
+		setDeviceWithRetry(sim, DEVICE)
 		sdDeviceK = k
 		sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow)
 	end)
@@ -2590,7 +2629,9 @@ function ribbonAct(name)
 	end
 end
 -- The Material menu built a while after the plugin starts (editing only), so its first tap only shows it.
-if not PLAY_DM then
+-- On <= 3 GB devices (SD_LOW_MEMORY=2), defer building its 32 3D ViewportFrame spheres until first tap
+-- so they do not compile 32 PBR shaders and allocate 32 offscreen render targets during place load.
+if not PLAY_DM and SD_LOW_MEM ~= 2 then
 	task.delay(15, function()
 		if not root:FindFirstChild("MaterialMenu") then pcall(ribbonAct, "materialprep") end
 	end)
@@ -2898,7 +2939,7 @@ if not PLAY_DM then
 	task.spawn(function()
 		while alive do
 			terrainCheck()
-			task.wait(1)
+			task.wait(SD_LOW_MEM == 2 and 3 or 1)
 		end
 	end)
 end
@@ -2971,6 +3012,7 @@ end)
 on(UIS.WindowFocusReleased, function() releaseStick(); cameraDrag = nil end)
 on(RunService.RenderStepped, function(dt)
 	if testing or PLAY_DM then hideCameraControls(); return end
+	if cameraZoomPending == 0 and not stickHeld and appStick.centered and stickAxis == Vector2.zero then return end
 	if appMobile and gui.Enabled and math.abs(cameraZoomPending) > 0.00001 then
 		local amount = cameraZoomPending * (1 - math.exp(-math.min(dt, 0.1) * 18))
 		cameraZoomPending -= amount
@@ -3145,6 +3187,14 @@ do
 		end
 		return true
 	end
+	local handleConns = {}
+	local function disconnectHandle(o)
+		local list = handleConns[o]
+		if list then
+			handleConns[o] = nil
+			for _, c in list do pcall(function() c:Disconnect() end) end
+		end
+	end
 	local function watchHandle(o)
 		if o:IsA("HandlesBase") or (o:IsA("HandleAdornment") and not o:IsA("WireframeHandleAdornment")) then
 			if o:FindFirstAncestor("DraggerUI") then
@@ -3154,6 +3204,20 @@ do
 				end
 			else
 				handleSet[o] = true
+				-- Plugins like SBS/F3X reuse a single Handles/ArcHandles instance and toggle Adornee/Visible
+				-- when switching tools: watch property changes so grips publish immediately.
+				if not handleConns[o] then
+					local list = {}
+					for _, prop in { "Visible", "Adornee", "Faces", "Axes" } do
+						local ok, sig = pcall(function() return o:GetPropertyChangedSignal(prop) end)
+						if ok and sig then
+							table.insert(list, on(sig, function()
+								if notifyHandles then notifyHandles(0.03, false) end
+							end))
+						end
+					end
+					handleConns[o] = list
+				end
 				if notifyHandles then notifyHandles() end
 			end
 		end
@@ -3168,6 +3232,7 @@ do
 				if handleSet[d] or draggerHandles[d] then
 					handleSet[d] = nil
 					draggerHandles[d] = nil
+					disconnectHandle(d)
 					if notifyHandles then notifyHandles() end
 				end
 			end)
@@ -3354,12 +3419,24 @@ do
 					if not cf then return end
 					local half = size / 2
 					if o:IsA("ArcHandles") then
-						-- A knob at each end of each axis it turns about, past the part (measured: 1.1 times the
-						-- part's half diagonal, and 1 stud).
+						-- Sample segments around each active rotation circle so grabbing anywhere along an
+						-- ArcHandles ring (SBS Rotate, Moon Animator, etc.) registers as a handle grip.
 						local r = half.Magnitude * 1.1 + 1
-						for _, axis in { { "X", cf.RightVector }, { "Y", cf.UpVector }, { "Z", cf.LookVector } } do
+						local steps = 12
+						for _, axis in {
+							{ "X", cf.UpVector, cf.LookVector },
+							{ "Y", cf.RightVector, cf.LookVector },
+							{ "Z", cf.RightVector, cf.UpVector },
+						} do
 							if o.Axes[axis[1]] then
-								for _, sign in { -1, 1 } do add({ cf.Position + axis[2] * sign * r }, 0, 30) end
+								local u, v = axis[2], axis[3]
+								local prev = nil
+								for i = 0, steps do
+									local a = (math.pi * 2) * (i / steps)
+									local pt = cf.Position + (u * math.cos(a) + v * math.sin(a)) * r
+									if prev then add({ prev, pt }, 0, 22) end
+									prev = pt
+								end
 							end
 						end
 					else
@@ -3526,6 +3603,7 @@ if not PLAY_DM then task.spawn(function()
 	end
 	_G.__sdNotifyLayout = function()
 		same, scannedAt, uiAt = 0, 0, os.clock()
+		if relayout then pcall(relayout) end
 		if notifyHandles then notifyHandles(0.05, false) end
 	end
 	-- The camera (or the handles) moving: the grips only matter for the next finger down, so they are worked out
@@ -3575,15 +3653,16 @@ if not PLAY_DM then task.spawn(function()
 			movingSig = nowSig
 			gripsAfterSettle()
 		end
-		local every = same >= 5 and 2.0 or 1.0
+		local every = (SD_LOW_MEM == 2 and same >= 10) and 4.0 or (same >= 5 and 2.0 or 1.0)
 		if appMobile and (not layout or os.clock() - scannedAt > every) then
 			scan()
 		end
 		if layout and layout.camera then
 			local ok, result = pcall(function()
 				-- Long poll: answered at once when the app has input or the stick changes, every 0.25 s
-				-- while it is held, else after half a second.
-				return http:JSONDecode(http:GetAsync("http://127.0.0.1:8791/controls/editor?wait=0.5", true))
+				-- while it is held, else after half a second (2 s when idle on SD_LOW_MEMORY=2).
+				local pollWait = (SD_LOW_MEM == 2 and not handlesUp and same >= 3) and "2" or "0.5"
+				return http:JSONDecode(http:GetAsync("http://127.0.0.1:8791/controls/editor?wait=" .. pollWait, true))
 			end)
 			if ok and type(result) == "table" and not testing and RunService:IsEdit() then
 				local m, l, z = result.move, result.look, tonumber(result.zoom)
@@ -3700,7 +3779,9 @@ function relayout()
 	topBarFrame.Size = UDim2.new(1, -left, 0, TOP)
 	local top = appMobile and 0 or TOP
 	stick.Visible = appMobile and not testing
-	stick.Position = UDim2.fromOffset(left + 16, bottom - 16 - 88)
+	local stickLeftPad = (type(_G.__sdStickLeftOffset) == "number" and _G.__sdStickLeftOffset > 0)
+		and (_G.__sdStickLeftOffset / math.max(0.1, scaler.Scale)) or 0
+	stick.Position = UDim2.fromOffset(left + 16 + stickLeftPad, bottom - 16 - 88)
 	cameraSurface.Position = UDim2.fromOffset(left, top)
 	cameraSurface.Size = UDim2.fromOffset(w - left, math.max(0, bottom - top))
 	cameraSurface.Visible = surfaceWanted(currentTool)
@@ -4921,6 +5002,134 @@ elseif plugin then
 		end
 		return false
 	end
+	-- Under a UIScale (S > 1), a plugin that sets ScrollingFrame.CanvasSize from UIListLayout/UIGridLayout's
+	-- AbsoluteContentSize writes scaled pixels back into unscaled CanvasSize.Offset. When children use Scale width
+	-- (e.g. Reclass's ListItem Size.X = 1, 0), CanvasSize.X multiplies by S every layout pass until int32 overflow
+	-- wraps it back to 0 (causing list items to clip on the right and shift left/right every ~10s).
+	-- Once detected on a vertical ScrollingFrame, pin its Scale-width children to the unscaled window width
+	-- (so AbsoluteContentSize no longer depends on CanvasSize.X and never ping-pongs), then normalize CanvasSize.
+	local function guardScrollCanvas(g, u)
+		local RunService = game:GetService("RunService")
+		local conns = {}
+		local watched = {}
+		local savedX = {}
+		local function watchScroll(sf)
+			if watched[sf] or not sf:IsA("ScrollingFrame") then return end
+			watched[sf] = true
+			local queued = false
+			local pinned = false
+			local function pinChild(c)
+				if not c:IsA("GuiObject") or u.Parent ~= g then return end
+				local S = u.Scale
+				if S <= 1.001 then return end
+				local orig = savedX[c]
+				if not orig then
+					if c.Size.X.Scale == 0 then return end
+					orig = c.Size.X
+					savedX[c] = orig
+				end
+				local winW = sf.AbsoluteWindowSize.X / S
+				if winW < 16 then return end
+				local padX = 0
+				local pad = sf:FindFirstChildOfClass("UIPadding")
+				if pad then
+					padX = pad.PaddingLeft.Offset + pad.PaddingRight.Offset
+						+ (pad.PaddingLeft.Scale + pad.PaddingRight.Scale) * winW
+				end
+				local innerW = math.max(16, math.floor(winW - padX))
+				local targetW = math.max(8, math.floor(innerW * orig.Scale + orig.Offset))
+				if c.Size.X.Scale ~= 0 or c.Size.X.Offset ~= targetW then
+					pcall(function()
+						c.Size = UDim2.new(0, targetW, c.Size.Y.Scale, c.Size.Y.Offset)
+					end)
+				end
+			end
+			local function pinAll()
+				for _, c in sf:GetChildren() do pinChild(c) end
+			end
+			local function enablePin()
+				if pinned then return end
+				pinned = true
+				pinAll()
+				table.insert(conns, sf.ChildAdded:Connect(function(c)
+					if u.Parent == g then pinChild(c) end
+				end))
+			end
+			local function hasScaleY()
+				for _, c in sf:GetChildren() do
+					if c:IsA("GuiObject") and c.Size.Y.Scale ~= 0 then return true end
+				end
+				return false
+			end
+			local function fix()
+				queued = false
+				if u.Parent ~= g or not sf.Parent then return end
+				local S = u.Scale
+				if S <= 1.001 then return end
+				local winW = sf.AbsoluteWindowSize.X / S
+				if winW < 16 then return end
+				local layout = sf:FindFirstChildWhichIsA("UIGridStyleLayout")
+				if not layout then return end
+				local acs = layout.AbsoluteContentSize
+				local cs = sf.CanvasSize
+				local newX, newY = cs.X, cs.Y
+				local needPin = false
+				if cs.X.Scale == 0 and cs.X.Offset > 0 then
+					local nearX = acs.X > 0 and math.abs(cs.X.Offset - acs.X) <= math.max(3, acs.X * 0.05)
+					if sf.ScrollingDirection == Enum.ScrollingDirection.Y then
+						if nearX or cs.X.Offset * S > math.max(16, sf.AbsoluteWindowSize.X) then
+							needPin = true
+							newX = UDim.new(0, 0)
+						end
+					elseif nearX then
+						newX = UDim.new(0, math.ceil(acs.X / S))
+					end
+				end
+				if cs.Y.Scale == 0 and cs.Y.Offset > 0 and acs.Y > 0
+					and math.abs(cs.Y.Offset - acs.Y) <= math.max(2, acs.Y * 0.04)
+					and not hasScaleY() then
+					newY = UDim.new(0, math.ceil(acs.Y / S))
+				end
+				if needPin then enablePin() end
+				if newX ~= cs.X or newY ~= cs.Y then
+					pcall(function() sf.CanvasSize = UDim2.new(newX, newY) end)
+				end
+			end
+			local function scheduleFix()
+				if queued or u.Parent ~= g then return end
+				queued = true
+				RunService.Heartbeat:Once(fix)
+			end
+			table.insert(conns, sf:GetPropertyChangedSignal("CanvasSize"):Connect(scheduleFix))
+			table.insert(conns, sf:GetPropertyChangedSignal("AbsoluteWindowSize"):Connect(function()
+				if u.Parent ~= g then return end
+				if pinned then pinAll() end
+				scheduleFix()
+			end))
+			scheduleFix()
+		end
+		for _, d in g:GetDescendants() do
+			if d:IsA("ScrollingFrame") then watchScroll(d) end
+		end
+		table.insert(conns, g.DescendantAdded:Connect(function(d)
+			if d:IsA("ScrollingFrame") then watchScroll(d) end
+		end))
+		local cleanup
+		cleanup = u.AncestryChanged:Connect(function()
+			if u.Parent ~= g then
+				cleanup:Disconnect()
+				for _, c in conns do pcall(function() c:Disconnect() end) end
+				for obj, origX in savedX do
+					pcall(function()
+						if obj.Parent then obj.Size = UDim2.new(origX, obj.Size.Y) end
+					end)
+				end
+				table.clear(conns)
+				table.clear(watched)
+				table.clear(savedX)
+			end
+		end)
+	end
 	-- DONE runs once the panel's UI has its final size (the app shows the panel then: it waits off screen, kept
 	-- there by studiomenu.dll, so it is seen once, not shrinking and growing again while it is checked).
 	local function scaleWidget(g, on, done)
@@ -4941,17 +5150,26 @@ elseif plugin then
 			for _, c in g:GetChildren() do
 				if c:IsA("UIScale") then return finish() end
 			end
+			local tablet = _G.__sdMobile ~= nil and _G.__sdMobile.tablet == true
 			local u = Instance.new("UIScale")
 			u.Name = "StudioDroidScale"
-			u.Scale = PLUGIN_UI_SCALE
+			u.Scale = tablet and 1.4 or PLUGIN_UI_SCALE
 			u.Archivable = false
 			u.Parent = g
+			guardScrollCanvas(g, u)
+			if tablet then
+				-- On tablets, apply a 1.4x scale directly without the phone remove/re-add probe
+				-- (which visibly shrank/grew plugin panels like Reclass and falsely stripped UIScale on CanvasSize).
+				return finish()
+			end
 			task.delay(0.35, function()
 				if u.Parent ~= g then return finish() end
 				u.Parent = nil
 				task.wait(0.2)
 				local unscaled = offsets(g)
 				u.Parent = g
+				-- Re-attach after the temporary unparent (which triggered guardScrollCanvas's AncestryChanged cleanup).
+				guardScrollCanvas(g, u)
 				task.wait(0.25)
 				if u.Parent == g and grewByScale(unscaled) then
 					unscalable[g.Name] = true

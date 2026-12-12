@@ -84,7 +84,8 @@ typedef struct MTContextLayout { uint32_t ring, provider, weak; } MTContextLayou
  *   mov rdx,[rbx+WEAK]; test rdx,rdx    48 8b 93 WEAK 48 85 d2
  *   mov eax,[rdx+8]                     8b 42 08 (the weak reference's count, a few bytes on)
  *   mov rax,[rbx+PROVIDER]              48 8b 83 PROVIDER, PROVIDER = WEAK - 8
- * Studio updates moved these fields (0x1108/0x1110, 0x1118/0x1120, 0x1350/0x1358, 0x1358/0x1360).
+ * Studio updates moved these fields (0x1108/0x1110, 0x1118/0x1120, 0x1350/0x1358, 0x1358/0x1360,
+ * 0x1368/0x1370 in 0.749).
  * Returns 1 and fills OUT, or 0 when the shape isn't there. A routine with this shape is also how the DLL
  * recognises the send routine itself. */
 int mt_find_context_layout(const unsigned char *code, size_t size, MTContextLayout *out);

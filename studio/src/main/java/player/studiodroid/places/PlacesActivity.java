@@ -1841,14 +1841,17 @@ public class PlacesActivity extends Activity {
         if (desktop)
             MobileOverlay.useDesktopMode(this);       // no cover; Studio's desktop window is the surface
         else {
-            MobileOverlay.enabled = true;
+            MobileOverlay.setMobileMode(this, true);
+            MobileOverlay.ensureMobileModeFile(this);
             MobileOverlay.opening = name;
             MobileOverlay.placeName = name;
             MobileOverlay.openingIcon = icon;
             MobileOverlay.openingCreator = creator;
         }
         startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_OPEN)
-                .putExtra("target", target));
+                .putExtra("target", target)
+                .putExtra("desktop", desktop)
+                .putExtra("name", name));
         startActivity(new Intent(this, com.termux.x11.MainActivity.class).addFlags(
                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         finish();

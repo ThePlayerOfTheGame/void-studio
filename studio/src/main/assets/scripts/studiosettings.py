@@ -211,6 +211,7 @@ def set_view_bools(root, mobile, wanted, saved_name, label):
 # a 1080-px phone the tab strip's digits are 21 px tall, the editor's 37 at 12, 25 at 8. 7 (and 7.5) came out blocky
 # (Fira Mono is drawn without smoothing under ~10 px) and no closer: 8 is the smallest that reads cleanly.
 SCRIPT_FONT_MOBILE = 8
+SCRIPT_FONT_TABLET = 10
 SCRIPT_FONT_SAVED = '.studio-droid-script-font.json'
 
 
@@ -269,7 +270,8 @@ if __name__ == '__main__':
         mobile = False
     set_dragger_grids(sys.argv[1], mobile)
     set_plugin_reload(sys.argv[1], mobile)
-    set_script_font(sys.argv[1], mobile)
+    tablet = os.environ.get('SD_TABLET') == '1'
+    set_script_font(sys.argv[1], mobile, SCRIPT_FONT_TABLET if tablet else SCRIPT_FONT_MOBILE)
     try:
         quality = int(os.environ.get('SD_EDIT_QUALITY', EDIT_QUALITY))
     except ValueError:

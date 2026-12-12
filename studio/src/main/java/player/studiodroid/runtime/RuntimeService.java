@@ -200,7 +200,7 @@ public class RuntimeService extends Service {
     }
 
     /** Close the current Studio session, e.g. the temporary start page used for sign-in. */
-    private void closeStudio() {
+    private void closeStudio(boolean immediate) {
         new Thread(() -> {
             Process running;
             synchronized (RuntimeService.class) {
@@ -209,12 +209,23 @@ public class RuntimeService extends Service {
             if (running == null || !running.isAlive())
                 return;
             try {
-                Process closer = Runtime.script(this, false, "studio.sh", "close")
-                        .redirectOutput(Runtime.logFile(this, "close")).start();
-                if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
-                    closer.destroyForcibly();
-                if (!running.waitFor(35, java.util.concurrent.TimeUnit.SECONDS))
-                    stopSession(running);
+                if (immediate) {
+                    // Sign-in Studio has no open place; send a brief close request and then terminate
+                    // the Wine session promptly so its ~1.2 GB RAM is freed before Places opens a game.
+                    Process closer = Runtime.script(this, false, "studio.sh", "close")
+                            .redirectOutput(Runtime.logFile(this, "close")).start();
+                    if (!closer.waitFor(4, java.util.concurrent.TimeUnit.SECONDS))
+                        closer.destroyForcibly();
+                    if (!running.waitFor(4, java.util.concurrent.TimeUnit.SECONDS))
+                        stopSession(running);
+                } else {
+                    Process closer = Runtime.script(this, false, "studio.sh", "close")
+                            .redirectOutput(Runtime.logFile(this, "close")).start();
+                    if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
+                        closer.destroyForcibly();
+                    if (!running.waitFor(35, java.util.concurrent.TimeUnit.SECONDS))
+                        stopSession(running);
+                }
             } catch (IOException | InterruptedException e) {
                 Log.e(TAG, "cannot close Studio", e);
             }
@@ -268,6 +279,7 @@ public class RuntimeService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        MobileOverlay.syncModeFromPrefs(this);
         MobileOverlay.install();
         watchLinks();
         StudioAudio.install(this);   // installs set up before Studio had sound
@@ -296,13 +308,25 @@ public class RuntimeService extends Service {
             passLink(intent.getStringExtra("uri"));
         else if (ACTION_CLOSE.equals(action)) {
             closeRequestedAt = android.os.SystemClock.uptimeMillis();
-            closeStudio();
+            closeStudio(intent.getBooleanExtra("immediate", false));
         } else if (ACTION_CLOSE_PLACE.equals(action)) {
             closeRequestedAt = android.os.SystemClock.uptimeMillis();
             closePlace();
         }
-        else if (ACTION_OPEN.equals(action))
+        else if (ACTION_OPEN.equals(action)) {
+            if (intent.getBooleanExtra("desktop", false)) {
+                MobileOverlay.useDesktopMode(this);
+            } else {
+                MobileOverlay.setMobileMode(this, true);
+                MobileOverlay.ensureMobileModeFile(this);
+                String name = intent.getStringExtra("name");
+                if (name != null && MobileOverlay.opening == null) {
+                    MobileOverlay.opening = name;
+                    MobileOverlay.placeName = name;
+                }
+            }
             open(intent.getStringExtra("target"));
+        }
         return START_NOT_STICKY;
     }
 
@@ -379,8 +403,14 @@ public class RuntimeService extends Service {
         new File(root, "opt/studio-droid/.ready").createNewFile();
         if (installStudio && (!studioInstalled(root) || !webView2Installed(root))) {
             // studioinstall.py downloads Studio's packages (progress in the studio log, which the setup
-            // screen shows); the screen switches to the display when Studio starts for the sign-in.
+            // screen shows); the screen switches to mobile sign-in when Studio starts.
             out.println("[studio-droid] installing Roblox Studio");
+            // Default to mobile mode before studio.sh install runs studio.sh run, so first-time launch
+            // uses mobile DPI, trimmed plugins, and the mobile sign-in layer instead of desktop X11.
+            if (!MobileOverlay.credentialsPresent(this) && !Runtime.offlineMode(this))
+                MobileOverlay.prepareSignIn(this);
+            else
+                MobileOverlay.prepareMobileMode(this);
             synchronized (RuntimeService.class) {
                 studio = Runtime.script(this, false, "studio.sh", "install")
                         .redirectOutput(Runtime.logFile(this, "studio")).start();

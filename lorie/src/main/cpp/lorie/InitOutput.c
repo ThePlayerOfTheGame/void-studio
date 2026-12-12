@@ -624,16 +624,20 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
 
     if (nonEmpty && priv->buffer) {
         // Some gralloc implementations need a fresh lock to see the X server's writes; a per-frame
-        // unlock/lock costs 0.3-2 ms. Off by default where rendererTestCapabilities saw the GPU read
-        // CPU writes to a locked AHardwareBuffer (frameCoherent) and the root is one; on elsewhere (the
-        // old, known-correct behaviour). LORIE_FRAME_AHB_RELOCK=0/1 decides either way.
+        // unlock/lock costs 0.3-2 ms. Always on unless LORIE_FRAME_AHB_RELOCK=0. It used to be off where
+        // rendererTestCapabilities saw the GPU read CPU writes to a locked AHardwareBuffer (frameCoherent),
+        // but that probe is a race that can pass by luck: on a POCO F1 (Adreno 630) it said "coherent" on
+        // two launches of three, and fast camera turns then showed short horizontal runs of the previous
+        // frame in about 5% of frames (1% without Memory Saver), against ~0.5% with the relock and no
+        // measurable frame-rate cost (20-24 FPS either way; 2026-12-11).
         static int frameRelock = -1;
         if (frameRelock < 0) {
             const char *relock = getenv("LORIE_FRAME_AHB_RELOCK");
             int ahb = LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER;
-            frameRelock = relock && *relock ? atoi(relock) != 0 : !(pvfb->frameCoherent && ahb);
-            log(INFO, "Xlorie: per-frame root buffer relock %s (%s)", frameRelock ? "on" : "off",
-                relock && *relock ? "LORIE_FRAME_AHB_RELOCK" : pvfb->frameCoherent && ahb ? "probed coherent" : "default");
+            frameRelock = relock && *relock ? atoi(relock) != 0 : 1;
+            log(INFO, "Xlorie: per-frame root buffer relock %s (%s; probe: %s)", frameRelock ? "on" : "off",
+                relock && *relock ? "LORIE_FRAME_AHB_RELOCK" : "default",
+                pvfb->frameCoherent && ahb ? "coherent" : "not coherent");
         }
         if (frameRelock && priv->locked) {
             LorieBuffer_unlock(priv->buffer);

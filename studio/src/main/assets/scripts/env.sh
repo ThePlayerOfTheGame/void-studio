@@ -64,7 +64,8 @@ export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="${WEBVIEW2_ADDITIONAL_BROWSER_ARGU
 # Wine's touch-keyboard helper tabtip.exe held 85-140 MB for nothing: the phone's own keyboard is used.
 # winemenubuilder.exe spawns background menu/icon sync processes unnecessary on Android.
 # winedbg.exe is disabled so a crash does not spawn a hanging debugger process under FEX/PRoot.
-WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d;winemenubuilder.exe=d;winedbg.exe=d"
+# spoolsv.exe (print spooler) is unused on Android.
+WINEDLLOVERRIDES="$WINEDLLOVERRIDES;tabtip.exe=d;winemenubuilder.exe=d;winedbg.exe=d;spoolsv.exe=d"
 # Where setup put Microsoft's Fixed Version WebView2 (on ARM, where its usual 32-bit installer
 # cannot run): WebView2's loader uses this folder instead of an installed runtime.
 for d in "$WINEPREFIX"/drive_c/webview2/*/msedgewebview2.exe; do
@@ -86,16 +87,25 @@ done
 DXVK_CONFIG="dxvk.tearFree=True;dxgi.syncInterval=0;dxgi.maxFrameLatency=1;dxvk.trackPipelineLifetime=True;dxvk.enableMemoryDefrag=True"
 export DXVK_LOG_LEVEL=${DXVK_LOG_LEVEL:-none} DXVK_LOG_PATH=${DXVK_LOG_PATH:-none}
 export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-128M}
+# Cap glibc malloc arenas on normal (8 GB+) devices to avoid 8*nproc (64+) fragmented heap arenas
+# across multithreaded Wine/DXVK/Mesa processes without hurting allocator throughput.
+export MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-4}
 # Turnip (kgsl) drives the GPU; else Mesa's lavapipe draws on the CPU (see the Vulkan section below).
 turnip=0
 [ -f /opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json ] && [ -e /dev/kgsl-3d0 ] && turnip=1
+dxgi_max_dev=
+dxgi_max_shr=
+dxvk_max_chunk=
+dxgi_max_fps=
 if [ "${SD_LOW_MEMORY:-0}" = 1 ]; then
     export MALLOC_ARENA_MAX=2
     # Two shader compiler threads on a real GPU (Turnip compiles fast, and one made new materials hitch longer);
     # one with lavapipe, whose compiled code stays in the heap.
     threads=1
     [ "$turnip" = 1 ] && threads=2
-    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=$threads;dxgi.maxDeviceMemory=1024;dxgi.maxSharedMemory=512"
+    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=$threads"
+    dxgi_max_dev=1024
+    dxgi_max_shr=512
     export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
 elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # Under 6 GB (less than the POCO F1). A 3 GB Galaxy A20 filled its RAM and all 2 GB of swap at
@@ -108,7 +118,10 @@ elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     #   (emulator 2.2 GB test: /memfd:allocation 280 -> 227 MB, -53 MB).
     # - WebView2 (Studio's embedded browser) also runs its network work inside the browser process,
     #   with one renderer (its GPU, audio and storage services are in-process on every phone, above).
-    export MALLOC_ARENA_MAX=1 LP_NUM_THREADS=${LP_NUM_THREADS:-4} SD_EDIT_QUALITY=${SD_EDIT_QUALITY:-3}
+    export MALLOC_ARENA_MAX=1 LP_NUM_THREADS=${LP_NUM_THREADS:-1} SD_EDIT_QUALITY=${SD_EDIT_QUALITY:-1}
+    # Larger PulseAudio buffer on low-RAM devices cuts winepulse/pulseaudio wakeups by 2.5x and prevents
+    # null-sink asyncq overruns while Studio is CPU-bound under box64 + PRoot.
+    export PULSE_LATENCY_MSEC=150
     # (Tried on the A20 and dropped, no measurable saving at the sign-in page: 4 CPUs through
     # WINE_CPU_TOPOLOGY + BOX64_MAXCPU, BOX64_DYNAREC_PURGE. Studio still
     # reached 2.1 GB: ~900 MB native heap under box64, ~600 MB Studio's own heap, ~320 MB
@@ -121,16 +134,32 @@ elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # Emulator, lavapipe, test place open, 2026-11-12: Studio 1,854 -> 1,587 MB in edit mode (that
     # heap 415 -> 95 MB), Play ~2,160 -> ~2,125 MB. Pipelines are then built when first drawn, which
     # can hitch once per new material. Untested on Turnip.
-    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxgi.maxDeviceMemory=256;dxgi.maxSharedMemory=256;dxvk.enableGraphicsPipelineLibrary=False"
+    DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=1;dxvk.enableGraphicsPipelineLibrary=False"
+    dxgi_max_dev=256
+    dxgi_max_shr=256
     export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
 fi
 # Individual optional memory optimizations (default ON for <= 3 GB, toggleable in Settings for 4 GB+):
 if [ "${SD_OPT_DXVK_SLABS:-0}" = 1 ]; then
-    DXVK_CONFIG="$DXVK_CONFIG;dxvk.maxChunkSize=16;dxgi.maxDeviceMemory=192;dxgi.maxSharedMemory=192"
+    dxvk_max_chunk=16
+    dxgi_max_dev=192
+    dxgi_max_shr=192
 fi
 if [ "${SD_OPT_SMALL_SHADER_CACHE:-0}" = 1 ]; then
     export MESA_SHADER_CACHE_MAX_SIZE=64M
 fi
+# Sign-in on very-low-RAM phones (< 4 GB): the static 2D login card needs no 3D texture budget or
+# 4 llvmpipe rasterizer threads; capping them keeps peak RSS below Android's lmkd threshold.
+if [ "${SD_LOW_MEMORY:-0}" = 2 ] && [ -f /tmp/studio-droid-signin ]; then
+    export LP_NUM_THREADS=1
+    dxgi_max_dev=128
+    dxgi_max_shr=128
+    dxgi_max_fps=15
+fi
+[ -n "$dxvk_max_chunk" ] && DXVK_CONFIG="$DXVK_CONFIG;dxvk.maxChunkSize=$dxvk_max_chunk"
+[ -n "$dxgi_max_dev" ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxDeviceMemory=$dxgi_max_dev"
+[ -n "$dxgi_max_shr" ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxSharedMemory=$dxgi_max_shr"
+[ -n "$dxgi_max_fps" ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxFrameRate=$dxgi_max_fps"
 # lavapipe on any phone: no graphics pipeline libraries (the reason is above: its heap keeps every shader's
 # compiled code twice) and cap software rasterizer threads to bound per-thread LLVM JIT & tile buffers.
 # SD_LVP_SYNC=1 tells studiomenu.dll to serialize lavapipe's non-thread-safe queue/query-pool calls
@@ -138,6 +167,14 @@ fi
 # preventing Mesa lavapipe's lp_setup_flush race that leaves an unissued lp_fence and deadlocks dxvk-cs.
 if [ "$turnip" = 0 ]; then
     export LP_NUM_THREADS=${LP_NUM_THREADS:-4} SD_LVP_SYNC=${SD_LVP_SYNC:-1}
+    if [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
+        export SD_LVP_SPOOF_GPU=${SD_LVP_SPOOF_GPU:-1}
+        # Faster llvmpipe software texture filtering & per-quad LOD, nearest-mip bilinear (halves texture taps),
+        # and single-file Mesa shader cache to avoid thousands of PRoot openat/stat syscalls.
+        export GALLIVM_PERF="${GALLIVM_PERF:-brilinear,rho_approx,no_quad_lod}"
+        export LP_PERF="${LP_PERF:-no_mip_linear}"
+        export MESA_DISK_CACHE_SINGLE_FILE="${MESA_DISK_CACHE_SINGLE_FILE:-1}"
+    fi
     case "$DXVK_CONFIG" in
         *enableGraphicsPipelineLibrary*) ;;
         *) DXVK_CONFIG="$DXVK_CONFIG;dxvk.enableGraphicsPipelineLibrary=False" ;;
@@ -165,6 +202,30 @@ case "$SD_ENGINE" in
         # x86_64 Wine run by box64; x86_64 libraries box64 cannot wrap come from a foreign-arch sysroot.
         export BOX64_LD_LIBRARY_PATH=/opt/x86_64/usr/lib:/opt/soda/lib/wine/x86_64-unix
         export BOX64_PATH=/opt/soda/bin BOX64_NOBANNER=1 BOX64_LOG=${BOX64_LOG:-0}
+        if [ -f /opt/studio-droid/scripts/box64-daemons.rc ]; then
+            export BOX64_RCFILE="${BOX64_RCFILE:-/opt/studio-droid/scripts/box64-daemons.rc}"
+        fi
+        # Under 4 GB (SD_LOW_MEMORY=2), shrink box64's dynarec JIT cache without sacrificing speed:
+        # - BIGBLOCK=1 + FORWARD=64 avoids cross-boundary code bloat while keeping fast loops
+        # - STRONGMEM=0, WEAKBARRIER=2, SAFEFLAGS=1, FASTNAN=1, FASTROUND=1, X87DOUBLE=0 emit
+        #   fewer ARM64 instructions per x86 op (both smaller rwxp code and faster execution)
+        # - PURGE=1 + PURGE_AGE=10 evicts cold startup/init blocks while keeping hot code resident
+        if [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
+            export BOX64_DYNAREC_BIGBLOCK=${BOX64_DYNAREC_BIGBLOCK:-1}
+            export BOX64_DYNAREC_FORWARD=${BOX64_DYNAREC_FORWARD:-64}
+            export BOX64_DYNAREC_CALLRET=${BOX64_DYNAREC_CALLRET:-1}
+            export BOX64_DYNAREC_STRONGMEM=${BOX64_DYNAREC_STRONGMEM:-0}
+            export BOX64_DYNAREC_WEAKBARRIER=${BOX64_DYNAREC_WEAKBARRIER:-2}
+            export BOX64_DYNAREC_SAFEFLAGS=${BOX64_DYNAREC_SAFEFLAGS:-1}
+            export BOX64_DYNAREC_FASTNAN=${BOX64_DYNAREC_FASTNAN:-1}
+            export BOX64_DYNAREC_FASTROUND=${BOX64_DYNAREC_FASTROUND:-1}
+            export BOX64_DYNAREC_X87DOUBLE=${BOX64_DYNAREC_X87DOUBLE:-0}
+            export BOX64_DYNAREC_PURGE=${BOX64_DYNAREC_PURGE:-1}
+            export BOX64_DYNAREC_PURGE_AGE=${BOX64_DYNAREC_PURGE_AGE:-10}
+            export BOX64_DYNACACHE=${BOX64_DYNACACHE:-0}
+            export BOX64_AVX=${BOX64_AVX:-0}
+            export BOX64_DYNAREC_ALIGNED_ATOMICS=${BOX64_DYNAREC_ALIGNED_ATOMICS:-1}
+        fi
         WINE="box64 /opt/soda/bin/wine"
         WINESERVER="box64 /opt/soda/bin/wineserver"
         ;;
@@ -252,6 +313,13 @@ if [ "$turnip" = 1 ]; then
     unset TU_DEBUG
     export TU_DEBUG_FILE=/tmp/studio-droid-tudebug
     [ -f "$TU_DEBUG_FILE" ] || reset_tudebug
+    # MAILBOX for every swap chain, whatever the app asks for (the DXVK_CONFIG note above: only in MAILBOX
+    # does Mesa wait for a frame's rendering before the X server copies it). DXVK already asks for it, but
+    # with Memory Saver (SD_LOW_MEMORY=2) Studio draws with its own Vulkan renderer, which DXVK_CONFIG never
+    # reaches: the X server then copied swap chain images the GPU was still drawing, and camera turns showed
+    # whole frames from three presents back, the picture jumping back and forth (POCO F1, 2026-12-11: about
+    # one frame in five while turning; with this, none, at the same frame rate).
+    export MESA_VK_WSI_PRESENT_MODE=${MESA_VK_WSI_PRESENT_MODE:-mailbox}
 else
     # No Adreno/kgsl (Mali, PowerVR, or an x86_64 device): Turnip cannot drive the GPU. Use Mesa's
     # software Vulkan, which setup installs for these devices, so DXVK can start at all.

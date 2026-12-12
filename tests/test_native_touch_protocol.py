@@ -41,6 +41,19 @@ SEND_67C8 = bytes.fromhex(
     '4883bbb000000000740e4883bba0000000000f85270100000f57c0f30f7f442430488b93201100004885d2742f'
     '8b420885c074288d4801f00fb14a08740685c075f2eb18488b83181100004889442430488b83201100004889442438')
 
+# Studio 0.749.0.7491426 (version-7f4fdf0456f844a4): the send routine's prologue (xmm6-xmm9 and a stack cookie saved
+# first, x kept at [rsp+38h], this in rbx, add rcx,12b0h; call) and its provider read (no ring; 0x1368/0x1370).
+SEND_749_HEAD = bytes.fromhex(
+    '488bc45553565741564157488d6c24984881ec680100000f2970b80f2978a8440f294098440f294888488b05c8062e064833c4'
+    '48894518418bf04c63fa488bd9f30f115c2438f30f1085c0000000f30f114424404881c1b012000040887424304c897d88488d'
+    '44244048894424204c8d4c24384c8d442430488d5588e8ffd7feff')
+SEND_749_PROVIDER = bytes.fromhex(
+    '0f57c0f30f7f442450488b93701300004885d274318b420885c0742a66908d4801f00fb14a08740685c075f2eb18488b8368'
+    '1300004889442450488b83701300004889442458')
+# Another object's weak reference read before it (a call's result in rax): mov rdx,[rax+8]; test rdx,rdx;
+# mov eax,[rdx+8]; mov rcx,[rax+0]. Taken for the context's, it gave provider 0, weak 8.
+OTHER_WEAK = bytes.fromhex('488b90080000004885d28b4208488b8800000000')
+
 
 class Tracker(C.Structure):
     _fields_ = [('mask', C.c_uint32), ('sequence', C.c_uint32), ('epoch', C.c_uint32),
@@ -415,6 +428,25 @@ class NativeTouchProtocolTests(unittest.TestCase):
     def test_send_search_fails_closed_on_two_touch_routines(self):
         touch = self.routine(0x1298, SEND_67C8)
         text = b'\xcc' * 64 + touch + touch
+        self.assertEqual(self.lib.mt_find_send(text, len(text), 64, C.byref(Layout())), 0)
+
+    def test_send_of_studio_749(self):
+        # 0.749: x stored past the old 0x30-byte window, and another object's weak reference read before the
+        # context's. Found next to a sibling routine of the same kind, with the context's own fields.
+        sibling = self.routine(0x1228, b'\x48\x83\xbb\xb0\x00\x00\x00\x00')
+        body = SEND_749_HEAD + b'\x90' * 32 + OTHER_WEAK + b'\x90' * 16 + SEND_749_PROVIDER
+        touch = body + b'\x90' * (0x640 - len(body)) + b'\xcc' * 16
+        text = b'\xcc' * 64 + sibling + touch
+        out = Layout()
+        found = self.lib.mt_find_send(text, len(text), 64, C.byref(out))
+        self.assertEqual(found, 64 + len(sibling))
+        self.assertEqual((out.ring, out.provider, out.weak), (0, 0x1368, 0x1370))
+
+    def test_send_ignores_a_provider_read_on_another_register(self):
+        # The same routine reading the weak reference only from rax (not this, rbx): not the send routine.
+        body = SEND_749_HEAD + b'\x90' * 32 + OTHER_WEAK
+        touch = body + b'\x90' * (0x640 - len(body)) + b'\xcc' * 16
+        text = b'\xcc' * 64 + touch
         self.assertEqual(self.lib.mt_find_send(text, len(text), 64, C.byref(Layout())), 0)
 
     def test_no_layout_without_the_provider_read(self):

@@ -4,6 +4,7 @@ import pathlib
 import sys
 import types
 import unittest
+from trim_arms import kept_by_default, trim_arm
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -262,7 +263,8 @@ class OnlineChecksTests(unittest.TestCase):
 
     def test_settings_plugins_are_kept_on_phones(self):
         script = (SCRIPTS / 'studio.sh').read_text()
-        self.assertIn('GameSettings.rbxm|AvatarSettings.rbxm|CreatorConfig.rbxm|AssetExport.rbxm) continue', script)
+        for plugin in ('GameSettings.rbxm', 'AvatarSettings.rbxm', 'CreatorConfig.rbxm', 'AssetExport.rbxm'):
+            self.assertTrue(kept_by_default(trim_arm(script, plugin)), plugin)
         self.assertIn('GameSettings AvatarSettings CreatorConfig', script)
 
     def test_toolless_touchscreen_events_are_fingers(self):

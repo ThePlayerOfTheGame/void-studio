@@ -54,6 +54,10 @@ final class StudioIdle {
     static BooleanSupplier editing = () -> false;
 
     private static long lastTouch = SystemClock.uptimeMillis();
+    /** A finger on the screen: never idle meanwhile, and the IDLE_MS count starts when it lifts. A camera drag held
+     *  past IDLE_MS (one ACTION_DOWN) used to put Studio to rest under the finger: the view then turned 2-3 times a
+     *  second, paced, until the next touch (POCO F1, 2026-12-11). */
+    private static volatile boolean fingerDown;
     private static boolean front = true, started, wasEditing;
     /** What Studio was last told: null before the first answer. */
     private static Boolean sent;
@@ -104,6 +108,12 @@ final class StudioIdle {
         woken();
         start();
         if (Boolean.TRUE.equals(sent)) update();   // awake at once: the first finger already sees a live view
+    }
+
+    /** The first finger down (true) or the last one up (false). UI thread. */
+    static void fingers(boolean down) {
+        fingerDown = down;
+        lastTouch = SystemClock.uptimeMillis();
     }
 
     static void foreground(boolean shown) {
@@ -180,7 +190,9 @@ final class StudioIdle {
         // and its first layout only drew at the throttle's rate until the next touch.
         if (edit && !wasEditing) lastTouch = SystemClock.uptimeMillis();
         wasEditing = edit;
-        boolean idle = !front || (edit && SystemClock.uptimeMillis() - lastTouch > IDLE_MS);
+        long still = SystemClock.uptimeMillis() - lastTouch;
+        // (A finger counts for 10 minutes at most: a lost ACTION_UP must not keep Studio awake for good.)
+        boolean idle = !front || (edit && still > IDLE_MS && !(fingerDown && still < 600_000));
         // Only an editing session is ever put to rest; anything else is woken if it was.
         if (!edit && front && !Boolean.TRUE.equals(sent)) return;
         if (!idle) unpace();

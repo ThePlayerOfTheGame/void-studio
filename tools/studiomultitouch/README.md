@@ -18,11 +18,13 @@ the host):
 * **Context getter:** the one function in `.text` that keeps its type argument (`mov edi,ecx`),
   compares it with 3, returns one of two static contexts (two `lea rax,[rip+..]`), checks the
   thread-local init guard (`gs:[0x58]`) and sets up type 3's context. Exactly one match is required.
-* **Send routine:** within 1 MB of the getter, the function that keeps a float 4th argument in its
-  home slot (x), takes `this` from `rcx` and first hands `this + 0x400..0x8000` to a helper (it
-  normalises id, state and position), **and** locks the context's touch provider through its weak
-  reference. Every build checked has two routines of the first kind beside the getter; only the
-  touch one holds the provider. Exactly one is required.
+* **Send routine:** within 1 MB of the getter, the function that stores a float 4th argument (x)
+  in its prologue (its home slot up to 0.748; a local at `[rsp+0x38]` in 0.749, after it saves
+  xmm6-xmm9 and a stack cookie), takes `this` from `rcx` and first hands `this + 0x400..0x8000` to
+  a helper (it normalises id, state and position), **and** locks the context's touch provider
+  through its weak reference, read from that same `this` register (0.749 reads another object's
+  weak reference first). Every build checked has two routines of the first kind beside the getter;
+  only the touch one holds the provider. Exactly one is required.
 * **Provider offsets** inside the context come out of that same weak-reference lock
   (`mt_find_context_layout`), whichever registers the compiler chose; the early ring check is
   optional (0.748 has none, and the provider alone is then the identity).
@@ -32,10 +34,13 @@ the host):
 | 0.745 `version-7062aec9dbe74b14` | 0x146a5c600 | 0x146a62fd0 | 0x1108 / 0x1110 | yes (same as validated) |
 | 0.747 `version-63eb6055af4e4688` | 0x146b8e2d0 | 0x146b94990 | 0x1350 / 0x1358 | yes (same as validated) |
 | 0.748 `version-8d7a1009c17e4ff8` | 0x1468f4090 | 0x1468faa20 | 0x1358 / 0x1360 | yes; tested on a POCO F1 |
+| 0.749 `version-7f4fdf0456f844a4` | 0x146ab5100 | 0x146abc2e0 | 0x1368 / 0x1370 | yes; Play touches tested on the Pixel emulator |
 
 0.748 broke the old fixed send prologue (the compiler saved `rbx` first) and dropped the ring
-check. The fixed prologues of 0.746/0.747 remain only as a fallback. The status file says which
-was used (`"foundBy": "role"` or `"signature"`).
+check. 0.749 moved x past the first 0x30 bytes and read another weak reference first: the update
+check refused it until the search allowed for both (every build above still gives the same answer).
+The fixed prologues of 0.746/0.747 remain only as a fallback. The status file says which was
+used (`"foundBy": "role"` or `"signature"`).
 
 Anything not found fails closed: the DLL publishes `unsupported` (status file
 `/tmp/studio-droid-native-touch.status`) and the app keeps single-touch input. It does not patch code,

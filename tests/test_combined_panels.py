@@ -34,7 +34,7 @@ class CombineTests(unittest.TestCase):
 
     def test_fill_leaves_combined_panels_to_the_app(self):
         self.assertIn("COMBINED_FILE = '/tmp/studio-droid-combined'", FILL)
-        self.assertIn('if name in combined:', FILL)
+        self.assertIn('if name in combined_panels():', FILL)
         self.assertIn('COMBINED_FILE = "studio-droid-combined"', OVERLAY)
 
     def test_dll_docks_with_qtitan_and_splits_back(self):
@@ -57,8 +57,8 @@ class SplitHandleTests(unittest.TestCase):
     def test_handle_drags_studios_splitter_without_separate_button(self):
         handle = (ROOT / 'studio/src/main/java/player/studiodroid/overlay/SplitHandle.java').read_text()
         self.assertNotIn('separate()', handle)
-        self.assertIn('view.sendMouseEvent(splitDragX, splitDragY, InputStub.BUTTON_LEFT, true, false);', OVERLAY)
-        self.assertIn('view.sendMouseEvent(splitDragX, y, InputStub.BUTTON_LEFT, false, false);', OVERLAY)
+        self.assertIn('PluginMenus.ask("tool splitpos " + targetY + " " + pairNames);', OVERLAY)
+        self.assertIn('Qtitan::DockPanelSplitter', MENU)
         self.assertIn('private static float splitPoint(int[] top, int[] bottom)', OVERLAY)
         self.assertIn('view.screenToView(crop[0], splitY, mapped)', OVERLAY)
         self.assertIn('separatedByGroupDrag', OVERLAY)
@@ -127,7 +127,7 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
     def test_output_buttons_and_menus_work_in_offline_play_and_combined_panels_persist(self):
         # StudioInput routes docked Output touches before `!enabled || crop == null` (Offline Play has ready=false).
         inp = (ROOT / 'studio/src/main/java/player/studiodroid/input/StudioInput.java').read_text()
-        on_touch = inp[inp.index('public boolean onTouch('):][:3200]
+        on_touch = inp[inp.index('public boolean onTouch('):][:4800]
         self.assertLess(on_touch.index('MobileOverlay.outputInputAt('), on_touch.index('if (!enabled || crop == null) return false;'))
         # outputHandle sits above Output's toolbar (`top - h`: the band's tab row, else Output's top), never
         # swallowing button taps.
@@ -140,7 +140,7 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
         pm = (ROOT / 'studio/src/main/java/player/studiodroid/overlay/PluginMenus.java').read_text()
         self.assertIn('MobileOverlay.outputInputForSource(x, y), MobileOverlay.paneInput()', pm)
         # Explorer and Properties remain combined in Play mode too.
-        sync = OVERLAY[OVERLAY.index('private static void syncToolWindow'):][:500]
+        sync = OVERLAY.split('private static void syncToolWindow', 1)[1].split('\n    }', 1)[0]
         self.assertIn('combinedShown(activity) && !(playStarting && !playReady)', sync)
         split = OVERLAY[OVERLAY.index('private static void updateSplitHandle'):][:800]
         self.assertIn('!(playStarting && !playReady)', split)
@@ -179,7 +179,7 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
         env = (ROOT / 'studio/src/main/assets/scripts/env.sh').read_text()
         self.assertIn('SD_LVP_SYNC=${SD_LVP_SYNC:-1}', env)
         # Transient tool size failure keeps the last valid outputSrc instead of blanking Output black.
-        sync = OVERLAY[OVERLAY.index('private static void syncOutputDock('):][:6800]
+        sync = OVERLAY[OVERLAY.index('private static void syncOutputDock('):][:9000]
         self.assertLess(sync.index('if (rect == null)'), sync.index('outputSrc = rect;'))
 
 

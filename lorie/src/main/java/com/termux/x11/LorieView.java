@@ -42,6 +42,7 @@ import androidx.core.math.MathUtils;
 import com.termux.x11.input.InputStub;
 import com.termux.x11.utils.SamsungDexUtils;
 
+import java.util.Arrays;
 import java.util.Set;
 import java.util.regex.PatternSyntaxException;
 
@@ -55,6 +56,13 @@ import dalvik.annotation.optimization.FastNative;
 public class LorieView extends SurfaceView implements InputStub {
     private float rendererZoom = 100f;
     private static final Rect NO_INSETS = new Rect();
+    private static final int[] EMPTY_REGIONS = new int[0];
+    private int[] lastRegions;
+    private int lastVpL, lastVpT, lastVpW, lastVpH, lastVpPx, lastVpPy, lastVpHidden = -1;
+    private int lastWinW, lastWinH, lastWinFps = -1;
+    private String lastWinName;
+    private int lastDim = -1, lastClearColor = -1, lastRegionCornerRadius = -1;
+    private Boolean lastCursorHidden;
 
     public interface Callback {
         void inputTransformChanged(int screenWidth, int screenHeight, Matrix inputTransform);
@@ -309,6 +317,8 @@ public class LorieView extends SurfaceView implements InputStub {
 
         @Override public void surfaceChanged(@NonNull SurfaceHolder holder, int f, int width, int height) {
             LorieView.this.surfaceChanged(mNativeContext, holder.getSurface());
+            lastVpHidden = -1;
+            lastWinFps = -1;
             width = getMeasuredWidth();
             height = getMeasuredHeight();
 
@@ -355,6 +365,7 @@ public class LorieView extends SurfaceView implements InputStub {
 
     public void triggerCallback() {
         requestFocus();
+        lastVpHidden = -1;
         updateViewport();
     }
 
@@ -447,6 +458,12 @@ public class LorieView extends SurfaceView implements InputStub {
         else
             name = "external";
 
+        if (p.x == lastWinW && p.y == lastWinH && framerate == lastWinFps && name.equals(lastWinName))
+            return;
+        lastWinW = p.x;
+        lastWinH = p.y;
+        lastWinFps = framerate;
+        lastWinName = name;
         sendWindowChange(mNativeContext, p.x, p.y, framerate, name);
     }
 
@@ -592,15 +609,25 @@ public class LorieView extends SurfaceView implements InputStub {
 
         viewport.set(left, top, left + drawW, top + drawH);
         int hiddenBottom = Math.max(0, viewport.bottom - (availableTop + visibleH));
-        if ((rendererZoom == 100 && hiddenBottom == 0) || inputSourceWidth == 0.f || inputSourceHeight == 0.f) {
+        if (!inputMapSet && ((rendererZoom == 100 && hiddenBottom == 0) || inputSourceWidth == 0.f || inputSourceHeight == 0.f)) {
             inputViewport.set(viewport);
             inputSourceLeft = inputSourceTop = 0.f;
             inputSourceWidth = p.x;
             inputSourceHeight = p.y;
         }
-        setViewport(mNativeContext, viewport.left, viewport.top, viewport.width(), viewport.height(), p.x, p.y, hiddenBottom);
-
-        updateInputTransform();
+        int vpW = viewport.width(), vpH = viewport.height();
+        if (viewport.left != lastVpL || viewport.top != lastVpT || vpW != lastVpW || vpH != lastVpH
+                || p.x != lastVpPx || p.y != lastVpPy || hiddenBottom != lastVpHidden) {
+            lastVpL = viewport.left;
+            lastVpT = viewport.top;
+            lastVpW = vpW;
+            lastVpH = vpH;
+            lastVpPx = p.x;
+            lastVpPy = p.y;
+            lastVpHidden = hiddenBottom;
+            setViewport(mNativeContext, viewport.left, viewport.top, vpW, vpH, p.x, p.y, hiddenBottom);
+            updateInputTransform();
+        }
         if (!dimensionsFrozen)
             sendWindowChange();
     }
@@ -831,6 +858,7 @@ public class LorieView extends SurfaceView implements InputStub {
             inputSourceHeight = height;
             updateInputTransform();
         } else {
+            lastVpHidden = -1;
             updateViewport();
         }
     }
@@ -850,24 +878,33 @@ public class LorieView extends SurfaceView implements InputStub {
     /** More rectangles of the X screen drawn next to the crop: {x, y, w, h, dstX, dstY, dstW, dstH} per region
      * (view pixels for dst), null for none. Touches are not mapped into them (the caller handles them). */
     public void setRegions(int[] data) {
-        if (mNativeContext != 0)
-            setRendererRegions(mNativeContext, data != null ? data : new int[0]);
+        if (mNativeContext == 0)
+            return;
+        int[] next = data != null ? data : EMPTY_REGIONS;
+        if (lastRegions != null && Arrays.equals(lastRegions, next))
+            return;
+        lastRegions = next.length == 0 ? EMPTY_REGIONS : next.clone();
+        setRendererRegions(mNativeContext, next);
     }
 
     @FastNative private native void setRendererRegionCornerRadius(long ptr, int px);
 
     /** The regions' corners rounded by PX view pixels (0: square), e.g. a Studio dialog drawn as a card. */
     public void setRegionCornerRadius(int px) {
-        if (mNativeContext != 0)
+        if (mNativeContext != 0 && px != lastRegionCornerRadius) {
+            lastRegionCornerRadius = px;
             setRendererRegionCornerRadius(mNativeContext, px);
+        }
     }
 
     @FastNative private native void setRendererDim(long ptr, int level);
 
     /** How bright the main picture is drawn, 0-255 (255: as it is). Regions are drawn over it at full brightness. */
     public void setDim(int level) {
-        if (mNativeContext != 0)
+        if (mNativeContext != 0 && level != lastDim) {
+            lastDim = level;
             setRendererDim(mNativeContext, level);
+        }
     }
 
     /**
@@ -889,8 +926,11 @@ public class LorieView extends SurfaceView implements InputStub {
 
     /** The colour around the picture (0xRRGGBB). */
     public void setClearColor(int rgb) {
-        if (mNativeContext != 0)
-            setRendererClearColor(mNativeContext, rgb & 0xffffff);
+        int masked = rgb & 0xffffff;
+        if (mNativeContext != 0 && masked != lastClearColor) {
+            lastClearColor = masked;
+            setRendererClearColor(mNativeContext, masked);
+        }
     }
     @FastNative private native void setZoomAnchor(long ptr, float sourceX, float sourceY, float fracX, float fracY);
     @FastNative private native void clearZoomAnchor(long ptr);
@@ -900,7 +940,11 @@ public class LorieView extends SurfaceView implements InputStub {
     @FastNative private native void sendSync(long ptr, int serial);
 
     // Public API stays free of the native pointer; it's threaded through to an overload below.
-    public void connect(int fd) { connect(mNativeContext, fd); }
+    public void connect(int fd) {
+        lastWinFps = -1;
+        lastVpHidden = -1;
+        connect(mNativeContext, fd);
+    }
     @FastNative private static native void connect(long ptr, int fd);
 
     public boolean connected() { return connected(mNativeContext); }
@@ -933,8 +977,10 @@ public class LorieView extends SurfaceView implements InputStub {
 
     /** Hides the X cursor while mobile Studio is using direct touch input. */
     public void setCursorHidden(boolean hidden) {
-        if (mNativeContext != 0)
+        if (mNativeContext != 0 && (lastCursorHidden == null || lastCursorHidden != hidden)) {
+            lastCursorHidden = hidden;
             setCursorHidden(mNativeContext, hidden);
+        }
     }
 
     /** The real X11 pointer position - unlike RenderData's copy, always accurate in trackpad mode. */

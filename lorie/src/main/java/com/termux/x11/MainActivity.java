@@ -96,6 +96,9 @@ public class MainActivity extends AppCompatActivity {
     public static java.util.function.BiConsumer<MainActivity, FrameLayout> overlayHook;
     /** Told about every touch on the activity (the app keeps Studio rendering only while someone uses it). */
     public static Runnable userActivityHook;
+    /** Told when the first finger goes down (true) and the last one lifts (false): a finger held on the screen is
+     *  someone using it, however long the drag (userActivityHook only hears the first touch). */
+    public static java.util.function.Consumer<Boolean> fingersHook;
     /** Called (on the UI thread) when the soft keyboard's height changes, 0 when it goes away: Void Studio fits its
      * picture of a Studio panel above it, so a text field being typed in stays in sight. */
     public static java.util.function.IntConsumer imeHeightHook;
@@ -109,8 +112,13 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent event) {
         Runnable hook = userActivityHook;
-        if (hook != null && event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN)
+        int action = event.getActionMasked();
+        if (hook != null && action == android.view.MotionEvent.ACTION_DOWN)
             hook.run();
+        java.util.function.Consumer<Boolean> fingers = fingersHook;
+        if (fingers != null && (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_UP
+                || action == android.view.MotionEvent.ACTION_CANCEL))
+            fingers.accept(action == android.view.MotionEvent.ACTION_DOWN);
         return super.dispatchTouchEvent(event);
     }
     public static java.util.function.BooleanSupplier cameraPinchMode;

@@ -57,11 +57,14 @@ public class LinkActivity extends Activity {
         final String name = "Roblox place";   // until its experience's name is known (nameFor)
         player.studiodroid.overlay.MobileOverlay.beginPlace();
         player.studiodroid.overlay.MobileOverlay.keepAwake(this, 10 * 60_000);
-        player.studiodroid.overlay.MobileOverlay.enabled = true;
+        player.studiodroid.overlay.MobileOverlay.setMobileMode(this, true);
+        player.studiodroid.overlay.MobileOverlay.ensureMobileModeFile(this);
         player.studiodroid.overlay.MobileOverlay.opening = name;
         player.studiodroid.overlay.MobileOverlay.placeName = name;
         startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_OPEN)
-                .putExtra("target", link));
+                .putExtra("target", link)
+                .putExtra("desktop", false)
+                .putExtra("name", name));
         startActivity(new Intent(this, com.termux.x11.MainActivity.class).addFlags(
                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         android.content.Context app = getApplicationContext();

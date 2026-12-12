@@ -36,6 +36,11 @@ class ExplorerMultiSelectTests(unittest.TestCase):
     def test_menu_action_ends_selecting(self):
         self.assertIn('if (!pick.optBoolean("submenu") && player.studiodroid.input.ExplorerMultiSelect.active())', MENUS)
 
+    def test_explorer_actions_belong_to_plugin(self):
+        self.assertNotIn('addExplorerActions', OVERLAY)
+        self.assertNotIn('clearExplorerHover', INPUT)
+        self.assertIn('!lastTapOutput && !lastTapLeftPane && MobileOverlay.paneExplorerAt(p[1])', INPUT)
+
     def test_no_search_row_overlay_toggle(self):
         self.assertNotIn('MultiSelectToggle', OVERLAY)
         self.assertNotIn('MULTI_RIGHT_X', OVERLAY)

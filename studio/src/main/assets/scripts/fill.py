@@ -11,6 +11,8 @@ within a fixed framebuffer budget (Studio's panels around it keep their sizes) a
 /tmp/studio-droid-crop for the app ("screen SW SH", "crop X Y W H"). While a Studio dialog is open the
 crop is lifted ("crop off") so the dialog can be reached.
 """
+import ctypes
+import importlib.util
 import os
 import re
 import math
@@ -49,6 +51,7 @@ WIDENER.on_change = MAIN_WAKE.set
 # seconds instead of every second, and the watch wakes it the moment the file goes.
 AWAY = '/tmp/studio-droid-away'
 AWAY_WAIT = 10.0
+LOW_MEM_2 = os.environ.get('SD_LOW_MEMORY') == '2'
 # When Studio last wrote a plugin-loading line (studiolog "pluginload"). Until it has been quiet for PLUGIN_QUIET s
 # the report says "loading 1", and the app keeps a place that is opening under its cover: each plugin runs on Studio's
 # main thread, and the view stuttered through the account's installed plugins as it appeared (POCO, 2026-11-21).
@@ -65,7 +68,7 @@ AUDIENCE_SEEN = set()
 # When studiomenu.dll is next asked for a Manage Audience window it keeps away (check_audience_window): at once after
 # the log shows the panel made, else every AUDIENCE_EVERY s.
 AUDIENCE_CHECK = [0.0]
-AUDIENCE_EVERY = 5.0
+AUDIENCE_EVERY = 15.0 if LOW_MEM_2 else 5.0
 AUDIENCE_SHOWN = [0]   # the window whose page the app was asked for (once each)
 
 MODE = '/tmp/studio-droid-mode'
@@ -87,7 +90,7 @@ SIGNIN_CARD = ''
 MENUS = StudioMenus()
 MENUS_CHECK = [0.0, None]   # next check time, the running check
 MENUS_CHECK_OK = [False]    # the last check reached the DLL (reset for a new Studio)
-MENUS_CHECK_EVERY = (5, 30)  # seconds between checks: until the DLL answers, then
+MENUS_CHECK_EVERY = (5, 120 if LOW_MEM_2 else 30)  # seconds between checks: until the DLL answers, then
 
 
 def menus_check():
@@ -110,6 +113,7 @@ TABS = ''           # Studio's open script tabs, JSON from the touch plugin ("ta
 PLUGIN_UI = ''      # title of the plugin panel opened from the app's Plugins ribbon ("pluginui TITLE"/"pluginui0")
 SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
 SIGNIN_READY_AT = 0.0  # login plugin started; allow its first frames to render before revealing it
+SIGNIN_PAINTED = False  # Studio actually drew the sign-in card (not just its blank #191a1f window)
 SIGNED_OUT = False  # Studio's own login failed (e.g. Roblox revoked the account's token): its sign-in page is up
 
 
@@ -729,7 +733,8 @@ PANEL_IDS = set()
 def note_panels(tree):
     """Remembers the panel windows in their places in the strip now (PANEL_IDS)."""
     if TOOL_WINDOW['size']:
-        PANEL_IDS.update(w.id for w in tree if w.depth == 1 and tool_window(w))
+        PANEL_IDS.update(w.id for w in tree if w.depth == 1 and (
+            tool_window(w) or (w.name == 'RobloxStudio' and w.x >= TOOL_WINDOW['x'] - 16 and not band_popup(w))))
 
 
 def band_popup(w):
@@ -931,6 +936,9 @@ def plugin_init_dialog(tree, main):
                  and w.name == 'Roblox Studio' and 300 <= w.w <= 600 and 80 <= w.h <= 200), None)
 
 
+PLUGIN_INIT_TRIES = [None, 0, 0.0]   # [xid, click_count, first_seen_monotonic]
+
+
 def fills(g, size):
     """Studio's window covers the screen: it starts at the left edge, is as wide, and reaches the bottom
     (its X window can start a little lower: Studio's menu bar is outside it)."""
@@ -1030,14 +1038,29 @@ def lower_signin_junk(tree, win):
             display().lower(w.id)
 
 
+def signin_painted(cx, cy, scale):
+    """Whether Studio has actually rendered the sign-in card (the white ROBLOX Studio lockup),
+    not just its blank dark window background (#191a1f on slow box64/llvmpipe phones)."""
+    try:
+        rows = display().pixels(cx + round(48 * scale), cy + round(48 * scale),
+                                max(1, round(250 * scale)), max(1, round(28 * scale)))
+    except Exception:
+        return True
+    if not isinstance(rows, list) or not rows:
+        return True
+    bright = sum(1 for row in rows for r, g, b in row if max(r, g, b) > 120)
+    return bright >= 50
+
+
 def signin_card(tree, win):
-    """Studio's sign-in page is one fixed-size card (880 x 534 at 96 DPI) centred in Studio's login
+    """Studio's sign-in page is one fixed-size card (880 x 494 at 96 DPI) centred in Studio's login
     surface (or main window below its 26-pixel top strip before the surface maps). The app shows its
     pieces stacked."""
-    global SIGNED_IN, SIGNIN_READY_AT
+    global SIGNED_IN, SIGNIN_READY_AT, SIGNIN_PAINTED
     if not os.path.exists(SIGNIN):
         SIGNED_IN = False
         SIGNIN_READY_AT = 0.0
+        SIGNIN_PAINTED = False
         # Not a sign-in the app asked for: Studio fell back to its sign-in page (a place opened with it waits
         # forever), so the app switches to its sign-in screen.
         return 'signin out\n' if SIGNED_OUT else ''
@@ -1049,17 +1072,23 @@ def signin_card(tree, win):
         return 'signin loading\n'
     lower_signin_junk(tree, win)
     scale = int(os.environ.get('SD_DPI', '96') or 96) / 96
-    cw, ch, strip = round(880 * scale), round(534 * scale), round(26 * scale)
+    cw, ch, strip = round(880 * scale), round(494 * scale), round(26 * scale)
     x, y, w, h = win.geometry()
     # Wait until Studio's main window has expanded to the full sign-in screen (no panel strip)
-    # so the 880x534 card is never clipped or reported at a negative X offset.
+    # so the 880x494 card is never clipped or reported at a negative X offset.
     if w < cw or h < ch + strip:
         return 'signin loading\n'
     surf = signin_surface(tree, cw, ch)
     if surf is not None:
         sx, sy, sw, sh = picture_rect(surf, win)
-        return 'signin %d %d %d %d\n' % (sx + (sw - cw) // 2, sy + (sh - ch) // 2, cw, ch)
-    return 'signin %d %d %d %d\n' % (x + (w - cw) // 2, y + strip + (h - strip - ch) // 2, cw, ch)
+        cx, cy = sx + (sw - cw) // 2, sy + (sh - ch) // 2
+    else:
+        cx, cy = x + (w - cw) // 2, y + strip + (h - strip - ch) // 2
+    if not SIGNIN_PAINTED:
+        if time.monotonic() - SIGNIN_READY_AT < 25.0 and not signin_painted(cx, cy, scale):
+            return 'signin loading\n'
+        SIGNIN_PAINTED = True
+    return 'signin %d %d %d %d\n' % (cx, cy, cw, ch)
 
 
 def reopening(page):
@@ -1168,72 +1197,103 @@ class MobileFit:
             self.key, self.pending, self.fitted = key, None, False
             self.changed = now - (2 if self.quick else 0)
             self.settle = now if self.quick else None
-        if page == 'home':
+        # (Except a dialog that comes up while a place opens, before Studio's window has the place's name: Team Create's
+        # "We could not join the Team Create session" sat behind the app's loading cover, unanswerable, and the place
+        # never opened (Pixel Tablet emulator, 2026-12-08). The app shows it and keeps the opening pending.)
+        if page == 'home' and not (reopening(page) and dialog_open(tree, main) and dialog_settled(tree, main)):
             report_page(size, 'crop off', page, False)
             return
         # Before a play test's view too: Auto Recovery can come up after Play was pressed, and shown inside the play
         # crop it was cut off at its edge and every tap went to the game (POCO F1, 2026-11-14).
         # (Not a window that has only just come up, still black: opening a place, Studio maps short-lived windows
         # that close again before they are ever painted, and the app zoomed onto each, black, and back.)
-        if dialog_open(tree, main) and (plugin_init_dialog(tree, main) or dialog_settled(tree, main)):
+        raw_dlg = plugin_init_dialog(tree, main)
+        if not raw_dlg:
+            PLUGIN_INIT_TRIES[:] = [None, 0, 0.0]
+        dlg = raw_dlg
+        other = dialog_window(tree, main)
+        if dlg and other and other.id != dlg.id:
+            # Another modal (e.g. "Lighting Technology Migration") is open alongside/above
+            # plugin_init_dialog: show dialog_window to the user instead of blind-clicking an
+            # occluded window and wedging on "crop off".
+            dlg = None
+        if dlg:
+            wid, tries, first_at = PLUGIN_INIT_TRIES
+            if wid != dlg.id:
+                PLUGIN_INIT_TRIES[:] = [dlg.id, 0, now]
+                tries, first_at = 0, now
+            if tries >= 3 or now - first_at > 6.0:
+                dlg = None
+        if dialog_open(tree, main) and (dlg or dialog_settled(tree, main)):
             # Cloud plugins can leave this modal open forever. The touch plugin is already mounted
             # (ui), so dismiss it and let the auto-hide loop remove the loading ScreenGui. Loading
             # dialogs are not for the user: the app keeps its cover instead of showing Studio's desktop.
-            dlg = plugin_init_dialog(tree, main)
             if dlg and ui:
+                PLUGIN_INIT_TRIES[1] += 1
                 display().click(dlg.x + dlg.w - 60, dlg.y + dlg.h - 38)
             if dlg:
                 report_page(size, 'crop off', page, ui)
             else:
                 # Zoom the phone onto the dialog (Auto Recovery and the like) so its buttons are big
                 # enough to tap, instead of showing all of Studio's window with the dialog tiny in it.
-                other = dialog_window(tree, main)
-                # Qt can place a dialog partly off the X screen (near where the pointer was): its buttons
-                # were cut off. Fully on screen, centred, before the app zooms onto it.
-                if other and (other.x < 0 or other.y < 0 or other.x + other.w > size[0] or other.y + other.h > size[1]) \
-                        and other.w <= size[0] and other.h <= size[1]:
-                    # (Over Studio's window when it fits there, not over the panel strip beside it.)
-                    room = size[0] - SIDE if other.w <= size[0] - SIDE else size[0]
-                    display().move(other.id, (room - other.w) // 2, (size[1] - other.h) // 2)
-                # Read through UI Automation, it becomes the app's own sheet (Studio's stays behind it). Its rectangles
-                # where the dialog is on the X screen (placed: Wine keeps the Win32 place an X move leaves behind).
-                if other:
-                    file_window_opened(other)
+                # Read through UI Automation / Qt first so a Qtitan::DockWindow mistaken for a dialog is
+                # rejected before it can be moved into the viewport or treated as a file dialog.
                 info = DIALOG.read(other, main.name) if other else None
-                info = placed(info, None, other) if info else None
-                reading = bool(other) and DIALOG.reading()
-                if other and settings_kind(other, info) == 'assistant':
-                    # The Assistant's Settings: Luau draws its page to the dialog's fixed size, which studiomenu.dll
-                    # rewrites from 720 x 480 to the tab's portrait shape (assistant_size_step), so the page lays
-                    # itself out and fills the tab.
-                    TEXT_ASSISTANT[0] = time.monotonic()
-                    nav = assistant_nav(info)
-                    if nav is not None:
-                        ASSIST_NAV[0] = nav
+                if isinstance(info, dict) and info.get('qclass') == 'Qtitan::DockWindow':
+                    PANEL_IDS.add(other.id)
+                    info = None
+                    other = None
+                    if page == 'home':
+                        report_page(size, 'crop off', page, False)
+                        return
                 else:
-                    ASSIST_NAV[0] = None
-                if other and settings_dialog(other, info):
-                    # Studio Settings: the app's tab stays empty ("dialogread settings") until the window is laid out
-                    # for the phone, in its new size, and Qt has painted it: the user saw Studio's desktop dialog,
-                    # then it changing, as it was read and laid out (2026-11-14).
-                    # Also until it is back on the screen from behind another tab (settings_front): Studio takes the
-                    # move a second or so later, and the app drew the whole screen, small, from where it still was.
-                    # (A few pixels of slack: laid out for the tab, Customize Shortcuts and Beta Features came out
-                    # 882 high on an 880 screen, and their tabs stayed empty for good, POCO 2026-11-29.)
-                    on_screen = other.x >= -8 and other.y >= -8 and other.x + other.w <= size[0] + 8 \
-                        and other.y + other.h <= size[1] + 8
-                    if not on_screen or not settings_laid_out(other, info):
-                        info, reading = None, 'settings ' + settings_kind(other, info)
-                elif other:
-                    TEXT_BIG[0] = time.monotonic()   # the touch plugin makes its text larger (TEXT_BIG)
-                # The place's 3D view too ("behind"): the app shows it dimmed under the dialog. A dialog that
-                # comes up as the place opens (Auto Recovery) had nothing behind it but black.
-                view = view_window(tree)
-                behind = picture_rect(view, main) if view else None
-                crop_insets = info.get('crop_insets') if isinstance(info, dict) else None
-                report_page(size, dialog_crop(other, size, crop_insets=crop_insets) if other else 'crop off dialog',
-                            page, ui, info, reading, behind)
-            return
+                    reading = bool(other) and DIALOG.reading()
+                    # Qt can place a dialog partly off the X screen (near where the pointer was): its buttons
+                    # were cut off. Fully on screen, centred, before the app zooms onto it (wait for the first
+                    # qclass check when still reading so a DockWindow is never yanked onto the viewport).
+                    if other and (info is not None or not reading) \
+                            and (other.x < 0 or other.y < 0 or other.x + other.w > size[0] or other.y + other.h > size[1]) \
+                            and other.w <= size[0] and other.h <= size[1]:
+                        # (Over Studio's window when it fits there, not over the panel strip beside it.)
+                        room = size[0] - SIDE if other.w <= size[0] - SIDE else size[0]
+                        display().move(other.id, (room - other.w) // 2, (size[1] - other.h) // 2)
+                    if other:
+                        file_window_opened(other)
+                    info = placed(info, None, other) if info else None
+                    if other and settings_kind(other, info) == 'assistant':
+                        # The Assistant's Settings: Luau draws its page to the dialog's fixed size, which studiomenu.dll
+                        # rewrites from 720 x 480 to the tab's portrait shape (assistant_size_step), so the page lays
+                        # itself out and fills the tab.
+                        TEXT_ASSISTANT[0] = time.monotonic()
+                        nav = assistant_nav(info)
+                        if nav is not None:
+                            ASSIST_NAV[0] = nav
+                    else:
+                        ASSIST_NAV[0] = None
+                    if other and settings_dialog(other, info):
+                        # Studio Settings: the app's tab stays empty ("dialogread settings") until the window is laid out
+                        # for the phone, in its new size, and Qt has painted it: the user saw Studio's desktop dialog,
+                        # then it changing, as it was read and laid out (2026-11-14).
+                        # Also until it is back on the screen from behind another tab (settings_front): Studio takes the
+                        # move a second or so later, and the app drew the whole screen, small, from where it still was.
+                        # (A few pixels of slack: laid out for the tab, Customize Shortcuts and Beta Features came out
+                        # 882 high on an 880 screen, and their tabs stayed empty for good, POCO 2026-11-29.)
+                        on_screen = other.x >= -8 and other.y >= -8 and other.x + other.w <= size[0] + 8 \
+                            and other.y + other.h <= size[1] + 8
+                        if not on_screen or not settings_laid_out(other, info):
+                            info, reading = None, 'settings ' + settings_kind(other, info)
+                    elif other:
+                        TEXT_BIG[0] = time.monotonic()   # the touch plugin makes its text larger (TEXT_BIG)
+                    # The place's 3D view too ("behind"): the app shows it dimmed under the dialog. A dialog that
+                    # comes up as the place opens (Auto Recovery) had nothing behind it but black.
+                    view = view_window(tree)
+                    behind = picture_rect(view, main) if view else None
+                    crop_insets = info.get('crop_insets') if isinstance(info, dict) else None
+                    report_page(size, dialog_crop(other, size, crop_insets=crop_insets) if other else 'crop off dialog',
+                                page, ui, info, reading, behind)
+                    return
+            if dlg:
+                return
         # The simulator fits the phone inside this surface. Resizing the entire desktop
         # from its letterboxed device image feeds those bars back into chrome_h and can
         # grow several generations of GPU buffers during the heaviest part of startup.
@@ -1266,7 +1326,7 @@ class MobileFit:
             # asked for a resize every time. The old picture stays up meanwhile (nothing is reported). Looked
             # for here every 30 ms, not once per turn of the main loop (a quarter second and more each), and
             # shown as soon as it has the shape: it still moves a pixel or two after, reported as it does.
-            end = self.settle + 1.5
+            end = self.settle + (0.7 if TABLET else 1.5)
             while True:
                 rect = picture_rect(view, main)
                 shaped = rect[2] > 0 and rect[3] > 0 and target[0] > 0 and target[1] > 0 \
@@ -1295,8 +1355,9 @@ class MobileFit:
                 rect = picture_rect(view, main)
                 if rect != self.view_seen[0]:
                     self.view_seen = (rect, now)
-                expected = self.view_asked[3] + self.pending[1] - self.size_asked[1]
-                laid_out = abs(rect[2] - self.view_asked[2]) <= 24 and abs(rect[3] - expected) <= 24
+                expected_w = self.view_asked[2] + self.pending[0] - self.size_asked[0]
+                expected_h = self.view_asked[3] + self.pending[1] - self.size_asked[1]
+                laid_out = abs(rect[2] - expected_w) <= 32 and abs(rect[3] - expected_h) <= 32
                 if not (laid_out and now - self.view_seen[1] >= 0.15) and now - self.changed < 2.5:
                     return
                 if laid_out:
@@ -1330,7 +1391,8 @@ class MobileFit:
         landscape = H > W and sw > sh * 1.2
         if landscape:
             chrome_w, chrome_h = min(chrome_w, 320), min(chrome_h, 460)
-        budget = 2_000_000 if os.environ.get('SD_LOW_MEMORY', '0') != '0' else 6_000_000
+        low_mem_2 = os.environ.get('SD_LOW_MEMORY') == '2'
+        budget = 1_000_000 if low_mem_2 else (2_000_000 if os.environ.get('SD_LOW_MEMORY', '0') != '0' else 6_000_000)
         # A play-test client or a stale surface can be larger than the current X screen. Grow the
         # screen to contain it instead of giving up with the loading cover over a hidden Studio.
         mx, my, mw, mh = main.geometry()
@@ -1349,9 +1411,10 @@ class MobileFit:
                 report_page((gw, gh), 'crop off', page, ui)
                 return
         scale = min(1.0, math.sqrt(budget / max(1, (W + chrome_w) * (H + chrome_h))))
+        min_ww = 720 if low_mem_2 else 960
         want = None
         for _ in range(60):
-            ww = max(960, int(W * scale) + chrome_w + 12, self.floor[0])
+            ww = max(min_ww, int(W * scale) + chrome_w + 12, self.floor[0])
             ww = (ww + 7) // 8 * 8
             # Studio's minimum width can make the viewport wider than requested. Match its
             # height to that actual width so fitting it on the phone does not create black bars.
@@ -1371,7 +1434,15 @@ class MobileFit:
                 and not (wide and vw < W * 0.75):
             fits = True
         layout = (main.id, target, page)
-        if not fits and want and want != size and self.attempts < 3 and self.done.get(layout) != size:
+        # On <= 3 GB devices (SD_LOW_MEMORY=2), skip the multi-step screen/Vulkan swapchain resize
+        # loop once a usable viewport is inside the screen: each resize forces Vulkan swapchain
+        # recreation while swap-thrashing and delays dropping the loading cover by 1-2 minutes.
+        # Allow a small negative border slack (-8 px): Wine positions a maximized main window at
+        # x=-4, which can place the viewport at vx=-1 and otherwise traps the cover in "crop off".
+        in_screen = vx >= -8 and vy >= -8 and vx + vw <= sw + 8 and vy + vh <= sh + 8
+        max_attempts = 0 if (os.environ.get('SD_LOW_MEMORY') == '2' and in_screen
+                             and vw >= 200 and vh >= 200) else 3
+        if not fits and want and want != size and self.attempts < max_attempts and self.done.get(layout) != size:
             self.attempts += 1
             self.pending, self.changed, self.view_asked, self.size_asked = want, now, (vx, vy, vw, vh), size
             print('mobile resize %s -> %s (%d/3)' % (size, want, self.attempts), flush=True)
@@ -1379,9 +1450,11 @@ class MobileFit:
             return
         # Use the entire actual view, even if Studio's dock minimums prevented an exact fit. The
         # renderer already scales it and maps touch coordinates; cropping to target could cut off UI.
-        if vx >= 0 and vy >= 0 and vx + vw <= sw and vy + vh <= sh:
+        if in_screen:
+            cx, cy = max(0, vx), max(0, vy)
+            cw, ch = min(sw, vx + vw) - cx, min(sh, vy + vh) - cy
             uncover(tree, view)
-            report_page(size, 'crop %d %d %d %d' % (vx, vy, vw, vh), page, ui)
+            report_page(size, 'crop %d %d %d %d' % (cx, cy, cw, ch), page, ui)
             self.fitted = True
             self.done[layout] = size
         else:
@@ -1451,7 +1524,7 @@ def comment_cursor():
 
 # Wakes a /plugincmd long poll: a command or the comment cursor written (WATCH), a camera zoom posted.
 PLUGIN_WAKE = threading.Condition()
-PLUGIN_WAIT_MAX = 5.0
+PLUGIN_WAIT_MAX = 15.0 if LOW_MEM_2 else 5.0
 
 # Explorer multi-select toggle state shared between Explorer's button (/multiselect/on|off, /multiselect?wait=5&have=..)
 # and Android's ExplorerMultiSelect (request("multiselect on|off") and ?sync=1 back from Android).
@@ -1550,6 +1623,12 @@ def server_commands(wait):
 class ModeHandler(BaseHTTPRequestHandler):
     """Loopback display state, plugin commands and accumulated editor-camera input."""
     protocol_version = 'HTTP/1.1'   # responses set Content-Length, so keep-alive is safe
+    # TCP_NODELAY: a response goes out as two writes (headers, then body). With Nagle the body waited for
+    # Studio's delayed ACK of the headers on the kept-alive connection, ~40 ms: about one camera poll in
+    # twenty missed its Studio frame, and the view held for a frame then jumped two while dragging
+    # (POCO F1, 2026-12-11: 7-12 such frames in 7 s of turning; with this, none).
+    disable_nagle_algorithm = True
+
     def do_GET(self):
         if self.path == '/playcmd' or self.path.startswith('/playcmd?'):
             q = parse_qs(self.path[9:]) if '?' in self.path else {}
@@ -1697,7 +1776,7 @@ class ModeHandler(BaseHTTPRequestHandler):
             wait = 0.0
             if '?wait=' in self.path:
                 try:
-                    wait = max(0.0, min(1.0, float(self.path.split('?wait=', 1)[1])))
+                    wait = max(0.0, min(2.0 if LOW_MEM_2 else 1.0, float(self.path.split('?wait=', 1)[1])))
                 except ValueError:
                     wait = 0.0
             is_server = self.path.split('?')[0] == '/controls/server'
@@ -2202,6 +2281,28 @@ def script_area(target, phone_w, k=1.0, m=None):
 def script_size(target, phone_w, screen, m):
     """The script window's size (title and tab bars included) and its place in the panel strip."""
     stacked = bool(SIDE and TOOL_WINDOW['x'] > 6 and TOOL_WINDOW['row'])
+    cw, ch = SCRIPT_CHROME
+    if TABLET and stacked and STRIP_ROWS > 1 and TOOL_WINDOW['row'] > 400 and TOOL_WINDOW['slot'] > 0:
+        # On 2-row tablet strips, place the script editor in col 1 below Output's top band (y = 360) and span
+        # col 1+2 (up to 920 px wide, matching tablet center panels) at 1:1 logical dp scale (paired with
+        # studiosettings.SCRIPT_FONT_TABLET = 10 -> ~30 px line pitch on 320 dpi tablets).
+        # Shrink to col 1 only when Terrain Editor or Comments occupies col 2 ("!col2" in combined_panels).
+        col2_busy = '!col2' in combined_panels()
+        sx = TOOL_WINDOW['x'] + TOOL_WINDOW['slot']
+        sy = min(360, TOOL_WINDOW['row'])
+        max_w = min(screen[0] - sx - 12,
+                    (TOOL_WINDOW['slot'] - 8) if col2_busy else min(TOOL_WINDOW['slot'] * 2 - 8, 920))
+        max_h = screen[1] - sy - 40
+        W, H = script_area(target, phone_w, 1.0, m)
+        avail_w = max(200, max_w - cw)
+        avail_h = max(200, max_h - ch)
+        if W > avail_w:
+            f = avail_w / max(1, W)
+            W, H = max(1, round(W * f)), max(1, round(H * f))
+        if H > avail_h:
+            f = avail_h / max(1, H)
+            W, H = max(1, round(W * f)), max(1, round(H * f))
+        return sx, sy, min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
     W, H = script_area(target, phone_w, TOOL_WINDOW['k'] if stacked and TOOL_WINDOW['k'] else panel_scale(), m)
     W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
     # Its place in the panel strip, right of Studio's window (the 3D view is never under it), after the panels.
@@ -2214,7 +2315,6 @@ def script_size(target, phone_w, screen, m):
     if H + SCRIPT_CHROME[1] > tallest:
         f = (tallest - SCRIPT_CHROME[1]) / max(1, H)
         W, H = max(1, round(W * f)), max(1, round(H * f))
-    cw, ch = SCRIPT_CHROME
     return sx, sy, min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
 
 
@@ -2339,9 +2439,11 @@ def arrange_script_window(target, phone_w, screen, active, m=None):
                 # (At its place in the strip, not at the corner Studio reports, which is its frame's: moved down by
                 # the frame's height at each resize, it went off the screen's bottom.)
                 r = info.get('rect') or [0, 0, 0, 0]
-                if abs(r[2] - ww) > 6 or abs(r[3] - wh) > 6 or r[1] + r[3] > screen[1] - 4:
+                if abs(r[0] - sx) > 8 or abs(r[1] - sy) > 16 or abs(r[2] - ww) > 6 or abs(r[3] - wh) > 6 \
+                        or r[1] + r[3] > screen[1] - 4:
                     MENUS.ask('placescript %d %d %d %d' % (sx, sy, ww, wh), timeout=6)
                     SCRIPT_WINDOW['size'] = (ww, wh)
+                    info = MENUS.ask('scriptwindow', timeout=6) or info
         if info.get('rect') is None:
             # The window gets its final size as it is made: Qtitan's resize frame (4 px strips around it) stays
             # where the window was first put, so a window resized afterwards had a black strip across the
@@ -2379,6 +2481,44 @@ def arrange_script_window(target, phone_w, screen, active, m=None):
         elif not info.get('visible'):
             MENUS.ask('showscript', timeout=6)
         SCRIPT_WINDOW['rect'] = info.get('rect')
+    finally:
+        SCRIPT_WINDOW['busy'] = False
+
+
+def float_loose_scripts(target, phone_w, screen, m):
+    """A script Studio restored docked in its own window beside the place (a split it saved last session), while the
+    place is the document in front: floated to its place in the panel strip like any script, and the place made
+    active again. Left there, it took half of the 3D view's picture until a tab was tapped (Pixel Tablet emulator,
+    2026-12-08: "Void Studio Test - Script - Roblox Studio", the 3D view on the left half). Only scripts shown in
+    Studio's window (a width): one tabbed behind the place is floated when it is chosen, as before."""
+    try:
+        place = PLACE_CAPTION[0]
+        panels = (MENUS.ask('docpanels', timeout=6) or {}).get('panels') or []
+        # Only once the place's own document is up (just after Studio starts its window is still called "Roblox
+        # Studio", and the place's document was taken for a loose one and floated: emulator, 2026-12-08), and only
+        # documents the touch plugin reports as scripts.
+        if not place or not any(p.get('caption') == place for p in panels):
+            return
+        scripts = {t['name'] for spec, t in tab_specs()} - {place}
+        loose = [p['caption'] for p in panels if p.get('caption') in scripts
+                 and (p.get('rect') or [0, 0, 0, 0])[2] > 0]
+        floated = False
+        sx, sy, ww, wh = script_size(target, phone_w, screen, m)
+        for name in loose:
+            if SCRIPT or PLAY or TESTING:
+                return
+            if (MENUS.ask('docfloat ' + name, timeout=6) or {}).get('floating') is not False:
+                continue
+            ok = bool((MENUS.ask('floatscript %d %d %d %d %s' % (sx, sy, ww, wh, name), timeout=6) or {}).get('ok'))
+            log_timing('loose script: %s beside the place, floated: %s' % (name, ok))
+            if ok:
+                floated = True
+                SCRIPT_WINDOW['size'] = (ww, wh)
+        if floated and place and not SCRIPT:
+            MENUS.ask('showplace ' + place, timeout=6)
+            info = MENUS.ask('scriptwindow', timeout=6) or {}
+            if info.get('rect'):
+                SCRIPT_WINDOW['rect'] = info['rect']
     finally:
         SCRIPT_WINDOW['busy'] = False
 
@@ -2438,11 +2578,24 @@ def script_window_step(m, size):
         threading.Thread(target=dock_script_window, name='script window', daemon=True).start()
         return
     if mobile and SCRIPT and len(m) >= 10:
-        # The ribbon folded or opened over a script: its window made the new room's size (arrange_script_window).
-        room = (m[7], m[8], m[9])
+        # The ribbon folded or opened over a script (or on tablets, a side pane changed width or col 2 occupancy):
+        # its window made the new room's size (arrange_script_window).
+        room = (m[7], m[8], m[9], m[1], m[3], '!col2' in combined_panels()) if TABLET else (m[7], m[8], m[9])
         if SCRIPT_WINDOW['rect'] and SCRIPT_WINDOW.get('room') not in (None, room):
             SCRIPT_WINDOW['want'] = True
         SCRIPT_WINDOW['room'] = room
+    now = time.monotonic()
+    if mobile and not SCRIPT and not SCRIPT_WINDOW['busy'] and not PLAY and not TESTING and len(m) >= 5 \
+            and now < SCRIPT_WINDOW.get('loose_until', 0) and now >= SCRIPT_WINDOW.get('loose_at', 0):
+        SCRIPT_WINDOW['loose_at'] = now + (8 if LOW_MEM_2 else 3)
+        try:
+            target, phone_w = content_target(m), int(m[3])
+        except ValueError:
+            return
+        SCRIPT_WINDOW['busy'] = True
+        threading.Thread(target=float_loose_scripts, args=(target, phone_w, size, m),
+                         name='loose scripts', daemon=True).start()
+        return
     if not (SCRIPT_WINDOW['want'] and not SCRIPT_WINDOW['busy'] and SCRIPT and not PLAY and not TESTING
             and m and m[0] == 'mobile' and len(m) >= 5):
         return
@@ -2475,10 +2628,13 @@ TOOL_PANELS = ('Explorer', 'Properties', 'Output', 'Assistant', 'Comments', 'Too
 # panels + the script window (SCRIPT_SLOT = 7) stay in 4 columns (<= STRIP_MAX) and leave Studio's main window
 # full width in landscape. MobileOverlay hides the peer before opening a shared-slot panel so they never occupy
 # the same window slot simultaneously.
+TABLET = os.environ.get('SD_TABLET') == '1'
 PANEL_SLOTS = {
     'Explorer': 0, 'Properties': 1, 'Output': 2,
-    'Assistant': 3, 'Comments': 4, 'Toolbox': 5, 'Asset Manager': 6,
-    'Animation Editor': 4, 'Terrain Editor': 5, 'Accessory Fitting Tool': 6,
+    'Assistant': 3, 'Comments': 5 if TABLET else 4,
+    'Toolbox': 6 if TABLET else 5, 'Asset Manager': 3 if TABLET else 6,
+    'Animation Editor': 4, 'Terrain Editor': 5,
+    'Accessory Fitting Tool': 3 if TABLET else 6,
     'Plugin Management': 3,   # Plugins > Manage Plugins, a tab sharing the Assistant's slot (MobileOverlay "plugins")
 }
 SCRIPT_SLOT = 7
@@ -2496,9 +2652,11 @@ TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measu
 # windows wide (emulator: a 2912 x 1299 X screen for a 1408-wide Studio); stacked it is two (2160 x 1299,
 # a quarter fewer pixels for the X server, Wine and DXVK to hold).
 STRIP_ROWS = 2
-# The widest a panel's window is made (X pixels). 460: keeps four columns (<= 1904 strip) well inside
-# the screen even on 2560x1600 tablets (where 688 made a 4072x1300 framebuffer and pushed col 2 past 2560).
-PANEL_MAX_W = 460
+# The widest a panel's window is made (X pixels). 688: four columns of them (a 2816 strip, STRIP_MAX) leave Studio's
+# window room on a 4096 screen whichever way the phone is turned (760 made a 3104 strip, too wide to share).
+# Tablets (SD_TABLET=1, smallest width >= 600 dp): 460 keeps four columns (<= 1904 strip) well inside the screen on
+# 2560x1600 tablets (where 688 made a 4072x1300 framebuffer and pushed col 2 past 2560).
+PANEL_MAX_W = 336 if (LOW_MEM_2 and not TABLET) else (460 if TABLET else 688)
 # The strip's slot width last seen upright ("tall") and turned ("wide"), kept across runs. The strip is made wide enough
 # for both, so turning the phone changes neither its width nor Studio's window: only the simulated phone is reshaped.
 # Sized for one shape only, each turn wrote the new strip width before the screen had grown for it, Studio's window
@@ -2514,7 +2672,10 @@ def strip_slots():
         STRIP_SLOTS['loaded'] = 1
         try:
             with open(STRIP_FILE) as f:
-                STRIP_SLOTS.update({k: min(PANEL_MAX_W + 16, int(v)) for k, v in json.load(f).items() if k in ('tall', 'wide')})
+                # (On tablets and <= 3 GB phones, slots saved before PANEL_MAX_W was lowered are cut down to it.)
+                cap = TABLET or LOW_MEM_2
+                STRIP_SLOTS.update({k: min(PANEL_MAX_W + 16, int(v)) if cap else int(v)
+                                    for k, v in json.load(f).items() if k in ('tall', 'wide')})
         except (OSError, ValueError, TypeError, AttributeError):
             pass
     return STRIP_SLOTS
@@ -2647,9 +2808,12 @@ def park_tool_windows(size):
     """Explorer and Properties each in a window of its own, in its own place in the panel strip (Studio docks them
     beside the 3D view as it starts). They stay there: the app's tabs only choose which one it shows."""
     try:
-        combined = combined_panels()
+        # Each menu call can block across a rotation or a change of active tab.
+        # Do not park the old size in the new strip or reclaim an Android-owned slot.
         for name in TOOL_PANELS:
-            if name in combined:
+            if size != TOOL_WINDOW['size']:
+                return
+            if name in combined_panels():
                 continue   # (the app's: one window for both, "tool combine")
             if name == 'Plugin Management' and close_saved_plugin_management():
                 continue
@@ -2663,6 +2827,21 @@ def park_tool_windows(size):
                 px = round(PANEL_TARGET_PX * w / phone_w) if phone_w else round(PANEL_FONT_PX * panel_zoom())
                 px = max(9, min(16, px))
                 MENUS.ask('tool font %d %s' % (px, name), timeout=6)
+        if LOW_MEM_2 and '!outfont' not in combined_panels():
+            # ("!outfont": the app sizes Output's text itself, for the band it draws it in.)
+            # Output is often docked under the viewport (listed in studio-droid-combined), so apply
+            # its font scaling unconditionally after the loop rather than skipping it when combined.
+            m = TOOL_WINDOW.get('mode')
+            phone_w = int(m[3]) if m and len(m) >= 4 and str(m[3]).isdigit() and int(m[3]) > 200 else 0
+            ow = panel_window_size('Output', size)[0]
+            if phone_w and ow > 0:
+                try:
+                    density = float(os.environ.get('SD_DENSITY') or 280)
+                except ValueError:
+                    density = 280.0
+                target_px = 10.5 * density / 160.0
+                px = max(6, min(12, round(target_px * ow / phone_w)))
+                MENUS.ask('tool font %d Output' % px, timeout=6)
     finally:
         TOOL_WINDOW['busy'] = False
 
@@ -2781,14 +2960,16 @@ def tool_window_step(m, size):
         TOOL_WINDOW['park_at'] = 0.0
     TOOL_WINDOW['size'] = want
     away = os.path.exists(AWAY)
-    if not away and not FLOATER[2] and not PLAY and not TESTING and time.monotonic() - FLOATER[1] > 1.5:
+    floater_every = 6.0 if LOW_MEM_2 else 1.5
+    if not away and not FLOATER[2] and not PLAY and not TESTING and time.monotonic() - FLOATER[1] > floater_every:
         FLOATER[1], FLOATER[2] = time.monotonic(), True
         threading.Thread(target=check_floaters, name='floaters', daemon=True).start()
     # Not before the screen has grown by the strip: placed over Studio's window instead, the panels left a stray
     # window that was taken for a dialog, and with a dialog up the screen never grew.
     room = size[0] - SIDE >= 480
+    park_every = 30.0 if LOW_MEM_2 else 10.0
     if not away and room and not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
-        TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + 10, True
+        TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + park_every, True
         threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['size'],),
                          name='tool windows', daemon=True).start()
 
@@ -2810,6 +2991,8 @@ def show_script(name, tab_id=None):
     still in Studio's window, floated into the script place by the "script" that follows (arrange_script_window)."""
     # (Of several with the name, the tapped one: its place among them in the tabs' report.)
     name = next((spec for spec, t in tab_specs() if tab_id and t.get('id') == tab_id), name)
+    if TABLET:
+        MENUS.ask('showscript', timeout=6)
     raise_x((MENUS.ask('showplace ' + name, timeout=6) or {}).get('xid'))
     # (The script tapped, not the tabs' report: that came through Studio's log a moment later, still naming the
     # script before, which arrange_script_window then brought back.)
@@ -2838,7 +3021,7 @@ def raise_x(xid):
 PLACE_CAPTION = ['']   # the place's document caption, from Studio's window title (the main loop keeps it)
 MODE_COND = threading.Condition()   # notified by the main loop when MODE changes (the /mode long poll)
 MODE_CHANGED = [0]
-MODE_WAIT_MAX = 5.0
+MODE_WAIT_MAX = 15.0 if LOW_MEM_2 else 5.0
 
 
 def mode_changed():
@@ -3120,6 +3303,9 @@ def handle_command(tree):
     clear_command()
 
 
+FIT_FITTED = [False]
+
+
 def main_wait(timeout, waited, seen):
     """The main loop's pause between looks: TIMEOUT s at most, cut short by what it answers at once. WAITED: when
     the X tree was last read. SEEN keeps the mode file's change count (its mtime without the watch) and the away
@@ -3127,6 +3313,8 @@ def main_wait(timeout, waited, seen):
 
     With the watch it sleeps on MAIN_WAKE, which everything below sets: the 20 looks a second it used to take
     were most of fill.py's wakes, in the background too. Without it, it looks every 50 ms as before."""
+    if LOW_MEM_2 and FIT_FITTED[0] and timeout == 1.0:
+        timeout = 2.0
     end = time.monotonic() + timeout
     while True:
         if WATCH.active:
@@ -3178,6 +3366,46 @@ _COMPOSITE_CLS = getattr(xlib, 'CompositeRedirect', None)
 COMPOSITE = _COMPOSITE_CLS() if _COMPOSITE_CLS else None
 
 
+def _load_stray_watcher():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hide-stray-windows.py')
+    spec = importlib.util.spec_from_file_location('hide_stray_windows', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def start_stray_watcher(wine_cmd, stop_event):
+    """Run hide-stray-windows.py's watch() inside fill.py's process on a daemon thread with its own
+    X11 Display connection, avoiding a second python3 + PRoot wrapper process. Restarts watch() if
+    a new Studio session starts within fill.py's lifetime (e.g. a quick place switch)."""
+    def runner():
+        hsw = _load_stray_watcher()
+        first = True
+        while not stop_event.is_set():
+            if not first:
+                while not stop_event.is_set() and not studio_running():
+                    stop_event.wait(0.5)
+                if stop_event.is_set():
+                    break
+            first = False
+            disp = ctypes.c_void_p(hsw.X.XOpenDisplay(None))
+            if not disp.value:
+                stop_event.wait(1.0)
+                continue
+            try:
+                hsw.watch(disp, wine=wine_cmd, stop_event=stop_event)
+            except Exception as exc:
+                print('[studio-droid] stray watcher error: %s' % exc, flush=True)
+            finally:
+                hsw.X.XCloseDisplay(disp)
+            if not stop_event.is_set():
+                stop_event.wait(1.0)
+
+    thread = threading.Thread(target=runner, name='stray watcher', daemon=True)
+    thread.start()
+    return thread
+
+
 def main():
     global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI, TABS
     seen = time.monotonic()
@@ -3198,175 +3426,206 @@ def main():
     start_reaper()   # WebView2 helpers left without their browser (webview2.py), off this loop
     threading.Thread(target=pluginicons.watch, args=(os.path.dirname(LOGS),), name='plugin icons',
                      daemon=True).start()
+    wine_cmd = sys.argv[1:] or os.environ.get('WINE', '/opt/soda/bin/wine').split()
+    stray_stop = threading.Event()
+    stray_thread = start_stray_watcher(wine_cmd, stray_stop)
     seen_files = {'mode': None, 'away': None}
     away, away_name = False, os.path.basename(AWAY)
-    while True:
-        # A second between looks, cut short when the app writes a new mode (the tools row toggled: the screen
-        # is refitted now, not up to a second later). A tenth while a popup is up (a tap in its search field
-        # brings up the keyboard at once).
-        # (Quickly too just after Studio Settings was moved back in front: its tab is shown as soon as it is there, not
-        # up to a second later.) AWAY_WAIT while the app is off the screen (only with the watch, which ends that
-        # wait the moment it comes back).
-        waited = TREE_AT[0]   # (a move during the last round too: its report was not written)
-        if WATCH.active and WATCH.count(away_name) != seen_files['away']:
-            seen_files['away'] = WATCH.count(away_name)
-            away = os.path.exists(AWAY)
-        elif not WATCH.active:
-            away = False
-        quick = fit.busy() or time.monotonic() < MENU_WAIT[0] or POPUPS[0] or time.monotonic() < SETTINGS['moved'] + 3
-        main_wait(0.1 if quick else AWAY_WAIT if away else 1.0, waited, seen_files)
-        if studio_running():
-            seen = time.monotonic()
-        elif time.monotonic() - seen > 30:
-            # Let the Android cover recover to the place picker if Wine/Studio was killed by the
-            # device's low-memory killer instead of leaving a permanent loading screen.
-            report('studio stopped\n')
-            return 0
-        m = mode().split()
-        if not m or m[0] not in ('desktop', 'mobile'):
-            continue
-        if COMPOSITE:
-            COMPOSITE.set(m[0] == 'desktop')
-        TREE_AT[0] = time.monotonic()
-        tree = display().tree()
-        size, win = screen(), main_window(tree)
-        if win and win.name:
-            PLACE_CAPTION[0] = re.split(r'[\\/]', win.name.split(' - ')[0])[-1].strip()
-        if not size or not win:
-            continue
-        check_file_dialogs(tree, win)
-        if m[0] == 'mobile':   # (desktop mode lets Studio try its own WebView2)
-            check_manage_audience(tree)
-        events = log.poll()
-        while PLUGIN_SIGNALS:
-            events.append(PLUGIN_SIGNALS.popleft())
-        if log.path != log_path:
-            log_path, ui = log.path, False
-            PANEL_TAB[0] = False   # a new Studio: no panel tab of the last one's (its popups were asked every second)
-            MENUS_CHECK_OK[0], MENUS_CHECK[0] = False, 0.0   # its DLL is loaded afresh
-            PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
-            NOSCRIPT_AT[0] = None
-        if NOSCRIPT_AT[0] is not None and time.monotonic() - NOSCRIPT_AT[0] >= NOSCRIPT_SETTLE \
-                and b'script' not in events and not SCRIPT_WINDOW['busy']:   # (not while it is being floated)
-            SCRIPT, NOSCRIPT_AT[0] = False, None
-            SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
-        for what in events:
-            if what in (b'places', b'closeplace', b'openfile', b'autosaves', b'import', b'importmodel', b'desktop') \
-                    or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
-                PLAY = False
-                request(what.decode())
-            elif what == b'script':
-                SCRIPT, NOSCRIPT_AT[0] = True, None
-                SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = True, False
-            elif what == b'noscript':
-                if SCRIPT and NOSCRIPT_AT[0] is None:
-                    NOSCRIPT_AT[0] = time.monotonic()
-                elif not SCRIPT:
-                    SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
-            elif what.startswith(b'tabs '):
-                TABS = what[5:].decode(errors='replace').strip()
-                SCRIPT_WINDOW['want'] = SCRIPT_WINDOW['want'] or SCRIPT
-            elif what == b'pluginui0' or what.startswith(b'pluginui '):
-                PLUGIN_UI = what[9:].decode(errors='replace').strip()
-            elif what == b'signedin':
-                SIGNED_IN, SIGNED_OUT = True, False
-            elif what == b'signedout':
-                SIGNED_OUT = True
-            elif what == b'signinready':
-                SIGNIN_READY_AT = time.monotonic() + 2.0
-            elif what in (b'newplace', b'recentplaces', b'inserted', b'inserting'):
-                request(what.decode())
-            elif what.startswith(b'qaction ') and what[8:].decode(errors='replace') in STUDIO_ACTIONS:
-                studio_action(what[8:].decode())
-            elif what.startswith(b'menu ') and what[5:].decode(errors='replace') in STUDIO_MENU:
-                file_window_asked(what[5:].decode(), tree)
-            elif what.startswith(b'export ') and what[7:].decode(errors='replace') in STUDIO_EXPORTS:
-                item = what[7:].decode()
-                start_menu_job(item, export_ext=STUDIO_EXPORTS[item])
-            elif what in (b'keyboardshow', b'keyboardhide'):
-                request('keyboard ' + what.decode()[8:])   # a play client's text box (StudioDroidTouch)
-            elif what == b'play':
-                PLAY, TESTING = True, True
-                CLIENT_SURFACE[0] = None   # ignore any pre-Play edit surface seen during playstarting
-            elif what == b'playstarting':
-                PLAY, TESTING = False, True
-                # The settings tab is hidden in a play test: a Settings dialog in front had no tab to leave it by.
-                if SETTINGS['id'] and not SETTINGS['away']:
-                    settings_front(tree, size, False)
-                CLIENT_SURFACE[0] = None
-            elif what == b'playend':
-                PLAY, TESTING = False, False
-                CLIENT_SURFACE[0] = None
-            elif what == b'pluginload':
-                PLUGIN_LOAD[0] = time.monotonic()
-            elif what == b'placeopen':
-                REOPEN[0] = time.monotonic()
-            elif what.startswith(b'universe '):
-                UNIVERSE[0] = int(what[9:])
-            elif what == b'audiencepanel':
-                AUDIENCE_CHECK[0] = 0.0   # looked for at once (check_audience_window)
-            elif what in (b'ui', b'ui0'):
-                PLAY, TESTING = False, False
-                ui = what == b'ui'
-            else:
-                studio_key(what.decode(errors='replace'))   # File > Save / Publish (STUDIO_KEYS)
-        if m[0] == 'mobile':
-            check_audience_window()
-        SIGNIN_CARD = signin_card(tree, win)
-        # The app reads Studio's menus straight from studiomenu.dll (127.0.0.1:8793); load it into this Studio.
-        if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0] \
-                and not (MENUS_CHECK[1] is not None and MENUS_CHECK[1].is_alive()):
-            MENUS_CHECK[0] = time.monotonic() + MENUS_CHECK_EVERY[1 if MENUS_CHECK_OK[0] else 0]
-            # Loading takes a Wine process (seconds): never in this loop. One check at a time: in a play test
-            # Studio answers late, and checks started every 5 s queued up in the DLL ahead of real requests
-            # (Client/Server took a minute).
-            MENUS_CHECK[1] = threading.Thread(target=menus_check, daemon=True)
-            MENUS_CHECK[1].start()
-        CONTROLS.mode_changed(TESTING or PLAY)
-        script_window_step(m, size)
-        tool_window_step(m, size)
-        note_panels(tree)
-        settings_step(tree)
-        if PANEL_TAB[0] and TOOL_WINDOW['size'] and not PLAY and not TESTING:
-            answer = MENUS.ask('popups', 2) or {}
-            POPUPS[0] = answer.get('popups') or []
-            taps = answer.get('texttaps')
-            if taps is not None and POPUP_TEXT[0] is not None and taps > POPUP_TEXT[0] and POPUPS[0]:
-                request('keyboard show')
-                POPUP_TEXT[1] = True
-            if taps is not None:
-                POPUP_TEXT[0] = taps
-        else:
-            POPUPS[0] = []
-            # With the place in front, a popup of a panel in the band (the Animation Editor's "Face Animation Editor"
-            # callout, its "Got it!" below the editor's window) is shown as a dialog (strip_window): left in the
-            # strip it was cut off by the band, and could not be closed (POCO, 2026-11-29).
-            if m[0] == 'mobile' and SIDE and not PLAY and not TESTING:
-                answer = MENUS.ask('popups', 2) or {}
-                STRIP_POPUPS[0] = {tuple(p) for p in answer.get('popups') or [] if len(p) == 4}
-            else:
-                STRIP_POPUPS[0] = set()
-        if PANEL_TAB[0] or PLAY or TESTING:
-            STRIP_POPUPS[0] = set()
-        if POPUP_TEXT[1] and not POPUPS[0]:
-            request('keyboard hide')
-            POPUP_TEXT[1] = False
-        moved = SETTINGS['moved']
-        handle_command(tree)
-        if SETTINGS['moved'] != moved:
+    studio_first_seen = None
+    strip_popups_at = 0.0
+    try:
+        while True:
+            # A second between looks, cut short when the app writes a new mode (the tools row toggled: the screen
+            # is refitted now, not up to a second later). A tenth while a popup is up (a tap in its search field
+            # brings up the keyboard at once).
+            # (Quickly too just after Studio Settings was moved back in front: its tab is shown as soon as it is there, not
+            # up to a second later.) AWAY_WAIT while the app is off the screen (only with the watch, which ends that
+            # wait the moment it comes back).
+            waited = TREE_AT[0]   # (a move during the last round too: its report was not written)
+            if WATCH.active and WATCH.count(away_name) != seen_files['away']:
+                seen_files['away'] = WATCH.count(away_name)
+                away = os.path.exists(AWAY)
+            elif not WATCH.active:
+                away = False
+            quick = fit.busy() or time.monotonic() < MENU_WAIT[0] or POPUPS[0] or time.monotonic() < SETTINGS['moved'] + 3
+            FIT_FITTED[0] = fit.fitted
+            main_wait(0.1 if quick else AWAY_WAIT if away else 1.0, waited, seen_files)
+            if studio_running():
+                seen = time.monotonic()
+                if studio_first_seen is None:
+                    studio_first_seen = time.time()
+                if os.environ.get('SD_LVP_SPOOF_GPU') == '1' and MENUS.loaded_pid is None:
+                    newest = log.newest() if hasattr(log, 'newest') else None
+                    if newest is None:
+                        try:
+                            cands = [os.path.join(LOGS, f) for f in os.listdir(LOGS) if '_Studio_' in f and f.endswith('.log')]
+                            newest = max(cands, key=os.path.getmtime) if cands else None
+                        except OSError:
+                            newest = None
+                    try:
+                        if newest and os.path.getmtime(newest) >= studio_first_seen - 5:
+                            MENUS._load()
+                    except OSError:
+                        pass
+            elif time.monotonic() - seen > 30:
+                # Let the Android cover recover to the place picker if Wine/Studio was killed by the
+                # device's low-memory killer instead of leaving a permanent loading screen.
+                report('studio stopped\n')
+                return 0
+            m = mode().split()
+            if not m or m[0] not in ('desktop', 'mobile'):
+                continue
+            if COMPOSITE:
+                COMPOSITE.set(m[0] == 'desktop')
             TREE_AT[0] = time.monotonic()
-            tree = display().tree()   # Studio Settings moved just now: reported where it is, not where it was
-        try:
-            target = tuple(map(int, m[1:3]))
-        except ValueError:
-            continue
-        if m[0] == 'mobile' and len(target) == 2 and min(target) > 0:
-            page = 'home' if home_page(win) else 'place'
-            fit.step(tree, target, size, win, page, ui)
-        else:
-            fit.reset()
-            if LOWERED:
-                recover()
+            tree = display().tree()
+            size, win = screen(), main_window(tree)
+            if win and win.name:
+                caption = re.split(r'[\\/]', win.name.split(' - ')[0])[-1].strip()
+                if caption != PLACE_CAPTION[0]:
+                    SCRIPT_WINDOW['loose_until'] = time.monotonic() + 90   # (a place opened: see float_loose_scripts)
+                PLACE_CAPTION[0] = caption
+            if not size or not win:
+                continue
+            check_file_dialogs(tree, win)
+            if m[0] == 'mobile':   # (desktop mode lets Studio try its own WebView2)
+                check_manage_audience(tree)
+            events = log.poll()
+            while PLUGIN_SIGNALS:
+                events.append(PLUGIN_SIGNALS.popleft())
+            if log.path != log_path:
+                log_path, ui = log.path, False
+                PANEL_TAB[0] = False   # a new Studio: no panel tab of the last one's (its popups were asked every second)
+                MENUS_CHECK_OK[0], MENUS_CHECK[0] = False, 0.0   # its DLL is loaded afresh
+                PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
+                NOSCRIPT_AT[0] = None
+            if NOSCRIPT_AT[0] is not None and time.monotonic() - NOSCRIPT_AT[0] >= NOSCRIPT_SETTLE \
+                    and b'script' not in events and not SCRIPT_WINDOW['busy']:   # (not while it is being floated)
+                SCRIPT, NOSCRIPT_AT[0] = False, None
+                SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
+            for what in events:
+                if what in (b'places', b'closeplace', b'openfile', b'autosaves', b'import', b'importmodel', b'desktop') \
+                        or what.startswith((b'experiencesettings ', b'avatarsettings ', b'audience ')):
+                    PLAY = False
+                    request(what.decode())
+                elif what == b'script':
+                    SCRIPT, NOSCRIPT_AT[0] = True, None
+                    SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = True, False
+                elif what == b'noscript':
+                    if SCRIPT and NOSCRIPT_AT[0] is None:
+                        NOSCRIPT_AT[0] = time.monotonic()
+                    elif not SCRIPT:
+                        SCRIPT_WINDOW['want'], SCRIPT_WINDOW['dock'] = False, True
+                elif what.startswith(b'tabs '):
+                    TABS = what[5:].decode(errors='replace').strip()
+                    SCRIPT_WINDOW['want'] = SCRIPT_WINDOW['want'] or SCRIPT
+                elif what == b'pluginui0' or what.startswith(b'pluginui '):
+                    PLUGIN_UI = what[9:].decode(errors='replace').strip()
+                elif what == b'signedin':
+                    SIGNED_IN, SIGNED_OUT = True, False
+                elif what == b'signedout':
+                    SIGNED_OUT = True
+                elif what == b'signinready':
+                    SIGNIN_READY_AT = time.monotonic() + 2.0
+                elif what in (b'newplace', b'recentplaces', b'inserted', b'inserting'):
+                    request(what.decode())
+                elif what.startswith(b'qaction ') and what[8:].decode(errors='replace') in STUDIO_ACTIONS:
+                    studio_action(what[8:].decode())
+                elif what.startswith(b'menu ') and what[5:].decode(errors='replace') in STUDIO_MENU:
+                    file_window_asked(what[5:].decode(), tree)
+                elif what.startswith(b'export ') and what[7:].decode(errors='replace') in STUDIO_EXPORTS:
+                    item = what[7:].decode()
+                    start_menu_job(item, export_ext=STUDIO_EXPORTS[item])
+                elif what in (b'keyboardshow', b'keyboardhide'):
+                    request('keyboard ' + what.decode()[8:])   # a play client's text box (StudioDroidTouch)
+                elif what == b'play':
+                    PLAY, TESTING = True, True
+                    CLIENT_SURFACE[0] = None   # ignore any pre-Play edit surface seen during playstarting
+                elif what == b'playstarting':
+                    PLAY, TESTING = False, True
+                    # The settings tab is hidden in a play test: a Settings dialog in front had no tab to leave it by.
+                    if SETTINGS['id'] and not SETTINGS['away']:
+                        settings_front(tree, size, False)
+                    CLIENT_SURFACE[0] = None
+                elif what == b'playend':
+                    PLAY, TESTING = False, False
+                    CLIENT_SURFACE[0] = None
+                elif what == b'pluginload':
+                    PLUGIN_LOAD[0] = time.monotonic()
+                elif what == b'placeopen':
+                    REOPEN[0] = time.monotonic()
+                elif what.startswith(b'universe '):
+                    UNIVERSE[0] = int(what[9:])
+                elif what == b'audiencepanel':
+                    AUDIENCE_CHECK[0] = 0.0   # looked for at once (check_audience_window)
+                elif what in (b'ui', b'ui0'):
+                    PLAY, TESTING = False, False
+                    ui = what == b'ui'
+                else:
+                    studio_key(what.decode(errors='replace'))   # File > Save / Publish (STUDIO_KEYS)
+            if m[0] == 'mobile':
+                check_audience_window()
+            SIGNIN_CARD = signin_card(tree, win)
+            # The app reads Studio's menus straight from studiomenu.dll (127.0.0.1:8793); load it into this Studio.
+            if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0] \
+                    and not (MENUS_CHECK[1] is not None and MENUS_CHECK[1].is_alive()):
+                MENUS_CHECK[0] = time.monotonic() + MENUS_CHECK_EVERY[1 if MENUS_CHECK_OK[0] else 0]
+                # Loading takes a Wine process (seconds): never in this loop. One check at a time: in a play test
+                # Studio answers late, and checks started every 5 s queued up in the DLL ahead of real requests
+                # (Client/Server took a minute).
+                MENUS_CHECK[1] = threading.Thread(target=menus_check, daemon=True)
+                MENUS_CHECK[1].start()
+            CONTROLS.mode_changed(TESTING or PLAY)
+            script_window_step(m, size)
+            tool_window_step(m, size)
+            note_panels(tree)
+            settings_step(tree)
+            if PANEL_TAB[0] and TOOL_WINDOW['size'] and not PLAY and not TESTING:
+                answer = MENUS.ask('popups', 2) or {}
+                POPUPS[0] = answer.get('popups') or []
+                taps = answer.get('texttaps')
+                if taps is not None and POPUP_TEXT[0] is not None and taps > POPUP_TEXT[0] and POPUPS[0]:
+                    request('keyboard show')
+                    POPUP_TEXT[1] = True
+                if taps is not None:
+                    POPUP_TEXT[0] = taps
+            else:
+                POPUPS[0] = []
+                # With the place in front, a popup of a panel in the band (the Animation Editor's "Face Animation Editor"
+                # callout, its "Got it!" below the editor's window) is shown as a dialog (strip_window): left in the
+                # strip it was cut off by the band, and could not be closed (POCO, 2026-11-29).
+                if m[0] == 'mobile' and SIDE and not PLAY and not TESTING:
+                    now_p = time.monotonic()
+                    if not LOW_MEM_2 or now_p >= strip_popups_at:
+                        strip_popups_at = now_p + 5.0
+                        answer = MENUS.ask('popups', 2) or {}
+                        STRIP_POPUPS[0] = {tuple(p) for p in answer.get('popups') or [] if len(p) == 4}
+                else:
+                    STRIP_POPUPS[0] = set()
+            if PANEL_TAB[0] or PLAY or TESTING:
+                STRIP_POPUPS[0] = set()
+            if POPUP_TEXT[1] and not POPUPS[0]:
+                request('keyboard hide')
+                POPUP_TEXT[1] = False
+            moved = SETTINGS['moved']
+            handle_command(tree)
+            if SETTINGS['moved'] != moved:
+                TREE_AT[0] = time.monotonic()
+                tree = display().tree()   # Studio Settings moved just now: reported where it is, not where it was
+            try:
+                target = tuple(map(int, m[1:3]))
+            except ValueError:
+                continue
+            if m[0] == 'mobile' and len(target) == 2 and min(target) > 0:
+                page = 'home' if home_page(win) else 'place'
+                fit.step(tree, target, size, win, page, ui)
+            else:
+                fit.reset()
+                if LOWERED:
+                    recover()
+    finally:
+        stray_stop.set()
+        stray_thread.join(timeout=4)
 
 
 if __name__ == '__main__':

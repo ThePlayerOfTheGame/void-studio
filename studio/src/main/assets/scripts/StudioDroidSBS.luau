@@ -71,7 +71,12 @@ local function viewportSize()
 	return Vector2.new(800, 800)
 end
 
+local disabledScreen = nil
+
 -- Locate SBS's ScreenGui ("Panel") and its main MenuContainer (an ImageButton) inside CoreGui.sbs or CoreGui.
+-- Note: SBS's DeactivateGUI() leaves Screen.Enabled = true and MenuContainer.Visible = true, and instead
+-- disables Screen.MouseOver (SetHoverAreaEnabled(false)) while tweening MenuContainer off-screen. Checking
+-- MouseOver.Visible detects when SBS is toggled off so we stop pinning MenuContainer on-screen.
 local function findSBS()
 	local root = CoreGui:FindFirstChild("sbs")
 	local screen = nil
@@ -91,8 +96,22 @@ local function findSBS()
 			end
 		end
 	end
-	if not screen or not screen.Enabled then
+	if not screen then
+		return root, nil, nil
+	end
+	local mouseOver = screen:FindFirstChild("MouseOver")
+	if mouseOver and mouseOver:IsA("GuiObject") and not mouseOver.Visible then
 		return root, screen, nil
+	end
+	if not screen.Enabled then
+		-- If we disabled Panel when SBS deactivated (since DeactivateGUI leaves Screen.Enabled true),
+		-- re-enable it when MouseOver becomes visible again on reactivation.
+		if screen == disabledScreen and mouseOver and mouseOver:IsA("GuiObject") and mouseOver.Visible then
+			disabledScreen = nil
+			pcall(function() screen.Enabled = true end)
+		else
+			return root, screen, nil
+		end
 	end
 	local menuFrame = screen:FindFirstChild("MenuContainer")
 	if menuFrame and menuFrame:IsA("GuiObject") and menuFrame.Visible then
@@ -101,12 +120,16 @@ local function findSBS()
 	return root, screen, nil
 end
 
+local trackedScreen = nil
 local trackedFrame = nil
 local origPos = nil
+local wantedPos = nil
+local positioning = false
 local appliedScale = 0
 local origSizes = setmetatable({}, { __mode = "k" })      -- [GuiObject] = UDim2
 local origTextSizes = setmetatable({}, { __mode = "k" })  -- [TextButton|TextBox|TextLabel] = number
 local scaledObjs = {}
+local scaledSet = setmetatable({}, { __mode = "k" })
 
 -- Overlay ScreenGui for the collapse/expand pill + scroll controls.
 local barGui = Instance.new("ScreenGui")
@@ -158,6 +181,53 @@ local downCorner = Instance.new("UICorner")
 downCorner.CornerRadius = UDim.new(0, 8)
 downCorner.Parent = downBtn
 
+local function notifyTouchLayout()
+	if _G.VoidStudioAddons and type(_G.VoidStudioAddons.notifyLayout) == "function" then
+		pcall(_G.VoidStudioAddons.notifyLayout)
+	elseif type(_G.__sdNotifyLayout) == "function" then
+		pcall(_G.__sdNotifyLayout)
+	end
+end
+
+local watchedHandles = setmetatable({}, { __mode = "k" })
+local watchedButtons = setmetatable({}, { __mode = "k" })
+local handleConns = {}
+local function clearHandleConns()
+	for _, c in ipairs(handleConns) do
+		pcall(function() c:Disconnect() end)
+	end
+	table.clear(handleConns)
+	table.clear(watchedHandles)
+	table.clear(watchedButtons)
+end
+
+local function watchSBSHandle(inst)
+	if watchedHandles[inst] then return end
+	if not (inst:IsA("HandlesBase") or (inst:IsA("HandleAdornment") and not inst:IsA("WireframeHandleAdornment"))) then
+		return
+	end
+	watchedHandles[inst] = true
+	for _, prop in ipairs({ "Visible", "Adornee", "Faces", "Axes" }) do
+		local ok, sig = pcall(function() return inst:GetPropertyChangedSignal(prop) end)
+		if ok and sig then
+			table.insert(handleConns, sig:Connect(notifyTouchLayout))
+		end
+	end
+	notifyTouchLayout()
+end
+
+local function hookSBSButtons(frame)
+	for _, d in ipairs(frame:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and not watchedButtons[d] then
+			watchedButtons[d] = true
+			table.insert(handleConns, d.Activated:Connect(function()
+				markUiTap()
+				task.delay(0.05, notifyTouchLayout)
+			end))
+		end
+	end
+end
+
 -- Scale only the leaf controls (buttons, textboxes, group color bars) directly; gloo's StackingFrame
 -- automatically recalculates MenuFrame and MenuContainer sizes cleanly around them.
 local function applyScaleToChildren(frame, s)
@@ -165,6 +235,10 @@ local function applyScaleToChildren(frame, s)
 		return
 	end
 	appliedScale = s
+	local m = getMobile()
+	local isTablet = m ~= nil and m.tablet == true
+	local minTs = isTablet and 11 or 14
+	local maxTs = isTablet and 18 or 28
 	for _, group in ipairs(frame:GetChildren()) do
 		if group:IsA("GuiObject") then
 			for _, item in ipairs(group:GetChildren()) do
@@ -173,6 +247,9 @@ local function applyScaleToChildren(frame, s)
 					if not osz then
 						osz = item.Size
 						origSizes[item] = osz
+					end
+					if not scaledSet[item] then
+						scaledSet[item] = true
 						table.insert(scaledObjs, item)
 					end
 					if osz.X.Scale == 0 and osz.Y.Scale == 0 and osz.X.Offset > 0 and osz.Y.Offset > 0 then
@@ -184,7 +261,7 @@ local function applyScaleToChildren(frame, s)
 							ots = item.TextSize
 							origTextSizes[item] = ots
 						end
-						item.TextSize = math.clamp(math.round(ots * s), 14, 28)
+						item.TextSize = math.clamp(math.round(ots * s), minTs, maxTs)
 					end
 				end
 			end
@@ -192,7 +269,8 @@ local function applyScaleToChildren(frame, s)
 	end
 end
 
-local function restoreFrame()
+local function restoreFrame(sbsDeactivated)
+	clearHandleConns()
 	for _, item in ipairs(scaledObjs) do
 		if item and item.Parent then
 			local osz = origSizes[item]
@@ -206,18 +284,32 @@ local function restoreFrame()
 		end
 	end
 	table.clear(scaledObjs)
+	table.clear(scaledSet)
 	appliedScale = 0
 	if trackedFrame and trackedFrame.Parent then
 		-- Remove any stale UIScale from older versions.
 		local oldScale = trackedFrame:FindFirstChild("StudioDroidSBSScale")
 		if oldScale then pcall(function() oldScale:Destroy() end) end
-		if origPos then
+		if not sbsDeactivated and origPos then
 			pcall(function() trackedFrame.Position = origPos end)
 		end
 	end
+	if sbsDeactivated then
+		if trackedScreen and trackedScreen.Parent then
+			disabledScreen = trackedScreen
+			pcall(function() trackedScreen.Enabled = false end)
+		end
+		collapsed = false
+	end
+	trackedScreen = nil
 	trackedFrame = nil
 	origPos = nil
+	wantedPos = nil
 	scrollOffset = 0
+	if _G.__sdStickLeftOffset ~= 0 then
+		_G.__sdStickLeftOffset = 0
+		notifyTouchLayout()
+	end
 	barGui.Enabled = false
 end
 
@@ -253,31 +345,74 @@ local function updateLayout()
 		return
 	end
 
-	local _, screen, frame = findSBS()
+	local root, screen, frame = findSBS()
 	if not screen or not frame then
 		if trackedFrame then
-			restoreFrame()
+			restoreFrame(true)
+		elseif screen and screen.Enabled then
+			-- SBS was already deactivated (MouseOver.Visible == false) before we started tracking it.
+			disabledScreen = screen
+			pcall(function() screen.Enabled = false end)
 		end
 		return
 	end
 
 	if frame ~= trackedFrame then
-		restoreFrame()
+		restoreFrame(false)
+		trackedScreen = screen
 		trackedFrame = frame
-		origPos = frame.Position
+		local fp = frame.Position
+		origPos = (fp.X.Offset >= 0) and fp or UDim2.new(0, 0, fp.Y.Scale, math.max(0, fp.Y.Offset))
 		local oldScale = frame:FindFirstChild("StudioDroidSBSScale")
 		if oldScale then pcall(function() oldScale:Destroy() end) end
+		hookSBSButtons(frame)
+		local mouseOver = screen:FindFirstChild("MouseOver")
+		if mouseOver and mouseOver:IsA("GuiObject") then
+			table.insert(handleConns, mouseOver:GetPropertyChangedSignal("Visible"):Connect(function()
+				if alive then pcall(updateLayout) end
+			end))
+		end
+		table.insert(handleConns, screen:GetPropertyChangedSignal("Enabled"):Connect(function()
+			if alive then pcall(updateLayout) end
+		end))
+		-- Prevent SBS's own spring tween (ExpandPanel/CollapsePanel on MouseEnter/Leave) from
+		-- sliding MenuContainer off-screen or behind the tab strip while SBS is active.
+		table.insert(handleConns, frame:GetPropertyChangedSignal("Position"):Connect(function()
+			if not positioning and trackedFrame == frame and wantedPos and frame.Position ~= wantedPos then
+				positioning = true
+				frame.Position = wantedPos
+				positioning = false
+			end
+		end))
+		if root then
+			for _, d in ipairs(root:GetDescendants()) do watchSBSHandle(d) end
+			table.insert(handleConns, root.DescendantAdded:Connect(watchSBSHandle))
+		end
+		notifyTouchLayout()
 	end
 
 	local m = getMobile()
 	local dp = (m and tonumber(m.dp)) or 1
+	local isTablet = m ~= nil and m.tablet == true
 	local topInset = (m and tonumber(m.top)) or 0
 	local vp = viewportSize()
+	local availH = math.max(120, vp.Y - topInset - math.round(8 * dp))
 
-	-- Native SBS buttons are 100x20 px (TextSize 14). Aim for ~1.6x–2.0x on phones (keeping width <= 30% of viewport).
-	local targetScale = math.clamp((dp * 28) / 20, 1.55, 2.05)
-	local maxWScale = (vp.X * 0.28) / 108
-	local s = math.clamp(math.min(targetScale, maxWScale), 1.45, 2.05)
+	-- Native SBS buttons are 100x20 px (TextSize 14). On tablets, keep a compact ~0.85x-1.15x scale that fits
+	-- vertically without scroll buttons; on phones, keep ~1.45x-2.05x touch targets (width <= 28% of viewport).
+	local s
+	if isTablet then
+		local targetScale = math.clamp((dp * 22) / 20, 0.90, 1.15)
+		local maxWScale = (vp.X * 0.22) / 108
+		local estNativeH = (appliedScale > 0 and frame.AbsoluteSize.Y > 80)
+			and (frame.AbsoluteSize.Y / appliedScale) or 440
+		local maxHScale = availH / math.max(240, estNativeH)
+		s = math.clamp(math.min(targetScale, maxWScale, maxHScale), 0.78, 1.15)
+	else
+		local targetScale = math.clamp((dp * 28) / 20, 1.55, 2.05)
+		local maxWScale = (vp.X * 0.28) / 108
+		s = math.clamp(math.min(targetScale, maxWScale), 1.45, 2.05)
+	end
 	applyScaleToChildren(frame, s)
 
 	-- Keep MenuContainer width snug around the scaled buttons (and ensure pill hugs its right edge).
@@ -287,13 +422,23 @@ local function updateLayout()
 	end
 	local scaledW = math.min(wantW + 8, math.max(wantW, frame.AbsoluteSize.X))
 	local scaledH = math.max(120, frame.AbsoluteSize.Y)
-	local availH = math.max(120, vp.Y - topInset - math.round(8 * dp))
-	local overflow = math.max(0, scaledH - availH)
+	local overflow = isTablet and 0 or math.max(0, scaledH - availH)
 	scrollOffset = math.clamp(scrollOffset, 0, overflow)
 
 	local targetX = collapsed and (-math.ceil(scaledW) - 8) or math.round(4 * dp)
 	local targetY = math.round(topInset + 4 * dp - scrollOffset)
-	frame.Position = UDim2.new(0, targetX, 0, targetY)
+	wantedPos = UDim2.new(0, targetX, 0, targetY)
+	if frame.Position ~= wantedPos then
+		positioning = true
+		frame.Position = wantedPos
+		positioning = false
+	end
+
+	local wantStickOff = (not collapsed) and math.max(0, math.round(targetX + scaledW + 8 * dp)) or 0
+	if math.abs((_G.__sdStickLeftOffset or 0) - wantStickOff) > 4 then
+		_G.__sdStickLeftOffset = wantStickOff
+		notifyTouchLayout()
+	end
 
 	styleControls(dp)
 	local pillW = math.clamp(math.round((collapsed and 56 or 30) * dp), collapsed and 48 or 28, 108)
@@ -305,7 +450,7 @@ local function updateLayout()
 	pillBtn.Size = UDim2.new(0, pillW, 0, pillH)
 	pillBtn.Position = UDim2.new(0, pillX, 0, pillY)
 
-	local needScroll = (not collapsed) and overflow > 16
+	local needScroll = (not isTablet) and (not collapsed) and overflow > 16
 	upBtn.Visible = needScroll and scrollOffset > 4
 	downBtn.Visible = needScroll and scrollOffset < overflow - 4
 	if needScroll then

@@ -77,7 +77,9 @@ class ChromeTests(unittest.TestCase):
         self.assertIn('"doctab:script:" + activeScriptId', OVERLAY)
 
     def test_pane_height_never_below_minimum(self):
-        self.assertIn('int next = Math.max(PANE_X_MIN_H, askH + off);', OVERLAY)
+        # Off the rails never below PANE_X_MIN_H; under them the pane's shape (its column caps the width).
+        self.assertIn('final int pairMinH = railPane ? PANE_RAIL_MIN_H : PANE_X_MIN_H;', OVERLAY)
+        self.assertIn('int next = Math.max(pairMinH, railPane ? Math.min(maxH, askH + off) : askH + off);', OVERLAY)
         self.assertIn('top = tabStrip.getTop();', OVERLAY)
         self.assertIn('frame.isInLayout()', OVERLAY)
 
@@ -90,6 +92,114 @@ class ChromeTests(unittest.TestCase):
     def test_no_extract_keyboard_and_no_panel_pinch(self):
         self.assertIn('IME_FLAG_NO_EXTRACT_UI', LORIE)
         self.assertIn('if (pluginGesture || paneGesture || !keyboardOnTap) {', INPUT)
+
+    def test_first_install_defaults_to_mobile_and_return_to_studio_respects_places(self):
+        runtime_service = (ROOT / 'studio/src/main/java/player/studiodroid/runtime/RuntimeService.java').read_text()
+        home = (ROOT / 'studio/src/main/java/player/studiodroid/home/HomeActivity.java').read_text()
+        self.assertIn('MobileOverlay.prepareSignIn(this);', runtime_service)
+        self.assertIn('MobileOverlay.prepareMobileMode(this);', runtime_service)
+        self.assertIn('public static void prepareMobileMode(Context ctx)', OVERLAY)
+        self.assertIn('public static void prepareSignIn(Context ctx)', OVERLAY)
+        self.assertIn('public static boolean hasActivePlace()', OVERLAY)
+        self.assertIn('if (!MobileOverlay.isSigningIn())', home)
+        self.assertIn('action("Return to Studio", 0, v -> returnToStudio());', home)
+        self.assertIn('if (wasInstalling && installed && running && !openedForSignIn)', home)
+        self.assertIn('MobileOverlay.prepareMobileMode(this);', home)
+
+    def test_phone_scroll_guard_reattached_and_play_device_uses_retry_and_display(self):
+        scale_widget = TOUCH[TOUCH.index('local function scaleWidget('):TOUCH.index('local function showWidget(')]
+        reparent = scale_widget.index('u.Parent = g', scale_widget.index('u.Parent = nil'))
+        self.assertIn('guardScrollCanvas(g, u)', scale_widget[reparent:])
+        play_fn = TOUCH[TOUCH.index('function play(area)'):TOUCH.index('local ok, err = pcall(function() (game:GetService("StudioTestService")')]
+        self.assertIn('isTabletDisplay(rawScale)', play_fn)
+        self.assertIn('setDeviceWithRetry(sim, DEVICE)', play_fn)
+        editor_fn = TOUCH[TOUCH.index('function enableEditorTouch()'):TOUCH.index('function play(area)')]
+        self.assertIn('isTabletDisplay(rawScale)', editor_fn)
+        self.assertIn('setDeviceWithRetry(sim, name)', editor_fn)
+
+    def test_tablet_tool_switch_and_pane_panel_fixes(self):
+        on_tool = OVERLAY[OVERLAY.index('private static void onTool('):OVERLAY.index('private static void clearSharedSlotPeer(')]
+        self.assertIn('fromSettings = settingsFront();', on_tool)
+        self.assertIn('switchedScript = switchOffScriptTab(activity);', on_tool)
+        self.assertIn('boolean returningToView = fromPanel || fromSettings || switchedScript;', on_tool)
+        self.assertIn('if (switchedScript) {', on_tool)
+
+        sync_start = OVERLAY.index('private static void syncCombinedFlag()')
+        sync_combined = OVERLAY[sync_start:OVERLAY.index('private static void splitPanels(', sync_start)]
+        self.assertIn('openPanels.contains("terrain") && themeActivity != null && wideBars(themeActivity)', sync_combined)
+
+        wait_panel = OVERLAY[OVERLAY.index('private static boolean waitPanel('):OVERLAY.index('private static void ribbonCell(')]
+        self.assertIn('"toolbox".equals(tab) || "comments".equals(tab)', wait_panel)
+
+        open_panel = OVERLAY[OVERLAY.index('private static void openStudioPanel('):OVERLAY.index('private static void openAssistant()')]
+        self.assertIn('"comments".equals(tab) && themeActivity != null && wideTablet(themeActivity)', open_panel)
+
+        split_drag = OVERLAY[OVERLAY.index('private static void splitDrag('):OVERLAY.index('private static int panelPlace(')]
+        self.assertIn('if (up) splitDragging = false;', split_drag)
+        pane_start = OVERLAY.index('private static void paneSplitDrag(')
+        pane_split_drag = OVERLAY[pane_start:OVERLAY.index('private static void applyPaneRegion(', pane_start)]
+        self.assertIn('if (up) paneSplitDragging = false;', pane_split_drag)
+
+    def test_live_settheme_handles_desktop_mode_abort_and_live_wine_guard(self):
+        menu_c = (ROOT / 'tools/studiowin/studiomenu.c').read_text()
+        theme_java = (ROOT / 'studio/src/main/java/player/studiodroid/ui/StudioTheme.java').read_text()
+        pre_start = menu_c.index('static LRESULT CALLBACK on_window_pre')
+        post_start = menu_c.index('static LRESULT CALLBACK on_window(', pre_start)
+        pre_hook = menu_c[pre_start:post_start]
+        self.assertIn('int silent = is_silent_settings(m->hwnd);', pre_hook)
+        self.assertIn('int audience = !silent && hide_menus && manage_audience(m->hwnd);', pre_hook)
+        post_hook = menu_c[post_start:menu_c.index('static int is_popup(', post_start)]
+        self.assertIn('int silent = is_silent_settings(m->hwnd);', post_hook)
+        settheme = menu_c[menu_c.index('} else if (!strncmp(cmd, "settheme ", 9)) {'):menu_c.index('} else if (!strcmp(cmd, "betacancel")) {')]
+        self.assertIn('int abort_only = !strcmp(want, "abort");', settheme)
+        self.assertIn('PluginMenus.ask("settheme abort");', theme_java)
+        self.assertIn('if (!studioResponded && !RuntimeService.studioRunning() && !RuntimeService.studioStarting())', theme_java)
+
+    def test_fill_checks_dockwindow_qclass_before_moving_or_opening_file_dialog(self):
+        fill_src = (ROOT / 'studio/src/main/assets/scripts/fill.py').read_text()
+        block = fill_src[fill_src.index('other = dialog_window(tree, main)'):fill_src.index('if dlg:\n                return')]
+        read_idx = block.index('DIALOG.read(other, main.name)')
+        dock_idx = block.index("info.get('qclass') == 'Qtitan::DockWindow'")
+        move_idx = block.index('display().move(other.id')
+        file_idx = block.index('file_window_opened(other)')
+        self.assertLess(read_idx, dock_idx)
+        self.assertLess(dock_idx, move_idx)
+        self.assertLess(dock_idx, file_idx)
+        self.assertIn('PANEL_IDS.add(other.id)', block)
+
+    def test_emulator_qa_fixes_terrain_comments_sliver_and_studiotheme(self):
+        # 1. studiomenu.c pulls windows back from OFF_SCREEN/AWAY_X in both tool size and tool show.
+        menu_c = (ROOT / 'tools/studiowin/studiomenu.c').read_text()
+        self.assertIn('cur.left <= OFF_SCREEN / 2 || cur.left >= AWAY_X - 100', menu_c)
+        self.assertIn('shown_at.left <= OFF_SCREEN / 2 || shown_at.left >= AWAY_X - 100', menu_c)
+
+        # 2. MobileOverlay hides parked combined Explorer|Properties when stripX shifts,
+        #    parks dock panels on first open on both phones and tablets, reopens the active dock
+        #    panel (not hardcoded output), and rejects off-screen rects (< -100).
+        self.assertIn('toolSize[2] != prevToolSize[2]', OVERLAY)
+        self.assertIn('String cmd = !dockSeen.contains(name) ? "tool park " : "tool size ";', OVERLAY)
+        self.assertIn('reopenStudioPanel(panel);', OVERLAY)
+        self.assertIn('rect.optInt(0) >= -100', OVERLAY)
+
+        # 3. studiotheme.py in webstudio.tgz parses Luau type-cast annotations (`nil :: string?`).
+        import importlib.util, tarfile, tempfile
+        tgz = ROOT / 'studio/src/main/assets/webstudio.tgz'
+        with tempfile.TemporaryDirectory() as tmp:
+            with tarfile.open(tgz, 'r:gz') as tf:
+                tf.extractall(tmp)
+            st = pathlib.Path(tmp) / 'studiotheme.py'
+            sample = pathlib.Path(tmp) / 'Dark.lua'
+            sample.write_text('return function(scale) return { Color = { Surface = { BackgroundImage = nil :: string?, A = { Color3 = Color3.fromRGB(1, 2, 3), Transparency = 0 } } } } end\n')
+            import sys
+            sys.path.insert(0, tmp)
+            try:
+                spec = importlib.util.spec_from_file_location('studiotheme_check', st)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                parsed = mod.parse_theme(sample)
+                self.assertEqual(parsed['Color']['Surface']['A']['Color3'], ('rgb', 1, 2, 3))
+            finally:
+                sys.path.remove(tmp)
 
 
 if __name__ == '__main__':

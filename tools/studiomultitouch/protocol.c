@@ -176,7 +176,10 @@ static int disp32_operand(const unsigned char *code, unsigned char opcode, int *
     return 1;
 }
 
-int mt_find_context_layout(const unsigned char *code, size_t size, MTContextLayout *out) {
+/* mt_find_context_layout on fields of one object: THIS, the register holding it (-1: any). Studio 0.749's send
+ * routine reads another object's weak reference (a call's result, at [rax+8]) before the context's own: the first
+ * match on any register was that one. */
+static int context_layout_on(const unsigned char *code, size_t size, int this_reg, MTContextLayout *out) {
     size_t i, j;
     uint32_t ring = 0;
     int ring_base = -1;
@@ -185,12 +188,14 @@ int mt_find_context_layout(const unsigned char *code, size_t size, MTContextLayo
         uint32_t disp, weak;
         /* The first "cmp qword [this+disp32],0" before the provider is read: the ring (when there is one; Studio
          * 0.748 dropped it, and then the provider alone is the identity). */
-        if (ring_base < 0 && disp32_operand(code + i, 0x83, &reg, &base, &disp) && reg == 7 && code[i + 7] == 0x00) {
+        if (ring_base < 0 && disp32_operand(code + i, 0x83, &reg, &base, &disp) && reg == 7 && code[i + 7] == 0x00
+            && (this_reg < 0 || base == this_reg)) {
             ring = disp;
             ring_base = base;
         }
         /* mov DST,[THIS+WEAK]; test DST,DST: the weak reference, then its count read a few bytes on. */
         if (!disp32_operand(code + i, 0x8b, &dst, &base, &weak) || weak < 8 || weak > 0x10000) continue;
+        if (this_reg >= 0 && base != this_reg) continue;
         if ((code[i + 7] & 0xf8) != 0x48 || code[i + 8] != 0x85 || (code[i + 9] >> 6) != 3
             || (code[i + 9] & 7) != (dst & 7) || ((code[i + 9] >> 3) & 7) != (dst & 7)) continue;
         int counted = 0;
@@ -211,6 +216,10 @@ int mt_find_context_layout(const unsigned char *code, size_t size, MTContextLayo
         }
     }
     return 0;
+}
+
+int mt_find_context_layout(const unsigned char *code, size_t size, MTContextLayout *out) {
+    return context_layout_on(code, size, -1, out);
 }
 
 /* When neither prologue above matches (Studio recompiled the getter again), the getter is recognised by
@@ -268,30 +277,44 @@ size_t mt_find_getter(const unsigned char *text, size_t size, size_t near, size_
 /* The send routine by its role, so a recompiled prologue doesn't matter (Studio 0.748 saved rbx first and broke
  * SEND_SIGNATURE, leaving Play single-touch). Within MT_SEND_WINDOW of the getter, a function (after int3 padding)
  * that
- *   - keeps a float 4th argument in its home slot early (movss [rax+0x20],xmm3 or [rsp+0x20]): x;
+ *   - keeps a float 4th argument early (movss [rax+0x20],xmm3 or [rsp+0x20]; 0.749: [rsp+0x38]): x;
  *   - takes `this` from rcx (mov REG,rcx) and passes this + 0x400..0x8000 to a helper first (add rcx,imm32;
  *     call): the routine normalises its id, state and position before anything else;
- *   - locks the context's touch provider through its weak reference (mt_find_context_layout).
- * Each build checked (0.746, 0.747, 0.748) has two routines of the first two kinds next to the getter; only the
+ *   - locks the context's touch provider through its weak reference (mt_find_context_layout), read from `this`.
+ * Each build checked (0.746, 0.747, 0.748, 0.749) has two routines of the first two kinds next to the getter; only the
  * touch one has the provider, and it is the one the DLL was validated with. Exactly one is required. */
 
 #define SEND_SCAN 0x600
 
+/* SEND_PROLOGUE: how far into the routine x is stored and `this` copied. 0.746-0.748 did both in the first 0x30
+ * bytes (x in its home slot, [rax+20h] or [rsp+20h]); 0.749 saves xmm6-xmm9 and a stack cookie first and keeps x
+ * in a local ([rsp+38h] at +0x40). */
+#define SEND_PROLOGUE 0x60
+
+/* The register (0-15) the routine copied `this` into, plus one; 0 when F isn't shaped like the send routine. */
 static int send_shaped(const unsigned char *f, size_t size) {
     size_t i, at = 0;
-    int found = 0;
+    int found = 0, this_reg = 0;
     if (size < 0x80) return 0;
-    for (i = 0; i + 6 <= 0x30; ++i)
-        if (f[i] == 0xf3 && f[i + 1] == 0x0f && f[i + 2] == 0x11
-            && ((f[i + 3] == 0x58 && f[i + 4] == 0x20) || (f[i + 3] == 0x5c && f[i + 4] == 0x24 && f[i + 5] == 0x20)))
-            found = 1;
+    /* movss [rax+d8],xmm3 or movss [rsp+d8],xmm3, d8 a qword slot from 20h to 58h. */
+    for (i = 0; i + 6 <= SEND_PROLOGUE; ++i) {
+        unsigned char d = 0;
+        if (f[i] != 0xf3 || f[i + 1] != 0x0f || f[i + 2] != 0x11) continue;
+        if (f[i + 3] == 0x58) d = f[i + 4];
+        else if (f[i + 3] == 0x5c && f[i + 4] == 0x24) d = f[i + 5];
+        if (d >= 0x20 && d <= 0x58 && !(d & 7)) found = 1;
+    }
     if (!found) return 0;
     /* mov REG,rcx: REX.W 8b /r (mod 11, rm rcx) or REX.W 89 /r (mod 11, reg rcx). */
     found = 0;
-    for (i = 0; !found && i + 3 <= 0x60; ++i) {
+    for (i = 0; !found && i + 3 <= SEND_PROLOGUE; ++i) {
         unsigned char rex = f[i], op = f[i + 1], m = f[i + 2];
-        if ((rex & 0xfa) == 0x48 && op == 0x8b && (m >> 6) == 3 && (m & 7) == 1 && !(rex & 1)) { found = 1; at = i; }
-        if ((rex & 0xfe) == 0x48 && op == 0x89 && (m >> 6) == 3 && ((m >> 3) & 7) == 1 && !(rex & 4)) { found = 1; at = i; }
+        if ((rex & 0xfa) == 0x48 && op == 0x8b && (m >> 6) == 3 && (m & 7) == 1 && !(rex & 1)) {
+            found = 1; at = i; this_reg = ((m >> 3) & 7) | ((rex & 4) << 1);
+        }
+        if ((rex & 0xfe) == 0x48 && op == 0x89 && (m >> 6) == 3 && ((m >> 3) & 7) == 1 && !(rex & 4)) {
+            found = 1; at = i; this_reg = (m & 7) | ((rex & 1) << 3);
+        }
     }
     if (!found) return 0;
     for (i = at; i + 7 <= at + 0x30 && i + 7 <= size; ++i) {
@@ -300,7 +323,7 @@ static int send_shaped(const unsigned char *f, size_t size) {
             size_t j;
             if (add < 0x400 || add > 0x8000) return 0;
             for (j = i + 7; j < i + 0x30 && j < size; ++j)
-                if (f[j] == 0xe8) return 1;
+                if (f[j] == 0xe8) return this_reg + 1;
             return 0;
         }
     }
@@ -315,8 +338,11 @@ size_t mt_find_send(const unsigned char *text, size_t size, size_t getter, MTCon
     unsigned count = 0;
     for (i = start; i + SEND_SCAN <= end; ++i) {
         MTContextLayout here;
+        int shaped;
         if (text[i - 1] != 0xcc || text[i] == 0xcc) continue;
-        if (!send_shaped(text + i, SEND_SCAN) || !mt_find_context_layout(text + i, SEND_SCAN, &here)) continue;
+        /* (The provider read from `this` itself: other objects' weak references come first in 0.749.) */
+        shaped = send_shaped(text + i, SEND_SCAN);
+        if (!shaped || !context_layout_on(text + i, SEND_SCAN, shaped - 1, &here)) continue;
         found = i;
         *layout = here;
         ++count;

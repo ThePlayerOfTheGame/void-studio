@@ -27,7 +27,12 @@ public final class TouchVisuals extends View {
 
     private final StudioControls controls;
     private final Mapper mapper;
+    private java.util.function.Supplier<android.graphics.Rect> clipProvider;
     private Bitmap sheet;
+
+    public void setClipProvider(java.util.function.Supplier<android.graphics.Rect> clipProvider) {
+        this.clipProvider = clipProvider;
+    }
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
     private final Paint shade = new Paint();
     private final RectF dst = new RectF();
@@ -46,6 +51,9 @@ public final class TouchVisuals extends View {
     private static final int NUM_MIDDLE_IMAGES = MIDDLE_TRANSPARENCIES.length;
     private static final float FADE_IN_OUT_MAX_ALPHA = 0.35f, SAFE_AREA_INSET_MAX = 100;
     private static final float FADE_TWEEN = 0.15f, FIRST_TOUCH_TWEEN = 0.5f;
+    /** Fade the untouched resting thumbstick out after 5 seconds so it never sits over plugin panels like SBS. */
+    private static final long IDLE_FADE_MS = 5000L;
+    private static final float IDLE_FADE_SEC = 0.4f;
 
     /** A TweenService tween of one number: Quad Out (the first-touch tweens) or Quad InOut (the fades). */
     private static final class Tween {
@@ -79,11 +87,49 @@ public final class TouchVisuals extends View {
     private float startX, startY, endX, endY;   // the start/end images' centres, game units
     private boolean placed;                     // positions set from a touch (else the resting corner)
     private final Tween startSize = new Tween(-1), endSize = new Tween(-1), endColor = new Tween(1),
-            startT = new Tween(0), endT = new Tween(0);
+            startT = new Tween(0), endT = new Tween(0), idleFade = new Tween(0);
     private final Tween[] middleT = new Tween[NUM_MIDDLE_IMAGES];
     private final boolean[] middleVisible = new boolean[NUM_MIDDLE_IMAGES];
     private final float[] middleX = new float[NUM_MIDDLE_IMAGES], middleY = new float[NUM_MIDDLE_IMAGES],
             middleSize = new float[NUM_MIDDLE_IMAGES];
+    private boolean classicActive;
+    private final Runnable idleFadeTask = this::onIdleFadeTimeout;
+
+    private void onIdleFadeTimeout() {
+        if (controls.stickTouch() != null || isTouchActive) return;
+        idleFade.play(1, IDLE_FADE_SEC, true);
+        postInvalidateOnAnimation();
+    }
+
+    private void scheduleIdleFade() {
+        removeCallbacks(idleFadeTask);
+        if (idleFade.value() < 1 && !idleFade.running)
+            postDelayed(idleFadeTask, IDLE_FADE_MS);
+    }
+
+    private void wakeFromIdle() {
+        removeCallbacks(idleFadeTask);
+        idleFade.set(0);
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (getVisibility() == VISIBLE && controls.stickTouch() == null) scheduleIdleFade();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        removeCallbacks(idleFadeTask);
+        super.onDetachedFromWindow();
+    }
+
+    @Override protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility == VISIBLE) {
+            if (controls.stickTouch() == null) scheduleIdleFade();
+        } else {
+            removeCallbacks(idleFadeTask);
+        }
+    }
     // The thumbstick frame's black background fade (longShowBackground / DoFadeInBackground).
     private long tweenInAlphaStart = -1, tweenOutAlphaStart = -1;
     private float fadeHalf, fadeBalance, frameTransparency = 1;
@@ -185,6 +231,7 @@ public final class TouchVisuals extends View {
         float[] touch = controls.stickTouch();
         int touches = controls.stickTouches();
         if (touch != null && (!isTouchActive || touches != lastTouch)) {
+            wakeFromIdle();
             lastTouch = touches;
             isTouchActive = true;
             if (isFirstTouch) {
@@ -217,12 +264,14 @@ public final class TouchVisuals extends View {
         } else if (isTouchActive) {
             isTouchActive = false;   // OnInputEnded
             fadeThumbstick(false);
+            scheduleIdleFade();
         }
     }
 
     private boolean animating() {
         if (tweenInAlphaStart >= 0 || tweenOutAlphaStart >= 0) return true;
-        if (startSize.running || endSize.running || endColor.running || startT.running || endT.running) return true;
+        if (startSize.running || endSize.running || endColor.running || startT.running || endT.running || idleFade.running)
+            return true;
         for (Tween t : middleT) if (t.running) return true;
         return false;
     }
@@ -299,34 +348,54 @@ public final class TouchVisuals extends View {
             start[0] += dx; end[0] += dx;
             start[1] += dy; end[1] += dy;
         }
-        sprite(c, RING, start[0], start[1], length(sx, sy, startSize.value()), alpha(startT.value()), 0);
-        sprite(c, RING, end[0], end[1], length(ex, ey, endSize.value()), alpha(endT.value()), endColor.value());
+        float idleVis = 1 - idleFade.value();
+        sprite(c, RING, start[0], start[1], length(sx, sy, startSize.value()), Math.round(alpha(startT.value()) * idleVis), 0);
+        sprite(c, RING, end[0], end[1], length(ex, ey, endSize.value()), Math.round(alpha(endT.value()) * idleVis), endColor.value());
         if (animating()) postInvalidateOnAnimation();
     }
 
     @Override
     protected void onDraw(Canvas c) {
         if (sheet == null) return;
-        StudioControls.Rect stick = controls.stickRect(), jump = controls.jumpRect();
-        if (stick != null && stick.w > 0 && controls.dynamicStick()) {
-            drawDynamic(c);
-        } else if (stick != null && stick.w > 0) {
-            // The classic TouchThumbstick: its ring, and the knob held within half its size.
-            float[] touch = controls.stickTouch();
-            float[] at = touch != null ? touch : controls.stickRest();
-            float ring = length(at[0], at[1], at[touch != null ? 4 : 2]);
-            float knobSize = length(at[0], at[1], at[touch != null ? 5 : 3]);
-            mapper.toView(at[0], at[1], start);
-            int idle = touch == null ? 90 : 255;
-            sprite(c, RING, start[0], start[1], ring, idle);
-            if (touch != null) mapper.toView(touch[2], touch[3], end);
-            else { end[0] = start[0]; end[1] = start[1]; }
-            sprite(c, KNOB, end[0], end[1], knobSize, touch != null ? 255 : idle);
+        android.graphics.Rect clip = clipProvider != null ? clipProvider.get() : null;
+        int save = 0;
+        if (clip != null && clip.width() > 0 && clip.height() > 0) {
+            save = c.save();
+            c.clipRect(clip);
         }
-        if (jump != null && jump.w > 0) {
-            float size = length(jump.x, jump.y, jump.w);
-            mapper.toView(jump.x + jump.w / 2, jump.y + jump.h / 2, start);
-            sprite(c, controls.jumpDown() ? JUMP_DOWN : JUMP, start[0], start[1], size, 255);
+        try {
+            StudioControls.Rect stick = controls.stickRect(), jump = controls.jumpRect();
+            if (stick != null && stick.w > 0 && controls.dynamicStick()) {
+                drawDynamic(c);
+            } else if (stick != null && stick.w > 0) {
+                // The classic TouchThumbstick: its ring, and the knob held within half its size.
+                float[] touch = controls.stickTouch();
+                if (touch != null) {
+                    wakeFromIdle();
+                    classicActive = true;
+                } else if (classicActive) {
+                    classicActive = false;
+                    scheduleIdleFade();
+                }
+                float[] at = touch != null ? touch : controls.stickRest();
+                float ring = length(at[0], at[1], at[touch != null ? 4 : 2]);
+                float knobSize = length(at[0], at[1], at[touch != null ? 5 : 3]);
+                mapper.toView(at[0], at[1], start);
+                float idleVis = 1 - idleFade.value();
+                int idle = Math.round((touch == null ? 90 : 255) * idleVis);
+                sprite(c, RING, start[0], start[1], ring, idle);
+                if (touch != null) mapper.toView(touch[2], touch[3], end);
+                else { end[0] = start[0]; end[1] = start[1]; }
+                sprite(c, KNOB, end[0], end[1], knobSize, touch != null ? 255 : idle);
+                if (idleFade.running) postInvalidateOnAnimation();
+            }
+            if (jump != null && jump.w > 0) {
+                float size = length(jump.x, jump.y, jump.w);
+                mapper.toView(jump.x + jump.w / 2, jump.y + jump.h / 2, start);
+                sprite(c, controls.jumpDown() ? JUMP_DOWN : JUMP, start[0], start[1], size, 255);
+            }
+        } finally {
+            if (save != 0) c.restoreToCount(save);
         }
     }
 }

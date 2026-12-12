@@ -57,6 +57,12 @@ class ScriptFontTests(unittest.TestCase):
         self.assertIn('CommandBarFont">Fira Mono,10,', text)
         self.assertIn('Output Font">Fira Mono,10,', text)
 
+    def test_tablet_uses_tablet_default_font(self):
+        studiosettings.set_script_font(self.root, True, studiosettings.SCRIPT_FONT_TABLET)
+        self.assertEqual(self.size(), studiosettings.SCRIPT_FONT_TABLET)
+        self.assertEqual(studiosettings.SCRIPT_FONT_TABLET, 10)
+        self.assertEqual(studiosettings.SCRIPT_FONT_MOBILE, 8)
+
 
 if __name__ == '__main__':
     unittest.main()

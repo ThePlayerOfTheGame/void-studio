@@ -33,6 +33,9 @@ public final class StudioMenu {
     private final Context ctx;
     private final Colors c;
     private final float density;
+    private final boolean tablet;
+    private final int rowDp, widthDp, sepDp;
+    private final float textSp, shortcutSp;
     private final LinearLayout rows;
     private PopupWindow window;
 
@@ -40,6 +43,12 @@ public final class StudioMenu {
         this.ctx = ctx;
         this.c = colors;
         this.density = ctx.getResources().getDisplayMetrics().density;
+        this.tablet = player.studiodroid.runtime.Runtime.isTablet(ctx);
+        this.rowDp = tablet ? 34 : ROW;
+        this.widthDp = tablet ? 240 : WIDTH;
+        this.sepDp = tablet ? 9 : 13;
+        this.textSp = tablet ? 13.5f : 15f;
+        this.shortcutSp = tablet ? 12f : 13f;
         rows = new LinearLayout(ctx);
         rows.setOrientation(LinearLayout.VERTICAL);
         rows.setPadding(dp(PAD), dp(PAD), dp(PAD), dp(PAD));
@@ -52,22 +61,22 @@ public final class StudioMenu {
         row.setPadding(dp(12), 0, dp(12), 0);
         row.setBackground(pressable());
         row.setClickable(true);
-        row.addView(text(label, 15, c.text), new LinearLayout.LayoutParams(0, -2, 1));
-        if (shortcut != null) row.addView(text(shortcut, 13, c.dim));
+        row.addView(text(label, textSp, c.text), new LinearLayout.LayoutParams(0, -2, 1));
+        if (shortcut != null) row.addView(text(shortcut, shortcutSp, c.dim));
         row.setOnClickListener(v -> {
             dismiss();
             action.run();
         });
-        rows.addView(row, new LinearLayout.LayoutParams(-1, dp(ROW)));
+        rows.addView(row, new LinearLayout.LayoutParams(-1, dp(rowDp)));
         return this;
     }
 
     /** A small heading over the rows that follow. */
     public StudioMenu caption(String label) {
-        TextView t = text(label.toUpperCase(java.util.Locale.ROOT), 11, c.dim);
+        TextView t = text(label.toUpperCase(java.util.Locale.ROOT), tablet ? 10.5f : 11f, c.dim);
         t.setLetterSpacing(0.06f);
         t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        t.setPadding(dp(12), dp(4), dp(12), dp(4));
+        t.setPadding(dp(12), dp(tablet ? 2 : 4), dp(12), dp(tablet ? 2 : 4));
         rows.addView(t, new LinearLayout.LayoutParams(-1, -2));
         return this;
     }
@@ -80,7 +89,7 @@ public final class StudioMenu {
         lp.leftMargin = dp(12);
         lp.rightMargin = dp(12);
         holder.addView(line, lp);
-        rows.addView(holder, new LinearLayout.LayoutParams(-1, dp(13)));
+        rows.addView(holder, new LinearLayout.LayoutParams(-1, dp(sepDp)));
         return this;
     }
 
@@ -92,15 +101,15 @@ public final class StudioMenu {
         LinearLayout row = new LinearLayout(ctx);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(12), 0, dp(8), 0);   // the track's edge lines up with the shortcuts' text
-        row.addView(text(label, 15, c.text), new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(text(label, textSp, c.text), new LinearLayout.LayoutParams(0, -2, 1));
         LinearLayout track = new LinearLayout(ctx);
         track.setPadding(dp(2), dp(2), dp(2), dp(2));
         track.setBackground(rounded(c.track, dp(7)));
         TextView[] segments = new TextView[names.length];
         for (int i = 0; i < names.length; i++) {
-            TextView s = text(names[i], 13, c.dim);
+            TextView s = text(names[i], shortcutSp, c.dim);
             s.setGravity(Gravity.CENTER);
-            s.setPadding(dp(10), 0, dp(10), 0);
+            s.setPadding(dp(tablet ? 8 : 10), 0, dp(tablet ? 8 : 10), 0);
             segments[i] = s;
             int index = i;
             s.setOnClickListener(v -> {
@@ -110,11 +119,11 @@ public final class StudioMenu {
                     pick.accept(index);
                 }, 140);   // long enough to see the switch move
             });
-            track.addView(s, new LinearLayout.LayoutParams(-2, dp(26)));
+            track.addView(s, new LinearLayout.LayoutParams(-2, dp(tablet ? 22 : 26)));
         }
         light(segments, picked);
         row.addView(track);
-        rows.addView(row, new LinearLayout.LayoutParams(-1, dp(ROW)));
+        rows.addView(row, new LinearLayout.LayoutParams(-1, dp(rowDp)));
         return this;
     }
 
@@ -141,11 +150,11 @@ public final class StudioMenu {
         anchor.getLocationOnScreen(at);
         int screen = ctx.getResources().getDisplayMetrics().heightPixels;
         int room = screen - (at[1] + anchor.getHeight()) - dp(24);
-        rows.measure(View.MeasureSpec.makeMeasureSpec(dp(WIDTH), View.MeasureSpec.EXACTLY),
+        rows.measure(View.MeasureSpec.makeMeasureSpec(dp(widthDp), View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
         int height = Math.min(rows.getMeasuredHeight(), Math.max(dp(160), room));
 
-        window = new PopupWindow(scroll, dp(WIDTH), height, true);
+        window = new PopupWindow(scroll, dp(widthDp), height, true);
         window.setBackgroundDrawable(new ColorDrawable(0));   // outside taps close it
         window.setElevation(dp(14));
         window.setOutsideTouchable(true);

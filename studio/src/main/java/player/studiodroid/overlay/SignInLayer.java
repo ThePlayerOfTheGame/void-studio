@@ -33,18 +33,29 @@ public final class SignInLayer extends View {
     static final int CARD = 0x121215;
     /** The X screen while signing in: landscape, so the card is laid out as Studio designs it. */
     static final String SCREEN = "1920x1080";
+
+    /** Sign-in X screen size: on low-RAM phones use 1200x600 (scaled by DPI), which is still wide enough
+     *  (>= 1140) for Studio's full 880x494 two-column card while cutting framebuffer/llvmpipe memory by ~65%. */
+    static String screenSize(Context ctx) {
+        if (!player.studiodroid.runtime.Runtime.lowMemoryDevice(ctx))
+            return SCREEN;
+        int dpi = player.studiodroid.runtime.Runtime.studioDpi(ctx);
+        int w = (Math.round(1200f * dpi / 96f) + 7) & ~7;
+        int h = (Math.round(600f * dpi / 96f) + 7) & ~7;
+        return w + "x" + h;
+    }
     private static final String TAG = "studio-droid-signin-layer";
 
-    // The card's layout at 96 DPI (880 x 534), in card units {x, y, w, h}: the left column's logo, heading,
+    // The card's layout at 96 DPI (880 x 494), in card units {x, y, w, h}: the left column's logo, heading,
     // subtitle, and its centred rest (button, account line, Terms/Privacy); the right column's bordered box
     // with a margin around it. COLUMN is the left column's vertical extent.
     private static final float[][] PIECES = {
-            {48, 44, 250, 36},      // ROBLOX Studio logo
-            {44, 182, 107, 36},     // "Sign in"
-            {44, 221, 299, 27},     // "Jump back into your experiences"
-            {24, 256, 368, 244},    // Sign in button, "Don't have an account? Create one", Terms, Privacy
+            {46, 38, 254, 48},      // ROBLOX Studio logo
+            {44, 164, 98, 36},      // "Sign in"
+            {44, 200, 257, 26},     // "Jump back into your experiences"
+            {24, 238, 368, 224},    // Sign in button, "Don't have an account? Create one", Terms, Privacy
     };
-    private static final float[] RIGHT = {391, 24, 466, 487}, COLUMN = {24, 511};
+    private static final float[] RIGHT = {391, 24, 466, 446}, COLUMN = {24, 470};
     private static final float BOX_INSET = 24, BOX_WIDTH = 418;
 
     private final Rect[] src = new Rect[PIECES.length + 1], dst = new Rect[PIECES.length + 1];
@@ -117,10 +128,18 @@ public final class SignInLayer extends View {
         }
     }
 
+    /** Removes a lingering sign-in overlay if still attached outside sign-in mode. */
+    static void clearIfPresent(MainActivity activity) {
+        LorieView view = activity.getLorieView();
+        if (view != null && view.getParent() instanceof ViewGroup
+                && ((ViewGroup) view.getParent()).findViewWithTag(TAG) != null)
+            clear(activity);
+    }
+
     private void layout(LorieView view, int[] card, Rect area) {
-        // On landscape screens (tablets or landscape phones), Studio's two-column sign-in card fits
-        // naturally side-by-side; stacking it vertically overflows the short height and cuts off the title.
-        if (area.width() > area.height()) {
+        // On a tablet in landscape, Studio's two-column sign-in card fits naturally side-by-side; stacking it
+        // vertically overflows the short height and cuts off the title. (Phones keep the stacked layout.)
+        if (area.width() > area.height() && player.studiodroid.runtime.Runtime.isTablet(getContext())) {
             float margin = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 24, getResources().getDisplayMetrics());
             float k = Math.min((area.width() - 2 * margin) / Math.max(1f, (float) card[2]),
                     (area.height() - 2 * margin) / Math.max(1f, (float) card[3]));

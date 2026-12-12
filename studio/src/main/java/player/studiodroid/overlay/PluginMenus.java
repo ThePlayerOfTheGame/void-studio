@@ -114,6 +114,7 @@ public final class PluginMenus {
     private static final ThreadLocal<byte[]> ASK_BUF = ThreadLocal.withInitial(() -> new byte[8192]);
 
     public static JSONObject ask(String what) {
+        if (what.startsWith("tool ") || what.startsWith("hidescript") || what.startsWith("dock")) android.util.Log.w("SDRAIL", "ask " + what);   // DEBUG
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", PORT), 500);
             s.setSoTimeout(3000);

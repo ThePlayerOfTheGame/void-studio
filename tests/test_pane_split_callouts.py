@@ -16,7 +16,7 @@ class PaneTests(unittest.TestCase):
         self.assertIn('boolean showingPair = pairOpen && pairTab(paneTab) && paneStacks(box, activity);', OVERLAY)
 
     def test_split_pair_each_at_its_own_slot(self):
-        self.assertIn('pairOpen && !both ? panelPlace(paneTab) : 0', OVERLAY)
+        self.assertIn('both ? 0 : isTerrain || railPane || pairOpen ? panelPlace(paneTab) : 0', OVERLAY)
         self.assertIn('String other = "explorer".equals(paneTab) ? "properties" : "explorer";', OVERLAY)
 
     def test_portrait_combined_pair_splits_in_low_landscape_pane(self):

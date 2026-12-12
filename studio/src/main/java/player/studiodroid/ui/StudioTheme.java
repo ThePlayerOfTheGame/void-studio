@@ -110,7 +110,36 @@ public final class StudioTheme {
     }
 
     private static void writeStudioThemeToRegistry(Context ctx, String target) {
-        if (!RuntimeService.studioRunning() && !RuntimeService.studioStarting()) {
+        // Live switch first (works from any app process, including MainActivity's process where
+        // RuntimeService.studioRunning() is false): studiomenu.dll only listens while Studio is running.
+        boolean studioResponded = false;
+        try {
+            org.json.JSONObject r = null;
+            for (int attempt = 0; attempt < 3; attempt++) {
+                r = player.studiodroid.overlay.PluginMenus.ask("settheme " + target);
+                if (r != null) break;
+                Thread.sleep(500);
+            }
+            if (r != null) studioResponded = true;
+            if (r != null && (r.optBoolean("ok") || r.optBoolean("found")))
+                return;
+            if (r != null && r.has("found")) {
+                player.studiodroid.overlay.PluginMenus.ask("qaction settingsAction");
+                Thread.sleep(500);
+                for (int i = 0; i < 15; i++) {
+                    r = player.studiodroid.overlay.PluginMenus.ask("settheme close " + target);
+                    // Empty/null response means the Qt UI thread is busy repainting Studio's theme stylesheets (success).
+                    if (r == null || r.optBoolean("ok") || !r.has("found"))
+                        return;
+                    Thread.sleep(200);
+                }
+                // Close any off-screen SettingsDialog and clear silent interception if retries timed out.
+                player.studiodroid.overlay.PluginMenus.ask("settheme abort");
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "live settheme failed", e);
+        }
+        if (!studioResponded && !RuntimeService.studioRunning() && !RuntimeService.studioStarting()) {
             File reg = new File(Runtime.rootfs(ctx), "root/prefix/user.reg");
             if (!reg.isFile())
                 return;
