@@ -37,6 +37,13 @@ tools/studiomultitouch/build.sh     # native touch DLL + loader, runs the protoc
 The ARM64 `studiowin`/`studiodialog` need llvm-mingw (`ARM64_CC=aarch64-w64-mingw32-clang`); without
 it they are left as they are.
 
+The Vulkan layer that runs lavapipe's queue and query calls one at a time (`lvpsync-*.so`, for phones
+without an Adreno GPU) is committed the same way. After changing `tools/vklayer/lvpsync.c`:
+
+```sh
+tools/vklayer/build.sh              # both rootfs architectures; needs only clang and lld
+```
+
 The native touch bridge is an experimental, build-pinned Windows DLL, not a Wine/kernel patch.
 The loader and Python manager refuse an unknown Studio executable.
 Only Studio SHA-256 `781b36ed6fb62e61292b9e6a64327280c7da12b00f3ea8b2c91a3f4834f860ec`

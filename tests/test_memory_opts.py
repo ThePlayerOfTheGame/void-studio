@@ -386,6 +386,29 @@ class MergedStrayWatcherAndSafeRamTests(unittest.TestCase):
                 stop2.set()
                 self.assertEqual(hsw.watch(1, wine=['/opt/custom/wine'], stop_event=stop2), 0)
 
+    def test_watch_starts_the_helper_at_sign_in_only_to_refill_the_window(self):
+        hsw = load('hsw_signin_test', 'hide-stray-windows.py')
+        for asked, expected in ((False, 0), (True, 1)):
+            with self.subTest(asked=asked), tempfile.TemporaryDirectory() as tmp:
+                spawned, stop, resize = [], threading.Event(), threading.Event()
+                if asked:
+                    resize.set()
+
+                def fake_popen(cmd, **kw):
+                    spawned.append(cmd)
+                    return types.SimpleNamespace(stdout=iter([]), poll=lambda: 0)
+
+                def fake_scan(display, styles=None):
+                    stop.set()
+                    return ([], [])
+
+                with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp}), \
+                        mock.patch.object(hsw, 'scan', side_effect=fake_scan), \
+                        mock.patch.object(hsw.subprocess, 'Popen', side_effect=fake_popen), \
+                        mock.patch.object(hsw.os.path, 'exists', return_value=True):   # signing in
+                    self.assertEqual(hsw.watch(1, wine=['wine'], stop_event=stop, resize=resize), 0)
+                self.assertEqual(len(spawned), expected)
+
     def test_fill_start_stray_watcher_opens_own_display_and_restarts(self):
         opened, closed, watched = [], [], []
         stop = threading.Event()
@@ -401,7 +424,8 @@ class MergedStrayWatcherAndSafeRamTests(unittest.TestCase):
 
         fake_hsw = types.SimpleNamespace(X=FakeX())
 
-        def fake_watch(disp, wine=None, stop_event=None):
+        def fake_watch(disp, wine=None, stop_event=None, resize=None):
+            self.assertIs(resize, fill.REFILL_WANTED)
             watched.append((disp.value, list(wine or [])))
             if len(watched) >= 2:
                 stop_event.set()

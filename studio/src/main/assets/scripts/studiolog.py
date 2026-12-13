@@ -67,15 +67,22 @@ class StudioLog:
                 data = f.read(65536)
         except OSError:
             return []
+        # Whole lines only: a marker cut in two by the read is not lost. (A line longer than the read goes as it is.)
+        end = data.rfind(b'\n') + 1
+        if end:
+            data = data[:end]
+        elif len(data) < 65536:
+            data = b''
         self.pos += len(data)
         # File > Experience/Avatar Settings and Manage Audience carry the place's universe id.
         # File > NAME through Studio's menu ("menu NAME", "export NAME") carries the item's name.
         events = re.findall(rb'\[StudioDroid\] ' + SIGNAL, data)
         # The first log lines of a sign-in that went through (the QR code or code redeemed, or the browser's
         # auth code arriving). Studio's page turns white from here until the app leaves it.
-        if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data):
-            events.append(b'signedin')
         # Only this Studio's log: until it creates one, the newest is the previous session's.
+        if re.search(rb'Redeeming QR code|restartAutomaticLoginWithNewCookie|login \[end\]\[success\]', data) \
+                and studio_log(newest):
+            events.append(b'signedin')
         if re.search(rb'login \[end\]\[failure\]', data) and studio_log(newest):
             events.append(b'signedout')
         # Studio loading plugins: each one runs on its main thread, so the 3D view freezes for it (26 of an
@@ -95,12 +102,10 @@ class StudioLog:
                      for u in m.groups() if u and int(u)]
         if universes:
             events.append(b'universe ' + universes[-1])
-        if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data):
-            try:
-                if os.path.getmtime(newest) >= os.path.getmtime(SIGNIN):
-                    events.append(b'signinready')
-            except OSError:
-                pass
+        # This Studio's sign-in page is up, whether or not a sign-in was asked for yet: the place picker starts
+        # Studio early, and waiting for "Sign in" before noting it left "Loading sign-in…" up for good.
+        if re.search(rb'Running plugin sabuiltin_LoginPage\.rbxm', data) and studio_log(newest):
+            events.append(b'signinpage')
         # Studio closed its last window and exited Qt's main event loop. Under Wine/FEX it panics in RSL
         # ~0.1 s later and hangs 35-55 s printing "past shutdown deadline" with no window.
         if EXIT_LOOP_MARKER in data and studio_log(newest):
@@ -112,7 +117,7 @@ class StudioLog:
             keep.extend([e for e in events if e.startswith(b'tabs ')][-1:])
             keep.extend([e for e in events if e == b'pluginui0' or e.startswith(b'pluginui ')][-1:])
             keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
-            keep.extend(e for e in events if e in (b'signinready', b'signedin', b'signedout'))
+            keep.extend(e for e in events if e in (b'signinpage', b'signedin', b'signedout'))
             keep.extend([e for e in events if e.startswith(b'universe ')][-1:])
             keep.extend([e for e in events if e == b'exiting'][-1:])
             events = keep

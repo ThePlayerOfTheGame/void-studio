@@ -3,10 +3,14 @@ package player.studiodroid.runtime;
 import player.studiodroid.BuildConfig;
 import player.studiodroid.overlay.MobileOverlay;
 
+import android.app.ActivityManager;
+import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.os.IBinder;
+import android.os.StatFs;
 import android.util.Log;
 
 import org.tukaani.xz.XZInputStream;
@@ -22,6 +26,8 @@ import java.io.PrintStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -37,6 +43,8 @@ public class RuntimeService extends Service {
     public static final String ACTION_OPEN = "open";            // open a place (link or file) from the place picker
     public static final String ACTION_CLOSE = "close";          // close the current Studio session
     public static final String ACTION_CLOSE_PLACE = "close_place"; // ask Studio to close; never force unsaved work
+    static final String ACTION_QUIT = "quit";                   // the notification's Close
+    private static final String ACTION_FORCE_QUIT = "force_quit"; // its "Force close", once Studio stayed open
     private static final String TAG = "StudioDroid";
 
     // Void's dated, glibc ROOTFS images (not musl or full live/PLATFORMFS images).
@@ -47,12 +55,18 @@ public class RuntimeService extends Service {
     private static final String VOID_X86_64_SHA = "3f48e6673ac5907a897d913c97eb96edbfb230162731b4016562c51b3b8f1876";
 
     private static Thread setupThread;
+    /** Counts setup runs, each with its own log: what a screen remembers of one is not the next's. */
+    private static int setupRun;
     private static Process studio;
     /** Prevent the background warm launch from winning a service queue race with a place request. */
     private static volatile boolean placeOpenPending;
 
     public static synchronized boolean busy() {
         return setupThread != null && setupThread.isAlive();
+    }
+
+    public static synchronized int setupRun() {
+        return setupRun;
     }
 
     public static synchronized boolean studioRunning() {
@@ -192,7 +206,8 @@ public class RuntimeService extends Service {
                             studio = null;
                     }
                 }
-                startStudio(target);
+                if (!closePressed)
+                    startStudio(target);
             } catch (IOException | InterruptedException e) {
                 Log.e(TAG, "cannot close the open place", e);
             } finally {
@@ -258,14 +273,125 @@ public class RuntimeService extends Service {
         new Thread(() -> {
             if (!studioRunning()) return;
             try {
-                Process closer = Runtime.script(this, false, "studio.sh", "close")
-                        .redirectOutput(Runtime.logFile(this, "close")).start();
-                if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
-                    closer.destroyForcibly(); // Only the helper, never the Studio process or its save dialog.
+                askToClose();
             } catch (IOException | InterruptedException e) {
                 Log.e(TAG, "cannot request close of the place", e);
             }
         }, "request close place").start();
+    }
+
+    /** Studio's own close button, so unsaved changes are asked about. False if Studio had no window to ask. */
+    private boolean askToClose() throws IOException, InterruptedException {
+        Process closer = Runtime.script(this, false, "studio.sh", "close")
+                .redirectOutput(Runtime.logFile(this, "close")).start();
+        if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS)) {
+            closer.destroyForcibly(); // Only the helper, never the Studio process or its save dialog.
+            return true;
+        }
+        return closer.exitValue() != 1;
+    }
+
+    /** The notification's Close while it is under way; a later request to open Studio ends it. */
+    private volatile Thread quitter;
+    /** Close was pressed and nothing has asked for Studio since: a place still waiting to open is dropped. */
+    private volatile boolean closePressed;
+
+    private void cancelQuit() {
+        closePressed = false;
+        if (quitter == null)
+            return;
+        quitter.interrupt();
+        quitter = null;
+        show("Running", "Close", ACTION_QUIT);
+    }
+
+    /** The notification's Close. Studio is asked to close, and once it has, so does the app: its screens are finished
+     *  and both services stopped, which takes the notification down. Studio is never forced without Force close: with
+     *  a save prompt up, or a window that cannot be asked, it stays, and the notification says so and offers it. */
+    private void quit(boolean force) {
+        if (busy()) {   // stopping now would cut the download or install off half way
+            show("Setup is still running. Close again once it is done.", "Close", ACTION_QUIT);
+            return;
+        }
+        if (quitter != null)
+            quitter.interrupt();
+        closePressed = true;
+        boolean pressedInApp = inFront();
+        // Off the screen Studio is paced to a twentieth of its speed: too slow to close.
+        MobileOverlay.holdStudioAwake(60_000);
+        quitter = new Thread(() -> {
+            try {
+                while (studioStarting || !force && placeOpenPending)
+                    Thread.sleep(200);
+                Process running;
+                synchronized (RuntimeService.class) {
+                    running = studio;
+                }
+                boolean stay = false;
+                if (running != null && running.isAlive()) {
+                    closeRequestedAt = android.os.SystemClock.uptimeMillis();
+                    show("Closing Studio…", null, null);
+                    if (force) {
+                        stopSession(running);
+                    } else {
+                        // No window to ask (still starting, or one the helper cannot find) is asked again a few
+                        // times; it never ends the session, which could hold unsaved work.
+                        for (int i = 0; i < 4 && !askToClose(); i++)
+                            if (running.waitFor(3, java.util.concurrent.TimeUnit.SECONDS))
+                                break;
+                    }
+                    if (!running.waitFor(20, java.util.concurrent.TimeUnit.SECONDS)) {
+                        show("Studio is still open, maybe asking you to save. Tap to see. "
+                                + "Force close loses unsaved changes.", "Force close", ACTION_FORCE_QUIT);
+                        // Until it goes, or the user, having been away, is back in the app and deals with it there.
+                        boolean away = !pressedInApp;
+                        while (!stay && !running.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)) {
+                            if (inFront())
+                                stay = away;
+                            else
+                                away = true;
+                        }
+                    }
+                }
+                boolean keep = stay;
+                Thread self = Thread.currentThread();
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    if (quitter != self)   // Studio was asked for again meanwhile
+                        return;
+                    quitter = null;
+                    if (keep || !pressedInApp && inFront())   // the app was opened again: leave it open
+                        show("Running", "Close", ACTION_QUIT);
+                    else
+                        finishApp();
+                });
+            } catch (IOException e) {
+                Log.e(TAG, "cannot close from the notification", e);
+                show("Running", "Close", ACTION_QUIT);
+            } catch (InterruptedException ignored) {
+                // another press took over
+            }
+        }, "quit");
+        quitter.start();
+    }
+
+    private void finishApp() {
+        for (ActivityManager.AppTask task : getSystemService(ActivityManager.class).getAppTasks())
+            task.finishAndRemoveTask();
+        MobileOverlay.endSignIn(this);
+        stopService(new Intent(this, XServerService.class));
+        stopSelf();   // not the Close's start id: any later start (a link) would have kept the service up
+    }
+
+    /** One of the app's screens is in front (a running service alone does not count). */
+    private static boolean inFront() {
+        ActivityManager.RunningAppProcessInfo info = new ActivityManager.RunningAppProcessInfo();
+        ActivityManager.getMyMemoryState(info);
+        return info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+    }
+
+    private void show(String text, String label, String action) {
+        getSystemService(NotificationManager.class).notify(RunningNotification.ID,
+                RunningNotification.create(this, text, label, action));
     }
 
     private void passLink(String uri) {
@@ -292,6 +418,8 @@ public class RuntimeService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
+        if (ACTION_STUDIO.equals(action) || ACTION_OPEN.equals(action) || ACTION_LINK.equals(action))
+            cancelQuit();
         if (ACTION_SETUP.equals(action))
             startSetup(true);
         else if (ACTION_SETUP_RUNTIME.equals(action))
@@ -317,6 +445,10 @@ public class RuntimeService extends Service {
             MobileOverlay.prepareClosePrompt();
             closePlace();
         }
+        else if (ACTION_QUIT.equals(action))
+            quit(false);
+        else if (ACTION_FORCE_QUIT.equals(action))
+            quit(true);
         else if (ACTION_OPEN.equals(action)) {
             if (intent.getBooleanExtra("desktop", false)) {
                 MobileOverlay.useDesktopMode(this);
@@ -337,6 +469,7 @@ public class RuntimeService extends Service {
     private synchronized void startSetup(boolean installStudio) {
         if (busy())
             return;
+        setupRun++;
         setupThread = new Thread(() -> {
             File log = Runtime.logFile(this, "setup");
             // Keep the failed run: tapping Continue used to erase the only record of why it failed.
@@ -350,6 +483,7 @@ public class RuntimeService extends Service {
                     out.println("[studio-droid] setup finished");
                 } catch (Throwable e) {  // Errors too: a crash here would take the whole app down
                     out.println("[studio-droid] setup failed: " + e);
+                    logSetupContext(out);
                     Log.e(TAG, "setup failed", e);
                 }
             } catch (IOException e) {
@@ -359,8 +493,57 @@ public class RuntimeService extends Service {
         setupThread.start();
     }
 
+    /** Device, runtime and prefix state for setup logs (written at start and after any failure so tail() keeps it). */
+    private void logSetupContext(PrintStream out) {
+        try {
+            ActivityManager.MemoryInfo mem = new ActivityManager.MemoryInfo();
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) am.getMemoryInfo(mem);
+            long freeMb = -1;
+            try {
+                freeMb = new StatFs(getFilesDir().getPath()).getAvailableBytes() / (1024L * 1024L);
+            } catch (Exception ignored) {}
+            String soc = Build.VERSION.SDK_INT >= 31 ? " " + Build.SOC_MODEL : "";
+            String chosen = getSharedPreferences("runtime", Context.MODE_PRIVATE).getString("engine", null);
+            File root = Runtime.rootfs(this);
+            File engineFile = new File(root, "opt/studio-droid/.engine");
+            String prevEngine = "none";
+            if (engineFile.exists()) {
+                try {
+                    prevEngine = new String(java.nio.file.Files.readAllBytes(engineFile.toPath())).trim();
+                } catch (Exception ignored) {
+                    prevEngine = "unreadable";
+                }
+            }
+            String[] sodaList = new File(root, "opt/soda/lib/wine").list();
+            if (sodaList != null) Arrays.sort(sodaList);
+            File prefix = new File(root, "root/prefix");
+            boolean turnip = new File("/dev/kgsl-3d0").exists()
+                    && new File(root, "opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json").exists();
+            int lowMem = Runtime.veryLowMemoryDevice(this) ? 2 : Runtime.lowMemoryDevice(this) ? 1 : 0;
+            out.println("[studio-droid] app=" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ") "
+                    + "device=" + Build.MANUFACTURER + " " + Build.MODEL
+                    + " Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") "
+                    + "chip=" + Build.HARDWARE + soc + " abis=" + Arrays.toString(Build.SUPPORTED_ABIS));
+            out.println(String.format(Locale.US,
+                    "[studio-droid] ram=%.1f/%.1f GB freeStorage=%d MB arch=%s engine=%s (chosen=%s, lse=%s) gpu=%s lowMem=%d",
+                    mem.availMem / 1073741824.0, mem.totalMem / 1073741824.0, freeMb,
+                    Runtime.arch(), Runtime.engine(this), chosen == null ? "auto" : chosen,
+                    Runtime.lseAtomics(), turnip ? "turnip" : "lavapipe", lowMem));
+            out.println("[studio-droid] state: rootfs=" + new File(root, "opt/studio-droid/.rootfs").exists()
+                    + " prevEngine=" + prevEngine
+                    + " soda=" + (sodaList == null ? "none" : String.join(",", sodaList))
+                    + " prefixWindows=" + new File(prefix, "drive_c/windows").exists()
+                    + " systemReg=" + new File(prefix, "system.reg").exists()
+                    + " pending=" + new File(prefix, ".studio-droid-prefix-pending").exists());
+        } catch (Throwable ignored) {
+            // Never hide the actual setup failure.
+        }
+    }
+
     private void setup(PrintStream out, boolean installStudio) throws Exception {
         out.println("[studio-droid] Void Linux glibc setup started (" + Runtime.arch() + ", " + Runtime.engine(this) + ")");
+        logSetupContext(out);
         File root = Runtime.rootfs(this);
         File marker = new File(root, "opt/studio-droid/.rootfs");
         startForegroundService(new Intent(this, XServerService.class));
@@ -472,6 +655,26 @@ public class RuntimeService extends Service {
                 }
                 if (!part.renameTo(new File(scripts, name)))
                     throw new IOException("cannot replace " + name);
+            }
+            // Place ./debug-void-studio.sh in /root so users can run it directly from the built-in Terminal.
+            File debugSrc = new File(scripts, "debug-void-studio.sh");
+            if (debugSrc.exists()) {
+                try {
+                    android.system.Os.chmod(debugSrc.getPath(), 0755);
+                    File home = new File(root, "root");
+                    //noinspection ResultOfMethodCallIgnored
+                    home.mkdirs();
+                    File part = new File(home, "debug-void-studio.sh.part");
+                    try (InputStream in = new FileInputStream(debugSrc);
+                         OutputStream os = new FileOutputStream(part)) {
+                        copy(in, os);
+                    }
+                    android.system.Os.chmod(part.getPath(), 0755);
+                    //noinspection ResultOfMethodCallIgnored
+                    part.renameTo(new File(home, "debug-void-studio.sh"));
+                } catch (Exception ignored) {
+                    // Optional convenience helper; never block setup or launch.
+                }
             }
             java.nio.file.Files.write(scriptStamp.toPath(), version.getBytes());
         }

@@ -251,16 +251,44 @@ public class TerminalActivity extends Activity {
         new Thread(() -> {
             // A Reader: a UTF-8 character split between two reads was shown as two broken ones.
             char[] buf = new char[4096];
+            StringBuilder lineBuf = new StringBuilder();
             try (Reader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
                 int n;
                 while ((n = reader.read(buf)) >= 0) {
                     final String text = new String(buf, 0, n);
                     handler.post(() -> appendAnsi(text));
+                    scanExportLines(lineBuf, text);
                 }
             } catch (IOException ignored) {
             }
             handler.post(() -> appendOutput("\n[session ended]\n"));
         }, "terminal-reader").start();
+    }
+
+    /** Triggers Android's Save picker when a script (e.g. ./debug-void-studio.sh) prints "[void-studio] export: /tmp/...". */
+    private void scanExportLines(StringBuilder lineBuf, String chunk) {
+        lineBuf.append(chunk);
+        int nl;
+        while ((nl = lineBuf.indexOf("\n")) >= 0) {
+            String line = lineBuf.substring(0, nl).replace("\r", "").trim();
+            lineBuf.delete(0, nl + 1);
+            final String prefix = "[void-studio] export: ";
+            if (line.startsWith(prefix)) {
+                String path = line.substring(prefix.length()).trim();
+                if (path.startsWith("/tmp/") && !path.contains("..") && path.length() < 200) {
+                    handler.post(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            startActivity(new android.content.Intent(this, player.studiodroid.places.FilePickerActivity.class)
+                                    .putExtra(player.studiodroid.places.FilePickerActivity.EXTRA_ACTION, "export")
+                                    .putExtra(player.studiodroid.places.FilePickerActivity.EXTRA_FILE, path)
+                                    .putExtra(player.studiodroid.places.FilePickerActivity.EXTRA_RETURN_ONLY, true));
+                        }
+                    });
+                }
+            }
+        }
+        if (lineBuf.length() > 1024)
+            lineBuf.delete(0, lineBuf.length() - 256);
     }
 
     private void appendOutput(String text) {

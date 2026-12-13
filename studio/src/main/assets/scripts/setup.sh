@@ -175,8 +175,9 @@ if sys.argv[1] == "aarch64":
     libraries.append("/opt/turnip/lib/libvulkan_freedreno.so")
     if sys.argv[2] == "fex":
         libraries.append("/opt/studio-droid/fex/libarm64ecfex.so")
-    elif not os.path.exists("/dev/kgsl-3d0"):
-        libraries.append("/usr/lib/libvulkan_lvp.so")
+# Without Adreno's kgsl, Studio draws with lavapipe (env.sh), whichever processor and translator.
+if not os.path.exists("/dev/kgsl-3d0"):
+    libraries.append("/usr/lib/libvulkan_lvp.so")
 for library in libraries:
     ctypes.CDLL(library)
 print("[studio-droid] native runtime libraries loaded successfully", flush=True)
@@ -185,22 +186,28 @@ PY
         fetch "$DXVK_URL" "$DXVK_SHA" dxvk.tar.gz
         tar xzf dxvk.tar.gz && mv dxvk-2.3.1 /opt/dxvk && rm dxvk.tar.gz
     fi
-    # Registry files contain Wine's engine-specific builtin mappings. Recreate them when switching
-    # translators, while retaining drive_c so the installed Studio and local settings survive.
+    # Registry files and drive_c/windows contain Wine's engine-specific builtins (ARM64EC under FEX,
+    # x86_64 under box64). Recreate them when switching translators, while retaining drive_c/users and
+    # drive_c/webview2 so the installed Studio, WebView2 and local settings survive; leaving the old
+    # system32/kernel32.dll behind makes wineboot -i fail with status c000007b (invalid image format).
     # Also remove .update-timestamp and .studio-droid-dpi: if .update-timestamp survives, wineboot -i
     # thinks wine.inf already ran and leaves a 204-line skeleton system.reg without crypto providers.
     if [ "$engine_changed" = 1 ]; then
+        rm -rf "$WINEPREFIX/drive_c/windows"
         rm -f "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg" \
               "$WINEPREFIX/.update-timestamp" "$WINEPREFIX/.studio-droid-dpi"
     fi
     # Android may kill wineboot part-way when memory runs short (a 3 GB Galaxy A20 with other apps open,
     # 2026-11-12: exit 137). By then system.reg exists, so a check for it alone took the half-made prefix
     # for a finished one. The pending marker lives only while wineboot runs: left behind, it means start
-    # the registry again. Also check that wine.inf actually populated system.reg (an earlier retry where
-    # .update-timestamp survived left a skeleton system.reg missing CryptoAPI Provider Types, causing
-    # Studio's libcurl to fail every HTTPS request with HttpError: Unknown/-1).
+    # the prefix Windows tree and registry again (also self-heals a retry after a failed engine switch
+    # where /opt/soda already matches the new engine so engine_changed is 0). Also check that wine.inf
+    # actually populated system.reg (an earlier retry where .update-timestamp survived left a skeleton
+    # system.reg missing CryptoAPI Provider Types, causing Studio's libcurl to fail every HTTPS request
+    # with HttpError: Unknown/-1).
     pending="$WINEPREFIX/.studio-droid-prefix-pending"
     if [ -f "$pending" ]; then
+        rm -rf "$WINEPREFIX/drive_c/windows"
         rm -f "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg" \
               "$WINEPREFIX/.update-timestamp" "$WINEPREFIX/.studio-droid-dpi"
     elif [ -f "$WINEPREFIX/system.reg" ] \
@@ -218,6 +225,15 @@ PY
         WINEDLLOVERRIDES="$WINEDLLOVERRIDES;mshtml=" $WINE wineboot -i || status=$?
         if [ "$status" != 0 ]; then
             [ "$status" = 137 ] && say "Android stopped setup to free memory (close other apps, then continue)"
+            say "wineboot -i exited $status (arch=$SD_ARCH engine=$SD_ENGINE wine=$WINE)"
+            say "soda dirs: $(ls /opt/soda/lib/wine 2>/dev/null | tr '\n' ' ')"
+            if [ -f "$WINEPREFIX/drive_c/windows/system32/kernel32.dll" ]; then
+                k32=$(python3 -c 'import struct,sys; d=open(sys.argv[1],"rb").read(1024); pe=struct.unpack_from("<I",d,60)[0]; print(hex(struct.unpack_from("<H",d,pe+4)[0]))' "$WINEPREFIX/drive_c/windows/system32/kernel32.dll" 2>/dev/null || echo unreadable)
+                say "prefix kernel32.dll machine=$k32"
+            else
+                say "prefix kernel32.dll: absent"
+            fi
+            say "storage/mem: free=$(df -Pm /root 2>/dev/null | awk 'NR==2{print $4}')MB $(awk '/MemAvailable/{print $1 $2 $3}' /proc/meminfo 2>/dev/null)"
             exit "$status"
         fi
         $WINESERVER -w 2>/dev/null || true

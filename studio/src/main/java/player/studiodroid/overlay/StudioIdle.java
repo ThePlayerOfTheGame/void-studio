@@ -50,6 +50,9 @@ final class StudioIdle {
     private static final int SIGCONT = 18, SIGSTOP = 19;
     private static final Handler handler = new Handler(Looper.getMainLooper());
 
+    /** Not put to rest before this (uptime): see holdAwake. */
+    private static long awakeUntil;
+
     /** Editing a place (not signing in, not a play test): set by MobileOverlay. */
     static BooleanSupplier editing = () -> false;
 
@@ -114,6 +117,15 @@ final class StudioIdle {
     static void fingers(boolean down) {
         fingerDown = down;
         lastTouch = SystemClock.uptimeMillis();
+    }
+
+    /** Let go for MS, off the screen too: Studio asked to close from the notification answers at its own speed.
+     *  Main thread. */
+    static void holdAwake(long ms) {
+        awakeUntil = SystemClock.uptimeMillis() + ms;
+        unpace();
+        start();
+        update();
     }
 
     static void foreground(boolean shown) {
@@ -192,7 +204,8 @@ final class StudioIdle {
         wasEditing = edit;
         long still = SystemClock.uptimeMillis() - lastTouch;
         // (A finger counts for 10 minutes at most: a lost ACTION_UP must not keep Studio awake for good.)
-        boolean idle = !front || (edit && still > IDLE_MS && !(fingerDown && still < 600_000));
+        boolean idle = SystemClock.uptimeMillis() >= awakeUntil
+                && (!front || (edit && still > IDLE_MS && !(fingerDown && still < 600_000)));
         // Only an editing session is ever put to rest; anything else is woken if it was.
         if (!edit && front && !Boolean.TRUE.equals(sent)) return;
         if (!idle) unpace();

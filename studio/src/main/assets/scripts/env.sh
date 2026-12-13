@@ -160,21 +160,18 @@ fi
 [ -n "$dxgi_max_dev" ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxDeviceMemory=$dxgi_max_dev"
 [ -n "$dxgi_max_shr" ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxSharedMemory=$dxgi_max_shr"
 [ -n "$dxgi_max_fps" ] && DXVK_CONFIG="$DXVK_CONFIG;dxgi.maxFrameRate=$dxgi_max_fps"
-# lavapipe on any phone: no graphics pipeline libraries (the reason is above: its heap keeps every shader's
-# compiled code twice) and cap software rasterizer threads to bound per-thread LLVM JIT & tile buffers.
-# SD_LVP_SYNC=1 tells studiomenu.dll to serialize lavapipe's non-thread-safe queue/query-pool calls
-# (vkQueueSubmit / vkResetQueryPool / vkDestroyQueryPool / vkGetQueryPoolResults / vkDestroyPipeline),
-# preventing Mesa lavapipe's lp_setup_flush race that leaves an unissued lp_fence and deadlocks dxvk-cs.
+# lavapipe on any phone (Mali, PowerVR, or x86_64): no graphics pipeline libraries (its heap keeps every
+# shader's compiled code twice), cap software rasterizer threads to bound per-thread LLVM JIT & tile buffers,
+# enable fast llvmpipe texture filtering + single-file Mesa shader cache (avoids thousands of PRoot syscalls),
+# and spoof CPU Vulkan device as integrated GPU so Studio's native Vulkan renderer works without DXVK.
+# SD_LVP_SYNC=1 tells lvpsync / studiomenu.dll to serialize lavapipe's non-thread-safe queue/query-pool calls.
 if [ "$turnip" = 0 ]; then
     export LP_NUM_THREADS=${LP_NUM_THREADS:-4} SD_LVP_SYNC=${SD_LVP_SYNC:-1}
-    if [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
-        export SD_LVP_SPOOF_GPU=${SD_LVP_SPOOF_GPU:-1}
-        # Faster llvmpipe software texture filtering & per-quad LOD, nearest-mip bilinear (halves texture taps),
-        # and single-file Mesa shader cache to avoid thousands of PRoot openat/stat syscalls.
-        export GALLIVM_PERF="${GALLIVM_PERF:-brilinear,rho_approx,no_quad_lod}"
-        export LP_PERF="${LP_PERF:-no_mip_linear}"
-        export MESA_DISK_CACHE_SINGLE_FILE="${MESA_DISK_CACHE_SINGLE_FILE:-1}"
-    fi
+    export SD_LVP_SPOOF_GPU=${SD_LVP_SPOOF_GPU:-1}
+    export SD_EDIT_QUALITY=${SD_EDIT_QUALITY:-3}
+    export GALLIVM_PERF="${GALLIVM_PERF:-brilinear,rho_approx,no_quad_lod}"
+    export LP_PERF="${LP_PERF:-no_mip_linear}"
+    export MESA_DISK_CACHE_SINGLE_FILE="${MESA_DISK_CACHE_SINGLE_FILE:-1}"
     case "$DXVK_CONFIG" in
         *enableGraphicsPipelineLibrary*) ;;
         *) DXVK_CONFIG="$DXVK_CONFIG;dxvk.enableGraphicsPipelineLibrary=False" ;;
@@ -328,6 +325,25 @@ else
     # Under box64 Wine still loads the native (aarch64) Vulkan stack, so SD_ARCH is right there too.
     icd=/usr/share/vulkan/icd.d/lvp_icd.${SD_ARCH:-$(uname -m)}.json
     [ -f "$icd" ] && export VK_ICD_FILENAMES="$icd"
+    # One call at a time into lavapipe (tools/vklayer/lvpsync.c): studiomenu.dll's lock cannot hook on FEX phones.
+    # SD_LVP_LAYER=0 leaves it out. The manifest is written only when it changes (a new build, a moved rootfs).
+    layer=/opt/studio-droid/scripts/lvpsync-${SD_ARCH:-$(uname -m)}.so
+    if [ "${SD_LVP_LAYER:-1}" != 0 ] && [ -f "$layer" ]; then
+        layers=/tmp/studio-droid-vklayer
+        manifest='{"file_format_version":"1.2.0","layer":{"name":"VK_LAYER_VOIDSTUDIO_lvpsync","type":"GLOBAL",'
+        manifest+='"api_version":"1.4.0","implementation_version":"1","description":"lavapipe calls one at a time",'
+        manifest+='"library_path":"'$layer'"}}'
+        written=
+        [ -f $layers/lvpsync.json ] && read -r written < $layers/lvpsync.json || true
+        if [ "$written" != "$manifest" ]; then   # moved into place: another script's Wine may be reading it
+            mkdir -p $layers && printf '%s\n' "$manifest" > $layers/new.$$ && mv -f $layers/new.$$ $layers/lvpsync.json || true
+        fi
+        case ":${VK_INSTANCE_LAYERS:-}:" in
+            *:VK_LAYER_VOIDSTUDIO_lvpsync:*) ;;
+            *) export VK_INSTANCE_LAYERS=VK_LAYER_VOIDSTUDIO_lvpsync${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}
+               export VK_ADD_LAYER_PATH=$layers${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH} ;;
+        esac
+    fi
 fi
 
 # The window helper (tools/studiowin). On ARM the ARM64 build runs natively in Soda's ARM64EC Wine

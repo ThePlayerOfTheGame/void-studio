@@ -213,7 +213,7 @@ def scan(display, styles=None):
 lost_windows = []
 
 
-def watch(display, wine=None, stop_event=None):
+def watch(display, wine=None, stop_event=None, resize=None):
     runtime = os.environ.get('XDG_RUNTIME_DIR', '/tmp')
     lock = open(os.path.join(runtime, 'roblox-studio-stray-watch.lock'), 'a')
     try:
@@ -267,6 +267,10 @@ def watch(display, wine=None, stop_event=None):
             # avoid spawning studiowin.exe until sign-in finishes (~100 MB saved on low-RAM phones).
             if os.path.exists('/tmp/studio-droid-signin'):
                 since = {}
+                # Unless fill.py asks for Studio's window to be filled again (a sign-in page that came up small):
+                # studiowin does that, and after a cold start nothing else has started it.
+                if resize is not None and resize.is_set():
+                    ensure_helper()
                 pause(0.5)
                 continue
             ensure_helper()

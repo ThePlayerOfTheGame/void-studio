@@ -31,17 +31,22 @@ import com.termux.x11.input.InputStub;
 public final class SignInLayer extends View {
     /** The page's card colour (Studio's sign-in card), used around the columns so they read as one page. */
     static final int CARD = 0x121215;
-    /** The X screen while signing in: landscape, so the card is laid out as Studio designs it. */
-    static final String SCREEN = "1920x1080";
+    /** The smallest X screen while signing in on a phone with memory to spare: landscape. */
+    private static final int SCREEN_W = 1920, SCREEN_H = 1080;
 
-    /** Sign-in X screen size: on low-RAM phones use 1200x600 (scaled by DPI), which is still wide enough
-     *  (>= 1140) for Studio's full 880x494 two-column card while cutting framebuffer/llvmpipe memory by ~65%. */
+    /**
+     * Sign-in X screen size ("WxH"): at least 1200x600 at Studio's DPI, wide enough (>= 1140) for its two-column
+     * 880x494 card. On low-RAM phones just that, cutting framebuffer/llvmpipe memory; elsewhere never under
+     * 1920x1080. A fixed 1920x1080 was too small for the card from 216 DPI up: "Loading sign-in…" for good.
+     */
     static String screenSize(Context ctx) {
-        if (!player.studiodroid.runtime.Runtime.lowMemoryDevice(ctx))
-            return SCREEN;
         int dpi = player.studiodroid.runtime.Runtime.studioDpi(ctx);
         int w = (Math.round(1200f * dpi / 96f) + 7) & ~7;
         int h = (Math.round(600f * dpi / 96f) + 7) & ~7;
+        if (!player.studiodroid.runtime.Runtime.lowMemoryDevice(ctx)) {
+            w = Math.max(w, SCREEN_W);
+            h = Math.max(h, SCREEN_H);
+        }
         return w + "x" + h;
     }
     private static final String TAG = "studio-droid-signin-layer";
@@ -93,7 +98,9 @@ public final class SignInLayer extends View {
                         XServerService.tmpDir(activity), "studio-droid-signin-debug").toPath())).trim().split("\\s+");
                 view.setRegions(null);
                 int x = Integer.parseInt(at[0]), y = Integer.parseInt(at[1]);
-                int w = Math.min(area.width(), 1920 - x), h = Math.min(area.height(), 1080 - y);
+                String[] size = screenSize(activity).split("x");
+                int w = Math.min(area.width(), Integer.parseInt(size[0]) - x);
+                int h = Math.min(area.height(), Integer.parseInt(size[1]) - y);
                 view.setCrop(x, y, w, h, new Rect(area.left, area.top, area.left + w, area.top + h));
                 return;
             } catch (Exception ignored) {

@@ -6,6 +6,8 @@
 build/
 *.apk
 *.so
+# The lavapipe lock layer, built by tools/vklayer/build.sh
+!studio/src/main/assets/scripts/lvpsync-*.so
 .externalNativeBuild
 
 # Crashlytics configuations

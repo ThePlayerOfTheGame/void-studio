@@ -16,11 +16,14 @@ Void Studio runs the Windows version of Roblox Studio on Android phones and tabl
 
 ## Requirements
 
+> [!NOTE]
+> **Snapdragon / Adreno devices are supported first**, since that is the only physical hardware I have on hand to test with. Mali and PowerVR devices (MediaTek, Exynos, Tensor, etc.) are experimental and still being worked on — if you test on one, sharing a report from [`./debug-void-studio.sh`](#debugging-and-performance-reports) via the terminal helps a lot.
+
 | Component | Requirements |
 |---|---|
 | **Android** | 8.0 or newer |
 | **CPU** | 64-bit ARM; chips older than ARMv8.1 are noticeably slower. `x86_64` emulators also work. |
-| **GPU** | Adreno recommended. Mali, PowerVR and emulators render in software, which is much slower. |
+| **GPU** | Snapdragon / Adreno recommended (hardware Vulkan via Turnip). Mali, PowerVR and emulators render in software (lavapipe), which is much slower and still experimental. |
 | **RAM** | 4 GB or more recommended, 6 GB or more preferred. 3 GB devices suit small local places. |
 | **Storage** | 6 GB free for setup, plus room for places, cached assets and Studio updates. |
 | **Network** | Needed for setup and online features. |
@@ -98,6 +101,17 @@ adb install -r studio/build/outputs/apk/debug/studio-droid-debug.apk
 Your build is signed with your own key, so Android will not install it over a released APK. Uninstalling that first removes its local places and sign-in.
 
 Run the tests with `python3 -m unittest discover -s tests`.
+
+## Debugging and performance reports
+
+If you hit a bug, crash, or slow performance (especially on Mali or PowerVR devices), generate a redacted diagnostic report `.txt` file and attach it to your issue:
+
+- **On the phone (no computer needed):** open Void Studio's built-in **Terminal** from the home screen and run:
+  ```sh
+  ./debug-void-studio.sh
+  ```
+  This generates a redacted `void-studio-debug-<timestamp>.txt` report (hardware, CPU/RAM/storage, translator, Vulkan/lavapipe, Wine prefix, and Studio logs) and opens Android's **Save** dialog so you can save it straight to your phone's **Downloads** folder and upload it. Pass `--print` to also print it in the Terminal.
+- **From a computer over ADB:** run `./debug-void-studio.sh` from the repository root with your device connected to save `void-studio-debug-<timestamp>.txt` locally (device properties, memory/storage, and filtered `logcat`).
 
 ## Documentation
 

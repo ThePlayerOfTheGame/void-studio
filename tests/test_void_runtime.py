@@ -118,8 +118,11 @@ class VoidRuntimeTests(unittest.TestCase):
         setup = (SCRIPTS / 'setup.sh').read_text()
         syntax = subprocess.run(['bash', '-n', str(SCRIPTS / 'setup.sh')], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
-        # Both reset paths (engine switch and interrupted wineboot) must remove .update-timestamp and
-        # .studio-droid-dpi so wineboot -i runs wine.inf and studio.sh re-applies DPI/X11 settings.
+        # Both reset paths (engine switch and interrupted wineboot) must remove drive_c/windows
+        # (so stale ARM64EC/x86_64 builtins like kernel32.dll don't fail wineboot with c000007b),
+        # plus .update-timestamp and .studio-droid-dpi so wineboot -i runs wine.inf and studio.sh
+        # re-applies DPI/X11 settings.
+        self.assertGreaterEqual(setup.count('rm -rf "$WINEPREFIX/drive_c/windows"'), 2)
         self.assertGreaterEqual(setup.count('"$WINEPREFIX/.update-timestamp" "$WINEPREFIX/.studio-droid-dpi"'), 2)
         # Existing skeleton registries missing CryptoAPI Provider Types must be detected and verified after wineboot.
         marker = r'[Software\\Microsoft\\Cryptography\\Defaults\\Provider Types\\Type 001]'

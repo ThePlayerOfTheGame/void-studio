@@ -226,8 +226,15 @@ public final class Runtime {
         return ctx.getResources().getConfiguration().smallestScreenWidthDp >= 600;
     }
 
+    /** True when Adreno/Turnip hardware Vulkan is available; false on Mali, PowerVR, and x86_64 software Vulkan. */
+    public static boolean hasTurnip() {
+        return arch().equals("aarch64") && new File("/dev/kgsl-3d0").exists();
+    }
+
     /** Internal X11 size for mobile mode; the renderer scales this back to the phone's full view. */
     public static int mobilePixels(Context ctx, int pixels) {
+        if (!hasTurnip())
+            return Math.max(1, Math.round(pixels * (isTablet(ctx) ? 0.40f : 0.45f)));
         if (isTablet(ctx))
             return Math.max(1, Math.round(pixels * 0.50f));
         return lowMemoryDevice(ctx) ? Math.max(1, Math.round(pixels * 0.60f)) : pixels;

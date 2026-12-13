@@ -7,6 +7,7 @@ import player.studiodroid.places.FilePickerActivity;
 import player.studiodroid.places.PlacesActivity;
 import player.studiodroid.runtime.Runtime;
 import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.runtime.SignInReport;
 import player.studiodroid.runtime.XServerService;
 import player.studiodroid.settings.ExperienceSettingsActivity;
 import player.studiodroid.ui.StudioTheme;
@@ -77,7 +78,9 @@ public final class MobileOverlay {
     private static final String TAG = "StudioDroid";
     private static final String PILL = "studiodroid-pill";
     private static final String CROP = "studio-droid-crop", REQUEST = "studio-droid-request", COVER = "studiodroid-cover",
-            COVER_STATUS = "studiodroid-cover-status", COVER_TITLE = "studiodroid-cover-title", SIGNIN = "studio-droid-signin";
+            COVER_STATUS = "studiodroid-cover-status", COVER_TITLE = "studiodroid-cover-title", SIGNIN = "studio-droid-signin",
+            COVER_LINE = "studiodroid-cover-line", COVER_HELP = "studiodroid-cover-help", COVER_COPY = "studiodroid-cover-copy",
+            COVER_LOG = "studiodroid-cover-log";
 
     /** The place being opened, for the cover ("Opening Baseplate…"). */
     public static volatile String opening;
@@ -384,6 +387,11 @@ public final class MobileOverlay {
     /** A Studio dialog's corners, drawn as a card over the place (its frame is Wine's, dark: studiomenu.dll "frame"). */
     private static final int DIALOG_RADIUS_DP = 10;
 
+    /** Studio kept from resting for MS (RuntimeService, closing it from the notification). Main thread. */
+    public static void holdStudioAwake(long ms) {
+        StudioIdle.holdAwake(ms);
+    }
+
     public static void prepareClosePrompt() {
         if (enabled && themeActivity != null && !dialogUp)
             CloseBackdrop.capture(themeActivity.getLorieView(), handler);
@@ -567,8 +575,15 @@ public final class MobileOverlay {
     private static String lastMode = "";
     private static android.os.PowerManager.WakeLock loading;
     private static ObjectAnimator coverLine;
+    private static Runnable coverLogTick;
+    private static volatile boolean coverLogPolling;
     private static Runnable signInCheck;
     private static boolean signInPolling;
+    /** Since when this sign-in has been waited for (elapsedRealtime), whether Studio's page is up, and why the
+     *  cover says it is not: Studio gone, or slow to show it (see checkSignInPage). */
+    private static long signInSince, signInCompleteAt;
+    private static boolean signInCardUp, signInStopped, signInSlow;
+    private static final long SIGNIN_START = 15_000, SIGNIN_SLOW = 180_000;
 
     /**
      * Keep the display on (and wake it if it already dimmed) while Studio starts or a place loads: that
@@ -804,6 +819,7 @@ public final class MobileOverlay {
             coverLine.cancel();
             coverLine = null;
         }
+        stopCoverLogWatch();
         removeChrome();
         tabStrip = null;
         tabStripKey = null;
@@ -1014,6 +1030,7 @@ public final class MobileOverlay {
                 coverLine.cancel();
                 coverLine = null;
             }
+            stopCoverLogWatch();
         }
         removeChrome();
         LorieView view = activity.getLorieView();
@@ -1249,7 +1266,8 @@ public final class MobileOverlay {
         scrim.setBackgroundColor(0xb8000000 | (NAV & 0xffffff));
         cover.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
 
-        int pad = (int) (22 * density);
+        boolean compactHeight = activity.getResources().getDisplayMetrics().heightPixels < (int) (500 * density);
+        int pad = (int) ((compactHeight ? 12 : 22) * density);
         int cardWidth = Math.min((int) (activity.getResources().getDisplayMetrics().widthPixels * 0.88f),
                 (int) (420 * density));
         LinearLayout card = new LinearLayout(activity);
@@ -1257,9 +1275,12 @@ public final class MobileOverlay {
         card.setGravity(Gravity.CENTER_HORIZONTAL);
         card.setPadding(pad, pad, pad, pad);
         // No panel behind it: the logo, name and progress sit straight on the (scrimmed) backdrop.
-        cover.addView(card, new FrameLayout.LayoutParams(cardWidth, -2, Gravity.CENTER));
+        FrameLayout.LayoutParams cardAt = new FrameLayout.LayoutParams(cardWidth, -2, Gravity.CENTER);
+        if (compactHeight)
+            cardAt.bottomMargin = (int) (40 * density);
+        cover.addView(card, cardAt);
 
-        int iconSize = (int) (96 * density);
+        int iconSize = (int) ((compactHeight ? 72 : 96) * density);
         ImageView icon = new ImageView(activity);
         icon.setBackground(round(RAISE, (int) (10 * density), 0, 0));
         icon.setClipToOutline(true);
@@ -1306,6 +1327,19 @@ public final class MobileOverlay {
         LinearLayout.LayoutParams lineParams = new LinearLayout.LayoutParams(trackWidth, lineHeight);
         lineParams.topMargin = (int) (14 * density + 0.5f);
         card.addView(track, lineParams);
+        // Sign-in only (showSignInHelp): what to do when the page does not come.
+        track.setTag(COVER_LINE);
+        TextView help = coverText(activity, "", 13, TEXT2, false);
+        help.setTag(COVER_HELP);
+        help.setPadding(0, (int) (18 * density), 0, 0);
+        help.setVisibility(View.GONE);
+        card.addView(help, new LinearLayout.LayoutParams(-1, -2));
+        TextView copy = textAction(activity, "Copy log", v -> copySignInLog(activity, (TextView) v));
+        copy.setTag(COVER_COPY);
+        copy.setVisibility(View.GONE);
+        LinearLayout.LayoutParams copyAt = new LinearLayout.LayoutParams(-2, -2);
+        copyAt.topMargin = (int) (8 * density);
+        card.addView(copy, copyAt);
         if (coverLine != null)
             coverLine.cancel();
         coverLine = ObjectAnimator.ofFloat(segment, "translationX", -segmentWidth, trackWidth);
@@ -1314,11 +1348,37 @@ public final class MobileOverlay {
         coverLine.setInterpolator(new LinearInterpolator());
         coverLine.start();
 
+        // Live activity tail at the bottom center with a top fadeout so long loads never look frozen.
+        int feedLines = compactHeight ? 3 : 5;
+        TextView logFeed = new TextView(activity) {
+            @Override protected float getTopFadingEdgeStrength() { return 1f; }
+            @Override protected float getBottomFadingEdgeStrength() { return 0f; }
+        };
+        logFeed.setTag(COVER_LOG);
+        logFeed.setTextSize(compactHeight ? 10 : 11);
+        logFeed.setTextColor(0x99C4C4CA);
+        logFeed.setTypeface(Typeface.MONOSPACE);
+        logFeed.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        logFeed.setLineSpacing(dp(activity, compactHeight ? 1 : 2), 1f);
+        logFeed.setMaxLines(feedLines);
+        logFeed.setVerticalFadingEdgeEnabled(true);
+        logFeed.setFadingEdgeLength(dp(activity, compactHeight ? 22 : 44));
+        logFeed.setClickable(false);
+        logFeed.setFocusable(false);
+        int feedWidth = Math.min((int) (activity.getResources().getDisplayMetrics().widthPixels * 0.92f),
+                (int) (460 * density));
+        FrameLayout.LayoutParams feedAt = new FrameLayout.LayoutParams(
+                feedWidth, (int) ((compactHeight ? 44 : 84) * density), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        feedAt.bottomMargin = (int) ((compactHeight ? 8 : 24) * density);
+        cover.addView(logFeed, feedAt);
+
         root.addView(cover, new FrameLayout.LayoutParams(-1, -1));
         cover.setElevation(999f);
         cover.bringToFront();
         if (!signingIn)
             loadCoverArt(activity, art, icon, openingIcon);
+        showSignInHelp(activity, cover);
+        startCoverLogWatch(activity);
     }
 
     private static TextView coverText(Context ctx, String text, float size, int color, boolean bold) {
@@ -1329,6 +1389,24 @@ public final class MobileOverlay {
         t.setGravity(Gravity.CENTER);
         t.setTypeface(Typeface.create("sans-serif", bold ? Typeface.BOLD : Typeface.NORMAL));
         return t;
+    }
+
+    /** A plain text action like Android's own (a toolbar's), in the sign-in page's greys. */
+    private static TextView textAction(Context ctx, String label, View.OnClickListener onClick) {
+        TextView action = new TextView(ctx);
+        action.setText(label);
+        action.setTextColor(0xFFC4C4CA);
+        action.setTextSize(15);
+        action.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        action.setLetterSpacing(0.02f);
+        action.setPadding(dp(ctx, 16), dp(ctx, 10), dp(ctx, 16), dp(ctx, 10));
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(0xffffffff);
+        mask.setCornerRadius(dp(ctx, 20));
+        action.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, mask));
+        action.setClickable(true);
+        action.setOnClickListener(onClick);
+        return action;
     }
 
     private static GradientDrawable round(int fill, int radius, int stroke, int strokeWidth) {
@@ -2135,6 +2213,7 @@ public final class MobileOverlay {
         TextView title = cover.findViewWithTag(COVER_TITLE);
         if (title != null)
             title.setText(coverName());
+        showSignInHelp(activity, cover);
         cover.setVisibility(show ? View.VISIBLE : View.GONE);
         if (coverLine != null) {
             if (show)
@@ -2145,6 +2224,9 @@ public final class MobileOverlay {
         if (show) {
             cover.setElevation(999f);
             cover.bringToFront();
+            startCoverLogWatch(activity);
+        } else {
+            stopCoverLogWatch();
         }
         if (!show) {
             opening = null;
@@ -2164,7 +2246,7 @@ public final class MobileOverlay {
 
     private static String loadingText() {
         if (signingIn)
-            return signInComplete ? "Signing in…" : "Loading sign-in…";
+            return signInStopped ? "Sign-in stopped" : signInComplete ? "Signing in…" : "Loading sign-in…";
         // A play test is loading the game, not starting Studio.
         if (playStarting && !playReady)
             return "Loading game…";
@@ -2205,6 +2287,13 @@ public final class MobileOverlay {
         recordMode(ctx, "mobile " + Runtime.mobilePixels(ctx, size.x) + " " + Runtime.mobilePixels(ctx, size.y));
     }
 
+    /** The app closing from the notification ends a sign-in under way, as Cancel does: this process may live on. */
+    public static void endSignIn(Context ctx) {
+        signingIn = false;
+        //noinspection ResultOfMethodCallIgnored
+        new File(XServerService.tmpDir(ctx), SIGNIN).delete();
+    }
+
     /** Put the app and /tmp/studio-droid-mode into mobile sign-in mode before Studio starts. */
     public static void prepareSignIn(Context ctx) {
         enterSignIn(ctx);
@@ -2225,6 +2314,8 @@ public final class MobileOverlay {
         signingIn = true;
         signInComplete = false;
         signInByLog = false;
+        signInSince = android.os.SystemClock.elapsedRealtime();
+        signInCardUp = signInStopped = signInSlow = false;
         setMobileMode(ctx, true);
         uiReady = false;
         playReady = false;
@@ -2259,6 +2350,114 @@ public final class MobileOverlay {
         activity.finish();
     }
 
+    /**
+     * The sign-in page not coming is said on the cover, with the log to copy: Studio gone (a crash, or Android
+     * closing it; nothing else watches Studio while signing in) told apart from Studio still loading. True when
+     * sign-in was left, Studio having been closed on purpose (Home's Close Studio, Repair Void).
+     */
+    private static boolean checkSignInPage(MainActivity activity) {
+        long waited = android.os.SystemClock.elapsedRealtime() - signInSince;
+        // Watched until the account is saved: Studio can die, or never finish, after it has said it is signing in.
+        boolean stopped = waited > SIGNIN_START && !RuntimeService.studioRunning()
+                && !RuntimeService.studioStarting() && !RuntimeService.placePending();
+        if (stopped && RuntimeService.closedOnPurpose()) {
+            if (!activity.hasWindowFocus())
+                return false;
+            leaveSignIn(activity);
+            return true;
+        }
+        boolean slow = signInComplete ? android.os.SystemClock.elapsedRealtime() - signInCompleteAt >= SIGNIN_SLOW
+                : !signInCardUp && waited >= SIGNIN_SLOW;
+        if (stopped != signInStopped || slow != signInSlow) {
+            signInStopped = stopped;
+            signInSlow = slow;
+            showCover(activity, stopped || signInComplete || !signInCardUp);
+        }
+        return false;
+    }
+
+    /** The sign-in cover's second line and "Copy log", there only while the page has not come. */
+    private static void showSignInHelp(MainActivity activity, View cover) {
+        TextView help = cover.findViewWithTag(COVER_HELP), copy = cover.findViewWithTag(COVER_COPY);
+        View line = cover.findViewWithTag(COVER_LINE);
+        if (help == null || copy == null || line == null)
+            return;
+        boolean stopped = signingIn && signInStopped, shown = stopped || signingIn && signInSlow;
+        String text = "";
+        if (stopped) {
+            File tmp = XServerService.tmpDir(activity);
+            boolean killed = new File(tmp, "studio-droid-exit").lastModified() >= new File(tmp, SIGNIN).lastModified()
+                    && RuntimeService.lastStudioExitCode(activity) == 137;
+            text = (killed ? "Roblox Studio was killed, usually by Android freeing memory."
+                    : "Roblox Studio stopped before you were signed in.") + " Tap Cancel to try again.";
+        } else if (shown) {
+            text = "This is taking longer than usual. You can keep waiting, or tap Cancel to try again.";
+        }
+        if (!text.contentEquals(help.getText())) {
+            help.setText(text);
+            copy.setText("Copy log");
+        }
+        help.setVisibility(shown ? View.VISIBLE : View.GONE);
+        copy.setVisibility(shown ? View.VISIBLE : View.GONE);
+        line.setVisibility(stopped ? View.INVISIBLE : View.VISIBLE);
+    }
+
+    private static void copySignInLog(MainActivity activity, TextView button) {
+        long waited = android.os.SystemClock.elapsedRealtime() - signInSince;
+        String screen = SignInLayer.screenSize(activity);
+        new Thread(() -> {
+            String report = SignInReport.build(activity, screen, waited);
+            handler.post(() -> {
+                ((android.content.ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE))
+                        .setPrimaryClip(android.content.ClipData.newPlainText("Void Studio sign-in log", report));
+                button.setText("Log copied");
+            });
+        }).start();
+    }
+
+    private static void startCoverLogWatch(MainActivity activity) {
+        if (coverLogTick != null)
+            return;
+        coverLogTick = new Runnable() {
+            @Override public void run() {
+                View cover = activity.getWindow().getDecorView().findViewWithTag(COVER);
+                if (cover == null || cover.getVisibility() != View.VISIBLE || activity.isFinishing() || activity.isDestroyed()) {
+                    stopCoverLogWatch();
+                    return;
+                }
+                TextView feed = cover.findViewWithTag(COVER_LOG);
+                if (feed != null && !coverLogPolling) {
+                    coverLogPolling = true;
+                    int maxLines = Math.max(1, feed.getMaxLines());
+                    new Thread(() -> {
+                        String text;
+                        try {
+                            text = SignInReport.loadingLines(activity.getApplicationContext(), maxLines);
+                        } catch (Throwable ignored) {
+                            text = "";
+                        } finally {
+                            coverLogPolling = false;
+                        }
+                        String lines = text;
+                        handler.post(() -> {
+                            if (coverLogTick != null && !lines.contentEquals(feed.getText()))
+                                feed.setText(lines);
+                        });
+                    }, "cover-log").start();
+                }
+                if (coverLogTick != null)
+                    handler.postDelayed(this, 1000);
+            }
+        };
+        handler.post(coverLogTick);
+    }
+
+    private static void stopCoverLogWatch() {
+        if (coverLogTick != null)
+            handler.removeCallbacks(coverLogTick);
+        coverLogTick = null;
+    }
+
     private static void startSignInWatch(MainActivity activity) {
         stopSignInWatch();
         signInCheck = () -> checkSignIn(activity);
@@ -2285,6 +2484,8 @@ public final class MobileOverlay {
             handler.post(() -> {
                 signInPolling = false;
                 if (signInCheck == null || !signingIn || activity.isFinishing() || activity.isDestroyed())
+                    return;
+                if (!signed && checkSignInPage(activity))
                     return;
                 if (signed && activity.hasWindowFocus()) {
                     // Let Studio finish persisting the credential before its temporary window closes.
@@ -2837,13 +3038,18 @@ public final class MobileOverlay {
             if (signedIn) {
                 // Signed in: Studio's page turns white while it finishes, so the loading cover hides it until
                 // the app moves on to the places screen.
-                signInComplete = true;
+                if (!signInComplete) {
+                    signInComplete = true;
+                    signInCompleteAt = android.os.SystemClock.elapsedRealtime();
+                    signInSlow = false;   // counted afresh: saving the account can hang too
+                }
                 showCover(activity, true);
                 return;
             }
             // Studio's own sign-in page is the content, its two columns stacked for the upright phone.
             SignInLayer.apply(activity, signinCard);
-            showCover(activity, signInComplete || signinCard == null);
+            signInCardUp = signinCard != null;
+            showCover(activity, signInComplete || signinCard == null || signInStopped);
             return;
         }
         SignInLayer.clearIfPresent(activity);
@@ -10337,20 +10543,7 @@ public final class MobileOverlay {
         pill.setTag(PILL);
         pill.setAlpha(0.8f);
         if (signingIn) {
-            // A plain text action like Android's own (a toolbar's), in the sign-in page's greys.
-            TextView cancel = new TextView(activity);
-            cancel.setText("Cancel");
-            cancel.setTextColor(0xFFC4C4CA);
-            cancel.setTextSize(15);
-            cancel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            cancel.setLetterSpacing(0.02f);
-            cancel.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
-            GradientDrawable mask = new GradientDrawable();
-            mask.setColor(0xffffffff);
-            mask.setCornerRadius(dp(activity, 20));
-            cancel.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null, mask));
-            cancel.setClickable(true);
-            cancel.setOnClickListener(v -> leaveSignIn(activity));
+            TextView cancel = textAction(activity, "Cancel", v -> leaveSignIn(activity));
             pill.setAlpha(1f);
             pill.addView(cancel);
             FrameLayout.LayoutParams at = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);

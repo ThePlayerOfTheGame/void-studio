@@ -117,9 +117,12 @@ NOSCRIPT_AT = [None]
 TABS = ''           # Studio's open script tabs, JSON from the touch plugin ("tabs [...]"), for the app's tab strip
 PLUGIN_UI = ''      # title of the plugin panel opened from the app's Plugins ribbon ("pluginui TITLE"/"pluginui0")
 SIGNED_IN = False   # Studio's log says the sign-in went through: the app covers the page as it changes
-SIGNIN_READY_AT = 0.0  # login plugin started; allow its first frames to render before revealing it
+SIGNIN_PAGE = False  # this Studio's sign-in page plugin has run, asked for or not (studiolog)
+SIGNIN_READY_AT = 0.0  # sign-in asked for and the page up; allow its first frames to render before revealing it
 SIGNIN_PAINTED = False  # Studio actually drew the sign-in card (not just its blank #191a1f window)
 SIGNED_OUT = False  # Studio's own login failed (e.g. Roblox revoked the account's token): its sign-in page is up
+REFILL = [0.0, 0]    # refill_window: when last asked, and the pixel it added to the screen's height
+REFILL_WANTED = threading.Event()   # it was asked for in this Studio: the window watcher starts studiowin even at sign-in
 
 
 def display():
@@ -136,13 +139,29 @@ def screen():
     size = display().size()
     if (size, SIDE) != LAST_SCREEN:
         LAST_SCREEN = (size, SIDE)
-        try:
-            with open(SCREEN + '.part', 'w') as f:
-                f.write('%d %d\n' % (max(200, size[0] - SIDE), size[1]))
-            os.replace(SCREEN + '.part', SCREEN)
-        except OSError:
-            pass
+        write_screen(max(200, size[0] - SIDE), size[1])
     return size
+
+
+def write_screen(width, height):
+    try:
+        with open(SCREEN + '.part', 'w') as f:
+            f.write('%d %d\n' % (width, height))
+        os.replace(SCREEN + '.part', SCREEN)
+    except OSError:
+        pass
+
+
+def refill_window():
+    """Have studiowin fill Studio's main window again. It fills once for a screen size: a sign-in page that came up
+    after that (Studio started early, at Places) shrank the window to the page's own size, narrower than the card,
+    and "Loading sign-in…" never ended. A height one pixel different, turn about, is a new size to it."""
+    REFILL_WANTED.set()
+    if not LAST_SCREEN or time.monotonic() - REFILL[0] < 3.0:
+        return
+    (width, height), side = LAST_SCREEN
+    REFILL[0], REFILL[1] = time.monotonic(), 1 - REFILL[1]
+    write_screen(max(200, width - side), height + REFILL[1])
 
 
 def main_window(tree):
@@ -1232,8 +1251,8 @@ def signin_card(tree, win):
         return 'signin out\n' if SIGNED_OUT else ''
     if SIGNED_IN:
         return 'signin done\n'
-    if SIGNED_OUT and not SIGNIN_READY_AT:
-        SIGNIN_READY_AT = time.monotonic() + 2.0   # the page was already up before the app's marker
+    if (SIGNIN_PAGE or SIGNED_OUT) and not SIGNIN_READY_AT:
+        SIGNIN_READY_AT = time.monotonic() + 2.0
     if not SIGNIN_READY_AT or time.monotonic() < SIGNIN_READY_AT:
         return 'signin loading\n'
     lower_signin_junk(tree, win)
@@ -1243,6 +1262,7 @@ def signin_card(tree, win):
     # Wait until Studio's main window has expanded to the full sign-in screen (no panel strip)
     # so the 880x494 card is never clipped or reported at a negative X offset.
     if w < cw or h < ch + strip:
+        refill_window()
         return 'signin loading\n'
     surf = signin_surface(tree, cw, ch)
     if surf is not None:
@@ -3760,7 +3780,7 @@ def start_stray_watcher(wine_cmd, stop_event):
                 stop_event.wait(1.0)
                 continue
             try:
-                hsw.watch(disp, wine=wine_cmd, stop_event=stop_event)
+                hsw.watch(disp, wine=wine_cmd, stop_event=stop_event, resize=REFILL_WANTED)
             except Exception as exc:
                 print('[studio-droid] stray watcher error: %s' % exc, flush=True)
             finally:
@@ -3817,7 +3837,7 @@ def maybe_end_hung_shutdown(state, running, exiting_seen, log_path, wine_cmd, no
 
 
 def main():
-    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI
+    global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_PAGE, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI
     seen = time.monotonic()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
@@ -3921,6 +3941,8 @@ def main():
                 PANEL_TAB[0] = False   # a new Studio: no panel tab of the last one's (its popups were asked every second)
                 MENUS_CHECK_OK[0], MENUS_CHECK[0] = False, 0.0   # its DLL is loaded afresh
                 PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
+                SIGNIN_PAGE, SIGNIN_READY_AT = False, 0.0
+                REFILL_WANTED.clear()
                 NOSCRIPT_AT[0] = None
                 update_script_tabs('', False)
             if b'script' not in events and script_focus_lost(time.monotonic()):   # (not while it is being floated)
@@ -3947,8 +3969,8 @@ def main():
                     SIGNED_IN, SIGNED_OUT = True, False
                 elif what == b'signedout':
                     SIGNED_OUT = True
-                elif what == b'signinready':
-                    SIGNIN_READY_AT = time.monotonic() + 2.0
+                elif what == b'signinpage':
+                    SIGNIN_PAGE = True
                 elif what in (b'newplace', b'recentplaces', b'inserted', b'inserting'):
                     request(what.decode())
                 elif what.startswith(b'qaction ') and what[8:].decode(errors='replace') in STUDIO_ACTIONS:

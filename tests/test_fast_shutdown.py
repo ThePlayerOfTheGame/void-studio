@@ -49,6 +49,37 @@ class FastShutdownTests(unittest.TestCase):
                 self.assertFalse(sl2.exiting())
                 self.assertNotIn(b'exiting', sl2.poll())
 
+    def test_studiolog_notes_the_sign_in_page_before_anyone_asks_to_sign_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            start = Path(d) / 'start'
+            start.write_text('')
+            log_file = Path(d) / '0.750_Studio_abc_last.log'
+            log_file.write_text('1,Info Running plugin sabuiltin_LoginPage.rbxm\n')
+            with patch.object(studiolog, 'LOGS', d), patch.object(studiolog, 'STUDIO_START', str(start)), \
+                 patch.object(studiolog, 'SIGNIN', str(Path(d) / 'no-sign-in-asked-for')):
+                self.assertIn(b'signinpage', studiolog.StudioLog().poll())
+
+    def test_studiolog_keeps_a_marker_the_read_cut_in_two(self):
+        with tempfile.TemporaryDirectory() as d:
+            start = Path(d) / 'start'
+            start.write_text('')
+            log_file = Path(d) / '0.750_Studio_abc_last.log'
+            line = b'1,Info Running plugin sabuiltin_LoginPage.rbxm\n'
+            filler = b'x' * 99 + b'\n'
+            # The line starts 20 bytes before the end of the first 65536-byte read.
+            head = filler * 655 + b'y' * 15 + b'\n'
+            log_file.write_bytes(head + line)
+            with patch.object(studiolog, 'LOGS', d), patch.object(studiolog, 'STUDIO_START', str(start)):
+                sl = studiolog.StudioLog()
+                self.assertEqual(sl.poll() + sl.poll(), [b'pluginload', b'signinpage'])
+                # A line still being written waits for its end.
+                with open(log_file, 'ab') as f:
+                    f.write(b'2,Info login [end][suc')
+                self.assertEqual(sl.poll(), [])
+                with open(log_file, 'ab') as f:
+                    f.write(b'cess]\n')
+                self.assertEqual(sl.poll(), [b'signedin'])
+
     def test_maybe_end_hung_shutdown_waits_grace_then_kills_and_marks_exiting(self):
         with tempfile.TemporaryDirectory() as d:
             marker = Path(d) / 'exiting'

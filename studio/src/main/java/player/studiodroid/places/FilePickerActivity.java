@@ -33,6 +33,7 @@ public class FilePickerActivity extends Activity {
     /** Opened from the open place's File menu (MobileOverlay): cancelled, back to that place, not the place list behind
      *  the picker (File > Open from File took three Backs to get back, the last one onto the home screen). */
     public static final String EXTRA_FROM_PLACE = "fromPlace";
+    public static final String EXTRA_RETURN_ONLY = "returnOnly";
     private static final int PICK = 42, SAVE = 43;
     private static final String TAG = "StudioDroid";
     /** Copies run here, not on the UI thread: a large place or model (or one the provider still downloads)
@@ -171,9 +172,10 @@ public class FilePickerActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
         String action = getIntent().getStringExtra(EXTRA_ACTION);
-        boolean inPlace = "export".equals(action) || "import".equals(action) || "importmodel".equals(action)
+        boolean returnOnly = getIntent().getBooleanExtra(EXTRA_RETURN_ONLY, false);
+        boolean inPlace = !returnOnly && ("export".equals(action) || "import".equals(action) || "importmodel".equals(action)
                 || "autosaves".equals(action) || "dialogfile".equals(action) || "addplugin".equals(action)   // (cancelled from the open place: back to it)
-                || getIntent().getBooleanExtra(EXTRA_FROM_PLACE, false);
+                || getIntent().getBooleanExtra(EXTRA_FROM_PLACE, false));
         String dialog = getIntent().getStringExtra(EXTRA_DIALOG);
         boolean dialogFile = "dialogfile".equals(action) && dialog != null && dialog.matches("\\d{1,20}");
         if (resultCode != RESULT_OK || result == null || result.getData() == null) {
@@ -199,7 +201,10 @@ public class FilePickerActivity extends Activity {
                 runOnUiThread(() -> {
                     android.widget.Toast.makeText(getApplicationContext(), saved ? "Saved " + shown : "Couldn't save the file",
                             saved ? android.widget.Toast.LENGTH_SHORT : android.widget.Toast.LENGTH_LONG).show();
-                    if (!isDestroyed()) backToStudio();
+                    if (!isDestroyed()) {
+                        if (returnOnly) finish();
+                        else backToStudio();
+                    }
                 });
             });
             return;
@@ -216,7 +221,10 @@ public class FilePickerActivity extends Activity {
                 runOnUiThread(() -> {
                     if (path == null)
                         android.widget.Toast.makeText(getApplicationContext(), "Couldn't open the file", android.widget.Toast.LENGTH_LONG).show();
-                    if (!isDestroyed()) backToStudio();
+                    if (!isDestroyed()) {
+                        if (returnOnly) finish();
+                        else backToStudio();
+                    }
                 });
             });
             return;
@@ -228,7 +236,10 @@ public class FilePickerActivity extends Activity {
                     android.widget.Toast.makeText(getApplicationContext(), added != null ? "Added " + added
                             + ". Studio loads it in a few seconds." : "That isn't a plugin file (.rbxm, .rbxmx or .lua)",
                             android.widget.Toast.LENGTH_LONG).show();
-                    if (!isDestroyed()) backToStudio();
+                    if (!isDestroyed()) {
+                        if (returnOnly) finish();
+                        else backToStudio();
+                    }
                 });
             });
             return;
@@ -242,7 +253,10 @@ public class FilePickerActivity extends Activity {
                         MobileOverlay.sendCommand(this, "fileimport " + item + "|" + path);
                     else
                         android.widget.Toast.makeText(getApplicationContext(), "Couldn't import the file", android.widget.Toast.LENGTH_LONG).show();
-                    if (!isDestroyed()) backToStudio();
+                    if (!isDestroyed()) {
+                        if (returnOnly) finish();
+                        else backToStudio();
+                    }
                 });
             });
             return;

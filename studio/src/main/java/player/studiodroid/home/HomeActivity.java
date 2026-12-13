@@ -28,6 +28,8 @@ import android.animation.ValueAnimator;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.text.Selection;
+import android.text.Spannable;
 import android.text.TextUtils;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -557,19 +559,39 @@ public class HomeActivity extends Activity {
             if (p >= 0 && p >= at) { step = i; at = p; }
         }
         float frac = 0;
-        if (step >= 0) {
-            String[] lines = text.substring(at).split("[\r\n]+");
-            for (int i = lines.length - 1; i > 0; i--) {
-                Matcher m = MB.matcher(lines[i]);
-                if (m.find() && Long.parseLong(m.group(2)) > 0) {
-                    frac = Math.min(1f, Long.parseLong(m.group(1)) / (float) Long.parseLong(m.group(2)));
-                    break;
-                }
-                Matcher c = CURL.matcher(lines[i]);
-                if (c.find()) { frac = Math.min(1f, Integer.parseInt(c.group(1)) / 100f); break; }
+        // With no step's line in what was read (at < 0), all of it is one step's output.
+        String[] lines = text.substring(Math.max(0, at)).split("[\r\n]+");
+        for (int i = lines.length - 1; i > 0; i--) {
+            Matcher m = MB.matcher(lines[i]);
+            if (m.find() && Long.parseLong(m.group(2)) > 0) {
+                frac = Math.min(1f, Long.parseLong(m.group(1)) / (float) Long.parseLong(m.group(2)));
+                break;
             }
+            Matcher c = CURL.matcher(lines[i]);
+            if (c.find()) { frac = Math.min(1f, Integer.parseInt(c.group(1)) / 100f); break; }
         }
         return new float[] {step, frac};
+    }
+
+    /** The furthest step of the setup run on screen (see reached). */
+    private static int reachedRun, reachedStep = -1;
+    private static float reachedPart;
+
+    /** progress(), never going back within a run. Only the end of the log is read, and a long step (installing
+     *  packages) prints enough to push its own first line out of that, which showed "Getting ready" again. */
+    private static float[] reached(float[] now) {
+        if (reachedRun != RuntimeService.setupRun()) {
+            reachedRun = RuntimeService.setupRun();
+            reachedStep = -1;
+            reachedPart = 0;
+        }
+        if (now[0] >= reachedStep) {
+            reachedStep = (int) now[0];
+            reachedPart = now[1];
+        } else if (now[0] < 0 && now[1] > 0) {
+            reachedPart = now[1];
+        }
+        return new float[] {reachedStep, reachedPart};
     }
 
     private static String lastLine(String text) {
@@ -615,7 +637,7 @@ public class HomeActivity extends Activity {
 
         float fraction;
         if (busy || installing) {
-            float[] p = progress(installing ? setupLog + "\n" + studioLog : setupLog);
+            float[] p = reached(progress(installing ? setupLog + "\n" + studioLog : setupLog));
             int step = Math.max(0, (int) p[0]);
             String label = p[0] < 0 ? "Getting ready" : STEPS[step][1];
             status.setText(installing ? "Installing Roblox Studio" : "Setting up Void Linux");
@@ -626,7 +648,7 @@ public class HomeActivity extends Activity {
             // Killed by Android for memory (exit 137; setup.sh says so): nothing is wrong with the setup itself.
             boolean memory = !network && (failure.contains("(137)") || setupLog.contains("Android stopped setup to free memory"));
             status.setText(network ? "Connection lost" : memory ? "Android needed the memory" : "Setup stopped");
-            float[] p = progress(setupLog);
+            float[] p = reached(progress(setupLog));
             int step = Math.max(0, (int) p[0]);
             stepLine.setText(network ? "Downloads so far are kept. Continue when you're back online."
                     : memory ? "Close other apps (swipe them away in Recents), then continue. What's done so far is kept."
@@ -707,16 +729,20 @@ public class HomeActivity extends Activity {
 
     /**
      * Only when the log changed: replacing the text every second stopped flings and cleared any
-     * selection. New lines are followed only if the log was already scrolled to its end.
+     * selection. New lines are shown only while the log is at its end: scrolled up to read, or with
+     * text selected to copy, it stays as it is.
      */
     private void showLogText(String text) {
-        if (text.contentEquals(log.getText()))
-            return;
         ScrollView scroll = (ScrollView) logBox;
-        boolean atEnd = !scroll.canScrollVertically(1);
+        if (text.contentEquals(log.getText()) || log.hasSelection()
+                || log.length() > 0 && scroll.canScrollVertically(1))
+            return;
         log.setText(text);
-        if (atEnd)
-            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        // Selectable text puts its cursor at the start of new text and, once touched, scrolls to it:
+        // the log jumped back to the top with every new line.
+        if (log.getText() instanceof Spannable)
+            Selection.removeSelection((Spannable) log.getText());
+        scroll.post(() -> scroll.scrollTo(0, log.getHeight()));
     }
 
     private ScrollView page;
@@ -1080,6 +1106,19 @@ public class HomeActivity extends Activity {
         });
         content.addView(ghLink, new LinearLayout.LayoutParams(-1, -2));
 
+        View divider2 = new View(this);
+        divider2.setBackgroundColor(CARD_EDGE);
+        LinearLayout.LayoutParams div2Lp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+        div2Lp.topMargin = dp(14);
+        div2Lp.bottomMargin = dp(14);
+        content.addView(divider2, div2Lp);
+        content.addView(text("Troubleshooting", 13.5f, LIGHT, true));
+        content.addView(settingsSwitchRow(
+                "Compatibility display",
+                "For a black or frozen Studio screen. Slower; used the next time Studio starts",
+                getSharedPreferences("runtime", MODE_PRIVATE).getBoolean("legacyDrawing", false),
+                this::setCompatibilityDisplay));
+
         scroll.addView(content);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setView(scroll)
@@ -1096,6 +1135,17 @@ public class HomeActivity extends Activity {
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
         }
+    }
+
+    /** The X server's legacy drawing (XServerService): for a GPU driver that cannot share screen buffers safely.
+     *  The server reads it when it starts, so an idle one is stopped here. */
+    private void setCompatibilityDisplay(boolean on) {
+        getSharedPreferences("runtime", MODE_PRIVATE).edit().putBoolean("legacyDrawing", on).apply();
+        if (RuntimeService.studioRunning() || RuntimeService.studioStarting())   // not under a Studio's feet
+            android.widget.Toast.makeText(this, "Close Studio from its notification for this to apply.",
+                    android.widget.Toast.LENGTH_LONG).show();
+        else
+            stopService(new Intent(this, XServerService.class));
     }
 
     private LinearLayout settingsSwitchRow(String title, String subtitle, boolean initial,

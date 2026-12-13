@@ -231,6 +231,17 @@ void Renderer::reportViewport(int dstX, int dstY, int dstW, int dstH, float left
     }
 }
 
+// eglChooseConfig succeeds with no matching config too, and some drivers only have configs with alpha
+// (ATTRIBS[11], EGL_ALPHA_SIZE, is raised then). False when there is none either way.
+static bool chooseConfig(EGLDisplay display, EGLint *attribs, EGLConfig *cfg) {
+    EGLint count = 0;
+    if (eglChooseConfig(display, attribs, cfg, 1, &count) == EGL_TRUE && count > 0)
+        return true;
+    attribs[11] = 8;
+    count = 0;
+    return eglChooseConfig(display, attribs, cfg, 1, &count) == EGL_TRUE && count > 0;
+}
+
 static const EGLint ctxattribs[] = {
         EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE
 };
@@ -299,8 +310,6 @@ void* Renderer::initThread() {
     }
 
     EGLint major, minor;
-    EGLint numConfigs;
-    EGLint *const alphaAttrib = &configAttribs[11];
 
     xorg_list_init(&addedBuffers);
     xorg_list_init(&buffers);
@@ -316,9 +325,7 @@ void* Renderer::initThread() {
     log("Xlorie: Initialized EGL version %d.%d\n", major, minor);
     eglBindAPI(EGL_OPENGL_ES_API);
 
-    if (eglChooseConfig(egl_display, configAttribs, &cfg, 1, &numConfigs) != EGL_TRUE &&
-        (*alphaAttrib = 8) &&
-        eglChooseConfig(egl_display, configAttribs, &cfg, 1, &numConfigs) != EGL_TRUE)
+    if (!chooseConfig(egl_display, configAttribs, &cfg))
         return printEglError("eglChooseConfig failed", __LINE__);
 
     // A high-priority context: the screen draw is one textured quad, but at normal priority it
@@ -505,10 +512,10 @@ static bool cpuAndGpuShareAhbMemory(EGLDisplay egl_display, int *cpu_writes_seen
     EGLImageKHR image = EGL_NO_IMAGE_KHR;
     GLuint texture = 0, fbo = 0;
     volatile uint32_t *pixels = nullptr;
-    bool result = true;
+    bool result = false;
 
     if (AHardwareBuffer_allocate(&desc, &buf) != 0 || !buf)
-        return true;
+        return false;
 
     EGLClientBuffer clientBuffer = eglGetNativeClientBufferANDROID(buf);
     if (clientBuffer)
@@ -538,9 +545,9 @@ static bool cpuAndGpuShareAhbMemory(EGLDisplay egl_display, int *cpu_writes_seen
     if ((pixels[0] & 0xffffff) != 0x332211) {
         loge("CPU mapping does not see GPU writes (got %08x)", pixels[0]);
         AHardwareBuffer_unlock(buf, nullptr);
-        result = false;
         goto out;
     }
+    result = true;
 
     // Unlocking must not bring back stale CPU data over what the GPU has written.
     AHardwareBuffer_unlock(buf, nullptr);
@@ -578,7 +585,6 @@ out:
 void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled, int* frame_coherent) {
     // Some devices do not support sampling from HAL_PIXEL_FORMAT_BGRA_8888, here we are checking it.
     const EGLint imageAttributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-    EGLint numConfigs;
     EGLClientBuffer clientBuffer;
     EGLImageKHR img;
     EGLint major, minor;
@@ -589,8 +595,19 @@ void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled, 
             .height = 64,
             .layers = 1,
             .format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
-            .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+            // As the root buffer is allocated (LorieBuffer_allocate): some gralloc drivers refuse GPU_FRAMEBUFFER
+            // with CPU access, and the server then had no screen to draw.
+            .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                     AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
     };
+
+    if (*legacy_drawing) {
+        // Asked for (-legacy-drawing, "Compatibility display"): none of what is probed is used then, and a driver
+        // that hangs or crashes in it could not be worked around.
+        loge("Xlorie: legacy drawing asked for, not probing");
+        *gpu_present_disabled = 1;
+        return;
+    }
 
     if (!__builtin_available(android 26, *)) {
         loge("No AHardwareBuffer on this platform, forcing legacy drawing");
@@ -600,12 +617,16 @@ void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled, 
 
     if (egl_display == EGL_NO_DISPLAY) {
         egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-        if (egl_display == EGL_NO_DISPLAY)
+        if (egl_display == EGL_NO_DISPLAY) {
+            *legacy_drawing = 1;
             return vprintEglError("Got no EGL display", __LINE__);
+        }
     }
 
-    if (eglInitialize(egl_display, &major, &minor) != EGL_TRUE)
+    if (eglInitialize(egl_display, &major, &minor) != EGL_TRUE) {
+        *legacy_drawing = 1;
         return vprintEglError("Unable to initialize EGL", __LINE__);
+    }
 
     loge("Xlorie: Initialized EGL version %d.%d\n", major, minor);
     eglBindAPI(EGL_OPENGL_ES_API);
@@ -652,12 +673,16 @@ void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled, 
         configAttribs[1] = EGL_PBUFFER_BIT;
         EGLConfig checkcfg = nullptr;
         GLuint fbo = 0, texture = 0;
-        if (eglChooseConfig(egl_display, configAttribs, &checkcfg, 1, &numConfigs) != EGL_TRUE)
-            return vprintEglError("check eglChooseConfig failed", __LINE__);
+        if (!chooseConfig(egl_display, configAttribs, &checkcfg)) {
+            *legacy_drawing = 1;
+            return vprintEglError("check eglChooseConfig failed, forcing legacy drawing", __LINE__);
+        }
 
         EGLContext testctx = eglCreateContext(egl_display, checkcfg, nullptr, ctxattribs);
-        if (testctx == EGL_NO_CONTEXT)
-            return vprintEglError("check eglCreateContext failed", __LINE__);
+        if (testctx == EGL_NO_CONTEXT) {
+            *legacy_drawing = 1;
+            return vprintEglError("check eglCreateContext failed, forcing legacy drawing", __LINE__);
+        }
 
         const EGLint pbufferAttributes[] = {
                 EGL_WIDTH, 64,
@@ -666,8 +691,13 @@ void Renderer::testCapabilities(int* legacy_drawing, int* gpu_present_disabled, 
         };
         EGLSurface checksfc = eglCreatePbufferSurface(egl_display, checkcfg, pbufferAttributes);
 
-        if (eglMakeCurrent(egl_display, checksfc, checksfc, testctx) != EGL_TRUE)
-            return vprintEglError("check eglMakeCurrent failed", __LINE__);
+        if (eglMakeCurrent(egl_display, checksfc, checksfc, testctx) != EGL_TRUE) {
+            *legacy_drawing = 1;
+            return vprintEglError("check eglMakeCurrent failed, forcing legacy drawing", __LINE__);
+        }
+
+        // For bug reports: which driver these checks ran on.
+        loge("Xlorie: probing %s, %s", (const char *) glGetString(GL_RENDERER), (const char *) glGetString(GL_VERSION));
 
         // Present's GPU offload writes the root buffer from the renderer while the X server keeps
         // it locked for CPU drawing. That only works when the CPU and GPU views of an

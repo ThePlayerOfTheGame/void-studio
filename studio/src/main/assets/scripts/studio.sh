@@ -205,6 +205,39 @@ if os.environ.get('SD_LOW_MEMORY') == '2':
     flags['DFIntLightstepHTTPReportCollectorEnablePercent2'] = 0
     flags['DFFlagBaseNetworkMetrics'] = False
     flags['FIntStudioResendTelemetryIntervalSeconds'] = 86400
+elif os.environ.get('SD_LVP_SYNC') == '1':
+    # Software Vulkan (Mali / PowerVR / x86_64 without Adreno Turnip) on 4 GB+ devices:
+    # bypass DXVK (talk straight to Vulkan via lvpsync's GPU spoof) and drop the heaviest
+    # CPU-rasterizer pixel passes (Future shadows, post-FX, MSAA, grass, wind). User Fast Flags
+    # applied below can still override any of these.
+    for _k in (
+        'FIntMininumRequiredMemoryInMB', 'DFIntMininumRequiredMemoryInMB',
+        'FIntMaxCloudAssetDimension',
+        'DFFlagTextureQualityOverrideEnabled', 'DFIntTextureQualityOverride',
+        'DFIntCSGLevelOfDetailSwitchingDistance', 'DFIntCSGLevelOfDetailSwitchingDistanceL12',
+        'DFIntCSGLevelOfDetailSwitchingDistanceL23', 'DFIntCSGLevelOfDetailSwitchingDistanceL34',
+        'FFlagDebugDisableTelemetryEphemeralCounter', 'FFlagDebugDisableTelemetryEphemeralStat',
+        'FFlagDebugDisableTelemetryEventIngest', 'FFlagDebugDisableTelemetryPoint',
+        'FFlagDebugDisableTelemetryV2Counter', 'FFlagDebugDisableTelemetryV2Event',
+        'FFlagDebugDisableTelemetryV2Stat',
+        'DFFlagEnableLightstepReporting2', 'DFIntLightstepHTTPReportCollectorEnablePercent2',
+        'DFFlagBaseNetworkMetrics', 'FIntStudioResendTelemetryIntervalSeconds',
+    ):
+        flags.pop(_k, None)
+    flags['FFlagDebugGraphicsPreferVulkan'] = True
+    flags['FFlagDebugGraphicsDisableDirect3D11'] = True
+    flags['DFFlagDebugRenderForceTechnologyVoxel'] = True
+    flags['FFlagLightingDefaultTechnologyFuture'] = False
+    flags['DFIntDebugFRMQualityLevelOverride'] = 1
+    flags['FIntDebugForceMSAASamples'] = 1
+    flags['FIntRenderShadowIntensity'] = 0
+    flags['FFlagRenderNoLowFrmBloom'] = True
+    flags['FFlagDisablePostFx'] = True
+    flags['FFlagGlobalWindRendering'] = False
+    flags['FIntFRMMinGrassDistance'] = 0
+    flags['FIntFRMMaxGrassDistance'] = 0
+    flags['FIntRenderGrassDetailStrands'] = 0
+    flags['DFIntTaskSchedulerTargetFps'] = 30
 else:
     for _k in (
         'FIntMininumRequiredMemoryInMB', 'DFIntMininumRequiredMemoryInMB',
@@ -1126,7 +1159,7 @@ run)
     # background: Studio starts now.)
     nice -n 10 find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs" -maxdepth 1 -type f -name '*.log' \
         -mtime +7 -delete >/dev/null 2>&1 &
-    rm -f /tmp/studio-droid-exit /tmp/studio-droid-exiting /tmp/studio-droid-command
+    rm -f /tmp/studio-droid-exit /tmp/studio-droid-exiting /tmp/studio-droid-command /tmp/studio-droid-lvpsync.log
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     rc=$?
     if [ -f /tmp/studio-droid-exiting ]; then

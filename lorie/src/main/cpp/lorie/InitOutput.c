@@ -1018,6 +1018,11 @@ void InitOutput(ScreenInfo * screen_info, int argc, char **argv) {
     screen_info->numPixmapFormats = ARRAY_SIZE(depths);
 
     rendererTestCapabilities(&pvfb->root.legacyDrawing, &pvfb->gpuPresentDisabled, &pvfb->frameCoherent);
+    // In xserver.log, which the sign-in report carries.
+    ErrorF("Graphics probe: legacy drawing %s, Present GPU copy %s, frame coherent %s\n",
+           pvfb->root.legacyDrawing ? "on" : "off",
+           pvfb->gpuPresentDisabled || pvfb->root.legacyDrawing ? "off" : "on",
+           pvfb->frameCoherent ? "yes" : "no");
     xorgGlxCreateVendor();
     lorieInitClipboard();
 
