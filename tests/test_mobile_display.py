@@ -108,6 +108,151 @@ class MobileDisplayTests(unittest.TestCase):
         self.assertTrue(report[1].startswith('crop '))
         self.assertNotEqual(report[1], 'crop off')
 
+    def test_unacknowledged_grow_is_bounded(self):
+        size, target = (960, 1300), (1000, 874)
+        for x, expected in ((90, 1), (120, 2), (150, 2)):
+            for _ in range(30):
+                self.step(size, window(*target, x=x, y=120), target)
+            self.assertEqual(self.fit.grow_attempts, expected)
+            self.assertIsNone(self.fit.pending)
+        self.assertEqual([r[0] for r in self.reports if r[0] != size], [(1104, 1300), (1136, 1300)])
+        self.assertEqual(self.fit.attempts, 0)
+
+    def test_unacknowledged_resize_waits_for_geometry_change(self):
+        size = (1080, 2028)
+        for _ in range(12):
+            self.step(size, window(623, 1679, y=249))
+        self.assertEqual(self.fit.attempts, 1)
+        self.step(size, window(600, 1600, y=249))
+        self.assertEqual(self.fit.attempts, 2)
+
+    def test_viewport_overflow_uses_crop_slack_on_both_axes(self):
+        size, target = (960, 1300), (648, 874)
+        for axis in (0, 1):
+            for overflow in (8, 9, 10, 12, 13):
+                with self.subTest(axis=axis, overflow=overflow):
+                    self.fit = fill.MobileFit()
+                    x, y = (312 + overflow, 120) if axis == 0 else (90, 426 + overflow)
+                    view = window(*target, x=x, y=y)
+                    self.step(size, view, target)
+                    want, crop = self.step(size, view, target)[:2]
+                    if overflow == 8:
+                        self.assertEqual(want, size)
+                        self.assertEqual(crop, 'crop 320 120 640 874' if axis == 0 else 'crop 90 434 648 866')
+                    else:
+                        self.assertGreaterEqual(want[axis], size[axis] + overflow)
+                        self.assertEqual(want[1 - axis], size[1 - axis])
+                        self.assertEqual(crop, 'crop off')
+                    self.assertEqual(self.fit.floor, (0, 0))
+
+    def test_wine_frame_keeps_twelve_pixels_of_slack(self):
+        size, target = (960, 1300), (648, 874)
+        view = window(*target, y=120)
+        for overflow in (12, 13):
+            main = window(960 + overflow, 1300, depth=1, id=1)
+            for _ in range(2):
+                self.fit.step([main, view], target, size, main)
+                self.now += 4
+            self.assertEqual(self.fit.grow_attempts, int(overflow > 12))
+        self.assertEqual(self.fit.floor, (985, 0))
+
+    def test_invalid_growth_does_not_poison_floor(self):
+        size, target = (960, 1300), (648, 874)
+        for width in (1900, 5000):
+            main = window(width, size[1], depth=1, id=1)
+            view = window(*target, y=120)
+            for _ in range(2):
+                self.fit.step([main, view], target, size, main)
+                self.now += 4
+            self.assertEqual(self.fit.floor, (0, 0))
+            self.assertEqual(self.fit.grow_attempts, 0)
+        self.step(size, window(600, 500, y=120), target)
+        self.assertEqual(self.fit.attempts, 1)
+
+    def test_tier_two_skips_frame_only_growth_with_usable_view(self):
+        size, target = (720, 1100), (600, 800)
+        main, view = window(740, 1100, depth=1, id=1), window(*target, y=120)
+        with patch.dict(os.environ, SD_LOW_MEMORY='2'):
+            for _ in range(3):
+                self.fit.step([main, view], target, size, main)
+                self.now += 4
+        self.assertEqual(self.fit.grow_attempts, 0)
+        self.assertTrue(self.fit.fitted)
+
+    def test_rejected_crop_does_not_mark_fitted(self):
+        size, target = (960, 1300), (648, 874)
+        view = window(*target, y=120)
+        self.step(size, view, target)
+        with patch.object(fill, 'report_page', return_value=False):
+            self.step(size, view, target)
+        self.assertFalse(self.fit.fitted)
+        self.assertFalse(self.fit.done)
+        self.step(size, view, target)
+        self.assertTrue(self.fit.fitted)
+
+    def test_rejected_resize_does_not_consume_attempt(self):
+        size = (960, 1300)
+        for view in (window(600, 500, y=120), window(1000, 874, x=90, y=120)):
+            self.fit = fill.MobileFit()
+            self.step(size, view)
+            with patch.object(fill, 'report_page', return_value=False) as report:
+                self.step(size, view)
+                report.assert_called_once()
+                self.assertNotEqual(report.call_args.args[0], size)
+            self.assertIsNone(self.fit.pending)
+            self.assertEqual((self.fit.attempts, self.fit.grow_attempts), (0, 0))
+            self.step(size, view)
+            self.assertIsNotNone(self.fit.pending)
+
+    def test_desktop_reset_clears_pending_and_busy(self):
+        view = window(1000, 874, x=90, y=120)
+        for _ in range(2):
+            self.step((960, 1300), view)
+        self.assertTrue(self.fit.busy())
+        self.fit.quick = self.fit.fitted = True
+        self.fit.settle = self.now
+        self.fit.view_seen = (view.geometry(), self.now)
+        self.fit.reset()
+        self.assertFalse(self.fit.busy())
+        self.assertFalse(self.fit.quick or self.fit.fitted)
+        self.assertIsNone(self.fit.pending)
+        self.assertIsNone(self.fit.settle)
+        self.assertEqual(self.fit.view_seen, (None, 0.0))
+        self.assertEqual(self.fit.grow_attempts, 0)
+
+    def test_side_change_preserves_pending_and_uses_usable_width(self):
+        size, target = (1360, 1300), (648, 874)
+        def poll(side, size, view, target):
+            main = window(size[0] - side, size[1], depth=1, id=1)
+            with patch.object(fill, 'SIDE', side):
+                self.fit.step([main, view], target, size, main)
+
+        for _ in range(2):
+            poll(400, size, window(*target, y=120), target)
+            self.now += 4
+        target = (800, 600)
+        view = window(*target, x=100, y=742)
+        self.fit.view_seen = (view.geometry(), self.now - 1)
+        with patch.object(fill, 'side_for', return_value=480):
+            poll(520, size, view, target)
+        self.assertTrue(self.fit.quick)
+        self.assertEqual(self.fit.view_seen, (None, 0.0))
+        want = self.fit.pending
+        self.assertEqual(want, (1392, 1354))
+        self.now += 0.1
+        poll(480, size, view, target)
+        self.assertEqual(self.fit.pending, want)
+        self.assertEqual(self.fit.grow_attempts, 1)
+        # The total width grew by 32, the usable width by 72.
+        view = window(872, 654, x=20, y=120)
+        poll(480, want, view, target)
+        self.assertEqual(self.fit.pending, want)
+        self.now += 0.2
+        poll(480, want, view, target)
+        self.assertIsNone(self.fit.pending)
+        self.assertTrue(self.fit.fitted)
+        self.assertEqual(self.fit.grow_attempts, 1)
+
     def test_studio_minimum_height_does_not_start_a_resize_and_grow_loop(self):
         # POCO F1: while its panels were still docked Studio's window stayed 1393 high whatever the screen. Each
         # resize asked for ~1050, the window overflowed, the screen grew back, and the strip's width (SIDE, which
@@ -251,6 +396,16 @@ class MobileDisplayTests(unittest.TestCase):
                 size = (1080, 2028)
                 self.assertEqual(fill.screen(), size)
                 self.assertEqual(path.read_text(), '1080 2028\n')
+
+    def test_failed_screen_replace_is_retried(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(fill, 'LAST_SCREEN', None), \
+                patch.object(fill, 'SCREEN', str(Path(directory) / 'screen')):
+            with patch.object(fill.os, 'replace', side_effect=OSError):
+                fill.publish_screen((1300, 960), 400)
+            self.assertIsNone(fill.LAST_SCREEN)
+            fill.publish_screen((1300, 960), 400)
+            self.assertEqual(Path(fill.SCREEN).read_text(), '900 960\n')
+            self.assertEqual(fill.LAST_SCREEN, ((1300, 960), 400))
 
     def test_mode_endpoint_tracks_switches_and_exposes_only_mode(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -627,15 +782,15 @@ class StudioSettingsTabTests(unittest.TestCase):
             self.addCleanup(p.stop)
         fill.TREE_AT[0] = self.now
         info = {'settings': True, 'window': 9, 'rect': [202, 125, 900, 1400], 'buttons': []}
-        fill.report_page((1728, 1650), 'crop 202 125 900 1400', 'place', True, info)   # in front, laid out
+        self.assertIs(fill.report_page((1728, 1650), 'crop 202 125 900 1400', 'place', True, info), True)
         shown = reports[-1]
         self.now += 1
         fill.settings_switch('settings away|tab:view')
         self.now += 1
         fill.settings_switch('settings front')
         self.assertEqual(reports[-1], shown)   # its tab shows it now, not after the main loop's round
-        fill.report_page((1728, 1650), 'crop off dialog', 'place', True, reading='settings')   # tree read before
-        self.assertEqual(reports[-1], shown)                                                    # the move: not written
+        self.assertIs(fill.report_page((1728, 1650), 'crop off dialog', 'place', True, reading='settings'), False)
+        self.assertEqual(reports[-1], shown)   # the stale tree cannot hide the settings tab
 
     def test_settings_shown_only_once_laid_out_at_its_new_size(self):
         fill.SETTINGS['id'] = None

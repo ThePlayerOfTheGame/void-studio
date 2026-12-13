@@ -132,14 +132,17 @@ def display():
     return XD
 
 
-def screen():
-    """The X screen's size. studiowin fills /tmp/studio-droid-screen's rectangle with Studio's main window: the
-    screen less the panel strip on its right in mobile mode (SIDE)."""
+def publish_screen(size, side):
+    """Give studiowin the part of this X screen left for Studio after reserving the panel strip."""
     global LAST_SCREEN
-    size = display().size()
-    if (size, SIDE) != LAST_SCREEN:
-        LAST_SCREEN = (size, SIDE)
-        write_screen(max(200, size[0] - SIDE), size[1])
+    if (size, side) != LAST_SCREEN and write_screen(max(200, size[0] - side), size[1]):
+        LAST_SCREEN = (size, side)
+
+
+def screen(size=None):
+    if size is None:
+        size = display().size()
+    publish_screen(size, SIDE)
     return size
 
 
@@ -148,8 +151,9 @@ def write_screen(width, height):
         with open(SCREEN + '.part', 'w') as f:
             f.write('%d %d\n' % (width, height))
         os.replace(SCREEN + '.part', SCREEN)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def refill_window():
@@ -1324,44 +1328,36 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
             + ''.join('popup %d %d %d %d\n' % tuple(p) for p in POPUPS[0][:4] if len(p) == 4))
     with REPORT_LOCK:
         if max(SETTINGS['moved'], DIALOG_GONE[0]) > TREE_AT[0]:
-            return   # Studio Settings moved, or a dialog went, since the tree was read: the main loop looks again
+            return False   # Studio Settings moved, or a dialog went, since the tree was read: the main loop looks again
         if dialog and dialog.get('settings') and not SETTINGS['away'] and len(dialog.get('rect') or ()) == 4:
             SETTINGS['shown'] = (text, tuple(dialog['rect'][:2]))   # settings_switch's, back in front
         if page == 'place' and ui and not dialog and not reading and crop.startswith('crop ') \
                 and not crop.endswith('dialog') and crop != 'crop off':
             LAST_VIEW[0] = text   # the place's own view: dialog_click's, once the dialog over it is gone
         report(text)
+        return True
+
+
+FRAME_SLACK = 12
+CROP_SLACK = 8
+GROW_PAD = 12
+
+
+def aspect_matches(w, h, W, H):
+    return min(w, h, W, H) > 0 and abs(w * H - W * h) <= 0.015 * W * h
 
 
 class MobileFit:
     """Bounded, paced viewport fitting. Never grow buffers indefinitely to chase a stale surface."""
     def __init__(self):
-        self.key = None
-        self.attempts = 0
-        self.pending = None
-        self.changed = 0
-        # Fitted (a crop reported) for the last key: a new target on the same Studio window (the tools row shown
-        # or hidden, the phone turned) is then refitted at once, without the start's pauses (seconds of a
-        # blank view each time the tools were toggled).
-        self.fitted = False
-        self.quick = False
-        # The 3D view's rectangle when the last size was asked for: a quick refit measures again only once Studio has
-        # laid its view out for the new size (measured before, the old view asked for the same change twice).
-        self.view_asked = None
-        self.view_seen = (None, 0)
-        self.size_asked = None
-        # When a quick refit began (the app's area changed under a fitted view), until the view has settled.
-        self.settle = None
+        self.reset()
         # The least screen Studio's window has been seen to need (W, H; 0: none): grown for it once, no resize asks
         # for less again. While its panels are still docked Studio's window stays ~1390 high: asked for 1111 or
         # 1014, it overflowed, the screen grew back, and the next resize asked for the small size again. Kept for
         # the window's life (a play test changes nothing about it).
         self.floor = (0, 0)
-        # The screen each layout (Studio window, target, page) was last fitted at. Back from a play test the key is
-        # new and the attempts start again; Studio's least sizes keep the view from an exact fit, so every return
-        # to editing resized up to three times more, to end where it had been. That screen is kept instead.
+        # Recent successful usable screen and viewport sizes, including across a play test.
         self.done = {}
-        self.awaited = (None, 0.0)   # (the dialog window being got ready, since when: await_dialog)
 
     def busy(self):
         """A refit is under way, or a dialog is being got ready: the main loop looks more often (the new screen size
@@ -1380,28 +1376,67 @@ class MobileFit:
             self.awaited = (w.id, time.monotonic())
 
     def reset(self):
-        self.key = None
+        self.key = self.settle = None
+        self.pending = self.pending_geometry = self.pending_key = None
+        self.attempts = self.grow_attempts = 0
+        self.fitted = self.quick = False
+        self.changed = float('-inf')
+        self.view_asked = self.size_asked = self.usable_asked = None
+        self.view_seen = self.awaited = (None, 0.0)
+        self.timed_out = set()
+        self.geometry = None
 
-    def step(self, tree, target, size, main, page='place', ui=False):
+    def request_resize(self, size, want, rect, now, page, ui, *, generation, grow=False):
+        """Return False if blocked, None if the tree went stale, True if issued."""
+        if self.pending or want == size or (size, want) in self.timed_out:
+            return False
+        if (grow and self.grow_attempts >= 2) or (not grow and self.attempts >= 3):
+            return False
+        if generation != mode_generation() or report_page(want, 'crop off', page, ui) is False:
+            return None
+        if grow:
+            self.grow_attempts += 1
+            print('mobile grow %s -> %s' % (size, want), flush=True)
+        else:
+            self.attempts += 1
+            print('mobile resize %s -> %s (%d/3)' % (size, want, self.attempts), flush=True)
+        self.pending, self.changed = want, now
+        self.pending_geometry, self.pending_key = self.geometry, self.key
+        self.view_asked, self.size_asked, self.usable_asked = rect, size, size[0] - SIDE
+        self.view_seen = (None, 0.0)
+        return True
+
+    def step(self, tree, target, size, main, page='place', ui=False, *, generation=None):
+        if generation is None:
+            generation = mode_generation()
+
+        def publish_crop(crop, show_ui, *dialog):
+            if generation != mode_generation():
+                return False
+            return report_page(size, crop, page, show_ui, *dialog)
+
         now = time.monotonic()
-        key = (main.id, target, page, PLAY, SIDE)
+        # SIDE follows screen height. A strip change alone must preserve the outstanding resize and its timers.
+        key = (main.id, target, page, PLAY)
         if key != self.key:
-            self.quick = bool(self.fitted and self.key and self.key[0] == main.id and self.key[2:] == key[2:])
-            # The strip's width alone (SIDE follows the screen's height, tool_window_step) is no new layout: the
-            # attempts stay. Reset with it, every resize changed SIDE and counted as "1/3", and the resize and grow
-            # above went on for minutes (POCO F1, 2026-11-14).
-            if not self.key or self.key[:4] != key[:4]:
-                self.attempts = 0
+            same_context = self.key and self.key[0] == main.id and self.key[2:] == key[2:]
+            self.quick = bool(same_context and (self.fitted or self.quick))
+            if not same_context:
+                self.pending = self.pending_geometry = self.pending_key = None
             if not self.key or self.key[0] != main.id:
                 self.floor, self.done = (0, 0), {}
-            self.key, self.pending, self.fitted = key, None, False
-            self.changed = now - (2 if self.quick else 0)
+            self.key, self.fitted = key, False
+            self.attempts = self.grow_attempts = 0
+            self.timed_out.clear()
+            self.geometry = None
+            if not self.pending:
+                self.changed = now - (2 if self.quick else 0)
             self.settle = now if self.quick else None
         # (Except a dialog that comes up while a place opens, before Studio's window has the place's name: Team Create's
         # "We could not join the Team Create session" sat behind the app's loading cover, unanswerable, and the place
         # never opened (Pixel Tablet emulator, 2026-12-08). The app shows it and keeps the opening pending.)
         if page == 'home' and not (reopening(page) and dialog_open(tree, main) and dialog_settled(tree, main)):
-            report_page(size, 'crop off', page, False)
+            publish_crop('crop off', False)
             return
         # Before a play test's view too: Auto Recovery can come up after Play was pressed, and shown inside the play
         # crop it was cut off at its edge and every tap went to the game (POCO F1, 2026-11-14).
@@ -1437,7 +1472,7 @@ class MobileFit:
                 PLUGIN_INIT_TRIES[1] += 1
                 display().click(dlg.x + dlg.w - 60, dlg.y + dlg.h - 38)
             if dlg:
-                report_page(size, 'crop off', page, ui)
+                publish_crop('crop off', ui)
             else:
                 # Zoom the phone onto the dialog (Auto Recovery and the like) so its buttons are big
                 # enough to tap, instead of showing all of Studio's window with the dialog tiny in it.
@@ -1449,7 +1484,7 @@ class MobileFit:
                     info = None
                     other = None
                     if page == 'home':
-                        report_page(size, 'crop off', page, False)
+                        publish_crop('crop off', False)
                         return
                 else:
                     reading = bool(other) and DIALOG.reading()
@@ -1517,8 +1552,8 @@ class MobileFit:
                         view = view_window(tree)
                         behind = picture_rect(view, main) if view else None
                         crop_insets = info.get('crop_insets') if isinstance(info, dict) else None
-                        report_page(size, dialog_crop(other, size, crop_insets=crop_insets) if other else 'crop off dialog',
-                                    page, ui, info, reading, behind)
+                        publish_crop(dialog_crop(other, size, crop_insets=crop_insets) if other else 'crop off dialog',
+                                     ui, info, reading, behind)
                         return
             if dlg:
                 return
@@ -1533,18 +1568,20 @@ class MobileFit:
                 rect = picture_rect(view, main)
                 if CONTROLS.view == 'Server':
                     server_visible(rect, target)
-                report_page(size, 'crop %d %d %d %d' % rect, page, ui)
+                publish_crop('crop %d %d %d %d' % rect, ui)
                 return
         view = view_window(tree)
         if not view:
-            report_page(size, 'crop off', page, ui)
+            publish_crop('crop off', ui)
             return
         EDIT_SURFACE[0] = view.id
         if SCRIPT and not PLAY and not TESTING:
             # A script tab is in front: the 3D view is hidden, so the largest surface left is some panel's
             # (the Toolbox's took over the screen: 960x1161 became 1912x540). The app shows the editor;
             # the screen keeps the size it had for the 3D view.
-            report_page(size, 'crop %d %d %d %d' % picture_rect(view, main), page, ui)
+            publish_crop('crop %d %d %d %d' % picture_rect(view, main), ui)
+            return
+        if self.pending and size != self.pending and now - self.changed < 8:
             return
         if self.settle is not None:
             # The app's area changed (the tools row shown or hidden): the touch plugin gives its simulated phone
@@ -1557,33 +1594,48 @@ class MobileFit:
             end = self.settle + (0.7 if TABLET else 1.5)
             while True:
                 rect = picture_rect(view, main)
-                shaped = rect[2] > 0 and rect[3] > 0 and target[0] > 0 and target[1] > 0 \
-                    and abs(rect[2] / rect[3] - target[0] / target[1]) <= 0.015 * target[0] / target[1]
-                if shaped or time.monotonic() >= end:
+                if generation != mode_generation():
+                    return
+                if aspect_matches(*rect[2:], *target) or time.monotonic() >= end:
                     break
                 if os.path.exists(COMMAND):
                     return   # a command from the app first; the wait goes on at the next look
                 time.sleep(0.03)
+                if generation != mode_generation():
+                    return
                 TREE_AT[0] = time.monotonic()
-                tree = display().tree()
-                main, view = main_window(tree) or main, view_window(tree) or view
+                xd = display()
+                tree = xd.tree()
+                new_main, new_view = main_window(tree), view_window(tree)
+                if not new_main or new_main.id != main.id or not new_view or new_view.id != view.id or xd.size() != size:
+                    return
+                main, view = new_main, new_view
             self.settle = None
             now = time.monotonic()
         # Let Wine, Qt and DXVK finish the previous resize before measuring again. Reissuing a
         # different size every poll can allocate several generations of swapchains simultaneously.
+        rect = picture_rect(view, main)
+        frame = main.geometry()
+        geometry = (size, SIDE, frame, rect)
+        first_measurement = self.geometry is None
+        confirmed_frame = not first_measurement and self.geometry[:3] == geometry[:3]
+        same_geometry = geometry == self.geometry
+        if not same_geometry:
+            self.geometry = geometry
+            self.timed_out.clear()
         if self.pending:
-            if size != self.pending and now - self.changed < 8:
-                return
-            if self.quick and size == self.pending:
+            if size != self.pending:
+                if self.key == self.pending_key and geometry == self.pending_geometry:
+                    self.timed_out.add((size, self.pending))
+            elif self.quick:
                 # Until Studio's view has its new size and keeps it for a quarter second (2.5 s at most): its window
                 # follows the screen a moment later, and on the way the view measures as something else (nearly
                 # the whole window, 958 x 1886), which taken for its size asked for one more resize, then another.
                 # Its new size is known: the screen grew or shrank by so much, and Studio's chrome around the view
                 # stays the same.
-                rect = picture_rect(view, main)
                 if rect != self.view_seen[0]:
                     self.view_seen = (rect, now)
-                expected_w = self.view_asked[2] + self.pending[0] - self.size_asked[0]
+                expected_w = self.view_asked[2] + (size[0] - SIDE - self.usable_asked)
                 expected_h = self.view_asked[3] + self.pending[1] - self.size_asked[1]
                 laid_out = abs(rect[2] - expected_w) <= 32 and abs(rect[3] - expected_h) <= 32
                 if not (laid_out and now - self.view_seen[1] >= 0.15) and now - self.changed < 2.5:
@@ -1594,17 +1646,17 @@ class MobileFit:
                     self.changed = now - 2
             elif now - self.changed < 3:
                 return
-            self.pending = None
+            self.pending = self.pending_geometry = self.pending_key = None
         if now - self.changed < 2:
-            report_page(size, 'crop off', page, ui)
+            publish_crop('crop off', ui)
             return
-        vx, vy, vw, vh = picture_rect(view, main)
+        vx, vy, vw, vh = rect
         # Studio's window is the screen less the panel strip (SIDE): fitted as if that were the screen, which is
         # then asked for with the strip added again.
         sw, sh = size[0] - SIDE, size[1]
         W, H = target
         # Estimate desktop chrome from the current layout. Shrink the requested viewport until the
-        # entire X screen fits the pixel budget, including the panels outside the visible crop.
+        # main window fits the pixel budget. The X dimension limit also includes the strip.
         chrome_w, chrome_h = max(0, sw - vw), max(0, sh - vh)
         # The phone turned: a wide, low view. Most of the height around it is letterbox, not Studio's chrome, and
         # the panel strip's two rows need the screen's height. A view much narrower than the area is enlarged by the
@@ -1616,28 +1668,39 @@ class MobileFit:
         # inside a much wider viewport, so the "chrome" measured around it was mostly letterbox and the
         # screen never shrank back (a Toolbox mistaken for the view had made it 1912x540; scripts opened
         # on it were a thin strip). Back to an upright screen with ordinary panel room.
-        landscape = H > W and sw > sh * 1.2
-        if landscape:
+        portrait_on_wide_screen = H > W and sw > sh * 1.2
+        if portrait_on_wide_screen:
             chrome_w, chrome_h = min(chrome_w, 320), min(chrome_h, 460)
         low_mem_2 = os.environ.get('SD_LOW_MEMORY') == '2'
         budget = 1_000_000 if low_mem_2 else (2_000_000 if os.environ.get('SD_LOW_MEMORY', '0') != '0' else 6_000_000)
         # A play-test client or a stale surface can be larger than the current X screen. Grow the
         # screen to contain it instead of giving up with the loading cover over a hidden Studio.
-        mx, my, mw, mh = main.geometry()
-        far_w, far_h = max(mx + mw, vx + vw), max(my + mh, vy + vh)
-        if far_w > sw + 12 or far_h > sh + 12:
-            self.floor = (max(self.floor[0], far_w + 12 if far_w > sw + 12 else 0),
-                          max(self.floor[1], far_h + 12 if far_h > sh + 12 else 0))
-            # Only the side that overflows: Studio's window is as high as the screen and more (its title bar above
-            # it), so a width-only grow made the screen 12 px taller too, and that took one more resize.
-            gh = far_h + 12 if far_h > sh + 12 else sh
-            side = side_for(gh)   # the strip that height brings
-            gw = ((far_w + 12 if far_w > sw + 12 else sw) + 7) // 8 * 8 + side
-            if gw <= 4096 and gh <= 4096 and (gw - side) * gh <= budget and (gw, gh) != size:
-                self.pending, self.changed, self.view_asked, self.size_asked = (gw, gh), now, (vx, vy, vw, vh), size
-                print('mobile grow %s -> %s' % (size, (gw, gh)), flush=True)
-                report_page((gw, gh), 'crop off', page, ui)
+        mx, my, mw, mh = frame
+        right, bottom = vx + vw, vy + vh
+        in_screen = (vx >= -CROP_SLACK and vy >= -CROP_SLACK
+                     and right <= sw + CROP_SLACK and bottom <= sh + CROP_SLACK)
+        # Avoid swapchain recreation on tier 2 when the viewport is usable and no panel needs the strip.
+        usable = low_mem_2 and in_screen and vw >= 200 and vh >= 200
+        frame_w, frame_h = mx + mw > sw + FRAME_SLACK, my + mh > sh + FRAME_SLACK
+        grow_w = frame_w or right > sw + CROP_SLACK
+        grow_h = frame_h or bottom > sh + CROP_SLACK
+        panel_overlap = SIDE and frame_w
+        if (grow_w or grow_h) and (not usable or panel_overlap):
+            # During rotation the old frame may briefly overlap the new strip. Confirm it on the next
+            # poll before treating it as a minimum, but recover a clipped view immediately.
+            if self.quick and first_measurement and in_screen:
                 return
+            gh = max(my + mh, bottom) + GROW_PAD if grow_h else sh
+            side = side_for(gh)
+            gw = ((max(mx + mw, right) + GROW_PAD if grow_w else sw) + 7) // 8 * 8 + side
+            if gw <= 4096 and gh <= 4096 and (gw - side) * gh <= budget:
+                issued = self.request_resize(size, (gw, gh), rect, now, page, ui, generation=generation, grow=True)
+                if issued and (not self.quick or confirmed_frame):
+                    # A simulator surface can be transient. Only Studio's frame establishes a minimum.
+                    self.floor = (max(self.floor[0], mx + mw + GROW_PAD if frame_w else 0),
+                                  max(self.floor[1], my + mh + GROW_PAD if frame_h else 0))
+                if issued is not False:
+                    return
         scale = min(1.0, math.sqrt(budget / max(1, (W + chrome_w) * (H + chrome_h))))
         min_ww = 720 if low_mem_2 else 960
         want = None
@@ -1652,41 +1715,48 @@ class MobileFit:
             if ww + side <= 4096 and wh <= 4096 and ww * wh <= budget:
                 want = (ww + side, wh)
                 break
+            if ww == (max(min_ww, chrome_w + 12, self.floor[0]) + 7) // 8 * 8:
+                break   # height depends on width, so neither dimension can decrease further
             scale *= 0.95
-        fits = abs(vw - W) <= 24 and abs(vh - H) <= 24 and not landscape
+        fits = abs(vw - W) <= 24 and abs(vh - H) <= 24 and not portrait_on_wide_screen
         # Edit mode simulates the phone (touch input): Studio letterboxes the device inside its
         # viewport and this view is the device itself. Its aspect is the target's (the plugin
         # resizes the device with the app's area); the letterbox is not chrome, so growing the
         # screen to remove it only chases the bars (the screen grew 107 px per step).
-        if not fits and not landscape and vw > 0 and vh > 0 and W > 0 and H > 0 and abs(vw / vh - W / H) <= 0.015 * W / H \
-                and not (wide and vw < W * 0.75):
+        if not portrait_on_wide_screen and aspect_matches(vw, vh, W, H) and not (wide and vw < W * 0.75):
             fits = True
         layout = (main.id, target, page)
-        # On <= 3 GB devices (SD_LOW_MEMORY=2), skip the multi-step screen/Vulkan swapchain resize
-        # loop once a usable viewport is inside the screen: each resize forces Vulkan swapchain
-        # recreation while swap-thrashing and delays dropping the loading cover by 1-2 minutes.
-        # Allow a small negative border slack (-8 px): Wine positions a maximized main window at
-        # x=-4, which can place the viewport at vx=-1 and otherwise traps the cover in "crop off".
-        in_screen = vx >= -8 and vy >= -8 and vx + vw <= sw + 8 and vy + vh <= sh + 8
-        max_attempts = 0 if (os.environ.get('SD_LOW_MEMORY') == '2' and in_screen
-                             and vw >= 200 and vh >= 200) else 3
-        if not fits and want and want != size and self.attempts < max_attempts and self.done.get(layout) != size:
-            self.attempts += 1
-            self.pending, self.changed, self.view_asked, self.size_asked = want, now, (vx, vy, vw, vh), size
-            print('mobile resize %s -> %s (%d/3)' % (size, want, self.attempts), flush=True)
-            report_page(want, 'crop off', page, ui)
-            return
+        cached = self.done.get(layout)
+        if cached and not fits and not portrait_on_wide_screen and in_screen and not (wide and vw < W * 0.75):
+            (cw, ch), (old_w, old_h) = cached
+            if max(abs(cw - sw), abs(ch - sh), abs(old_w - vw), abs(old_h - vh)) <= 4:
+                fits = True
+            elif (cw, ch) != (sw, sh) and cw >= max(min_ww, self.floor[0]) \
+                    and ch >= max(1300 if wide else 540, self.floor[1]) \
+                    and cw * ch <= budget and ch <= 4096 and not (wide and old_w < W * 0.75) \
+                    and aspect_matches(old_w, old_h, W, H):
+                total = cw + side_for(ch)
+                if total <= 4096:
+                    want = (total, ch)
+        if not fits and not usable and want:
+            if self.request_resize(size, want, rect, now, page, ui, generation=generation) is not False:
+                return
         # Use the entire actual view, even if Studio's dock minimums prevented an exact fit. The
         # renderer already scales it and maps touch coordinates; cropping to target could cut off UI.
         if in_screen:
             cx, cy = max(0, vx), max(0, vy)
             cw, ch = min(sw, vx + vw) - cx, min(sh, vy + vh) - cy
             uncover(tree, view)
-            report_page(size, 'crop %d %d %d %d' % (cx, cy, cw, ch), page, ui)
-            self.fitted = True
-            self.done[layout] = size
+            if publish_crop('crop %d %d %d %d' % (cx, cy, cw, ch), ui) is not False:
+                self.fitted = True
+                if not fits and (size, want) in self.timed_out:
+                    return
+                self.done.pop(layout, None)
+                self.done[layout] = ((sw, sh), (vw, vh))
+                if len(self.done) > 8:
+                    del self.done[next(iter(self.done))]
         else:
-            report_page(size, 'crop off', page, ui)
+            publish_crop('crop off', ui)
 
 
 CAMERA_ZOOM = 0.0
@@ -3100,21 +3170,34 @@ def close_saved_plugin_management():
     return False
 
 
-def park_tool_windows(size):
+def panel_geometry():
+    return (TOOL_WINDOW['size'], TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row'], STRIP_ROWS)
+
+
+def park_tool_windows(size, revision=None):
     """Explorer and Properties each in a window of its own, in its own place in the panel strip (Studio docks them
     beside the 3D view as it starts). They stay there: the app's tabs only choose which one it shows."""
+    geometry = revision if revision is not None else panel_geometry()
+
+    def current():
+        # A round trip through a different strip also replaces the revision object.
+        return (revision is None or revision is TOOL_WINDOW.get('revision')) \
+            and size == TOOL_WINDOW['size'] and geometry == panel_geometry()
+
     try:
         # Each menu call can block across a rotation or a change of active tab.
         # Do not park the old size in the new strip or reclaim an Android-owned slot.
         for name in TOOL_PANELS:
-            if size != TOOL_WINDOW['size']:
+            if not current():
                 return
-            if name in combined_panels():
-                continue   # (the app's: one window for both, "tool combine")
-            if name == 'Plugin Management' and close_saved_plugin_management():
+            if name == 'Plugin Management' and (name in combined_panels() or close_saved_plugin_management()):
                 continue
             x, y = strip_place(PANEL_SLOTS[name])
             w, h = panel_window_size(name, size)
+            if name in combined_panels():
+                continue
+            if not current():
+                return
             MENUS.ask('tool %s %d %d %d %d %s' % ('lazypark' if name in LAZY_PANELS else 'park', x, y, w, h, name),
                       timeout=6)
             if name == 'Properties':   # (the same size again is nothing to the DLL)
@@ -3122,8 +3205,9 @@ def park_tool_windows(size):
                 phone_w = int(m[3]) if m and len(m) >= 4 and str(m[3]).isdigit() and int(m[3]) > 200 else 0
                 px = round(PANEL_TARGET_PX * w / phone_w) if phone_w else round(PANEL_FONT_PX * panel_zoom())
                 px = max(9, min(16, px))
-                MENUS.ask('tool font %d %s' % (px, name), timeout=6)
-        if LOW_MEM_2 and '!outfont' not in combined_panels():
+                if name not in combined_panels() and current():
+                    MENUS.ask('tool font %d %s' % (px, name), timeout=6)
+        if LOW_MEM_2 and current():
             # ("!outfont": the app sizes Output's text itself, for the band it draws it in.)
             # Output is often docked under the viewport (listed in studio-droid-combined), so apply
             # its font scaling unconditionally after the loop rather than skipping it when combined.
@@ -3137,8 +3221,11 @@ def park_tool_windows(size):
                     density = 280.0
                 target_px = 10.5 * density / 160.0
                 px = max(6, min(12, round(target_px * ow / phone_w)))
-                MENUS.ask('tool font %d Output' % px, timeout=6)
+                if '!outfont' not in combined_panels() and current():
+                    MENUS.ask('tool font %d Output' % px, timeout=6)
     finally:
+        if not current():
+            TOOL_WINDOW['park_at'] = 0.0
         TOOL_WINDOW['busy'] = False
 
 
@@ -3223,25 +3310,17 @@ def side_for(height):
     return layout[0] if layout else SIDE
 
 
-def tool_window_step(m, size):
-    """The panel strip (SIDE), the tool windows' size and place there ("toolsize", for the app) and, every 10 s,
-    both parked. The strip is a part of the X screen of its own, right of Studio's window: a panel shown there
-    covers none of the 3D view, so the view never waits for Studio to draw what a panel had covered (black)."""
+def update_tool_geometry(m, size):
+    """Reserve the strip before publishing this screen, even while waiting for Studio's main window."""
     global SIDE
     TOOL_WINDOW['mode'] = m
-    if not (m and m[0] == 'mobile' and len(m) >= 5) or os.path.exists(SIGNIN):
-        TOOL_WINDOW['size'] = None
-        if SIDE != 0:
-            SIDE = 0
-            screen()
-        assistant_size_step()   # off in desktop mode and while signing in
-        return
-    assistant_size_step()   # the Assistant's Settings fits the tab (studiomenu.dll), the hook up before it is opened
-    layout = strip_layout(m, size[1], remember=True)
+    layout = None if os.path.exists(SIGNIN) else strip_layout(m, size[1], remember=True)
     if not layout:
+        TOOL_WINDOW['size'] = TOOL_WINDOW['revision'] = None
+        SIDE = 0
+        screen(size)
         return
     SIDE, slot, row, k, W, H = layout
-    place = (TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row'])
     TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row'], TOOL_WINDOW['k'] = max(6, size[0] - SIDE + 4), slot, row, k
     want = (W + TOOL_CHROME[0], min(row - 8, H + TOOL_CHROME[1] + folded_room(m, W)))
     old = TOOL_WINDOW['size']
@@ -3252,9 +3331,23 @@ def tool_window_step(m, size):
         want = old
     # (The phone turned, or the strip moved with a new screen size: panels left where it was were taken for a
     # dialog, and the app showed an empty one until the next park, up to 10 s later.) Made again at once.
-    if want != TOOL_WINDOW['size'] or place != (TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row']):
-        TOOL_WINDOW['park_at'] = 0.0
     TOOL_WINDOW['size'] = want
+    revision = panel_geometry()
+    if TOOL_WINDOW.get('revision') != revision:
+        TOOL_WINDOW['revision'] = revision
+        TOOL_WINDOW['park_at'] = 0.0
+    screen(size)
+
+
+def tool_window_step(m, size):
+    update_tool_geometry(m, size)
+    schedule_tool_windows(size)
+
+
+def schedule_tool_windows(size):
+    assistant_size_step()
+    if not TOOL_WINDOW['size']:
+        return
     away = os.path.exists(AWAY)
     floater_every = 6.0 if LOW_MEM_2 else 1.5
     if not away and not FLOATER[2] and not PLAY and not TESTING and time.monotonic() - FLOATER[1] > floater_every:
@@ -3266,7 +3359,7 @@ def tool_window_step(m, size):
     park_every = 30.0 if LOW_MEM_2 else 10.0
     if not away and room and not TOOL_WINDOW['busy'] and not PLAY and not TESTING and time.monotonic() >= TOOL_WINDOW['park_at']:
         TOOL_WINDOW['park_at'], TOOL_WINDOW['busy'] = time.monotonic() + park_every, True
-        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['size'],),
+        threading.Thread(target=park_tool_windows, args=(TOOL_WINDOW['size'], TOOL_WINDOW['revision']),
                          name='tool windows', daemon=True).start()
 
 
@@ -3318,6 +3411,15 @@ PLACE_CAPTION = ['']   # the place's document caption, from Studio's window titl
 MODE_COND = threading.Condition()   # notified by the main loop when MODE changes (the /mode long poll)
 MODE_CHANGED = [0]
 MODE_WAIT_MAX = 15.0 if LOW_MEM_2 else 5.0
+
+
+def mode_generation():
+    if WATCH.active:
+        return WATCH.count(os.path.basename(MODE))
+    try:
+        return os.stat(MODE).st_mtime_ns
+    except OSError:
+        return None
 
 
 def mode_changed():
@@ -3708,13 +3810,7 @@ def main_wait(timeout, waited, seen):
             if WATCH.active:
                 time.sleep(0.05)   # (every 50 ms for that second, as before)
             return
-        if WATCH.active:
-            at = WATCH.count(os.path.basename(MODE))   # (the watch itself wakes the /mode long poll)
-        else:
-            try:
-                at = os.stat(MODE).st_mtime_ns
-            except OSError:
-                at = None
+        at = mode_generation()
         if at != seen['mode']:
             changed, seen['mode'] = seen['mode'] is not None, at
             if not WATCH.active:
@@ -3908,6 +4004,7 @@ def main():
                     # device's low-memory killer instead of leaving a permanent loading screen.
                     report('studio stopped\n')
                     return 0
+            generation = mode_generation()
             m = mode().split()
             if not m or m[0] not in ('desktop', 'mobile'):
                 if running:
@@ -3918,7 +4015,11 @@ def main():
                 COMPOSITE.set(m[0] == 'desktop')
             TREE_AT[0] = time.monotonic()
             tree = display().tree()
-            size, win = screen(), main_window(tree)
+            size, win = display().size(), main_window(tree)
+            if generation != mode_generation():
+                continue
+            if size:
+                update_tool_geometry(m, size)
             if win and win.name:
                 caption = re.split(r'[\\/]', win.name.split(' - ')[0])[-1].strip()
                 if caption != PLACE_CAPTION[0]:
@@ -4024,7 +4125,7 @@ def main():
                 MENUS_CHECK[1].start()
             CONTROLS.mode_changed(TESTING or PLAY)
             script_window_step(m, size)
-            tool_window_step(m, size)
+            schedule_tool_windows(size)
             note_panels(tree)
             settings_step(tree)
             if PANEL_TAB[0] and TOOL_WINDOW['size'] and not PLAY and not TESTING:
@@ -4069,7 +4170,8 @@ def main():
                 continue
             if m[0] == 'mobile' and len(target) == 2 and min(target) > 0:
                 page = 'home' if home_page(win) else 'place'
-                fit.step(tree, target, size, win, page, ui)
+                if generation == mode_generation():
+                    fit.step(tree, target, size, win, page, ui, generation=generation)
             else:
                 fit.reset()
                 if LOWERED:
