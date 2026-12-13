@@ -7,6 +7,8 @@
 
 Void Studio runs the Windows version of Roblox Studio on Android phones and tablets, on the device itself: no root and no separate computer. Mobile mode lays Studio out for touch, and desktop mode gives you the full window for a mouse and keyboard.
 
+[Join the Void Studio Discord](https://discord.gg/dPcaER842Q)
+
 <p align="center">
   <img src="docs/images/preview.gif" width="100%" alt="Editing Happy Home in Robloxia on a phone, alongside the tablet and phone home screens">
 </p>
