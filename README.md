@@ -5,9 +5,7 @@
   </picture>
 </p>
 
-Void Studio runs the Windows version of Roblox Studio locally on Android phones and tablets. Build experiences, write Luau, use plugins and playtest with multi-touch controls without root or a separate computer.
-
-Mobile mode adapts Studio's workspace for touch with layouts for phones and tablets. Desktop mode gives you the full Studio window for use with a mouse and keyboard.
+Void Studio runs the Windows version of Roblox Studio on Android phones and tablets, on the device itself: no root and no separate computer. Mobile mode lays Studio out for touch, and desktop mode gives you the full window for a mouse and keyboard.
 
 <p align="center">
   <img src="docs/images/preview.gif" width="100%" alt="Editing Happy Home in Robloxia on a phone, alongside the tablet and phone home screens">
@@ -16,36 +14,53 @@ Mobile mode adapts Studio's workspace for touch with layouts for phones and tabl
 > [!WARNING]
 > This is an unofficial, experimental project. Roblox Studio updates can break compatibility. Back up local places before uninstalling the app, since Android removes its private storage.
 
-## Features
-
-- **Touch-first workspace:** Studio-style ribbon, transform tools and resizable Explorer and Properties panels. Phones adapt to portrait and landscape; tablets (`600 dp` or wider in landscape) open a three-pane layout with Toolbox on the left and Explorer, Properties, Terrain Editor and Comments on the right.
-- **Building and scripting:** Edit Luau scripts in tabs alongside the place, view Output and adjust part colors with the BrickColor palette, RGB/hex inputs or a magnified viewport eyedropper.
-- **Multi-touch playtesting:** Playtest directly on the device with real multi-touch input in Play mode.
-- **Plugins and add-ons:** Automatic Roblox cloud plugin loading plus built-in mobile adaptations for Moon Animator 2, Eclipse Animator, Studio Build Suite and Rojo ([add-on guide](docs/ADDONS.md)).
-- **Places and offline editing:** Create or open local `.rbxl` / `.rbxlx` files, open experiences from Roblox, handle `roblox-studio:` *Edit in Studio* links and keep working on local places offline using cached assets.
-- **Studio dialogs:** Open Studio's own windows and settings, including Beta Features in a touch-friendly tab.
-- **Accounts and updates:** Sign in and switch Roblox accounts, install Studio updates from the home screen when you choose, and access a Void Linux **Terminal** or **Repair Void** tool if needed.
-- **Desktop mode:** Switch to the complete Studio window from the home screen when using a mouse, keyboard or larger display, and return to mobile mode from the File menu.
-
 ## Requirements
 
 | Component | Requirements |
 |---|---|
-| **Android** | Android 8.0 or newer (API 26+) |
-| **CPU** | 64-bit ARM (`arm64-v8a`); ARMv8.1+ chips with LSE atomics use FEX, older ARM64 chips fall back to box64. `x86_64` emulators are also supported. |
-| **GPU** | Supported Adreno GPU recommended (Turnip Vulkan). Mali, PowerVR and emulators fall back to slower software rendering (lavapipe). |
-| **RAM** | **4 GB or more recommended** (6 GB+ preferred). 3 GB devices are best suited to small local places with memory optimizations enabled. |
-| **Storage** | **6 GB free recommended** for initial setup, plus extra space for local places, cached assets and Studio updates. |
-| **Display** | Phones in portrait or landscape; tablets (`600 dp` smallest width or wider) use the three-pane layout in landscape. |
-| **Network** | Required for initial setup and online features. Local places can be edited offline using cached assets. |
+| **Android** | 8.0 or newer |
+| **CPU** | 64-bit ARM; chips older than ARMv8.1 are noticeably slower. `x86_64` emulators also work. |
+| **GPU** | Adreno recommended. Mali, PowerVR and emulators render in software, which is much slower. |
+| **RAM** | 4 GB or more recommended, 6 GB or more preferred. 3 GB devices suit small local places. |
+| **Storage** | 6 GB free for setup, plus room for places, cached assets and Studio updates. |
+| **Network** | Needed for setup and online features. |
 | **Root** | Not required |
 
 ## Getting started
 
-1. [Build and install the APK](#building).
-2. Open Void Studio while connected to the internet. First setup downloads the runtime and installs Roblox Studio directly from Roblox's servers. This can take several minutes.
+1. Download the APK from [Releases](https://github.com/ThePlayerOfTheGame/void-studio/releases) and install it, or [build it yourself](#building).
+2. Open Void Studio while connected to the internet. Tap **Set up Void Linux runtime**, then **Install Roblox Studio**. Studio comes from Roblox's own servers, and setup can take several minutes.
 3. Sign in with your Roblox account.
-4. Choose **File → On this phone → New File** for a local baseplate, or **Open from Roblox** for an existing place.
+4. Choose **File → On this phone → New File** for a local baseplate, or **File → Open from Roblox** for one of your experiences.
+
+## Features
+
+**Editing**
+
+- Studio-style ribbon, transform tools and resizable Explorer and Properties panels.
+- Phones lay out for portrait and landscape. Tablets (smallest width 600 dp or more) use three panes in landscape: Toolbox on the left; Explorer, Properties, Terrain Editor and Comments on the right.
+- Luau scripts in tabs beside the place, with Output.
+- Part colors from the BrickColor palette, RGB or hex values, or an eyedropper on the 3D view.
+- Studio's own dialogs and settings, including Beta Features in a touch-friendly tab, plus a **Fast Flags** editor in the File menu.
+
+**Playtesting and plugins**
+
+- Playtest on the device with real multi-touch input.
+- Your Roblox cloud plugins load automatically (off by default on 3 GB devices).
+- Mobile adaptations for Moon Animator 2, Eclipse Animator, Studio Build Suite and Rojo ([add-on guide](docs/ADDONS.md)).
+
+**Places and accounts**
+
+- Create and open local `.rbxl` / `.rbxlx` files, open your experiences and follow Roblox's *Edit in Studio* links.
+- Long-press a local file to start selecting, then duplicate or delete the selected files, or rename one.
+- Offline mode edits local places without internet, using cached assets. Run **File → Cache assets for offline** while you are still connected.
+- Sign in and switch between Roblox accounts.
+
+**Updates and tools**
+
+- The app can update itself from GitHub Releases: tap the gear on the home screen to check, turn on auto-update or include pre-releases.
+- Studio updates install from the home screen when you choose.
+- A Void Linux **Terminal** and **Repair Void** are there when something breaks.
 
 ## Performance
 
@@ -57,40 +72,40 @@ Chipset, GPU driver and available RAM have a large effect on loading times and f
 | Galaxy A20 | Exynos 7884, Mali, 3 GB | box64 + lavapipe; ~4 min to open *Happy Home in Robloxia* (practical floor) |
 | Android emulator | `x86_64`, lavapipe, 4–8 GB | Phone and tablet layouts tested cleanly with software rendering |
 
-**Memory optimizations** are enabled by default on devices with ~3 GB of RAM and can be configured in Studio Settings. They lower graphics budgets and trim optional plugins, which can disable panels such as Toolbox, Asset Manager and the Terrain Editor. Large places, Team Create and playtesting can still hit Android memory limits on 3 GB phones.
+**Memory optimizations** are on by default on devices with about 3 GB of RAM and can be changed in Studio Settings. They lower graphics budgets and trim optional plugins, which can disable panels such as Toolbox, Asset Manager and the Terrain Editor. Large places, Team Create and playtesting can still hit Android's memory limits on 3 GB phones.
 
 ## How it works
 
-Void Studio runs everything locally inside Android's app sandbox:
+Everything runs inside the app's own Android sandbox:
 
 - **PRoot and Void Linux** provide a glibc Linux userland without root.
-- **Wine** runs Windows Studio, with **FEX** or **box64** translating x86 code on ARM devices.
-- **DXVK** translates Direct3D to Vulkan, using **Turnip** on supported Adreno GPUs or **lavapipe** for software rendering.
-- **Termux:X11** renders Studio inside the Android app while Void Studio layers touch controls and mobile layouts over its windows.
+- **Wine** runs Windows Studio, with **FEX** (ARMv8.1+) or **box64** (older chips) translating x86 code.
+- **DXVK** translates Direct3D to Vulkan, using **Turnip** on Adreno GPUs or **lavapipe** in software.
+- **Termux:X11** draws Studio inside the app, and Void Studio lays touch controls and mobile layouts over its windows.
 
 ## Building
 
-From the repository root, with the Android SDK, NDK and JDK 17 or newer installed:
+You need the Android SDK (NDK 29.0.14206865, CMake 4.1.2), JDK 17 or newer, `curl`, `bsdtar` and Python 3, with `ANDROID_HOME` and `JAVA_HOME` set. One part of the Linux runtime (box64, Turnip and FEX) is not in git, so copy it out of a released APK:
 
 ```sh
-git submodule update --init --recursive
+git submodule update --init --depth 1
 tools/fetch-proot.sh
+unzip -j void-studio.apk assets/rootfs-extra-void-aarch64.tgz -d studio/src/main/assets/
 ./gradlew :studio:assembleDebug
 adb install -r studio/build/outputs/apk/debug/studio-droid-debug.apk
 ```
 
-Run the test suite with:
+Your build is signed with your own key, so Android will not install it over a released APK. Uninstalling that first removes its local places and sign-in.
 
-```sh
-python3 -m unittest discover -s tests
-```
+Run the tests with `python3 -m unittest discover -s tests`.
 
 ## Documentation
 
-- [Building](docs/BUILDING.md) — Toolchain versions, runtime assets, signing and on-device debugging.
-- [Architecture](docs/ARCHITECTURE.md) — Repository layout and how the components fit together.
-- [Development notes](docs/NOTES.md) — Performance measurements, design choices and known issues.
-- [Mobile add-ons](docs/ADDONS.md) — Adapting Roblox Studio plugins for touchscreens.
+- [Building](docs/BUILDING.md): runtime assets, signing, releases and on-device debugging.
+- [Architecture](docs/ARCHITECTURE.md): repository layout and how the components fit together.
+- [Development notes](docs/NOTES.md): performance measurements, design choices and known issues.
+- [Mobile add-ons](docs/ADDONS.md): adapting Roblox Studio plugins for touchscreens.
+- [Security](SECURITY.md): how to report a problem.
 
 ## License and credits
 

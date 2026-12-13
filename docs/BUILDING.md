@@ -6,11 +6,14 @@ for the Windows helpers, `x86_64-w64-mingw32-gcc`.
 ```sh
 git submodule update --init --depth 1        # Termux:X11's X server sources
 tools/fetch-proot.sh                          # PRoot for both ABIs (checksum-pinned, not in git)
-tools/pack-webstudio.sh ~/Projects/webstudio-android   # WebStudio android branch -> assets
+# The ARM runtime archive is not in git either: see "Runtime archive" below.
 export JAVA_HOME=<jdk> ANDROID_HOME=<android sdk>
 ./gradlew :studio:assembleDebug               # studio/build/outputs/apk/debug/studio-droid-debug.apk
 python3 -m unittest discover -s tests         # unit tests (no device needed)
 ```
+
+The packed WebStudio is committed. To update it, run `tools/pack-webstudio.sh` with a checkout of its
+`android` branch.
 
 `local.properties` (not in git) holds the machine's paths:
 
@@ -54,7 +57,17 @@ XBPS updates itself first, then the minimal root and runtime libraries. No init 
 and setup does not install a kernel or firmware. The Void runtime lives in `files/rootfs-void`;
 any older `files/rootfs` is left untouched.
 
-`studio/src/main/assets/rootfs-extra-void-aarch64.tgz` (ARM only, not in git) holds, under `usr/` and `opt/`:
+## Runtime archive
+
+`studio/src/main/assets/rootfs-extra-void-aarch64.tgz` (ARM only, not in git) is required by the build.
+The simplest way to get it is from a released APK:
+
+```sh
+unzip -j void-studio.apk assets/rootfs-extra-void-aarch64.tgz -d studio/src/main/assets/
+```
+
+It can't yet be rebuilt from this repository alone: `tools/build-void-extras.sh` starts from an older
+`rootfs-extra-aarch64.tgz` that is not in git. The archive holds, under `usr/` and `opt/`:
 
 - `usr/bin/box64` — box64 v0.4.4 (`git checkout v0.4.4`), generic ARMv8-A build (not `-DSD845`,
   which enables ARMv8.1 atomics), built against a Void glibc sysroot:
@@ -88,7 +101,19 @@ starts Roblox's installer. The home screen now separates **Set up Void Linux run
 Debug builds can invoke runtime-only setup from `DebugExecService`'s app-UID shell
 using `am start-foreground-service --user 0 -n player.studiodroid/.runtime.RuntimeService -a setup_runtime`.
 
-Debugging on a device: debug builds include `DebugExecService`, which runs `files/NAME` with
+## Releases
+
+The app looks for updates in this repository's GitHub releases, so attach the `.apk` to one. It offers
+a release when the version in its tag or title is higher than the installed one (`v0.3.5`), or when that
+version is the same or missing and the title or notes say `build N` with N above the installed
+`versionCode`. A final release also replaces a pre-release of the same version. Releases marked as
+pre-releases are offered only with **Include pre-releases** on. Sign every release with the same key,
+and publish `assembleRelease` output: a debug build lets anyone with USB debugging access read the app's
+data, including the Roblox sign-in.
+
+## Debugging on a device
+
+Debug builds include `DebugExecService`, which runs `files/NAME` with
 `/system/bin/sh` in the app's own SELinux domain (run-as uses `runas_app`, where Wine cannot map
 PE images executable):
 
