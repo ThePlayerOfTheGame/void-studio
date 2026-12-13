@@ -29,7 +29,7 @@ android {
         //noinspection ExpiredTargetSdkVersion
         targetSdkVersion 28
         versionCode 52
-        versionName "0.3.4-void-prerelease"
+        versionName "0.0.1"
     }
 
     buildFeatures.buildConfig true
