@@ -106,7 +106,7 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
 
     def test_home_and_plugins_tabs_are_enabled_in_play_client(self):
         self.assertIn('ribbonTabViews[i].setAlpha(playStarting && !playReady ? C_DISABLED : 1f);', OVERLAY)
-        body = OVERLAY[OVERLAY.index('private static void onRibbonTab'):][:1200]
+        body = OVERLAY[OVERLAY.index('private static void onRibbonTab'):][:1400]
         self.assertIn('if (playReady && chromeClient)', body)
         self.assertIn('playBarsShown = true;', body)
         self.assertIn('sendCommand(activity, "showui");', body)

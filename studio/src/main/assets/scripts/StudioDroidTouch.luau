@@ -1693,7 +1693,7 @@ local PARTS = {
 	{ "Block", "Part", function(p) p.Shape = Enum.PartType.Block end, "Part.png" },
 	{ "Sphere", "Part", function(p) p.Shape = Enum.PartType.Ball; p.Size = Vector3.new(2, 2, 2) end, "Sphere.png" },
 	{ "Wedge", "WedgePart", nil, "Wedge.png" },
-	{ "Corner Wedge", "CornerWedgePart", nil, "Wedge.png" },
+	{ "Corner Wedge", "CornerWedgePart", nil, nil },
 	{ "Cylinder", "Part", function(p) p.Shape = Enum.PartType.Cylinder; p.Size = Vector3.new(2, 2, 2) end, "Cylinder.png" },
 }
 for k, item in PARTS do
@@ -1701,8 +1701,8 @@ for k, item in PARTS do
 		ZIndex = 41, Parent = partMenu }, { corner(6), padding(0, 8), row(10) })
 	bg(b, "bg3")
 	local img = make("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromOffset(24, 24), ZIndex = 42, Parent = b,
-		Image = CLASSIC and (RIBBON .. "Insert/" .. item[4]) or iconUrl("view") })
-	if not CLASSIC then img.ImageColor3 = T.text2[1] end
+		Image = CLASSIC and item[4] and (RIBBON .. "Insert/" .. item[4]) or "" })
+	if not (CLASSIC and item[4]) then classIcon(img, item[2]) end
 	local l = text({ text = item[1], size = 15, color = "text", order = 2 })
 	l.ZIndex, l.Parent = 42, b
 	onTap(b, function()
@@ -2269,6 +2269,12 @@ function ribbonAct(name)
 	if name:sub(1, 5) == "snap " then snapCommand(name:sub(6)); return end
 	-- The phone's Back: an open menu closes; with none open, the selection is let go (as Escape-like as Android
 	-- expects). Before, Back brought up the keyboard over the 3D view.
+	if name == "dismissmenus" then
+		for _, m in touchMenus or {} do
+			if m and m.Visible then m.Visible = false end
+		end
+		return
+	end
 	if name == "back" then
 		local closed = false
 		for _, m in { partMenu, objectMenu, fileMenu, colorMenu, insertMenu, paletteMenu, table.unpack(lateMenus or {}) } do
@@ -2656,10 +2662,11 @@ function ribbonAct(name)
 		-- A second tap while it is still coming up (a slow phone) is not a close.
 		local openedAt = menu:GetAttribute("sdOpenedAt") or 0
 		if menu.Visible and os.clock() - openedAt < 0.6 then return end
-		-- As tall as the room under the bar allows (the grid scrolls), so fitMenu has nothing to shrink: it shrank
-		-- and re-centred it a frame after it was shown, so it first came up at the left edge at full size.
+		-- Minimum 340 logical height keeps one full 132-unit grid card row + label clear of the 42-unit Material
+		-- Manager footer (28 padding + 152 chrome = 180, leaving >= 160 for scroll); fitMenu scales it cleanly on
+		-- short landscape screens instead of slicing the card labels in half.
 		local room = root.AbsoluteSize.Y / math.max(scaler.Scale, 0.01) - topCover() - 12
-		menu.Size = UDim2.fromOffset(440, math.clamp(math.floor(room), 300, 560))
+		menu.Size = UDim2.fromOffset(440, math.clamp(math.floor(room), 340, 560))
 		showMenu(menu)   -- (flush under the bar and the document tabs, like the other ribbon dropdowns)
 		if menu.Visible then menu:SetAttribute("sdOpenedAt", os.clock()) end
 	end

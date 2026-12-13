@@ -153,6 +153,13 @@ public final class StudioMenu {
         rows.measure(View.MeasureSpec.makeMeasureSpec(dp(widthDp), View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
         int height = Math.min(rows.getMeasuredHeight(), Math.max(dp(160), room));
+        boolean overflows = rows.getMeasuredHeight() > height;
+        scroll.setVerticalScrollBarEnabled(overflows);
+        scroll.setVerticalFadingEdgeEnabled(overflows);
+        if (overflows) {
+            scroll.setFadingEdgeLength(dp(18));
+            scroll.setScrollbarFadingEnabled(false);
+        }
 
         window = new PopupWindow(scroll, dp(widthDp), height, true);
         window.setBackgroundDrawable(new ColorDrawable(0));   // outside taps close it

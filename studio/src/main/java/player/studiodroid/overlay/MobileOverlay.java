@@ -6076,6 +6076,7 @@ public final class MobileOverlay {
     /** A rail's toggle tapped: its panel shown in the pane (opened first if closed), or the pane folded if it was. */
     private static void railToggle(MainActivity activity, String panel) {
         if (playStarting && !playReady) return;
+        dismissMenus(activity);
         boolean left = railSide(panel) < 0;
         boolean shown = left ? inLeftPane(activity, panel) : inPane(activity, panel);
         if (shown) {
@@ -6119,7 +6120,7 @@ public final class MobileOverlay {
             for (String panel : testing ? new String[0] : LEFT_RAIL) {
                 boolean open = openPanels.contains(panel), front = inLeftPane(activity, panel);
                 col.addView(railItem(activity, studioIcon(activity, panel), null, panelTitle(panel), open, front, false,
-                        v -> railToggle(activity, panel), open ? () -> closePanelTab(activity, panel) : null));
+                        v -> railToggle(activity, panel), front ? () -> closePanelTab(activity, panel) : null));
             }
             if (!testing) col.addView(railSeparator(activity));
             for (int i = 0; i < TOOLS.length; i++) {
@@ -6148,7 +6149,7 @@ public final class MobileOverlay {
                 String peer = "explorer".equals(panel) ? "properties" : "explorer";
                 String more = !pairTab(panel) ? null : merged ? "Unmerge Explorer and Properties" : "Merge with " + panelTitle(peer);
                 View item = railItem(activity, studioIcon(activity, panel), null, panelTitle(panel), open, front, false,
-                        v -> railToggle(activity, panel), open ? () -> closePanelTab(activity, panel) : null,
+                        v -> railToggle(activity, panel), front ? () -> closePanelTab(activity, panel) : null,
                         more, more == null ? null : () -> setPaneMerged(activity, panel, !merged));
                 if (!joined || !pairTab(panel)) {
                     col.addView(item);
@@ -6370,12 +6371,13 @@ public final class MobileOverlay {
         cell.setBackground(new RippleDrawable(ColorStateList.valueOf(RIPPLE), fill, null));
         cell.setContentDescription(name + (front ? ", shown" : open ? "" : ", closed"));
         cell.setOnClickListener(tap);
-        if (close != null) cell.setOnLongClickListener(v -> {
+        if (close != null || more != null) cell.setOnLongClickListener(v -> {
             android.widget.PopupMenu menu = new android.widget.PopupMenu(activity, v);
-            menu.getMenu().add(0, 1, 0, "Close " + name);
+            if (close != null) menu.getMenu().add(0, 1, 0, "Close " + name);
             if (more != null) menu.getMenu().add(0, 2, 1, moreLabel);
             menu.setOnMenuItemClickListener(item -> {
-                if (item.getItemId() == 2) more.run(); else close.run();
+                if (item.getItemId() == 2 && more != null) more.run();
+                else if (close != null) close.run();
                 return true;
             });
             menu.show();
@@ -8963,13 +8965,21 @@ public final class MobileOverlay {
         }
     }
 
+    private static void dismissMenus(MainActivity activity) {
+        menuHintUntil = 0;
+        sendCommand(activity, "act:dismissmenus");
+    }
+
     /** The fold arrow: the ribbon (editing) or the side's tabs and tools (a test) away and back. */
     private static void onFold(MainActivity activity) {
         boolean tabReset = false;
         if (playReady || playStarting) {
             if (!chromeClient) {
                 toolsShown = !toolsShown;
-                if (!toolsShown) snapMode = false;
+                if (!toolsShown) {
+                    snapMode = false;
+                    dismissMenus(activity);
+                }
             } else {
                 playBarsShown = !playBarsShown;
                 if (playBarsShown) toolsShown = true;
@@ -8982,7 +8992,10 @@ public final class MobileOverlay {
             }
         } else {
             toolsShown = !toolsShown;
-            if (!toolsShown) snapMode = false;
+            if (!toolsShown) {
+                snapMode = false;
+                dismissMenus(activity);
+            }
         }
         updateChrome(activity);
         if ((playReady || playStarting) && chromeClient) {
@@ -9372,16 +9385,20 @@ public final class MobileOverlay {
             row.setOnClickListener(v -> {
                 pop.dismiss();
                 if (!tab.equals(ribbonTab) || !ribbonShown()) {
-                    if (!tab.equals(ribbonTab)) snapMode = false;
+                    boolean changed = !tab.equals(ribbonTab);
+                    if (changed) snapMode = false;
                     ribbonTab = tab;
                     if (playReady && chromeClient) {
                         toolsShown = true;
                         if (!playBarsShown) {
                             playBarsShown = true;
                             sendCommand(activity, "showui");
+                        } else if (changed) {
+                            dismissMenus(activity);
                         }
                     } else {
                         toolsShown = true;
+                        if (changed) dismissMenus(activity);
                     }
                     updateChrome(activity);
                     applyCrop(activity);
@@ -9407,6 +9424,8 @@ public final class MobileOverlay {
                 if (!playBarsShown) {
                     playBarsShown = true;
                     sendCommand(activity, "showui");
+                } else {
+                    dismissMenus(activity);
                 }
             } else {
                 playBarsShown = false;
@@ -9418,6 +9437,7 @@ public final class MobileOverlay {
             }
         } else {
             toolsShown = show;
+            dismissMenus(activity);
             if (!show || "plugins".equals(tab)) snapMode = false;
         }
         updateChrome(activity);
@@ -9877,6 +9897,7 @@ public final class MobileOverlay {
         View snap = barCell(activity, "snap", snapSummary(), false, v -> {
             if (playStarting && !playReady) return;   // (Server mode: its own snap)
             snapMode = true;
+            dismissMenus(activity);
             refreshChrome(activity);
         });
         snap.setContentDescription("Snap to grid");
