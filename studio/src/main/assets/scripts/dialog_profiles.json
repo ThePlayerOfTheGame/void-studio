@@ -9,6 +9,13 @@
       "crop": [0, 0, 0, 0]
     },
     {
+      "id": "color_picker",
+      "qclass": ["QColorDialog"],
+      "mode": "tab",
+      "tab_title": "Color",
+      "fill_room": true
+    },
+    {
       "id": "version_notes",
       "match": ["Save to Roblox with Notes", "Publish with Notes", "Version History"],
       "mode": "tab",

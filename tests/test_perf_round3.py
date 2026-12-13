@@ -183,6 +183,7 @@ class MainWaitTests(unittest.TestCase):
                    mock.patch.object(fill, 'STATE_EVENT', threading.Event()),
                    mock.patch.object(fill, 'MENU_WAIT', [0.0]),
                    mock.patch.object(fill, 'DIALOG_GONE', [0.0]),
+                   mock.patch.object(fill, 'WINDOW_SHOWN', [0.0]),
                    mock.patch.dict(fill.SETTINGS, {'moved': 0.0})]
         for p in patches:
             p.start()
@@ -217,6 +218,10 @@ class MainWaitTests(unittest.TestCase):
             fill.DIALOG_GONE[0] = time.monotonic()
             fill.MAIN_WAKE.set()
 
+        def shown():
+            fill.WINDOW_SHOWN[0] = time.monotonic()
+            fill.MAIN_WAKE.set()
+
         def mode():
             self.watch.counts[os.path.basename(fill.MODE)] = 1
             fill.MAIN_WAKE.set()
@@ -224,7 +229,7 @@ class MainWaitTests(unittest.TestCase):
         def back():
             self.watch.counts[os.path.basename(fill.AWAY)] = 1
             fill.MAIN_WAKE.set()
-        for wake in (command, state, settings, dialog, mode, back):
+        for wake in (command, state, settings, dialog, shown, mode, back):
             self.seen = {'mode': 0, 'away': 0}
             self.assertLess(self.wait(5, wake), 1.0, wake.__name__)
         self.assertFalse(fill.COMMAND_SEEN.is_set())   # taken

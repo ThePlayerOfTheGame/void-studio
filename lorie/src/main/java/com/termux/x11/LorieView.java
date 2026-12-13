@@ -897,6 +897,15 @@ public class LorieView extends SurfaceView implements InputStub {
         }
     }
 
+    @FastNative private native void setRendererLoupe(long ptr, int[] data, int radius);
+
+    /** A magnifier drawn over everything: {x, y, w, h, dstX, dstY, dstW, dstH} of the X screen as a region (view
+     *  pixels for dst), as a circle of RADIUS, each X pixel a sharp square (the screen colour picker); null: none. */
+    public void setLoupe(int[] data, int radius) {
+        if (mNativeContext != 0)
+            setRendererLoupe(mNativeContext, data != null && data.length >= 8 ? data : null, radius);
+    }
+
     @FastNative private native void setRendererDim(long ptr, int level);
 
     /** How bright the main picture is drawn, 0-255 (255: as it is). Regions are drawn over it at full brightness. */

@@ -1056,16 +1056,25 @@ run)
     # background: Studio starts now.)
     nice -n 10 find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs" -maxdepth 1 -type f -name '*.log' \
         -mtime +7 -delete >/dev/null 2>&1 &
-    rm -f /tmp/studio-droid-exit /tmp/studio-droid-command
+    rm -f /tmp/studio-droid-exit /tmp/studio-droid-exiting /tmp/studio-droid-command
     cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
     rc=$?
-    printf '%s\n' "$rc" > /tmp/studio-droid-exit
-    say "Studio exited ($rc)"
-    stop_offline_proxy
-    # Studio's helpers (WebView2, StudioMCP) can outlive it and keep the session (and the app's idea that
-    # Studio is running) alive forever: end them with it.
-    sleep 2
-    $WINESERVER -k 2>/dev/null
+    if [ -f /tmp/studio-droid-exiting ]; then
+        rm -f /tmp/studio-droid-exiting
+        rc=0
+        printf '%s\n' "$rc" > /tmp/studio-droid-exit
+        say "Studio exited cleanly (ended hung shutdown)"
+        stop_offline_proxy
+        $WINESERVER -k 2>/dev/null
+    else
+        printf '%s\n' "$rc" > /tmp/studio-droid-exit
+        say "Studio exited ($rc)"
+        stop_offline_proxy
+        # Studio's helpers (WebView2, StudioMCP) can outlive it and keep the session (and the app's idea that
+        # Studio is running) alive forever: end them with it.
+        sleep 2
+        $WINESERVER -k 2>/dev/null
+    fi
     if [ "$OFFLINE_MODE" = 1 ]; then
         # Restore real account credentials, cacert.pem, and StudioAppSettings.json immediately on exit
         # so switching back online never sees temporary offline state.
@@ -1114,9 +1123,10 @@ audio)
 close)
     # Close Studio like its close button (it asks about unsaved changes first). fill.py mirrors the
     # resulting save prompt, which nothing can read, only while this marker is fresh.
+    # Exit code 1 means studiowin found no Studio window (already closed or still starting).
     date +%s > /tmp/studio-droid-closing
     $WINE "$STUDIOWIN" close
-    exit 0
+    exit $?
     ;;
 stop)
     # Studio did not close when asked (its save prompt, which nobody sees from Home, or a hang): the whole Wine

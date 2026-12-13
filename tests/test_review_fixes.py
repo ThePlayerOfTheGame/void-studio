@@ -1,4 +1,5 @@
 import pathlib
+import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -150,7 +151,7 @@ class ChromeTests(unittest.TestCase):
         self.assertIn('int audience = !silent && hide_menus && manage_audience(m->hwnd);', pre_hook)
         post_hook = menu_c[post_start:menu_c.index('static int is_popup(', post_start)]
         self.assertIn('int silent = is_silent_settings(m->hwnd);', post_hook)
-        settheme = menu_c[menu_c.index('} else if (!strncmp(cmd, "settheme ", 9)) {'):menu_c.index('} else if (!strcmp(cmd, "betacancel")) {')]
+        settheme = menu_c[menu_c.index('} else if (!strncmp(cmd, "settheme ", 9)) {'):menu_c.index('emit("{}\\n");', menu_c.index('} else if (!strncmp(cmd, "settheme ", 9)) {'))]
         self.assertIn('int abort_only = !strcmp(want, "abort");', settheme)
         self.assertIn('PluginMenus.ask("settheme abort");', theme_java)
         self.assertIn('if (!studioResponded && !RuntimeService.studioRunning() && !RuntimeService.studioStarting())', theme_java)
@@ -160,7 +161,7 @@ class ChromeTests(unittest.TestCase):
         block = fill_src[fill_src.index('other = dialog_window(tree, main)'):fill_src.index('if dlg:\n                return')]
         read_idx = block.index('DIALOG.read(other, main.name)')
         dock_idx = block.index("info.get('qclass') == 'Qtitan::DockWindow'")
-        move_idx = block.index('display().move(other.id')
+        move_idx = block.index('move_dialog(other,')
         file_idx = block.index('file_window_opened(other)')
         self.assertLess(read_idx, dock_idx)
         self.assertLess(dock_idx, move_idx)
@@ -200,6 +201,20 @@ class ChromeTests(unittest.TestCase):
                 self.assertEqual(parsed['Color']['Surface']['A']['Color3'], ('rgb', 1, 2, 3))
             finally:
                 sys.path.remove(tmp)
+
+
+class AccountSwitchTests(unittest.TestCase):
+    def test_the_switch_waits_longer_than_the_service_takes_to_force_stop_studio(self):
+        java = ROOT / 'studio/src/main/java/player/studiodroid'
+        places = (java / 'places/PlacesActivity.java').read_text()
+        service = (java / 'runtime/RuntimeService.java').read_text()
+        wait = places[places.index('private void closeStudioAndWait'):]
+        wait_ms = int(re.search(r'currentTimeMillis\(\) \+ ([\d_]+);', wait)[1])
+        close = service[service.index('private void closeStudio(boolean immediate)'):]
+        patient = close[close.index('} else {'):close.index('} catch')]
+        stop = close[close.index('private void stopSession'):close.index('private void closePlace')]
+        seconds = sum(int(n) for n in re.findall(r'waitFor\((\d+),', patient + stop))
+        self.assertGreater(wait_ms, seconds * 1000)
 
 
 if __name__ == '__main__':

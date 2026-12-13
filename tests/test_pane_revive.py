@@ -28,6 +28,13 @@ class PaneReviveTests(unittest.TestCase):
         self.assertIn('h <= 100', revive)
         self.assertIn('handler.postDelayed(() -> nudgeWindow(current, cmd, h, names), 400);', revive)
 
+    def test_explorer_keeps_its_size_through_tab_restore(self):
+        sync = body('private static void syncPaneWindow(', 22000)
+        self.assertIn('if (paneHiddenForTab || restoringPane || tabOverPane()) return;', sync)
+        self.assertLess(sync.index('paneHiddenForTab'), sync.index('paneShapeKey'))
+        self.assertIn('else if (both && paneSettled.add(key))', sync)
+        self.assertIn('!paneSplitDragging, reviveCmd[0], reviveH[0], names)', sync)
+
     def test_right_pane_revives_what_it_brings_back(self):
         sync = body('private static void syncPaneWindow(', 22000)
         self.assertIn('reviveCmd[0] = "tool combine " + x + " " + y + " " + w + " ";', sync)

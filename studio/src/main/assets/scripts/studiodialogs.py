@@ -116,6 +116,9 @@ def scale_command(info, w, h, screen, room=None, profile=None):
     the dialog kept on it. PROFILE (from dialog_profiles.json) can override mode/fill_room/scale/font_px/width/height/room_scale."""
     if not info or not info.get('hwnd') or not screen or w <= 0:
         return None
+    if info.get('profile') == 'color_picker':
+        # Keep Qt's size hint. Enlarging just the gradient shrinks all other controls on screen.
+        return 'dialogscale %d 15 %d %d' % (info['hwnd'], screen[0], screen[1])
     if info.get('tab') == 'assistant':
         return None   # Luau draws it at a size of its own: Qt's resize and fonts do nothing to it (fill.py TEXT_BIG)
     sw, sh = screen
@@ -237,6 +240,11 @@ class DialogMirror:
                 scale = scale_command(info, w, h, screen, room, profile)
                 if scale and self.key == key:
                     done = self.menus.ask(scale)
+                    words = scale.split()
+                    if done and done.get('seen') and window in self.tabs and len(words) == 7:
+                        # Fitted once already: Studio gives some of its text its own style sheet back each time it shows
+                        # the window again (Beta Features' second opening read at 10 px). Fitted again, the same way.
+                        done = self.menus.ask('tabfit %s %s %s %s' % (words[1], words[2], words[5], words[6]))
                     if done and done.get('ok'):
                         self.scaled = key
                         info = ask(profile) or info

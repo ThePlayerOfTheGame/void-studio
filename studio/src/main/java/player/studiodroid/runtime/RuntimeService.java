@@ -177,9 +177,11 @@ public class RuntimeService extends Service {
                     // used to leave the loading cover up forever and never launch the requested place.
                     Process closer = Runtime.script(this, false, "studio.sh", "close")
                             .redirectOutput(Runtime.logFile(this, "close")).start();
-                    if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
+                    boolean noWindow = closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS) && closer.exitValue() == 1;
+                    if (closer.isAlive())
                         closer.destroyForcibly();
-                    if (running.waitFor(35, java.util.concurrent.TimeUnit.SECONDS)) {
+                    long waitSeconds = noWindow ? 3 : 35;
+                    if (running.waitFor(waitSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
                         Log.i(TAG, "closed the current Studio session before opening " + target);
                     } else {
                         Log.w(TAG, "Studio did not close cleanly; terminating the old session before opening " + target);
@@ -221,9 +223,10 @@ public class RuntimeService extends Service {
                 } else {
                     Process closer = Runtime.script(this, false, "studio.sh", "close")
                             .redirectOutput(Runtime.logFile(this, "close")).start();
-                    if (!closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS))
+                    boolean noWindow = closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS) && closer.exitValue() == 1;
+                    if (closer.isAlive())
                         closer.destroyForcibly();
-                    if (!running.waitFor(35, java.util.concurrent.TimeUnit.SECONDS))
+                    if (!running.waitFor(noWindow ? 3 : 35, java.util.concurrent.TimeUnit.SECONDS))
                         stopSession(running);
                 }
             } catch (IOException | InterruptedException e) {

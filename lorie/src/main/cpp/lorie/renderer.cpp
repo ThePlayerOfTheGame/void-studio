@@ -862,6 +862,14 @@ void Renderer::setRegionCornerRadius(int px) {
     withStateLock({ regionCornerRadius = px < 0 ? 0 : (px > 200 ? 200 : px); });
 }
 
+void Renderer::setLoupe(const int *data, int radius) {
+    withStateLock({
+        for (int j = 0; j < 8; j++)
+            loupe[j] = data ? data[j] : 0;
+        loupeRadius = radius < 0 ? 0 : radius;
+    });
+}
+
 void Renderer::setDim(int level) {
     withStateLock({ cropDim = level < 0 ? 0 : (level > 255 ? 255 : level); });
 }
@@ -1322,7 +1330,29 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
         }
         glDisable(GL_SCISSOR_TEST);
     }
-    if (regionCount > 0)
+    // The colour picker's loupe, over everything: Studio's pixels as squares (GL_NEAREST whatever the picture's
+    // filtering), so the one under its centre is the colour that will be picked.
+    bool loupeDrawn = false;
+    {
+        const int *g = loupe;
+        if (g[2] > 0 && g[3] > 0 && g[6] > 0 && g[7] > 0 && g[0] >= 0 && g[1] >= 0 &&
+            g[0] + g[2] <= desc->width && g[1] + g[3] <= desc->height) {
+            glViewport(g[4], surfaceH - g[5] - g[7], g[6], g[7]);
+            float u0 = (float) g[0] / (float) desc->width * xfactor, v0 = (float) g[1] / (float) desc->height;
+            float u1 = (float) (g[0] + g[2]) / (float) desc->width * xfactor, v1 = (float) (g[1] + g[3]) / (float) desc->height;
+            int radius = loupeRadius;
+            if (radius > g[6] / 2) radius = g[6] / 2;
+            if (radius > g[7] / 2) radius = g[7] / 2;
+            if (!drawRoundedRegion(u0, v0, u1, v1, LorieBuffer_isRgba(buffer), g[4], surfaceH - g[5] - g[7], g[6], g[7],
+                                   radius, GL_NEAREST)) {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                drawRegion(0, -1.f, -1.f, 1.f, 1.f, u0, v0, u1, v1, LorieBuffer_isRgba(buffer));
+            }
+            loupeDrawn = true;
+        }
+    }
+    if (regionCount > 0 || loupeDrawn)
         glViewport(renderViewportX, surfaceH - renderViewportY - renderViewportH, renderViewportW, renderViewportH);
     fence = eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
     glFlush();
@@ -1636,7 +1666,8 @@ void Renderer::drawRegion(GLuint id, float x0, float y0, float x1, float y1, flo
 
 // The whole viewport's texture, keeping only the rounded rectangle X, Y, W, H (window pixels, GL's
 // bottom-up rows) with corners of RADIUS. False when the shader is missing (caller falls back).
-bool Renderer::drawRoundedRegion(float u0, float v0, float u1, float v1, uint8_t flip, int x, int y, int w, int h, int radius) {
+bool Renderer::drawRoundedRegion(float u0, float v0, float u1, float v1, uint8_t flip, int x, int y, int w, int h, int radius,
+                                 int filter) {
     auto &rounded = roundedProgram[flip ? 1 : 0];
     if (!rounded.program)
         return false;
@@ -1650,8 +1681,8 @@ bool Renderer::drawRoundedRegion(float u0, float v0, float u1, float v1, uint8_t
     glUseProgram(rounded.program);
     glUniform4f(rounded.rect, (float) x, (float) y, (float) (x + w), (float) (y + h));
     glUniform1f(rounded.radius, (float) radius);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filtering);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filtering);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter >= 0 ? filter : filtering);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter >= 0 ? filter : filtering);
     glVertexAttribPointer(rounded.pos, 2, GL_FLOAT, GL_FALSE, 16, coords);
     glVertexAttribPointer(rounded.coords, 2, GL_FLOAT, GL_FALSE, 16, &coords[2]);
     glEnableVertexAttribArray(rounded.pos);

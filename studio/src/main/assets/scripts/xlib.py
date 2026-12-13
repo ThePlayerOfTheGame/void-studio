@@ -28,6 +28,7 @@ X.XFetchName.argtypes = [D, W, ctypes.POINTER(ctypes.c_char_p)]
 X.XLowerWindow.argtypes = [D, W]
 X.XRaiseWindow.argtypes = [D, W]
 X.XMoveWindow.argtypes = [D, W, I, I]
+X.XUnmapWindow.argtypes = [D, W]
 X.XInternAtom.argtypes = [D, ctypes.c_char_p, I]
 X.XInternAtom.restype = W
 X.XGetWindowProperty.argtypes = [D, W, W, ctypes.c_long, ctypes.c_long, I, W, ctypes.POINTER(W), ctypes.POINTER(I),
@@ -44,6 +45,20 @@ class Attributes(ctypes.Structure):
 
 
 X.XGetWindowAttributes.argtypes = [D, W, ctypes.POINTER(Attributes)]
+
+
+class MapEvent(ctypes.Structure):   # XMapEvent
+    _fields_ = [('type', I), ('serial', ctypes.c_ulong), ('send_event', I), ('display', D), ('event', W),
+                ('window', W), ('override_redirect', I)]
+
+
+class Event(ctypes.Union):   # XEvent, as long as its longest member
+    _fields_ = [('type', I), ('map', MapEvent), ('pad', ctypes.c_long * 24)]
+
+
+SUBSTRUCTURE_NOTIFY, MAP_NOTIFY = 1 << 19, 19
+X.XSelectInput.argtypes = [D, W, ctypes.c_long]
+X.XNextEvent.argtypes = [D, ctypes.POINTER(Event)]
 
 
 class Image(ctypes.Structure):
@@ -154,6 +169,16 @@ class Display:
         if self.d:
             X.XCloseDisplay(self.d)
             self.d = None
+
+    def window_shown(self):
+        """Blocks until a top-level window is shown (a popup, a menu or tooltip, aside): its id. For a connection of
+        its own: it asks for the root's events, which nothing else reads."""
+        X.XSelectInput(self.d, self.root, SUBSTRUCTURE_NOTIFY)
+        event = Event()
+        while True:
+            X.XNextEvent(self.d, ctypes.byref(event))
+            if event.type == MAP_NOTIFY and not event.map.override_redirect:
+                return event.map.window
 
     def size(self):
         r, x, y, w, h, b, depth = W(), I(), I(), U(), U(), U(), U()
@@ -435,6 +460,10 @@ class Display:
 
     def lower(self, win):
         X.XLowerWindow(self.d, win)
+        X.XFlush(self.d)
+
+    def unmap(self, win):
+        X.XUnmapWindow(self.d, win)
         X.XFlush(self.d)
 
     def raise_(self, win):

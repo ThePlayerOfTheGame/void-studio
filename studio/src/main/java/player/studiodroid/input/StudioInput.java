@@ -420,7 +420,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
 
     @Override public boolean onTouch(MainActivity activity, MotionEvent event) {
         // Studio's own dialog drawn over the place: its taps, and nothing else (as behind a modal dialog).
-        if (player.studiodroid.overlay.DialogTaps.active()) return player.studiodroid.overlay.DialogTaps.onTouch(activity, event);
+        boolean dialog = player.studiodroid.overlay.DialogTaps.active();
+        if (dialog && !player.studiodroid.overlay.MobileOverlay.colorFront())
+            return player.studiodroid.overlay.DialogTaps.onTouch(activity, event);
         if (carry) { carryTouch(activity, event); return true; }
         owner = new WeakReference<>(activity);
         LorieView view = activity.getLorieView();
@@ -465,6 +467,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) paneGesture = false;
             return true;
         }
+        if (dialog) return player.studiodroid.overlay.DialogTaps.onTouch(activity, event);
         if (action == MotionEvent.ACTION_DOWN) explorerActive = false;
         if (!enabled || crop == null) return false;
         if (action == MotionEvent.ACTION_CANCEL) { cancel(); return true; }

@@ -9,6 +9,7 @@ LOGS = os.path.expanduser(os.environ.get('WINEPREFIX', '/root/prefix')) + '/driv
 # layout: "signin X Y W H" in X pixels, else ''.
 SIGNIN = '/tmp/studio-droid-signin'
 STUDIO_START = '/tmp/studio-droid-studio-start'   # touched by studio.sh as it starts Studio
+EXIT_LOOP_MARKER = b'About to normally exit the main event loop.'
 
 
 def studio_log(path):
@@ -100,6 +101,10 @@ class StudioLog:
                     events.append(b'signinready')
             except OSError:
                 pass
+        # Studio closed its last window and exited Qt's main event loop. Under Wine/FEX it panics in RSL
+        # ~0.1 s later and hangs 35-55 s printing "past shutdown deadline" with no window.
+        if EXIT_LOOP_MARKER in data and studio_log(newest):
+            events.append(b'exiting')
         if fresh:
             # Recover layout/play readiness on helper restart, but never replay old file/place actions.
             keep = [e for e in events if e in (b'ui', b'ui0')][-1:]
@@ -109,5 +114,21 @@ class StudioLog:
             keep.extend(e for e in events if e in (b'playstarting', b'play', b'playend'))
             keep.extend(e for e in events if e in (b'signinready', b'signedin', b'signedout'))
             keep.extend([e for e in events if e.startswith(b'universe ')][-1:])
+            keep.extend([e for e in events if e == b'exiting'][-1:])
             events = keep
         return events
+
+    def exiting(self):
+        """Whether the current Studio's log has passed the main-event-loop exit line, without advancing
+        self.pos (called when no Studio window is visible so startup/reopen events are not dropped)."""
+        path = self.path or self.newest()
+        if not path or not studio_log(path):
+            return False
+        pos = self.pos if path == self.path else 0
+        try:
+            with open(path, 'rb') as f:
+                f.seek(pos)
+                data = f.read(262144)
+        except OSError:
+            return False
+        return EXIT_LOOP_MARKER in data

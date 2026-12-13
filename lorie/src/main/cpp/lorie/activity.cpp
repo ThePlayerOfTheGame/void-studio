@@ -555,6 +555,14 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                 if (!r || r->destroyed) return;
                 r->renderer.setRegionCornerRadius(px);
             }},
+            {"setRendererLoupe", "(J[II)V", (void *) +[](JNIEnv *env, __unused jobject thiz, jlong ptr, jintArray data, jint radius) {
+                auto* r = (LorieViewResources*) ptr;
+                if (!r || r->destroyed) return;
+                jsize n = data ? env->GetArrayLength(data) : 0;
+                jint *values = n >= 8 ? env->GetIntArrayElements(data, nullptr) : nullptr;
+                r->renderer.setLoupe((const int *) values, radius);
+                if (values) env->ReleaseIntArrayElements(data, values, JNI_ABORT);
+            }},
             {"setRendererDim", "(JI)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint level) {
                 auto* r = (LorieViewResources*) ptr;
                 if (!r || r->destroyed) return;

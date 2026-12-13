@@ -7,7 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -41,6 +41,61 @@ class MobileDisplayTests(unittest.TestCase):
         self.fit.step([main, view], target, size, main, page, True)
         self.now += 4
         return self.reports[-1]
+
+    def test_a_tab_left_while_its_window_loaded_is_filled_behind_and_stays_behind(self):
+        size, view = (1080, 2028), window(623, 679, x=0, y=249)
+        late = window(600, 800, x=40, y=60, name='Beta Features', depth=1, id=7)
+        late.cls = 'steam_app_default'
+        screen = MagicMock()
+        info = {'settings': True, 'hwnd': 100, 'rect': [0, 0, 600, 800]}
+        state = {'id': None, 'hwnd': None, 'asked': self.now - 8, 'asked_kind': 'Beta Features', 'claimed': None,
+                 'dropped': False, 'closing': None, 'lowered': None, 'before': frozenset(), 'away': True,
+                 'seen': (None, 0.0), 'shown': None, 'ready': 0.0}
+        with patch.dict(fill.SETTINGS, state), patch.object(fill.DIALOG, 'tabs', {}), \
+                patch.object(fill.DIALOG, 'read', return_value=info), \
+                patch.object(fill.DIALOG, 'reading', return_value=True), \
+                patch.object(fill.MENUS, 'ask', return_value={'ok': True, 'rect': [5600, 60, 600, 800]}), \
+                patch.object(fill, 'display', return_value=screen), \
+                patch.object(fill, 'dialog_room', return_value=(600, 800, 29)):
+            for _ in range(3):
+                main = window(*size, name='Place - Roblox Studio', depth=1, id=1)
+                self.fit.step([late, main, view], (810, 1521), size, main, 'place', True)
+                self.now += 1
+            self.assertEqual((fill.SETTINGS['id'], fill.SETTINGS['away']), (7, True))
+        screen.lower.assert_called_once_with(7)
+        self.assertTrue(self.reports)
+        self.assertEqual([r for r in self.reports if len(r) > 4], [])   # the dialog itself is never reported
+
+    def test_a_dialog_qt_put_off_the_screen_is_moved_through_windows(self):
+        # Studio's drop-down lists open from where Windows has the dialog, which a move of the X window alone left.
+        size, view = (2128, 1300), window(623, 679, x=0, y=249)
+        dialog = window(684, 1083, x=-7, y=140, name='Roblox Studio', depth=1, id=7)
+        dialog.cls = 'steam_app_default'
+        screen, asked = MagicMock(), []
+        screen.size.return_value = size
+        state = {'id': None, 'hwnd': None, 'asked': self.now - 1, 'asked_kind': 'studio', 'claimed': None,
+                 'dropped': False, 'closing': None, 'lowered': None, 'before': frozenset(), 'away': False,
+                 'seen': (None, 0.0), 'shown': None, 'ready': 0.0}
+
+        def ask(command, *args):
+            asked.append(command)
+            return {'ok': True}
+        for info in ({'settings': True, 'hwnd': 100, 'rect': [-7, 140, 684, 1083]},
+                     {'settings': True, 'rect': [-7, 140, 684, 1083]}):   # no HWND: the X window is all there is
+            asked.clear()
+            screen.reset_mock()
+            with patch.dict(fill.SETTINGS, state), patch.object(fill.DIALOG, 'tabs', {}), \
+                    patch.object(fill.DIALOG, 'read', return_value=info), \
+                    patch.object(fill.DIALOG, 'reading', return_value=False), \
+                    patch.object(fill.MENUS, 'ask', side_effect=ask), patch.object(fill, 'SIDE', 1408), \
+                    patch.object(fill, 'display', return_value=screen):
+                main = window(728, 1312, x=-4, y=-34, name='Place - Roblox Studio', depth=1, id=1)
+                self.fit.step([dialog, main, view], (648, 874), size, main, 'place', True)
+            if 'hwnd' in info:
+                self.assertIn('moveto 100 18 108', asked)
+                screen.move.assert_not_called()
+            else:
+                screen.move.assert_called_once_with(7, 18, 108)
 
     def test_fixed_surface_never_causes_unbounded_growth(self):
         size = (1080, 2028)
@@ -496,6 +551,62 @@ class StudioSettingsTabTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_settings_room_is_client_sized_and_reserves_wine_frame(self):
+        mode = 'mobile 680 530 1134 884 0 0 0 730 154'.split()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fill, 'TAB_ROOM', tmp + '/room'), \
+                patch.dict(fill.TOOL_WINDOW, mode=mode):
+            Path(fill.TAB_ROOM).write_text('1510 884 1134')
+            self.assertEqual(fill.dialog_room()[:2], (1510, 884))
+            Path(fill.TAB_ROOM).write_text('1510 884 999')
+            self.assertEqual(fill.dialog_room()[:2], (1134, 730))
+            mode[3], mode[8] = '1080', '1864'
+            w, h, _ = fill.dialog_room()
+            self.assertLessEqual(h + fill.DIALOG_TITLE, 1650 * .96)
+            self.assertAlmostEqual(w / h, 1080 / 1864, places=3)
+
+    def test_small_ribbon_change_refits_settings_but_not_native_color_tab(self):
+        with patch.dict(fill.SETTINGS, hwnd=7, assistant=False, kind='studio', raised=999,
+                        fit=(1200, 800, 24), fit_seen=(None, 0.0)), \
+                patch.object(fill, 'dialog_room', return_value=(1200, 750, 24)), \
+                patch.object(fill.MENUS, 'ask', return_value={'ok': True}) as ask:
+            fill.tab_fit_step()
+            ask.assert_not_called()
+            self.now += 1
+            fill.tab_fit_step()
+            ask.assert_called_once_with('tabfit 7 24 1200 750', 3)
+            fill.SETTINGS.update(kind='Color', fit=(500, 400, 12))
+            fill.tab_fit_step()
+            self.assertEqual(fill.SETTINGS['fit_seen'], (None, 0.0))
+
+    def test_a_sideways_tab_is_not_raised_over_its_own_drop_down(self):
+        raised = []
+        xd = types.SimpleNamespace(raise_=raised.append)
+        panel = window(340, 278, x=800, y=20, name='RobloxStudio', depth=1, id=11)
+        drop = window(309, 252, x=100, y=200, depth=1, id=12)
+        drop.popup = True
+        with patch.dict(fill.SETTINGS, hwnd=7, assistant=False, kind='studio', raised=0.0, fit=(1786, 884, 24)), \
+                patch.object(fill, 'dialog_room', return_value=(1786, 884, 24)), \
+                patch.object(fill, 'display', lambda: xd):
+            fill.tab_fit_step([drop, self.win, panel])   # its list over it, the panel already under
+            self.assertEqual(raised, [])
+            self.now += 3
+            fill.tab_fit_step([drop, panel, self.win])   # a panel over it: raised, the list kept on top
+            self.assertEqual(raised, [9, 12])
+
+    def test_color_dialog_uses_native_tab_even_with_localized_title(self):
+        profile = studiodialogs.match_profile('Farbe wählen', 'QColorDialog')
+        self.assertEqual(profile['tab_title'], 'Color')
+        info = dict(profile=profile['id'], hwnd=123)
+        self.assertEqual(studiodialogs.scale_command(info, 530, 437, (1728, 1650), (900, 1400, 20), profile),
+                         'dialogscale 123 15 1728 1650')
+
+    def test_screen_picker_button_tracks_native_dialog_position(self):
+        info = dict(profile='color_picker', window=9, rect=[110, 240, 530, 437],
+                    buttons=[dict(name='&Pick Screen Color', rect=[125, 456, 224, 25])])
+        self.assertEqual(fill.color_pick_button(info, fill.display()), [25, 256, 224, 25])
+        info['profile'] = 'different'
+        self.assertIsNone(fill.color_pick_button(info, fill.display()))
+
     def test_another_tab_puts_settings_behind_and_its_tab_brings_it_back(self):
         fill.settings_switch('settings away|tab:view')
         self.assertEqual(self.moves[-1], (9, fill.SETTINGS_AWAY_X, 40))   # off the screen, still open
@@ -685,6 +796,32 @@ class ScriptWindowTests(unittest.TestCase):
             self.assertFalse(fill.dialog_settled([main, flash], main))
             clock[0] += fill.DIALOG_BLACK_MAX_S
             self.assertTrue(fill.dialog_settled([main, flash], main))    # black for good: shown anyway
+
+    def test_select_color_is_shown_without_waiting_to_settle(self):
+        main = window(1288, 1026, x=-4, y=-34, name='Place - Roblox Studio', depth=1, id=1)
+        color = window(530, 496, x=147, y=223, name='Select Color', depth=1, id=7)
+        for w in (main, color):
+            w.cls = 'steam_proton'
+        with patch.object(fill, 'dialog_painted', lambda w: False), \
+                patch.dict(fill.SETTINGS, id=None, asked=0.0), patch.object(fill, 'DIALOG_SEEN', [None, 0.0, False]):
+            self.assertTrue(fill.dialog_settled([main, color], main))
+
+    def test_a_dialog_being_got_ready_is_looked_at_again_soon(self):
+        dialog = window(530, 496, id=7)
+        clock = [100.0]
+        with patch.object(fill.time, 'monotonic', lambda: clock[0]):
+            fit = fill.MobileFit()
+            self.assertFalse(fit.busy())
+            fit.await_dialog(dialog, True)
+            self.assertTrue(fit.busy())
+            clock[0] += fill.DIALOG_QUICK_S   # never readable: back to the usual looks, and stays so
+            fit.await_dialog(dialog, True)
+            self.assertFalse(fit.busy())
+            fit.await_dialog(dialog, False)   # shown, or gone: the same window opened again counts anew
+            fit.await_dialog(dialog, True)
+            self.assertTrue(fit.busy())
+            fit.await_dialog(dialog, False)
+            self.assertFalse(fit.busy())
 
     def test_panel_strip_surfaces_are_not_the_3d_view(self):
         view = window(632, 1037, x=18, y=371, name=None, depth=2, id=8)

@@ -816,6 +816,7 @@ public class PlacesActivity extends Activity {
                 try {
                     if (!new JSONObject(result).optBoolean("ok")) throw new JSONException("switch failed");
                 } catch (JSONException e) {
+                    Log.w(TAG, "account switch failed: " + (result.isEmpty() ? "no reply (Studio still running?)" : result));
                     switchingTo = 0;
                     hideSwitchingScreen();
                     Toast.makeText(this, "Couldn't switch accounts. Please try again.", Toast.LENGTH_LONG).show();
@@ -898,10 +899,13 @@ public class PlacesActivity extends Activity {
         new Thread(work, "accounts").start();
     }
 
+    /** Studio closed before the accounts are touched. After Close Place it can stay running with no window until it is
+     *  force-stopped, which RuntimeService does only 35 s or more after asking (77 s at worst): the wait here has to
+     *  outlast that. At 30 s, switching accounts just after closing a place failed with "Couldn't switch accounts". */
     private void closeStudioAndWait() {
         if (!RuntimeService.studioRunning()) return;
         startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_CLOSE));
-        long end = System.currentTimeMillis() + 30_000;
+        long end = System.currentTimeMillis() + 80_000;
         while (RuntimeService.studioRunning() && System.currentTimeMillis() < end) {
             try { Thread.sleep(300); } catch (InterruptedException e) { return; }
         }

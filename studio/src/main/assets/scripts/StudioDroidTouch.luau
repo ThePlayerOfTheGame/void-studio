@@ -1910,7 +1910,7 @@ function showColorTab(name)
 	end
 end
 for k, tab in { { "palette", "Palette" }, { "custom", "Custom" } } do
-	local b = make("TextButton", { AutoButtonColor = false, Text = tab[2], TextSize = 14.5, FontFace = Font.new(FONT, W.Regular),
+	local b = make("TextButton", { AutoButtonColor = false, Text = tab[2], TextSize = 18, FontFace = Font.new(FONT, W.Regular),
 		Size = UDim2.new(0.5, 0, 1, 0), LayoutOrder = k, BorderSizePixel = 0, ZIndex = 42, Parent = paletteTabs })
 	make("Frame", { Name = "Marker", BorderSizePixel = 0, BackgroundColor3 = T.cMarker[1], Size = UDim2.new(1, 0, 0, 2),
 		ZIndex = 43, Parent = b })
@@ -1919,7 +1919,7 @@ for k, tab in { { "palette", "Palette" }, { "custom", "Custom" } } do
 end
 
 -- Palette page
-local paletteName = text({ text = "Color", size = 14.5, color = "text2", frame = UDim2.new(1, 0, 0, 22) })
+local paletteName = text({ text = "Color", size = 18, color = "text2", frame = UDim2.new(1, 0, 0, 22) })
 paletteName.TextXAlignment, paletteName.ZIndex, paletteName.Parent = Enum.TextXAlignment.Center, 41, palettePage
 -- Studio's BrickColor picker, as it lays it out (Foundation's BrickColorPicker.lua, from the C++ one in
 -- RobloxCustomWidgets.cpp, read from Studio 0.746's ExtraContent): its 128 colours in its order on a diamond of
@@ -2100,10 +2100,10 @@ local fields = {}
 function fieldRow(order, label, keys)
 	local r = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 28), LayoutOrder = 10 + order, ZIndex = 41,
 		Parent = customPage }, { row(4, Enum.HorizontalAlignment.Center) })
-	local t = text({ text = label, size = 14, color = "text2", frame = UDim2.fromOffset(56, 28) })
+	local t = text({ text = label, size = 17, color = "text2", frame = UDim2.fromOffset(64, 28) })
 	t.ZIndex, t.Parent = 42, r
 	for k, key in keys do
-		local f = field({ text = "", size = 13.5, frame = UDim2.fromOffset(keys[2] and 82 or 254, 26), order = k })
+		local f = field({ text = "", size = 17, frame = UDim2.fromOffset(keys[2] and 78 or 242, 26), order = k })
 		f.ZIndex, f.Parent = 42, r
 		local pad = f:FindFirstChildWhichIsA("UIPadding")
 		if pad then pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 5), UDim.new(0, 3) end
@@ -2114,9 +2114,23 @@ fieldRow(1, "Hex", { "hex" })
 fieldRow(2, "RGB", { "r255", "g255", "b255" })
 fieldRow(3, "Color3", { "r1", "g1", "b1" })
 fieldRow(4, "HSV", { "h", "s", "v" })
-local apply = make("TextButton", { AutoButtonColor = false, Text = "Apply", TextSize = 15, FontFace = Font.new(FONT, W.Regular),
+local apply = make("TextButton", { AutoButtonColor = false, Text = "Apply", TextSize = 18, FontFace = Font.new(FONT, W.Regular),
 	TextColor3 = Color3.new(1, 1, 1), BackgroundColor3 = Color3.fromHex("00A2FF"), Size = UDim2.new(1, 0, 0, 32), LayoutOrder = 20,
 	ZIndex = 42, Parent = customPage }, { corner(2) })
+
+-- FitScale shrinks the whole dropdown in landscape. Keep labels readable
+-- within their existing rows, without changing the hex grid or its hit targets.
+make("UIScale", { Name = "FitScale", Parent = paletteMenu })
+on(paletteMenu.FitScale:GetPropertyChangedSignal("Scale"), function()
+	local k = math.max(paletteMenu.FitScale.Scale, 0.45)
+	local title = math.min(22, math.round(18 / k))
+	local body = math.min(21, math.round(17 / k))
+	for _, b in colorTabButtons do b.TextSize = title end
+	paletteName.TextSize, apply.TextSize = title, title
+	for _, child in customPage:GetDescendants() do
+		if child:IsA("TextBox") or child:IsA("TextLabel") then child.TextSize = body end
+	end
+end)
 
 function customColor() return Color3.fromHSV(hue, sat, val) end
 function drawCustom(except)

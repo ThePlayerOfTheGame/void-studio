@@ -58,6 +58,9 @@
  *                          page in Android's WebView): {"hwnd":H}, 0 when none; "close" closes it (the page closed)
  *   closewin HWND          that window of Studio's asked to close (WM_CLOSE, as its title bar's x): the app's tab x
  *                          for a settings window without a Close button (Assistant Settings) {"ok":b}
+ *   setcolor HWND R G B    the Select Color dialog (QColorDialog) at HWND given that colour, as its own screen picker
+ *                          would set it: the app's picker (ColorPicker.java) stands in for Qt's, which needs a mouse
+ *                          {"ok":b}
  *   hide 0|1               mobile mode: menus move off screen as soon as Studio shows them (the app shows
  *                          them), so Studio's own never appears over the 3D view; 0 in desktop mode
  * Items: {"name":..,"rect":[x,y,w,h],"enabled":b[,"checked":b][,"submenu":true][,"icon":KEY]} or
@@ -142,8 +145,6 @@ static ActionMenuFn qt_widget_action_default;             /* QWidgetAction::defa
 static ActionsFn qt_widget_action_created;                /* QWidgetAction::createdWidgets() const -> QList<QWidget *> */
 static ActionTextFn qt_button_text, qt_label_text;        /* QAbstractButton::text(), QLabel::text() */
 static ActionBoolFn qt_button_checkable, qt_button_checked, qt_widget_enabled;
-static void (*qt_button_click)(void *);                   /* QAbstractButton::click() */
-static void *(*qt_table_cell_widget)(const void *, int, int); /* QTableWidget::cellWidget(int, int) const */
 /* QMenu::aboutToShow(), the signal: Studio fills its Plugins menu (and each toolbar's) only from it, when the menu
    opens. Emitted here, the menu is filled without being shown. */
 typedef void (*MenuSignalFn)(void *);
@@ -317,9 +318,9 @@ static void emit(const char *fmt, ...)
     if (n > 0) outlen = outlen + (size_t)n < sizeof out ? outlen + (size_t)n : sizeof out - 1;
 }
 
-static void emit_utf16(const unsigned short *s)
+/* S as JSON string contents (no quotes), "&" left out (Qt's mnemonic marker). */
+static void emit_utf16_body(const unsigned short *s)
 {
-    emit("\"");
     for (; s && *s; s++) {
         unsigned c = *s;
         if (c >= 0xd800 && c <= 0xdbff && s[1] >= 0xdc00 && s[1] <= 0xdfff) {
@@ -335,6 +336,12 @@ static void emit_utf16(const unsigned short *s)
         else if (c < 0x10000) emit("%c%c%c", 0xe0 | c >> 12, 0x80 | (c >> 6 & 63), 0x80 | (c & 63));
         else emit("%c%c%c%c", 0xf0 | c >> 18, 0x80 | (c >> 12 & 63), 0x80 | (c >> 6 & 63), 0x80 | (c & 63));
     }
+}
+
+static void emit_utf16(const unsigned short *s)
+{
+    emit("\"");
+    emit_utf16_body(s);
     emit("\"");
 }
 
@@ -459,6 +466,157 @@ static int plugin_active(const unsigned short *toolbar, const unsigned short *bu
                 ? qt_action_checked(plugin_actions[i]) != 0 : -1;
     }
     return -1;
+}
+
+/* Newer Studio has no Plugins menu: no Qt menu bar at all (its File menu is a built-in plugin's), so "pluginsmenu" found
+   nothing and the app's Plugins tab said "No plugins" (emulator and POCO, 2026-12-12). The toolbars are read from their
+   buttons' own actions instead, named "<plugin>_<toolbar>_<button>": the plugin "cloud_ID" or "user_FILE" (a file
+   name can hold "_": up to its extension then). A name with no toolbar part is a plugin's menu action
+   (CreatePluginAction), not a button. TOOLBAR gets the toolbar's span of NAME. */
+static int same_prefix(const unsigned short *s, const char *prefix)
+{
+    for (; *prefix; s++, prefix++)
+        if (!s || *s != (unsigned char)*prefix) return 0;
+    return 1;
+}
+
+static int toolbar_of(const unsigned short *name, int *from, int *to)
+{
+    int len = 0;
+    while (name && name[len]) len++;
+    int start = -1;
+    static const char *const exts[] = {".lua_", ".luau_", ".rbxm_", ".rbxmx_"};
+    if (len > 6 && same_prefix(name, "cloud_")) {
+        int i = 6;
+        while (i < len && name[i] >= '0' && name[i] <= '9') i++;
+        if (i > 6 && i < len && name[i] == '_') start = i + 1;
+    } else if (len > 5 && same_prefix(name, "user_")) {
+        for (int k = 5; k < len && start < 0; k++)
+            for (unsigned e = 0; e < sizeof exts / sizeof *exts && start < 0; e++)
+                if (same_prefix(name + k, exts[e])) start = k + (int)strlen(exts[e]);
+        if (start < 0) {
+            int i = 5;
+            while (i < len && name[i] != '_') i++;
+            if (i < len) start = i + 1;
+        }
+    }
+    if (start < 0) return 0;
+    int i = start;
+    while (i < len && name[i] != '_') i++;
+    if (i >= len || i == start) return 0;
+    *from = start;
+    *to = i;
+    return 1;
+}
+
+/* NAME as UTF-8, "&" left out as emit_utf16 leaves it out (the app sends back what it was given). */
+static int utf8_name(const unsigned short *s, char *out, int size)
+{
+    int n = 0;
+    for (; s && *s && n < size - 5; s++) {
+        unsigned c = *s;
+        if (c >= 0xd800 && c <= 0xdbff && s[1] >= 0xdc00 && s[1] <= 0xdfff) {
+            c = 0x10000 + ((c - 0xd800) << 10) + (s[1] - 0xdc00);
+            s++;
+        }
+        if (c == '&') continue;
+        if (c < 0x20) c = '?';   /* (a path is sent back on one line: Moon Animator's names hold newlines) */
+        if (c < 0x80) out[n++] = (char)c;
+        else if (c < 0x800) { out[n++] = (char)(0xc0 | c >> 6); out[n++] = (char)(0x80 | (c & 63)); }
+        else if (c < 0x10000) { out[n++] = (char)(0xe0 | c >> 12); out[n++] = (char)(0x80 | (c >> 6 & 63)); out[n++] = (char)(0x80 | (c & 63)); }
+        else { out[n++] = (char)(0xf0 | c >> 18); out[n++] = (char)(0x80 | (c >> 12 & 63)); out[n++] = (char)(0x80 | (c >> 6 & 63)); out[n++] = (char)(0x80 | (c & 63)); }
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* "pluginsmenu" without a Plugins menu: each toolbar a submenu of its buttons, then Manage Plugins and Plugins Folder
+   (the app's own: a panel tab and its file list), in the menu's shape. A button's path is "=" and its action's name,
+   for "pluginpress". */
+static void emit_plugin_toolbars(void)
+{
+    collect_plugin_actions();
+    static char done[512];
+    memset(done, 0, sizeof done);
+    int bars = 0;
+    emit("{\"items\":[");
+    for (int i = 0; i < nplugin_actions; i++) {
+        if (done[i]) continue;
+        done[i] = 1;
+        void *name = NULL;
+        qt_object_name(plugin_actions[i], &name);
+        const unsigned short *s = qt_utf16(&name);
+        int from = 0, to = 0;
+        if (!toolbar_of(s, &from, &to)) {
+            qt_string_dtor(&name);
+            continue;
+        }
+        unsigned short bar[128];
+        int bn = to - from < 127 ? to - from : 127;
+        memcpy(bar, s + from, bn * sizeof *bar);
+        bar[bn] = 0;
+        qt_string_dtor(&name);
+        emit("%s{\"name\":", bars ? "," : "");
+        emit_utf16(bar);
+        emit(",\"path\":\"t%d\",\"enabled\":true,\"submenu\":true,\"items\":[", bars++);
+        int shown = 0;
+        for (int j = i; j < nplugin_actions; j++) {
+            void *a = plugin_actions[j], *other = NULL;
+            qt_object_name(a, &other);
+            const unsigned short *o = qt_utf16(&other);
+            int f = 0, t = 0;
+            int same = (j == i || !done[j]) && toolbar_of(o, &f, &t) && t - f == bn
+                && !memcmp(o + f, bar, bn * sizeof *bar);
+            if (same && (!qt_action_visible || qt_action_visible(a))) {
+                done[j] = 1;
+                void *text = NULL;
+                qt_action_text(a, &text);
+                unsigned short label[256];
+                int ln = 0;
+                /* One line (Moon Animator's "Moon\nAnimator\n------------"), no padding or rule at its end. */
+                for (const unsigned short *c = qt_utf16(&text); c && *c && ln < 255; c++)
+                    if (*c >= 0x20) label[ln++] = *c;
+                    else if (ln && label[ln - 1] != ' ') label[ln++] = ' ';
+                while (ln > 0 && (label[ln - 1] == ' ' || label[ln - 1] == '-')) ln--;
+                label[ln] = 0;
+                qt_string_dtor(&text);
+                emit("%s{\"name\":", shown++ ? "," : "");
+                emit_utf16(ln ? label : bar);   /* an icon-only button goes by its toolbar's name */
+                char path[512];
+                utf8_name(o, path, sizeof path);
+                emit(",\"path\":\"=");
+                for (const char *c = path; *c; c++) emit(*c == '"' || *c == '\\' ? "\\%c" : "%c", *c);
+                emit("\",\"enabled\":%s", qt_action_enabled && !qt_action_enabled(a) ? "false" : "true");
+                if (qt_action_checkable && qt_action_checked && qt_action_checkable(a))
+                    emit(",\"checked\":%s", qt_action_checked(a) ? "true" : "false");
+                emit_action_icon(a);
+                emit("}");
+            } else if (same) {
+                done[j] = 1;
+            }
+            qt_string_dtor(&other);
+        }
+        emit("]}");
+    }
+    emit("%s{\"name\":\"Manage Plugins\",\"path\":\"\",\"enabled\":true}", bars ? "," : "");
+    emit(",{\"name\":\"Plugins Folder\",\"path\":\"\",\"enabled\":true}]}\n");
+}
+
+/* "pluginpress =NAME": the plugin action of that name (emit_plugin_toolbars' path) triggered. */
+static int press_plugin_named(const char *want)
+{
+    collect_plugin_actions();
+    void *found = NULL;
+    char got[512];
+    for (int i = 0; i < nplugin_actions && !found; i++) {
+        void *name = NULL;
+        qt_object_name(plugin_actions[i], &name);
+        utf8_name(qt_utf16(&name), got, sizeof got);
+        if (!strcmp(got, want)) found = plugin_actions[i];
+        qt_string_dtor(&name);
+    }
+    if (found && qt_action_trigger) qt_action_trigger(found);
+    return found && qt_action_trigger;
 }
 
 /* MENU's actions as JSON items; PARENT the index of MENU's own action in the Plugins menu (-1: it is that), TOOLBAR its
@@ -848,9 +1006,13 @@ static BOOL CALLBACK collect(HWND hwnd, LPARAM unused)
     long area = (long)(r.right - r.left) * (r.bottom - r.top);
     /* Studio's own window by its title first: with the phone on its side a window shown as a tab (Beta Features) is
        larger than Studio's, and taken for it nothing could read or fit that window any more. */
+    /* A place's title before the start page's, and never a window with an owner: Studio Settings is titled just
+       "Roblox Studio" too, and made the size of the app's whole tab on a phone on its side it was larger than Studio's
+       window and taken for it (its reads skipped as the main window's, the tab left empty, 2026-12-12). */
     WCHAR title[260] = {0};
     GetWindowTextW(hwnd, title, 260);
-    int named = wcsstr(title, L" - Roblox Studio") != NULL || !wcscmp(title, L"Roblox Studio");
+    int named = wcsstr(title, L" - Roblox Studio") != NULL ? 2
+              : !wcscmp(title, L"Roblox Studio") && !GetWindow(hwnd, GW_OWNER) ? 1 : 0;
     if (named > main_named || (named == main_named && area > main_area)) { main_area = area; main_named = named; main_window = hwnd; }
     if (nwindows < 64) windows[nwindows++] = hwnd;
     return TRUE;
@@ -2155,10 +2317,56 @@ static void fonts_everywhere(void *dialog, int px)
         sheet_font_sizes(old, sizeof old, px);
         snprintf(css, sizeof css, strchr(old, '{') ? "%s" SHEET_MARK "\n* { font-size: %dpx; }\n"
                                                    : "* { %s }" SHEET_MARK "\n* { font-size: %dpx; }\n", old, px);
+        /* Studio's on/off switch ("Auto-Enable Upcoming Features") is a 40 x 24 button with a picture stretched over
+           it. dialog_sheet's QPushButton rule made it twice as tall and no wider: a narrow oval. Its own sheet outranks
+           that one: the switch keeps its shape, larger by as much as the text is (Studio's is 12 px). */
+        if (strstr(old, "/Toggle/toggle_")) {
+            size_t at = strlen(css);
+            snprintf(css + at, sizeof css - at,
+                     "QPushButton { min-width: %dpx; max-width: %dpx; min-height: %dpx; max-height: %dpx; padding: 0; }\n",
+                     px * 40 / 12, px * 40 / 12, px * 2, px * 2);
+        }
+        /* Beta Features' row ticks are Studio's: 14 px in from the left of a 33 px cell, room for its own small box,
+           not the phone's (its right half was cut off). Centred in the cell instead, and no wider than it. */
+        if (strstr(old, "* {margin-left: 14px;}")) {
+            size_t at = strlen(css);
+            int box = px < 31 ? px : 31;
+            snprintf(css + at, sizeof css - at,
+                     "QCheckBox { margin-left: %dpx; }\nQCheckBox::indicator { width: %dpx; height: %dpx; }\n",
+                     (33 - box) / 2, box, box);
+        }
         void *sheet = NULL;
         qt_from_utf8(&sheet, css, -1);
         qt_set_style_sheet(o, &sheet);
         qt_string_dtor(&sheet);
+    }
+    list_release(list);
+}
+
+/* Boundaries between QColorDialog's native controls, relative to the client.
+   Android displays the same pixels in rows or columns and maps taps back. */
+static void emit_color_layout(void *dialog)
+{
+    if (!qt_frame_geometry || !qt_find_children || !qt_widget_meta || !qt_from_utf8 || !qt_class_name) return;
+    void *name = NULL;
+    qt_from_utf8(&name, "", 0);
+    struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
+    qt_find_children(dialog, &name, qt_widget_meta, &list, 1);
+    qt_string_dtor(&name);
+    for (int k = list->begin; k < list->end; k++) {
+        void *widget = list->array[k];
+        const void *meta = ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget);
+        if (!meta || strcmp(qt_class_name(meta), "QColorPicker")) continue;
+        int rect[4];
+        qt_frame_geometry(widget, rect);
+        int left = rect[0], bottom = rect[3] + 1;
+        for (void *p = qt_parent(widget); p && p != dialog; p = qt_parent(p)) {
+            qt_frame_geometry(p, rect);
+            left += rect[0];
+            bottom += rect[1];
+        }
+        emit(",\"picker\":[%d,%d]", left, bottom);
+        break;
     }
     list_release(list);
 }
@@ -2198,86 +2406,6 @@ static void settings_layout(void *dialog, int px, int w, int h)
     void *header = qt_tree_header ? qt_tree_header(tree) : NULL;
     if (header && qt_section_mode) qt_section_mode(header, 0, 0 /* QHeaderView::Interactive */);
     if (qt_set_column_width) qt_set_column_width(tree, 0, wide ? w * 3 / 8 : w / 2);
-}
-
-/* ---- Native Android Beta Features tab bridge ("betalist", "betasave", "betacancel").
-   Reads Studio's live BetaFeaturesDialog (QTableWidget + Auto-Enable toggle + Save/Cancel buttons) so Void Studio
-   can show a clean, searchable, native Android Beta Features tab with zero clipping, then apply changes and click
-   Studio's own Save/Cancel buttons. */
-typedef struct { HWND hwnd; void *dialog; } BetaFound;
-static BOOL CALLBACK beta_enum_cb(HWND h, LPARAM lp)
-{
-    BetaFound *out_f = (BetaFound *)lp;
-    if (h == main_window || !IsWindow(h)) return TRUE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
-    if (pid != GetCurrentProcessId()) return TRUE;
-    void *w = qt_find ? qt_find((uintptr_t)h) : NULL;
-    if (!w || !qt_class_name) return TRUE;
-    const void *meta = ((const void *(*)(const void *))((*(void ***)w)[0]))(w);
-    if (meta && !strcmp(qt_class_name(meta), "BetaFeaturesDialog")) {
-        out_f->hwnd = h;
-        out_f->dialog = w;
-        return FALSE;
-    }
-    return TRUE;
-}
-
-typedef struct { void *table, *auto_btn, *save_btn, *cancel_btn; } BetaParts;
-static BetaParts beta_find_parts(void *dialog)
-{
-    BetaParts p = {0};
-    if (!dialog || !qt_find_children || !qt_widget_meta || !qt_class_name || !qt_from_utf8) return p;
-    void *name = NULL;
-    qt_from_utf8(&name, "", 0);
-    struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
-    qt_find_children(dialog, &name, qt_widget_meta, &list, 1);
-    qt_string_dtor(&name);
-    for (int k = list->begin; k < list->end; k++) {
-        void *o = list->array[k];
-        const void *meta = ((const void *(*)(const void *))((*(void ***)o)[0]))(o);
-        const char *c = meta ? qt_class_name(meta) : "";
-        if (!strcmp(c, "QTableWidget") && !p.table) {
-            p.table = o;
-        } else if (!strcmp(c, "QPushButton") && qt_button_text) {
-            void *t = NULL;
-            qt_button_text(o, &t);
-            const unsigned short *u = qt_utf16(&t);
-            char txt[64] = "";
-            if (u && *u) WideCharToMultiByte(CP_UTF8, 0, (const WCHAR *)u, -1, txt, sizeof txt, NULL, NULL);
-            qt_string_dtor(&t);
-            if (!strcmp(txt, "Save") || !strcmp(txt, "&Save")) p.save_btn = o;
-            else if (!strcmp(txt, "Cancel") || !strcmp(txt, "&Cancel")) p.cancel_btn = o;
-            else if (!txt[0] && !p.table && !p.auto_btn && qt_button_checkable && qt_button_checkable(o)) p.auto_btn = o;
-        }
-    }
-    list_release(list);
-    return p;
-}
-
-static void *beta_cell_child(void *cell, int want_cb)
-{
-    if (!cell || !qt_class_name) return NULL;
-    const void *meta = ((const void *(*)(const void *))((*(void ***)cell)[0]))(cell);
-    const char *c = meta ? qt_class_name(meta) : "";
-    if (want_cb && !strcmp(c, "QCheckBox")) return cell;
-    if (!want_cb && (!strcmp(c, "QLabel") || !strcmp(c, "ClickableLabel"))) return cell;
-    if (!qt_find_children || !qt_widget_meta || !qt_from_utf8) return NULL;
-    void *name = NULL;
-    qt_from_utf8(&name, "", 0);
-    struct { int ref, alloc, begin, end; void *array[1]; } *list = (void *)qt_list_null;
-    qt_find_children(cell, &name, qt_widget_meta, &list, 1);
-    qt_string_dtor(&name);
-    void *found = NULL;
-    for (int k = list->begin; k < list->end && !found; k++) {
-        void *o = list->array[k];
-        const void *om = ((const void *(*)(const void *))((*(void ***)o)[0]))(o);
-        const char *oc = om ? qt_class_name(om) : "";
-        if (want_cb && !strcmp(oc, "QCheckBox")) found = o;
-        else if (!want_cb && (!strcmp(oc, "QLabel") || !strcmp(oc, "ClickableLabel"))) found = o;
-    }
-    list_release(list);
-    return found;
 }
 
 /* Runs on Studio's UI thread. */
@@ -3670,8 +3798,16 @@ static void run(const char *cmd)
         /* pluginsmenu: Studio's Plugins menu and each toolbar's buttons, from the menus' actions (never opened):
            {"items":[{name, enabled, checked?, icon?, path, submenu?, items?}]}, path "I" or "I/J".
            pluginpress PATH: that action triggered, as a click on it would. */
+        if (cmd[6] == 'p' && cmd[12] == '=') {
+            emit("{\"ok\":%s}\n", press_plugin_named(cmd + 13) ? "true" : "false");
+            return;
+        }
         void *plugins = plugins_menu();
         if (plugins && qt_menu_about_to_show) qt_menu_about_to_show(plugins);
+        if (!plugins && cmd[6] != 'p' && qt_object_name && qt_action_text && qt_utf16) {
+            emit_plugin_toolbars();   /* no Plugins menu in this Studio: from the buttons' own actions */
+            return;
+        }
         if (!plugins || !qt_widget_actions || !qt_action_text || !qt_action_menu) {
             emit("{\"items\":null}\n");
             return;
@@ -3824,16 +3960,25 @@ static void run(const char *cmd)
         /* Studio's popups up now other than menus (Explorer's Insert Object list, from its "+"; put in its panel,
            studio_widget_move): {"popups":[[x,y,w,h]]}. The app shows them with the panel. */
         emit("{\"popups\":[");
-        int shown = 0;
+        int shown = 0, brick = 0;
         for (int i = 0; i < nwindows; i++) {
             HWND h = windows[i];
             RECT r;
             if (h == popup_hwnd || !IsWindowVisible(h) || !is_popup(h) || !GetWindowRect(h, &r) || r.left <= OFF_SCREEN / 2
                     || r.right - r.left < 40 || r.bottom - r.top < 40)
                 continue;
+            /* The Properties BrickColor popup extends outside its panel. Let the touch
+               plugin open its existing palette instead. Leave other popups alone. */
+            void *widget = qt_find ? qt_find((uintptr_t)h) : NULL;
+            const void *meta = widget ? ((const void *(*)(const void *))((*(void ***)widget)[0]))(widget) : NULL;
+            if (meta && qt_class_name && qt_hide && !strcmp(qt_class_name(meta), "ColorPickerPopup")) {
+                qt_hide(widget);
+                brick = 1;
+                continue;
+            }
             emit("%s[%ld,%ld,%ld,%ld]", shown++ ? "," : "", r.left, r.top, r.right - r.left, r.bottom - r.top);
         }
-        emit("],\"texttaps\":%d}\n", text_taps);
+        emit("],\"texttaps\":%d,\"brickcolor\":%d}\n", text_taps, brick);
     } else if (!strcmp(cmd, "floaters")) {
         /* Panels shown in windows of their own other than the app's (Explorer, Properties, Output: "tool"): what
            a built-in plugin opened (Plugins > Manage Plugins), which the touch plugin does not report. */
@@ -4070,6 +4215,7 @@ static void run(const char *cmd)
             void *dw = qt_find ? qt_find((uintptr_t)best) : NULL;
             const void *dm = dw ? ((const void *(*)(const void *))((*(void ***)dw)[0]))(dw) : NULL;
             if (dm && qt_class_name) emit(",\"qclass\":\"%s\"", qt_class_name(dm));
+            if (dm && qt_class_name && !strcmp(qt_class_name(dm), "QColorDialog")) emit_color_layout(dw);
         }
         RECT c;
         POINT origin = {0, 0};
@@ -4323,6 +4469,11 @@ static void run(const char *cmd)
         void *widget = win && win != main_window && IsWindow(win) && qt_find ? qt_find((uintptr_t)win) : NULL;
         if (widget && px >= 8 && px <= 96 && w > 100 && h > 100 && qt_set_style_sheet && qt_from_utf8 && qt_widget_resize) {
             int size[2] = {w, h};
+            /* A drop-down list left open through the turn stayed where its field had been, off what the app shows,
+               for half a minute: closed with the lay-out. */
+            if (!windows_fresh) find_windows();
+            for (int i = 0; i < nwindows; i++)
+                if (windows[i] != win && is_popup(windows[i])) PostMessageW(windows[i], WM_CLOSE, 0, 0);
             dialog_sheet(widget, px);
             qt_widget_resize(widget, size);
             settings_layout(widget, px, w, h);
@@ -4332,6 +4483,12 @@ static void run(const char *cmd)
         RECT r = {0};
         if (win && IsWindow(win)) GetWindowRect(win, &r);
         emit("{\"ok\":%s,\"rect\":[%ld,%ld,%ld,%ld]}\n", ok ? "true" : "false", r.left, r.top, r.right - r.left, r.bottom - r.top);
+    } else if (!strncmp(cmd, "shown ", 6)) {
+        /* shown HWND: whether Windows has that window on show (fill.py: a tab's window Studio closed, which X still
+           shows). */
+        unsigned long long id = 0;
+        HWND h = sscanf(cmd + 6, "%llu", &id) == 1 ? (HWND)(uintptr_t)id : NULL;
+        emit("{\"shown\":%s}\n", h && IsWindow(h) && IsWindowVisible(h) ? "true" : "false");
     } else if (!strncmp(cmd, "modeless ", 9)) {
         /* modeless HWND: a window the File menu opened, kept as a tab of the app's (fill.py): no longer modal, as Studio
            Settings above, so the user can go to the place or a panel and back with it open. Each time it is shown. */
@@ -4396,6 +4553,30 @@ static void run(const char *cmd)
         if (w && IsWindow(w)) GetWindowThreadProcessId(w, &pid);
         int ok = pid == GetCurrentProcessId() && w != main_window && PostMessageW(w, WM_CLOSE, 0, 0);
         emit("{\"ok\":%s}\n", ok ? "true" : "false");
+    } else if (!strncmp(cmd, "setcolor ", 9)) {
+        /* setcolor HWND R G B: QColorDialog::setCurrentColor, on Studio's UI thread (run() is): the dialog's fields,
+           swatch and colour plane follow, as after its own Pick Screen Color. QColor built as Qt 5 lays it out (Rgb
+           spec, 16-bit channels), so no QtGui constructor is needed. */
+        unsigned long long id = 0;
+        int r = 0, g = 0, b = 0, ok = 0;
+        static void (*set_color)(void *, const void *);
+        if (!set_color)
+            set_color = (void (*)(void *, const void *))(void *)GetProcAddress(GetModuleHandleW(L"Qt5Widgets.dll"),
+                "?setCurrentColor@QColorDialog@@QEAAXAEBVQColor@@@Z");
+        if (sscanf(cmd + 9, "%llu %d %d %d", &id, &r, &g, &b) == 4 && set_color && qt_find
+                && r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255) {
+            void *w = qt_find((uintptr_t)id);
+            void *(*cast)(void *, const char *) = w ? (void *(*)(void *, const char *))((*(void ***)w)[1]) : NULL;
+            void *dialog = cast ? cast(w, "QColorDialog") : NULL;
+            if (dialog) {
+                struct { int spec; unsigned short alpha, red, green, blue, pad; } color =
+                    {1 /* QColor::Rgb */, 0xffff, (unsigned short)(r * 0x101), (unsigned short)(g * 0x101),
+                     (unsigned short)(b * 0x101), 0};
+                set_color(dialog, &color);
+                ok = 1;
+            }
+        }
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
     } else if (!strncmp(cmd, "moveto ", 7)) {
         /* moveto HWND X Y: a window moved through Win32 (Studio Settings behind another tab and back, fill.py). Moved
            on the X screen alone, Wine put it back where Win32 had it, and Studio took the move only some 1.5 s later. */
@@ -4407,64 +4588,6 @@ static void run(const char *cmd)
             ok = SetWindowPos(h, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) && GetWindowRect(h, &r);
         emit("{\"ok\":%s,\"rect\":[%ld,%ld,%ld,%ld]}\n", ok ? "true" : "false", r.left, r.top, r.right - r.left,
              r.bottom - r.top);
-    } else if (!strcmp(cmd, "betalist")) {
-        BetaFound bf = {0};
-        EnumWindows(beta_enum_cb, (LPARAM)&bf);
-        BetaParts bp = beta_find_parts(bf.dialog);
-        if (!bf.dialog || !bp.table || !qt_table_rows || !qt_table_cell_widget || !qt_label_text || !qt_button_checked) {
-            emit("{\"ok\":false}\n");
-        } else {
-            int auto_on = bp.auto_btn && qt_button_checked(bp.auto_btn) ? 1 : 0;
-            int rows = qt_table_rows(bp.table);
-            emit("{\"ok\":true,\"hwnd\":%llu,\"auto\":%s,\"hasAuto\":%s,\"items\":[",
-                 (unsigned long long)(uintptr_t)bf.hwnd, auto_on ? "true" : "false", bp.auto_btn ? "true" : "false");
-            int emitted = 0;
-            for (int r = 0; r < rows; r++) {
-                void *cb = beta_cell_child(qt_table_cell_widget(bp.table, r, 0), 1);
-                void *nl = beta_cell_child(qt_table_cell_widget(bp.table, r, 1), 0);
-                void *dl = beta_cell_child(qt_table_cell_widget(bp.table, r, 2), 0);
-                if (!cb || !nl) continue;
-                void *ns = NULL, *ds = NULL;
-                qt_label_text(nl, &ns);
-                if (dl) qt_label_text(dl, &ds);
-                emit("%s{\"i\":%d,\"on\":%s,\"name\":", emitted++ ? "," : "", r,
-                     qt_button_checked(cb) ? "true" : "false");
-                emit_utf16(qt_utf16(&ns));
-                emit(",\"desc\":");
-                emit_utf16(ds ? qt_utf16(&ds) : NULL);
-                emit("}");
-                qt_string_dtor(&ns);
-                if (ds) qt_string_dtor(&ds);
-            }
-            emit("]}\n");
-        }
-    } else if (!strncmp(cmd, "betasave ", 9)) {
-        /* betasave AUTO_TOGGLE [CSV_ROW_INDICES]: clicks toggled checkboxes, optional Auto-Enable toggle, then Save. */
-        BetaFound bf = {0};
-        EnumWindows(beta_enum_cb, (LPARAM)&bf);
-        BetaParts bp = beta_find_parts(bf.dialog);
-        if (!bf.dialog || !bp.table || !bp.save_btn || !qt_table_rows || !qt_table_cell_widget || !qt_button_click) {
-            emit("{\"ok\":false}\n");
-        } else {
-            int auto_toggle = 0, toggled = 0, rows = qt_table_rows(bp.table);
-            const char *p = cmd + 9;
-            auto_toggle = (*p == '1');
-            while (*p && *p != ' ') p++;
-            while (*p == ' ') p++;
-            if (auto_toggle && bp.auto_btn) qt_button_click(bp.auto_btn);
-            while (*p) {
-                char *end = NULL;
-                long idx = strtol(p, &end, 10);
-                if (end == p) break;
-                if (idx >= 0 && idx < rows) {
-                    void *cb = beta_cell_child(qt_table_cell_widget(bp.table, (int)idx, 0), 1);
-                    if (cb) { qt_button_click(cb); toggled++; }
-                }
-                p = *end == ',' ? end + 1 : end;
-            }
-            qt_button_click(bp.save_btn);
-            emit("{\"ok\":true,\"toggled\":%d}\n", toggled);
-        }
     } else if (!strncmp(cmd, "settheme ", 9)) {
         /* settheme [close ]Dark|Light | settheme abort: switch Roblox Studio's live UI theme via
            SettingsDialog::SettingsTreeWidget on the Qt UI thread (no restart needed). With "close", moves the
@@ -4587,18 +4710,6 @@ static void run(const char *cmd)
         }
         emit("{\"ok\":%s,\"found\":%s,\"idx\":%d,\"theme\":\"%s\"}\n", ok ? "true" : "false", found ? "true" : "false", combo_idx, want);
         }
-    } else if (!strcmp(cmd, "betacancel")) {
-        BetaFound bf = {0};
-        EnumWindows(beta_enum_cb, (LPARAM)&bf);
-        BetaParts bp = beta_find_parts(bf.dialog);
-        int ok = 0;
-        if (bp.cancel_btn && qt_button_click) {
-            qt_button_click(bp.cancel_btn);
-            ok = 1;
-        } else if (bf.hwnd && IsWindow(bf.hwnd)) {
-            ok = PostMessageW(bf.hwnd, WM_CLOSE, 0, 0) != 0;
-        }
-        emit("{\"ok\":%s}\n", ok ? "true" : "false");
     } else {
         emit("{}\n");
     }
@@ -4837,8 +4948,6 @@ static int resolve(void)
     qt_splitter_orient = (SetIntFn)(void *)GetProcAddress(widgets, "?setOrientation@QSplitter@@QEAAXW4Orientation@Qt@@@Z");
     qt_table_vheader = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?verticalHeader@QTableView@@QEBAPEAVQHeaderView@@XZ");
     qt_table_rows = (int (*)(const void *))(void *)GetProcAddress(widgets, "?rowCount@QTableWidget@@QEBAHXZ");
-    qt_table_cell_widget = (void *(*)(const void *, int, int))(void *)GetProcAddress(widgets, "?cellWidget@QTableWidget@@QEBAPEAVQWidget@@HH@Z");
-    qt_button_click = (void (*)(void *))(void *)GetProcAddress(widgets, "?click@QAbstractButton@@QEAAXXZ");
     qt_default_section = (SetIntFn)(void *)GetProcAddress(widgets, "?setDefaultSectionSize@QHeaderView@@QEAAXH@Z");
     qt_tree_header = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?header@QTreeView@@QEBAPEAVQHeaderView@@XZ");
     qt_section_mode = (void (*)(void *, int, int))(void *)GetProcAddress(widgets,
