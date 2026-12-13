@@ -179,7 +179,7 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
         env = (ROOT / 'studio/src/main/assets/scripts/env.sh').read_text()
         self.assertIn('SD_LVP_SYNC=${SD_LVP_SYNC:-1}', env)
         # Transient tool size failure keeps the last valid outputSrc instead of blanking Output black.
-        sync = OVERLAY[OVERLAY.index('private static void syncOutputDock('):][:9000]
+        sync = OVERLAY[OVERLAY.index('private static void syncOutputDock('):][:10000]
         self.assertLess(sync.index('if (rect == null)'), sync.index('outputSrc = rect;'))
 
 

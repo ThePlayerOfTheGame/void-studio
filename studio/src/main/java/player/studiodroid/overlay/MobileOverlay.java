@@ -1766,6 +1766,12 @@ public final class MobileOverlay {
                 for (String t : new String[] {"toolbox", "terrain"})
                     if (openPanels.contains(t) || railPlaced.contains(t)) PluginMenus.ask("tool hide " + panelName(t));
             }
+            // If this panel shares a strip slot on phones (e.g. Toolbox / Terrain Editor on slot 5),
+            // hide the peer before showing it so rotating from landscape never leaves the peer on top.
+            String centerPeer = sharedSlotPeer(activeCenterTab);
+            if (centerPeer != null && !centerPeer.equals(activeCenterTab)
+                    && (openPanels.contains(centerPeer) || railPlaced.contains(centerPeer) || dockMade.contains(panelName(centerPeer))))
+                PluginMenus.ask("tool hide " + panelName(centerPeer));
             // Hide any other open or previously created tablet slot-3 center panel (and any floating script
             // sharing col 1+2) so switching between Asset Manager, Assistant, Manage Plugins, Accessory
             // Fitting, and Script never leaves a peer painted on top.
@@ -4002,6 +4008,8 @@ public final class MobileOverlay {
                 ((ViewGroup) tabStrip.getParent()).removeView(tabStrip);
             tabStrip = new android.widget.HorizontalScrollView(activity);
             tabStrip.setHorizontalScrollBarEnabled(false);
+            tabStrip.setHorizontalFadingEdgeEnabled(true);
+            tabStrip.setFadingEdgeLength(dp(activity, 20));
             tabStrip.setFillViewport(true);
             LinearLayout row = new LinearLayout(activity);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -6212,7 +6220,9 @@ public final class MobileOverlay {
             String name = "assistant".equals(settingsKind) ? "Assistant Settings"
                     : settingsKind == null || "studio".equals(settingsKind) ? "Studio Settings" : settingsKind;
             // A dialog shown as this tab goes by its own short name under its icon (Color, Upload, Publish).
-            String label = !name.equals(settingsKind) || name.length() > 8 ? "Settings" : name;
+            String label = "Beta Features".equals(settingsKind) ? "Beta"
+                    : "assistant".equals(settingsKind) ? "Assistant"
+                    : !name.equals(settingsKind) || name.length() > 8 ? "Settings" : name;
             col.addView(railItem(activity, studioIcon(activity, "assistant".equals(settingsKind) ? "assistant" : "settings"),
                     label, name, true, settingsInFront, false, v -> frontSettings(activity), () -> closeSettings(activity)));
         }
@@ -6948,6 +6958,14 @@ public final class MobileOverlay {
                     else if (openPanels.contains("properties"))
                         PluginMenus.ask("tool size " + size[2] + " 4 " + col0W + " " + col0H + " " + panelName("properties"));
                 }
+            }
+            if (railPane && !"explorer".equals(paneTab) && !"properties".equals(paneTab)) {
+                // Phone landscape showing Output (or another non-pair panel) in the right rail:
+                // hide inactive col-0 Explorer/Properties so they never linger over the 3D viewport when stripX shifts.
+                if (openPanels.contains("explorer") || railPlaced.contains("explorer") || combinedMade)
+                    PluginMenus.ask("tool hide " + panelName("explorer"));
+                if (openPanels.contains("properties") || railPlaced.contains("properties") || combinedMade)
+                    PluginMenus.ask("tool hide " + panelName("properties"));
             }
             org.json.JSONObject r;
             if (both) {
@@ -7927,6 +7945,11 @@ public final class MobileOverlay {
         TOOL_WINDOWS.execute(() -> {
             if (!key.equals(outputWanted)) return;
             if (dockOnly(panel) && !openPanels.contains(panel)) return;
+            // Hide any shared-slot peer (e.g. Toolbox when showing Terrain Editor in portrait after rotating from landscape).
+            String dockPeer = sharedSlotPeer(panel);
+            if (dockPeer != null && !dockPeer.equals(panel)
+                    && (openPanels.contains(dockPeer) || railPlaced.contains(dockPeer) || dockMade.contains(panelName(dockPeer))))
+                PluginMenus.ask("tool hide " + panelName(dockPeer));
             if ("output".equals(panel)) outputDockMade = true;
             if (dockMade.add(name)) syncCombinedFlag();
             int askH = h;
@@ -8736,6 +8759,8 @@ public final class MobileOverlay {
         top.addView(bar, new LinearLayout.LayoutParams(-1, dp(activity, TOP_DP)));
         chromeRibbon = new android.widget.HorizontalScrollView(activity);
         chromeRibbon.setHorizontalScrollBarEnabled(false);
+        chromeRibbon.setHorizontalFadingEdgeEnabled(true);
+        chromeRibbon.setFadingEdgeLength(dp(activity, 24));
         chromeRibbon.setClickable(true);
         chromeRibbon.setBackground(edgeLine(C_MAIN, false));
         top.addView(chromeRibbon, new LinearLayout.LayoutParams(-1, dp(activity, TOOLS_DP)));
@@ -10447,7 +10472,11 @@ public final class MobileOverlay {
             } else if (key.startsWith("panel:")) {
                 String panel = key.substring(6);
                 boolean off = test && disabledInPlay(panel);
-                cellStyle(cell, bars && !off && (panel.equals(chromeTab) || openPanels.contains(panel)), activity);
+                boolean panelShown = !settingsFront() && (panel.equals(chromeTab)
+                        || (dockPanelNow(activity, panel) && panel.equals(dockShown(activity)) && "view".equals(chromeTab))
+                        || inPane(activity, panel)
+                        || inLeftPane(activity, panel));
+                cellStyle(cell, bars && !off && panelShown, activity);
                 cell.setAlpha(off ? C_DISABLED : 1f);
                 if ("panel:comments".equals(key)) {
                     int want = commentsShown && !test ? View.VISIBLE : View.GONE;

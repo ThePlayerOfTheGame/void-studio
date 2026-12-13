@@ -1026,16 +1026,14 @@ public class HomeActivity extends Activity {
             refreshSettingsDialog();
             return;
         }
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackground(rounded(CARD, dp(20), CARD_EDGE));
-
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(22), dp(20), dp(22), dp(20));
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(CARD, dp(20), CARD_EDGE));
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(22), dp(20), dp(22), dp(14));
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         titleCol.addView(text("Settings", 20, TEXT, true));
@@ -1055,14 +1053,19 @@ public class HomeActivity extends Activity {
         closeX.setClickable(true);
         closeX.setFocusable(true);
         header.addView(closeX, new LinearLayout.LayoutParams(dp(36), dp(36)));
-        content.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        card.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
         View divider = new View(this);
         divider.setBackgroundColor(CARD_EDGE);
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
-        divLp.topMargin = dp(14);
-        divLp.bottomMargin = dp(14);
-        content.addView(divider, divLp);
+        divLp.leftMargin = dp(22);
+        divLp.rightMargin = dp(22);
+        card.addView(divider, divLp);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(22), dp(14), dp(22), dp(20));
 
         content.addView(text("App Updates", 13.5f, LIGHT, true));
         settingsUpdateStatus = text("", 13, DIM, false);
@@ -1120,8 +1123,9 @@ public class HomeActivity extends Activity {
                 this::setCompatibilityDisplay));
 
         scroll.addView(content);
+        card.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setView(scroll)
+                .setView(card)
                 .create();
         closeX.setOnClickListener(v -> dialog.dismiss());
         dialog.setOnDismissListener(d -> {
@@ -1167,7 +1171,7 @@ public class HomeActivity extends Activity {
         sw.setChecked(initial);
         int[][] states = new int[][] {new int[] {android.R.attr.state_checked}, new int[0]};
         sw.setThumbTintList(new ColorStateList(states, new int[] {LIGHT, DIM}));
-        sw.setTrackTintList(new ColorStateList(states, new int[] {GREEN, TRACK}));
+        sw.setTrackTintList(new ColorStateList(states, new int[] {GREEN, 0xff465249}));
         sw.setOnCheckedChangeListener((b, checked) -> onToggle.accept(checked));
         row.addView(sw, new LinearLayout.LayoutParams(-2, -2));
         row.setOnClickListener(v -> sw.toggle());
