@@ -75,6 +75,22 @@ class PreviewTests(unittest.TestCase):
 
 
 class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
+    def test_output_recovers_a_missing_window_without_reopening_other_tools(self):
+        # A cached park can return ok=true, visible=false, rect=null indefinitely.
+        request = OVERLAY[OVERLAY.index('private static org.json.JSONArray dockRect('):OVERLAY.index('private static void syncOutputDock(')]
+        self.assertIn('"Output".equals(name) && r != null && r.has("visible")', request)
+        self.assertIn('!r.optBoolean("visible") || r.optJSONArray("rect") == null', request)
+        self.assertLess(request.index('key.equals(outputWanted)'), request.index('PluginMenus.ask("tool show " + args)'))
+        self.assertIn('dockRect(key, cmd, bounds + askH, name)', OVERLAY)
+        self.assertIn('dockRect(key, "tool size ", bounds + next, name)', OVERLAY)
+
+    def test_portrait_output_borrows_only_an_unused_second_column(self):
+        sync = OVERLAY[OVERLAY.index('private static void syncOutputDock('):OVERLAY.index('private static int[] outputSrcCrop(')]
+        self.assertIn('!Runtime.isTablet(activity) && !wideBars(activity) && rows == 2', sync)
+        self.assertIn('!openPanels.contains("comments") && !openPanels.contains("animation")', sync)
+        self.assertIn('spanPhone ? slotW * 2 : slotW', sync)
+        self.assertIn('Math.min(maxOutW, Math.round(outArea.width() / (density * 0.98f)))', sync)
+
     def test_output_can_be_grouped_under_viewport_in_edit_and_play(self):
         self.assertIn('"outputGrouped"', OVERLAY)
         self.assertIn('"outputDockFrac"', OVERLAY)

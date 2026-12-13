@@ -7858,6 +7858,18 @@ public final class MobileOverlay {
         return px;
     }
 
+    private static org.json.JSONArray dockRect(String key, String cmd, String bounds, String name) {
+        String args = bounds + " " + name;
+        org.json.JSONObject r = PluginMenus.ask(cmd + args);
+        // A previously parked Output can lose its Qt window. Park still reports ok with no window,
+        // and size cannot resize it. Show recreates and activates it. Leave timeouts to the normal retry.
+        if ("Output".equals(name) && r != null && r.has("visible")
+                && (!r.optBoolean("visible") || r.optJSONArray("rect") == null) && key.equals(outputWanted)) {
+            r = PluginMenus.ask("tool show " + args);
+        }
+        return r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
+    }
+
     private static void syncOutputDock(MainActivity activity, Rect outArea) {
         int[] size = toolSize;
         String panel = dockShown(activity);
@@ -7879,9 +7891,13 @@ public final class MobileOverlay {
             float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
             // On tablets, Output spans col 1+2 of row 0 whenever side panes are active, and cols 1..3 in
             // full-screen Play Client where side panes are hidden and Output spans the full tablet width.
+            // A portrait phone's single column can be just 264 px for a 1080 px band. Borrow
+            // the next column's top slot when neither Comments nor Animation Editor needs it.
+            boolean spanPhone = !Runtime.isTablet(activity) && !wideBars(activity) && rows == 2
+                    && !openPanels.contains("comments") && !openPanels.contains("animation");
             int maxOutW = wideTablet(activity)
                     ? (fullWidthPlayOut ? Math.min(slotW * 3, 1360) : Math.min(slotW * 2, 920))
-                    : slotW;
+                    : spanPhone ? slotW * 2 : slotW;
             w0 = Math.max(260, Math.min(maxOutW, Math.round(outArea.width() / (density * 0.98f))));
             if (!fullWidthPlayOut && wideTablet(activity) && rows > 1 && w0 > slotW) {
                 // Terrain Editor starts at y = 360 in col 2, so keep wide Output above y = 352.
@@ -7958,8 +7974,8 @@ public final class MobileOverlay {
             // Float first with park the first time a dock panel is shown (on both phones and tablets),
             // so a panel Studio left docked is undocked and its frame offset recorded before tool size runs.
             String cmd = !dockSeen.contains(name) ? "tool park " : "tool size ";
-            org.json.JSONObject r = PluginMenus.ask(cmd + x + " " + y + " " + w + " " + askH + " " + name);
-            org.json.JSONArray got = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
+            String bounds = x + " " + y + " " + w + " ";
+            org.json.JSONArray got = dockRect(key, cmd, bounds + askH, name);
             if (got != null && got.length() == 4 && got.optInt(0) >= -100 && got.optInt(2) > 100 && got.optInt(3) > 40) {
                 int targetH = animCompact
                         ? Math.max(185, Math.round(animBandR2H * Math.max(260, got.optInt(2) - 300) / (float) Math.max(1, animBandW)))
@@ -7968,8 +7984,7 @@ public final class MobileOverlay {
                 int next = Math.max("output".equals(panel) ? 140 : 150, Math.min(maxOutH, askH + off));
                 if (Math.abs(off) > (animCompact ? 12 : 4) && next != askH) {
                     try { Thread.sleep(120); } catch (InterruptedException e) { return; }
-                    r = PluginMenus.ask("tool size " + x + " " + y + " " + w + " " + next + " " + name);
-                    got = r != null && r.optBoolean("ok") ? r.optJSONArray("rect") : null;
+                    got = dockRect(key, "tool size ", bounds + next, name);
                 }
             }
             int[] rect = got != null && got.length() == 4 && got.optInt(0) >= -100 && got.optInt(2) > 100 && got.optInt(3) > 40
