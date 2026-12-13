@@ -1185,6 +1185,11 @@ public final class MobileOverlay {
         }
         //noinspection ResultOfMethodCallIgnored
         request.delete();
+        dispatchRequest(activity, action);
+    }
+
+    /** Executes an app-side File/overlay request directly (from a plugin signal or native File menu). */
+    private static void dispatchRequest(MainActivity activity, String action) {
         if ("desktop".equals(action)) {
             setMobileMode(activity, false);
             uiReady = false;
@@ -3733,7 +3738,10 @@ public final class MobileOverlay {
                     continue;
                 if (pendingSep) { menu.separator(); pendingSep = false; }
                 if (!pendingCaption.isEmpty()) { menu.caption(pendingCaption); pendingCaption = ""; }
-                menu.item(item, null, () -> sendCommand(activity, "fileitem:" + item));
+                String directAction = directFileMenuRequest(item);
+                menu.item(item, null, directAction != null
+                        ? () -> dispatchRequest(activity, directAction)
+                        : () -> sendCommand(activity, "fileitem:" + item));
                 hasAnyRow = true;
                 // The app's own row, beside Studio's Beta Features.
                 if ("Beta Features".equals(item)) {
@@ -3746,6 +3754,33 @@ public final class MobileOverlay {
             menu.separator().item("Fast Flags", null, fastFlags);
         sendCommand(activity, "fileitem:open");   // (closes the Insert or Color menu if one is up)
         menu.show(anchor);
+    }
+
+    /** File menu entries handled directly on Android without waiting for the Luau plugin's /plugincmd poll. */
+    private static String directFileMenuRequest(String item) {
+        switch (item) {
+            case "Exit":
+            case "Close Place":
+                return "closeplace";
+            case "Desktop mode":
+                return "desktop";
+            case "New":
+                return "newplace";
+            case "Open from File":
+                return "openfile";
+            case "Open from Roblox":
+                return "places";
+            case "Recent":
+                return "recentplaces";
+            case "Import":
+                return "import";
+            case "Import Roblox Model":
+                return "importmodel";
+            case "Open Auto Saves":
+                return "autosaves";
+            default:
+                return null;
+        }
     }
 
     /** Cloud-only File menu entries hidden while Offline mode (local files only) is enabled. */
