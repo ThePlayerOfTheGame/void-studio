@@ -1,5 +1,4 @@
 import pathlib
-import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -204,17 +203,28 @@ class ChromeTests(unittest.TestCase):
 
 
 class AccountSwitchTests(unittest.TestCase):
-    def test_the_switch_waits_longer_than_the_service_takes_to_force_stop_studio(self):
+    def test_account_changes_require_a_closed_session(self):
         java = ROOT / 'studio/src/main/java/player/studiodroid'
         places = (java / 'places/PlacesActivity.java').read_text()
-        service = (java / 'runtime/RuntimeService.java').read_text()
-        wait = places[places.index('private void closeStudioAndWait'):]
-        wait_ms = int(re.search(r'currentTimeMillis\(\) \+ ([\d_]+);', wait)[1])
-        close = service[service.index('private void closeStudio(boolean immediate)'):]
-        patient = close[close.index('} else {'):close.index('} catch')]
-        stop = close[close.index('private void stopSession'):close.index('private void closePlace')]
-        seconds = sum(int(n) for n in re.findall(r'waitFor\((\d+),', patient + stop))
-        self.assertGreater(wait_ms, seconds * 1000)
+        self.assertIn('RuntimeService.studioRunning() ? "" : run("switch"', places)
+        add = places[places.index('private void addAccount()'):places.index('run("addaccount")')]
+        self.assertIn('if (RuntimeService.studioRunning())', add)
+        self.assertIn('return;', add[add.index('closeStudioAndWait();'):])
+
+    def test_place_switch_and_ordinary_close_preserve_live_sessions(self):
+        runtime = ROOT / 'studio/src/main/java/player/studiodroid/runtime'
+        service = (runtime / 'RuntimeService.java').read_text()
+        opening = service[service.index('private void open('):service.index('private void closeStudio(')]
+        self.assertIn('RuntimeService.ACTION_OPEN', (runtime / 'LinkActivity.java').read_text())
+        self.assertNotIn('stopSession(', opening)
+        self.assertIn('return;', opening[opening.index('if (!running.waitFor'):opening.index('studio = null')])
+        close = service[service.index('private void closeStudio('):service.index('private void stopSession(')]
+        self.assertIn('stopSession(running)', close[close.index('if (immediate)'):close.index('} else')])
+        normal = close[close.index('} else'):close.index('studio = null')]
+        self.assertNotIn('stopSession(', normal)
+        self.assertIn('return;', normal[:normal.index('catch')])
+        for path in (opening, normal):
+            self.assertIn('!running.waitFor(askToClose() ? 35 : 3,', path)
 
 
 if __name__ == '__main__':

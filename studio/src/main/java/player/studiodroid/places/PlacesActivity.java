@@ -943,6 +943,13 @@ public class PlacesActivity extends Activity {
         Toast.makeText(this, "Opening the sign-in page…", Toast.LENGTH_SHORT).show();
         accountsThread(() -> {
             closeStudioAndWait();
+            if (RuntimeService.studioRunning()) {
+                handler.post(() -> {
+                    if (!dead)
+                        Toast.makeText(this, "Close Studio before adding an account.", Toast.LENGTH_LONG).show();
+                });
+                return;
+            }
             run("addaccount");
             handler.post(() -> {
                 if (dead) return;
@@ -957,9 +964,7 @@ public class PlacesActivity extends Activity {
         new Thread(work, "accounts").start();
     }
 
-    /** Studio closed before the accounts are touched. After Close Place it can stay running with no window until it is
-     *  force-stopped, which RuntimeService does only 35 s or more after asking (77 s at worst): the wait here has to
-     *  outlast that. At 30 s, switching accounts just after closing a place failed with "Couldn't switch accounts". */
+    /** Allow time for saving. Both callers check for a live session before changing accounts. */
     private void closeStudioAndWait() {
         if (!RuntimeService.studioRunning()) return;
         startForegroundService(new Intent(this, RuntimeService.class).setAction(RuntimeService.ACTION_CLOSE));

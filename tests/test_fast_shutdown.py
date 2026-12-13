@@ -124,7 +124,8 @@ class FastShutdownTests(unittest.TestCase):
 
     def test_runtime_service_uses_short_wait_when_no_studio_window(self):
         src = RUNTIME_SERVICE.read_text()
-        self.assertEqual(src.count('closer.exitValue() == 1'), 2)
+        self.assertIn('closer.exitValue() != 1', src)
+        self.assertEqual(src.count('askToClose() ? 35 : 3'), 2)
 
 
 if __name__ == '__main__':

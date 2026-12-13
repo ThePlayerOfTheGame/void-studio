@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         This tracker is for Void Studio, not for Roblox Studio itself or Termux:X11.
-        Phones with less than 4 GB of RAM are not supported.
+        We recommend at least 4 GB of RAM. On 3 GB devices, try a small local place.
   - type: input
     id: device
     attributes:

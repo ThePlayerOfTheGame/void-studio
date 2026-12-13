@@ -38,11 +38,12 @@ by that fixed path. The Windows binaries here are build outputs; their sources a
 
 | Group | Files | Role |
 |---|---|---|
-| Entry points (started by the app) | `setup.sh`, `studio.sh`, `places.sh`, `webstudio.sh` | Setup; install/run/close Studio; place list as JSON; WebStudio |
+| Entry points (started by the app) | `setup.sh`, `studio.sh`, `places.sh` | Setup; install/run/close Studio; place list as JSON |
 | Shared environment | `env.sh` | Sourced by every script: Wine, DXVK, FEX, GPU driver, memory tiers |
 | Install and settings | `studioinstall.py`, `studiosettings.py`, `places.py`, `settings_api.json` | Studio packages from Roblox's servers; flags and quality; accounts, recents, experience settings |
 | Window keeper | `fill.py`, `xlib.py`, `align.py`, `hide-stray-windows.py` | Keeps Studio's windows where the app expects them and reports the picture's crop. `fill.py` is the hub: it also serves the local HTTP API below |
 | Parts of the window keeper | `studiolog.py`, `studiodialogs.py`, `appcommands.py`, `webview2.py` | Imported by `fill.py`: Studio's log as events; dialogs read and answered for the app's sheet; the request/command files; ending leftover WebView2 helpers |
+| Theme generation | `studiotheme.py` from `webstudio.tgz` | `studio.sh` generates touch plugin theme tokens without starting a WebStudio server |
 | Touch plugin | `StudioDroidTouch.luau` | Studio plugin drawing the in-view controls; installed into the prefix by `studio.sh` |
 | Plugin build inputs | `classindex.py`, `classgrid.py`, `classic_icons.py`, `classic_icons.json`, `pluginicons.py` | Icons and class indexes read from the user's own Studio install |
 | Play input | `nativetouch.py`, `controlbridge.py`, `studiomcp.py` | Loads the multi-touch DLL into Studio; MCP probe of the game's control layout |
@@ -112,7 +113,6 @@ Everything is loopback TCP or small files under the rootfs' `/tmp` (the app's `f
 | `127.0.0.1:8791` (HTTP, `fill.py`) | plugin ⇄ scripts, app → scripts | `/mode`, `/controls/*`, `/scriptdoc`, `/scriptedit`, `/plugincmd`, `/redraw`, `/camera/zoom`, `/theme/*`, `/keyboard/*` |
 | `127.0.0.1:8792` (binary, `studiomultitouch.dll`) | app → Studio | Touch contact snapshots in Play, authenticated per session |
 | `127.0.0.1:8793` (text, `studiomenu.dll`) | app, `fill.py` → Studio | Menu reading and clicks, panel float/dock, popups |
-| `127.0.0.1:8790` (HTTP, WebStudio) | app | Only when WebStudio is started (`webstudio.sh`) |
 | `/tmp/studio-droid-mode` | app → scripts | Mode line: `desktop` or `mobile` plus the view geometry |
 | `/tmp/studio-droid-crop` | `fill.py` → app | Where Studio's picture is on the X screen, dialogs, sign-in state |
 | `/tmp/studio-droid-request`, `-command` | app ⇄ `fill.py` | One-line requests (menu items, panel switches) and their answers |

@@ -118,6 +118,9 @@ class VoidRuntimeTests(unittest.TestCase):
         setup = (SCRIPTS / 'setup.sh').read_text()
         syntax = subprocess.run(['bash', '-n', str(SCRIPTS / 'setup.sh')], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        switch = setup[setup.index('engine_changed=1'):setup.index('rm -rf /opt/soda')]
+        self.assertIn('rm -f /opt/studio-droid/.ready', switch)
+        self.assertIn(': > "$pending"', switch)
         # Both reset paths (engine switch and interrupted wineboot) must remove drive_c/windows
         # (so stale ARM64EC/x86_64 builtins like kernel32.dll don't fail wineboot with c000007b),
         # plus .update-timestamp and .studio-droid-dpi so wineboot -i runs wine.inf and studio.sh

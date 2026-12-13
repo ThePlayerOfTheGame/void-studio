@@ -17,7 +17,7 @@ Void Studio runs the Windows version of Roblox Studio on Android phones and tabl
 ## Requirements
 
 > [!NOTE]
-> **Snapdragon / Adreno devices are supported first**, since that is the only physical hardware I have on hand to test with. Mali and PowerVR devices (MediaTek, Exynos, Tensor, etc.) are experimental and still being worked on — if you test on one, sharing a report from [`./debug-void-studio.sh`](#debugging-and-performance-reports) via the terminal helps a lot.
+> **Snapdragon / Adreno devices are supported first**, since that is the physical hardware currently available for testing. Mali and PowerVR devices (MediaTek, Exynos, Tensor, etc.) are experimental and still being worked on — if you test on one, sharing a report from [`./debug-void-studio.sh`](#debugging-and-performance-reports) via the terminal helps a lot.
 
 | Component | Requirements |
 |---|---|
@@ -35,6 +35,14 @@ Void Studio runs the Windows version of Roblox Studio on Android phones and tabl
 2. Open Void Studio while connected to the internet. Tap **Set up Void Linux runtime**, then **Install Roblox Studio**. Studio comes from Roblox's own servers, and setup can take several minutes.
 3. Sign in with your Roblox account.
 4. Choose **File → On this phone → New File** for a local baseplate, or **File → Open from Roblox** for one of your experiences.
+
+### Mouse and keyboard
+
+With Studio closed, choose **Desktop mode** below **Open Studio** on the home screen.
+Use a hardware keyboard for typing and shortcuts. Studio captures the mouse for camera
+movement and Play mode so the pointer can move past the screen edges. Press **Escape**
+to release it. Click or tap inside Studio to capture it again. Choose **Open Studio**
+for Mobile mode and its on-screen touch controls.
 
 ## Features
 
@@ -72,7 +80,7 @@ Chipset, GPU driver and available RAM have a large effect on loading times and f
 | Device | Hardware | Observed result |
 |---|---|---|
 | POCO F1 | Snapdragon 845, Adreno 630, 6 GB | FEX + Turnip; ~55 fps while rotating the camera |
-| Galaxy A20 | Exynos 7884, Mali, 3 GB | box64 + lavapipe; ~4 min to open *Happy Home in Robloxia* (practical floor) |
+| Galaxy A20 (earlier test) | Exynos 7884, Mali, 3 GB | box64 + lavapipe; ~4 min to open *Happy Home in Robloxia* (practical floor) |
 | Android emulator | `x86_64`, lavapipe, 4–8 GB | Phone and tablet layouts tested cleanly with software rendering |
 
 **Memory optimizations** are on by default on devices with about 3 GB of RAM and can be changed in Studio Settings. They lower graphics budgets and trim optional plugins, which can disable panels such as Toolbox, Asset Manager and the Terrain Editor. Large places, Team Create and playtesting can still hit Android's memory limits on 3 GB phones.
@@ -83,12 +91,12 @@ Everything runs inside the app's own Android sandbox:
 
 - **PRoot and Void Linux** provide a glibc Linux userland without root.
 - **Wine** runs Windows Studio, with **FEX** (ARMv8.1+) or **box64** (older chips) translating x86 code.
-- **DXVK** translates Direct3D to Vulkan, using **Turnip** on Adreno GPUs or **lavapipe** in software.
+- On Adreno, **DXVK** translates Direct3D to Vulkan through **Turnip**. Software rendering defaults to Studio's native Vulkan renderer through **lavapipe**, bypassing DXVK for Studio.
 - **Termux:X11** draws Studio inside the app, and Void Studio lays touch controls and mobile layouts over its windows.
 
 ## Building
 
-You need the Android SDK (NDK 29.0.14206865, CMake 4.1.2), JDK 17 or newer, `curl`, `bsdtar` and Python 3, with `ANDROID_HOME` and `JAVA_HOME` set. One part of the Linux runtime (box64, Turnip and FEX) is not in git, so copy it out of a released APK:
+You need the Android SDK (platforms 34 and 37, platform-tools, NDK 29.0.14206865, CMake 4.1.2), JDK 17 or newer, Git, `curl`, `bsdtar`, `unzip`, `sha256sum` and Python 3, with `ANDROID_HOME` and `JAVA_HOME` set. One part of the Linux runtime (box64, Turnip and FEX) is not in git, so copy it out of a released APK:
 
 ```sh
 git submodule update --init --depth 1
@@ -104,14 +112,14 @@ Run the tests with `python3 -m unittest discover -s tests`.
 
 ## Debugging and performance reports
 
-If you hit a bug, crash, or slow performance (especially on Mali or PowerVR devices), generate a redacted diagnostic report `.txt` file and attach it to your issue:
+If you hit a bug, crash, or slow performance (especially on Mali or PowerVR devices), generate a diagnostic report with Python 3. **Review the file before attaching it to an issue.** Automatic redaction can miss personal information in logs.
 
 - **On the phone (no computer needed):** open Void Studio's built-in **Terminal** from the home screen and run:
   ```sh
   ./debug-void-studio.sh
   ```
-  This generates a redacted `void-studio-debug-<timestamp>.txt` report (hardware, CPU/RAM/storage, translator, Vulkan/lavapipe, Wine prefix, and Studio logs) and opens Android's **Save** dialog so you can save it straight to your phone's **Downloads** folder and upload it. Pass `--print` to also print it in the Terminal.
-- **From a computer over ADB:** run `./debug-void-studio.sh` from the repository root with your device connected to save `void-studio-debug-<timestamp>.txt` locally (device properties, memory/storage, and filtered `logcat`).
+  This generates a redacted `void-studio-debug-<timestamp>.txt` report (hardware, CPU/RAM/storage, translator, Vulkan/lavapipe, Wine prefix, and Studio logs) and opens Android's **Save** dialog so you can save it straight to your phone's **Downloads** folder. Pass `--print` to also print it in the Terminal.
+- **From a computer over ADB:** with Python 3 and platform-tools installed, run `./debug-void-studio.sh` from the repository root with your device connected to save `void-studio-debug-<timestamp>.txt` locally (device properties, memory/storage, and filtered `logcat`).
 
 ## Documentation
 

@@ -199,8 +199,6 @@ public final class SignInReport {
         File tmp = XServerService.tmpDir(ctx);
         long startAt = new File(tmp, "studio-droid-studio-start").lastModified();
         File studio = newestLog(new File(Runtime.rootfs(ctx), "root/prefix/drive_c/users/user/AppData/Local/Roblox/logs"));
-        if (studio != null && startAt > 0 && studio.lastModified() < startAt - 2000)
-            studio = null;
         File[] candidates = {
                 Runtime.logFile(ctx, "studio"),
                 new File(tmp, "studio-droid-fill.log"),
@@ -209,6 +207,7 @@ public final class SignInReport {
         File newest = null;
         for (File f : candidates)
             if (f != null && f.isFile() && f.length() > 0
+                    && (startAt == 0 || f.lastModified() >= startAt - 2000)
                     && (newest == null || f.lastModified() > newest.lastModified()))
                 newest = f;
         if (newest == null)

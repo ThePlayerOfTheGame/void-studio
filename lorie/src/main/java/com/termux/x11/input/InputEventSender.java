@@ -312,7 +312,7 @@ public final class InputEventSender {
             mPressedKeys.remove(keyCode);
 
         if (keyCode == KEYCODE_ESCAPE && !pressed && e.hasNoModifiers())
-            mActivity.setCapturingEnabled(false);
+            mActivity.releasePointerOnEscape();
 
         // We try to send all other key codes to the host directly.
         return mInjector.sendKeyEvent(scancode, keyCode, pressed);

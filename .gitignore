@@ -21,6 +21,15 @@ local.properties
 
 # Signing files
 .signing/
+*.jks
+*.keystore
+signing.properties
+
+# Local environment, diagnostics and tooling
+.env
+.env.*
+void-studio-debug-*.txt
+.opencode/
 
 # Intellij
 .idea/

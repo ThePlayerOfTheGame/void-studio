@@ -143,7 +143,7 @@ public class RuntimeService extends Service {
         File dir = new File(XServerService.tmpDir(this), "studio-droid-open");
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
-        linkWatcher = new android.os.FileObserver(dir, android.os.FileObserver.MOVED_TO) {
+        linkWatcher = new android.os.FileObserver(dir.getAbsolutePath(), android.os.FileObserver.MOVED_TO) {
             @Override
             public void onEvent(int event, String name) {
                 if (name == null || !name.endsWith(".url"))
@@ -178,7 +178,7 @@ public class RuntimeService extends Service {
         if (placeOpenPending)
             return;
         placeOpenPending = true;
-        Log.i(TAG, "open requested: " + target);
+        Log.i(TAG, "open requested");
         new Thread(() -> {
             try {
                 Process running;
@@ -186,20 +186,10 @@ public class RuntimeService extends Service {
                     running = studio;
                 }
                 if (running != null && running.isAlive()) {
-                    // The close helper can return "no Studio window" during the start-page transition
-                    // while the original studio.sh process remains alive. Waiting only on that process
-                    // used to leave the loading cover up forever and never launch the requested place.
-                    Process closer = Runtime.script(this, false, "studio.sh", "close")
-                            .redirectOutput(Runtime.logFile(this, "close")).start();
-                    boolean noWindow = closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS) && closer.exitValue() == 1;
-                    if (closer.isAlive())
-                        closer.destroyForcibly();
-                    long waitSeconds = noWindow ? 3 : 35;
-                    if (running.waitFor(waitSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
-                        Log.i(TAG, "closed the current Studio session before opening " + target);
-                    } else {
-                        Log.w(TAG, "Studio did not close cleanly; terminating the old session before opening " + target);
-                        stopSession(running);
+                    if (!running.waitFor(askToClose() ? 35 : 3, java.util.concurrent.TimeUnit.SECONDS)) {
+                        Log.i(TAG, "Studio is still open, cancelling the place switch");
+                        MobileOverlay.cancelPlaceSwitch();
+                        return;
                     }
                     synchronized (RuntimeService.class) {
                         if (studio == running)
@@ -210,6 +200,7 @@ public class RuntimeService extends Service {
                     startStudio(target);
             } catch (IOException | InterruptedException e) {
                 Log.e(TAG, "cannot close the open place", e);
+                MobileOverlay.cancelPlaceSwitch();
             } finally {
                 placeOpenPending = false;
             }
@@ -235,17 +226,12 @@ public class RuntimeService extends Service {
                         closer.destroyForcibly();
                     if (!running.waitFor(4, java.util.concurrent.TimeUnit.SECONDS))
                         stopSession(running);
-                } else {
-                    Process closer = Runtime.script(this, false, "studio.sh", "close")
-                            .redirectOutput(Runtime.logFile(this, "close")).start();
-                    boolean noWindow = closer.waitFor(12, java.util.concurrent.TimeUnit.SECONDS) && closer.exitValue() == 1;
-                    if (closer.isAlive())
-                        closer.destroyForcibly();
-                    if (!running.waitFor(noWindow ? 3 : 35, java.util.concurrent.TimeUnit.SECONDS))
-                        stopSession(running);
+                } else if (!running.waitFor(askToClose() ? 35 : 3, java.util.concurrent.TimeUnit.SECONDS)) {
+                    return; // Cancel, a slow save or no window. Keep tracking the live session.
                 }
             } catch (IOException | InterruptedException e) {
                 Log.e(TAG, "cannot close Studio", e);
+                return;
             }
             synchronized (RuntimeService.class) {
                 if (studio == running)
@@ -658,23 +644,18 @@ public class RuntimeService extends Service {
             }
             // Place ./debug-void-studio.sh in /root so users can run it directly from the built-in Terminal.
             File debugSrc = new File(scripts, "debug-void-studio.sh");
-            if (debugSrc.exists()) {
-                try {
-                    android.system.Os.chmod(debugSrc.getPath(), 0755);
-                    File home = new File(root, "root");
-                    //noinspection ResultOfMethodCallIgnored
-                    home.mkdirs();
-                    File part = new File(home, "debug-void-studio.sh.part");
-                    try (InputStream in = new FileInputStream(debugSrc);
-                         OutputStream os = new FileOutputStream(part)) {
-                        copy(in, os);
-                    }
-                    android.system.Os.chmod(part.getPath(), 0755);
-                    //noinspection ResultOfMethodCallIgnored
-                    part.renameTo(new File(home, "debug-void-studio.sh"));
-                } catch (Exception ignored) {
-                    // Optional convenience helper; never block setup or launch.
-                }
+            File home = new File(root, "root");
+            java.nio.file.Files.createDirectories(home.toPath());
+            File part = File.createTempFile("debug-void-studio", ".part", home);
+            try {
+                java.nio.file.Files.copy(debugSrc.toPath(), part.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                android.system.Os.chmod(part.getPath(), 0755);
+                if (!part.renameTo(new File(home, "debug-void-studio.sh")))
+                    throw new IOException("cannot install diagnostic script");
+            } catch (android.system.ErrnoException e) {
+                throw new IOException("cannot make diagnostic script executable", e);
+            } finally {
+                java.nio.file.Files.deleteIfExists(part.toPath());
             }
             java.nio.file.Files.write(scriptStamp.toPath(), version.getBytes());
         }
@@ -717,7 +698,7 @@ public class RuntimeService extends Service {
         if (arg != null && !arg.isEmpty())
             lastTarget = arg;
         closeRequestedAt = 0;
-        Log.i(TAG, "starting Studio with " + (arg == null ? "no place" : arg));
+        Log.i(TAG, arg == null ? "starting Studio" : "starting Studio with a place");
         startForegroundService(new Intent(this, XServerService.class));
         try {
             installAssets(this, Runtime.rootfs(this));

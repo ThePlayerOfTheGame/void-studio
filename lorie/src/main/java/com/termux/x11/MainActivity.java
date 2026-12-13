@@ -997,6 +997,8 @@ public class MainActivity extends AppCompatActivity {
     public void setPointerCaptureEnabled(boolean enabled) {
         if (prefs == null)
             return;
+        if (!enabled)
+            pointerReleased = false;
         if (prefs.pointerCapture.get() != enabled)
             prefs.pointerCapture.put(enabled);
         if (mInputHandler != null)
@@ -1182,7 +1184,7 @@ public class MainActivity extends AppCompatActivity {
         if (prefs != null && prefs.pointerCapture.get()) {
             LorieView lv = getLorieView();
             View focused = getCurrentFocus();
-            if (lv != null && lv.connected() && focused != lv && !(focused instanceof android.widget.EditText)) {
+            if (lv != null && lv.connected() && focused == null) {
                 lv.requestFocus();
                 if (handleKey(event))
                     return true;
@@ -1204,9 +1206,9 @@ public class MainActivity extends AppCompatActivity {
             LorieView.markUserActivity();
             handler.removeCallbacks(screenIdleTimeoutCheck);
             checkScreenIdleTimeout();
-            if (prefs != null && prefs.pointerCapture.get()) {
+            if (!pointerReleased && prefs != null && prefs.pointerCapture.get()) {
                 LorieView lv = getLorieView();
-                if (lv != null) {
+                if (lv != null && (getCurrentFocus() == null || lv.isFocused())) {
                     lv.requestFocus();
                     setCapturingEnabled(true);
                 }
@@ -1518,7 +1520,21 @@ public class MainActivity extends AppCompatActivity {
             getLorieView().getDisplay().getRealMetrics(m);
     }
 
+    private boolean pointerReleased;
+
+    public void releasePointerOnEscape() {
+        pointerReleased = true;
+        setCapturingEnabled(false);
+    }
+
+    public void captureAfterClick() {
+        pointerReleased = false;
+        setCapturingEnabled(true);
+    }
+
     public void setCapturingEnabled(boolean enabled) {
+        if (enabled && pointerReleased)
+            return;
         if (mInputHandler != null)
             mInputHandler.setCapturingEnabled(enabled);
     }

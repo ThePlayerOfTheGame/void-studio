@@ -576,7 +576,8 @@ public final class MobileOverlay {
     private static android.os.PowerManager.WakeLock loading;
     private static ObjectAnimator coverLine;
     private static Runnable coverLogTick;
-    private static volatile boolean coverLogPolling;
+    private static boolean coverLogPolling;
+    private static long coverLogGeneration;
     private static Runnable signInCheck;
     private static boolean signInPolling;
     /** Since when this sign-in has been waited for (elapsedRealtime), whether Studio's page is up, and why the
@@ -2205,6 +2206,15 @@ public final class MobileOverlay {
         handler.post(pluginWatch);
     }
 
+    public static void cancelPlaceSwitch() {
+        handler.post(() -> {
+            opening = null;
+            openingSince = 0;
+            if (themeActivity != null && !signingIn)
+                showCover(themeActivity, false);
+        });
+    }
+
     private static void hideCoverKeepOpening(MainActivity activity) {
         String pending = opening;
         long since = openingSince;
@@ -2431,6 +2441,7 @@ public final class MobileOverlay {
     private static void startCoverLogWatch(MainActivity activity) {
         if (coverLogTick != null)
             return;
+        long generation = ++coverLogGeneration;
         coverLogTick = new Runnable() {
             @Override public void run() {
                 View cover = activity.getWindow().getDecorView().findViewWithTag(COVER);
@@ -2448,12 +2459,13 @@ public final class MobileOverlay {
                             text = SignInReport.loadingLines(activity.getApplicationContext(), maxLines);
                         } catch (Throwable ignored) {
                             text = "";
-                        } finally {
-                            coverLogPolling = false;
                         }
                         String lines = text;
                         handler.post(() -> {
-                            if (coverLogTick != null && !lines.contentEquals(feed.getText()))
+                            if (generation != coverLogGeneration)
+                                return;
+                            coverLogPolling = false;
+                            if (!lines.contentEquals(feed.getText()))
                                 feed.setText(lines);
                         });
                     }, "cover-log").start();
@@ -2469,6 +2481,8 @@ public final class MobileOverlay {
         if (coverLogTick != null)
             handler.removeCallbacks(coverLogTick);
         coverLogTick = null;
+        coverLogGeneration++;
+        coverLogPolling = false;
     }
 
     private static void startSignInWatch(MainActivity activity) {

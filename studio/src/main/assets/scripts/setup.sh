@@ -120,11 +120,16 @@ components)
     # or native) ships x86_64-unix. Test the tree rather than the .engine marker, which older
     # installs lack, so an existing Wine is kept instead of being downloaded again.
     if [ "$SD_ENGINE" = fex ]; then soda_unix=aarch64-unix; else soda_unix=x86_64-unix; fi
+    pending="$WINEPREFIX/.studio-droid-prefix-pending"
     engine_changed=0
     if [ -x /opt/soda/bin/wine ] && [ ! -d "/opt/soda/lib/wine/$soda_unix" ]; then
         say "switching Wine engine to $SD_ENGINE"
-        rm -rf /opt/soda
         engine_changed=1
+        # Persist recovery before touching Soda, even if the next run sees the new tree.
+        rm -f /opt/studio-droid/.ready
+        mkdir -p "$WINEPREFIX"
+        : > "$pending"
+        rm -rf /opt/soda
     fi
     if [ ! -x /opt/soda/bin/wine ]; then
         need_space 1000 "Wine"   # the archive plus its unpacked tree
@@ -199,14 +204,13 @@ PY
     fi
     # Android may kill wineboot part-way when memory runs short (a 3 GB Galaxy A20 with other apps open,
     # 2026-11-12: exit 137). By then system.reg exists, so a check for it alone took the half-made prefix
-    # for a finished one. The pending marker lives only while wineboot runs: left behind, it means start
+    # for a finished one. The pending marker covers the entire engine transition: left behind, it means start
     # the prefix Windows tree and registry again (also self-heals a retry after a failed engine switch
     # where /opt/soda already matches the new engine so engine_changed is 0). Also check that wine.inf
     # actually populated system.reg (an earlier retry where .update-timestamp survived left a skeleton
     # system.reg missing CryptoAPI Provider Types, causing Studio's libcurl to fail every HTTPS request
     # with HttpError: Unknown/-1).
-    pending="$WINEPREFIX/.studio-droid-prefix-pending"
-    if [ -f "$pending" ]; then
+    if [ "$engine_changed" = 0 ] && [ -f "$pending" ]; then
         rm -rf "$WINEPREFIX/drive_c/windows"
         rm -f "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg" \
               "$WINEPREFIX/.update-timestamp" "$WINEPREFIX/.studio-droid-dpi"

@@ -1,13 +1,14 @@
 # Building Void Studio
 
-Needs the Android SDK (NDK 29.0.14206865, CMake 4.1.2), a JDK 17+ (Android Studio's `jbr` works) and,
-for the Windows helpers, `x86_64-w64-mingw32-gcc`.
+Needs the Android SDK (platforms 34 and 37, platform-tools, NDK 29.0.14206865, CMake 4.1.2), a JDK 17+ (Android Studio's `jbr` works),
+Git, Python 3, `curl`, `bsdtar`, `unzip` and `sha256sum`. Rebuilding the Windows helpers also requires `x86_64-w64-mingw32-gcc`.
 
 ```sh
 git submodule update --init --depth 1        # Termux:X11's X server sources
 tools/fetch-proot.sh                          # PRoot for both ABIs (checksum-pinned, not in git)
 # The ARM runtime archive is not in git either: see "Runtime archive" below.
-export JAVA_HOME=<jdk> ANDROID_HOME=<android sdk>
+export JAVA_HOME="/opt/android-studio/jbr"  # adjust both paths for your installation
+export ANDROID_HOME="$HOME/Android/Sdk"
 ./gradlew :studio:assembleDebug               # studio/build/outputs/apk/debug/studio-droid-debug.apk
 python3 -m unittest discover -s tests         # unit tests (no device needed)
 ```
@@ -44,11 +45,10 @@ without an Adreno GPU) is committed the same way. After changing `tools/vklayer/
 tools/vklayer/build.sh              # both rootfs architectures; needs only clang and lld
 ```
 
-The native touch bridge is an experimental, build-pinned Windows DLL, not a Wine/kernel patch.
-The loader and Python manager refuse an unknown Studio executable.
-Only Studio SHA-256 `781b36ed6fb62e61292b9e6a64327280c7da12b00f3ea8b2c91a3f4834f860ec`
-(`version-7062aec9dbe74b14`) has been validated; newer builds keep the old single-touch path until
-their native ABI is checked. Set `SD_NATIVE_TOUCH=0` in the runtime environment to disable loading.
+The experimental native touch DLL locates the Play Client routines by their behavior,
+with a signature fallback for older builds. If identification fails, Studio keeps single-touch input.
+See the [bridge compatibility notes](../tools/studiomultitouch/README.md) for tested builds.
+Set `SD_NATIVE_TOUCH=0` in the runtime environment to disable loading.
 
 Android sends complete contact snapshots over authenticated loopback TCP port 8792. The token is
 private to the app and changes between play sessions/views. Moves can be coalesced, but the first
@@ -111,7 +111,7 @@ using `am start-foreground-service --user 0 -n player.studiodroid/.runtime.Runti
 ## Releases
 
 The app looks for updates in this repository's GitHub releases, so attach the `.apk` to one. It offers
-a release when the version in its tag or title is higher than the installed one (`v0.3.5`), or when that
+a release when the version in its tag or title is higher than the installed one (`0.3.4-void-prerelease`, build 51), or when that
 version is the same or missing and the title or notes say `build N` with N above the installed
 `versionCode`. A final release also replaces a pre-release of the same version. Releases marked as
 pre-releases are offered only with **Include pre-releases** on. Sign every release with the same key,

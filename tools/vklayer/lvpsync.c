@@ -71,6 +71,7 @@ typedef struct {
 #define LOADER_DEVICE_CREATE_INFO 48
 #define LAYER_LINK_INFO 0
 #define ERROR_INITIALIZATION_FAILED (-3)
+#define ERROR_EXTENSION_NOT_PRESENT (-7)
 #define DEVICE_TYPE_CPU 4
 #define DEVICE_TYPE_INTEGRATED_GPU 1
 #define STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 1000059001u
@@ -209,7 +210,9 @@ static void leave(int slot, const char *outer)
 
 static struct instance *instance_of(const void *handle)
 {
-    void *key = key_of(handle);
+    void *key = handle ? key_of(handle) : NULL;
+    if (!key)
+        return NULL;
     for (int i = 0; i < SLOTS; i++)
         if (__atomic_load_n(&instances[i].key, __ATOMIC_ACQUIRE) == key)
             return &instances[i];
@@ -218,7 +221,9 @@ static struct instance *instance_of(const void *handle)
 
 static struct device *device_of(const void *handle)
 {
-    void *key = key_of(handle);
+    void *key = handle ? key_of(handle) : NULL;
+    if (!key)
+        return NULL;
     for (int i = 0; i < SLOTS; i++)
         if (__atomic_load_n(&devices[i].key, __ATOMIC_ACQUIRE) == key)
             return &devices[i];
@@ -245,6 +250,10 @@ static VkLayerCreateInfo *link_info(const void *create_info, uint32_t type)
     static type name params                                                  \
     {                                                                        \
         struct device *d = device_of(first);                                 \
+        if (!d)                                                              \
+            return ERROR_INITIALIZATION_FAILED;                              \
+        if (!d->next.field)                                                  \
+            return ERROR_EXTENSION_NOT_PRESENT;                              \
         type (*next) params = (type (*) params)d->next.field;                \
         if (!d->next.serialize)                                              \
             return next args;                                                \
@@ -258,6 +267,8 @@ static VkLayerCreateInfo *link_info(const void *create_info, uint32_t type)
     static void name params                                                  \
     {                                                                        \
         struct device *d = device_of(first);                                 \
+        if (!d || !d->next.field)                                            \
+            return;                                                          \
         void (*next) params = (void (*) params)d->next.field;                \
         if (!d->next.serialize) {                                            \
             next args;                                                       \
@@ -295,7 +306,7 @@ static void vkDestroyDevice(VkDevice device, const void *allocator)
     if (!device)
         return;
     struct device *d = device_of(device);
-    if (!d)
+    if (!d || !d->next.destroy_device)
         return;
     void (*next)(VkDevice, const void *) = (void (*)(VkDevice, const void *))d->next.destroy_device;
     __atomic_store_n(&d->key, NULL, __ATOMIC_RELEASE);
@@ -307,8 +318,12 @@ static void vkDestroyInstance(VkInstance instance, const void *allocator)
     if (!instance)
         return;
     struct instance *i = instance_of(instance);
+    if (!i || !i->gipa)
+        return;
     void (*next)(VkInstance, const void *) =
         (void (*)(VkInstance, const void *))i->gipa(instance, "vkDestroyInstance");
+    if (!next)
+        return;
     __atomic_store_n(&i->key, NULL, __ATOMIC_RELEASE);
     next(instance, allocator);
 }
@@ -319,11 +334,15 @@ static PFN_vkVoidFunction layer_device_proc(VkDevice device, const char *name);
 
 static VkResult vkCreateInstance(const void *info, const void *allocator, VkInstance *instance)
 {
+    if (!info || !instance)
+        return ERROR_INITIALIZATION_FAILED;
     VkLayerCreateInfo *chain = link_info(info, LOADER_INSTANCE_CREATE_INFO);
     if (!chain || !chain->pLayerInfo)
         return ERROR_INITIALIZATION_FAILED;
     VkLayerInstanceLink *link = chain->pLayerInfo;
     PFN_vkGetInstanceProcAddr gipa = link->pfnNextGetInstanceProcAddr;
+    if (!gipa)
+        return ERROR_INITIALIZATION_FAILED;
     chain->pLayerInfo = link->pNext;
     VkResult (*create)(const void *, const void *, VkInstance *) =
         (VkResult (*)(const void *, const void *, VkInstance *))gipa(NULL, "vkCreateInstance");
@@ -332,6 +351,9 @@ static VkResult vkCreateInstance(const void *info, const void *allocator, VkInst
     VkResult result = create(info, allocator, instance);
     if (result != 0)
         return result;
+    PFN_vkVoidFunction destroy = gipa(*instance, "vkDestroyInstance");
+    if (!destroy)
+        return ERROR_INITIALIZATION_FAILED;
     int slot = 0;
     pthread_mutex_lock(&tables);
     while (slot < SLOTS && __atomic_load_n(&instances[slot].key, __ATOMIC_RELAXED))
@@ -343,7 +365,7 @@ static VkResult vkCreateInstance(const void *info, const void *allocator, VkInst
     }
     pthread_mutex_unlock(&tables);
     if (slot == SLOTS) {
-        ((void (*)(VkInstance, const void *))gipa(*instance, "vkDestroyInstance"))(*instance, allocator);
+        ((void (*)(VkInstance, const void *))destroy)(*instance, allocator);
         return ERROR_TOO_MANY_OBJECTS;
     }
     return result;
@@ -351,15 +373,19 @@ static VkResult vkCreateInstance(const void *info, const void *allocator, VkInst
 
 static VkResult vkCreateDevice(VkPhysicalDevice physical, const void *info, const void *allocator, VkDevice *device)
 {
+    if (!info || !device)
+        return ERROR_INITIALIZATION_FAILED;
     VkLayerCreateInfo *chain = link_info(info, LOADER_DEVICE_CREATE_INFO);
     if (!chain || !chain->pLayerInfo)
         return ERROR_INITIALIZATION_FAILED;
     VkLayerDeviceLink *link = chain->pLayerInfo;
     PFN_vkGetInstanceProcAddr gipa = link->pfnNextGetInstanceProcAddr;
     PFN_vkGetDeviceProcAddr gdpa = link->pfnNextGetDeviceProcAddr;
-    chain->pLayerInfo = link->pNext;
     struct instance *owner = instance_of(physical);
-    VkInstance instance = owner ? owner->handle : NULL;
+    if (!owner || !gipa || !gdpa)
+        return ERROR_INITIALIZATION_FAILED;
+    chain->pLayerInfo = link->pNext;
+    VkInstance instance = owner->handle;
     VkResult (*create)(VkPhysicalDevice, const void *, const void *, VkDevice *) =
         (VkResult (*)(VkPhysicalDevice, const void *, const void *, VkDevice *))gipa(instance, "vkCreateDevice");
     if (!create)
@@ -388,6 +414,14 @@ static VkResult vkCreateDevice(VkPhysicalDevice physical, const void *info, cons
                          gdpa(*device, "vkResetQueryPoolEXT"), gdpa(*device, "vkDestroyQueryPool"),
                          gdpa(*device, "vkGetQueryPoolResults"), gdpa(*device, "vkDestroyPipeline"),
                          cpu, no_present_lock};
+    /* Only Vulkan 1.0 core calls are mandatory. Instance lookup cannot predict
+       which extensions will be enabled on each device, so wrappers check too. */
+    if (!next.destroy_device || !next.submit || !next.queue_idle || !next.device_idle ||
+        !next.destroy_pool || !next.pool_results || !next.destroy_pipeline) {
+        if (next.destroy_device)
+            ((void (*)(VkDevice, const void *))next.destroy_device)(*device, allocator);
+        return ERROR_INITIALIZATION_FAILED;
+    }
     int slot = 0;
     pthread_mutex_lock(&tables);
     while (slot < SLOTS && __atomic_load_n(&devices[slot].key, __ATOMIC_RELAXED))
@@ -428,10 +462,12 @@ static const struct hook *hook_named(const char *name)
 
 static PFN_vkVoidFunction layer_device_proc(VkDevice device, const char *name)
 {
+    if (!name)
+        return NULL;
     if (!strcmp(name, "vkGetDeviceProcAddr"))
         return (PFN_vkVoidFunction)layer_device_proc;
     struct device *d = device ? device_of(device) : NULL;
-    if (!d)
+    if (!d || !d->next.gdpa)
         return NULL;
     if (d->next.no_present_lock && !strcmp(name, "vkQueuePresentKHR"))
         return d->next.gdpa(device, name);
@@ -445,7 +481,7 @@ static PFN_vkVoidFunction layer_device_proc(VkDevice device, const char *name)
 static void vkGetPhysicalDeviceProperties(VkPhysicalDevice physical, void *props)
 {
     struct instance *i = instance_of(physical);
-    if (!i)
+    if (!i || !i->gipa)
         return;
     void (*next)(VkPhysicalDevice, void *) =
         (void (*)(VkPhysicalDevice, void *))i->gipa(i->handle, "vkGetPhysicalDeviceProperties");
@@ -458,7 +494,7 @@ static void vkGetPhysicalDeviceProperties(VkPhysicalDevice physical, void *props
 static void vkGetPhysicalDeviceProperties2(VkPhysicalDevice physical, void *props2)
 {
     struct instance *i = instance_of(physical);
-    if (!i)
+    if (!i || !i->gipa)
         return;
     void (*next)(VkPhysicalDevice, void *) =
         (void (*)(VkPhysicalDevice, void *))i->gipa(i->handle, "vkGetPhysicalDeviceProperties2");
@@ -472,7 +508,7 @@ static void vkGetPhysicalDeviceProperties2(VkPhysicalDevice physical, void *prop
 static void vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physical, void *props2)
 {
     struct instance *i = instance_of(physical);
-    if (!i)
+    if (!i || !i->gipa)
         return;
     void (*next)(VkPhysicalDevice, void *) =
         (void (*)(VkPhysicalDevice, void *))i->gipa(i->handle, "vkGetPhysicalDeviceProperties2KHR");
@@ -485,6 +521,8 @@ static void vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physical, void *p
 
 static PFN_vkVoidFunction layer_instance_proc(VkInstance instance, const char *name)
 {
+    if (!name)
+        return NULL;
     if (!strcmp(name, "vkGetInstanceProcAddr"))
         return (PFN_vkVoidFunction)layer_instance_proc;
     if (!strcmp(name, "vkCreateInstance"))
@@ -498,7 +536,7 @@ static PFN_vkVoidFunction layer_instance_proc(VkInstance instance, const char *n
     if (!strcmp(name, "vkGetPhysicalDeviceProperties"))
         return (PFN_vkVoidFunction)vkGetPhysicalDeviceProperties;
     struct instance *i = instance ? instance_of(instance) : NULL;
-    if (!i)
+    if (!i || !i->gipa)
         return NULL;
     /* Device functions asked for through the instance get the same wrappers. */
     PFN_vkVoidFunction next = i->gipa(instance, name);
@@ -517,6 +555,8 @@ static PFN_vkVoidFunction layer_instance_proc(VkInstance instance, const char *n
 __attribute__((visibility("default")))
 VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *v)
 {
+    if (!v)
+        return ERROR_INITIALIZATION_FAILED;
     if (v->loaderLayerInterfaceVersion > 2)
         v->loaderLayerInterfaceVersion = 2;
     v->pfnGetInstanceProcAddr = layer_instance_proc;

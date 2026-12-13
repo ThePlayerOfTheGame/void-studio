@@ -1,5 +1,6 @@
 package player.studiodroid.home;
 
+import player.studiodroid.places.FilePickerActivity;
 import player.studiodroid.runtime.Runtime;
 import player.studiodroid.ui.StudioTheme;
 
@@ -265,6 +266,8 @@ public class TerminalActivity extends Activity {
         }, "terminal-reader").start();
     }
 
+    private final java.util.Set<String> requestedExports = new java.util.HashSet<>();
+
     /** Triggers Android's Save picker when a script (e.g. ./debug-void-studio.sh) prints "[void-studio] export: /tmp/...". */
     private void scanExportLines(StringBuilder lineBuf, String chunk) {
         lineBuf.append(chunk);
@@ -275,13 +278,15 @@ public class TerminalActivity extends Activity {
             final String prefix = "[void-studio] export: ";
             if (line.startsWith(prefix)) {
                 String path = line.substring(prefix.length()).trim();
-                if (path.startsWith("/tmp/") && !path.contains("..") && path.length() < 200) {
+                java.io.File report = FilePickerActivity.checkedExport(this, path, true);
+                if (report != null && Math.abs(System.currentTimeMillis() - report.lastModified()) < 60_000
+                        && requestedExports.add(path)) {
                     handler.post(() -> {
                         if (!isFinishing() && !isDestroyed()) {
-                            startActivity(new android.content.Intent(this, player.studiodroid.places.FilePickerActivity.class)
-                                    .putExtra(player.studiodroid.places.FilePickerActivity.EXTRA_ACTION, "export")
-                                    .putExtra(player.studiodroid.places.FilePickerActivity.EXTRA_FILE, path)
-                                    .putExtra(player.studiodroid.places.FilePickerActivity.EXTRA_RETURN_ONLY, true));
+                            startActivity(new android.content.Intent(this, FilePickerActivity.class)
+                                    .putExtra(FilePickerActivity.EXTRA_ACTION, "export")
+                                    .putExtra(FilePickerActivity.EXTRA_FILE, path)
+                                    .putExtra(FilePickerActivity.EXTRA_RETURN_ONLY, true));
                         }
                     });
                 }

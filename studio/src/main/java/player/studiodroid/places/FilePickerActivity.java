@@ -16,6 +16,8 @@ import android.util.Log;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.Locale;
 
 /**
@@ -75,11 +77,25 @@ public class FilePickerActivity extends Activity {
 
     /** The file to export: under the runtime's /tmp (the app's tmp directory), else null. */
     private File exported() {
-        String path = getIntent().getStringExtra(EXTRA_FILE);
-        if (path == null || !path.startsWith("/tmp/") || path.contains(".."))
+        return checkedExport(this, getIntent().getStringExtra(EXTRA_FILE),
+                getIntent().getBooleanExtra(EXTRA_RETURN_ONLY, false));
+    }
+
+    public static File checkedExport(android.content.Context context, String path, boolean terminal) {
+        if (path == null || !path.startsWith("/tmp/") || path.contains("..") || path.indexOf('\0') >= 0)
             return null;
-        File file = new File(XServerService.tmpDir(this), path.substring(5));
-        return file.isFile() ? file : null;
+        if (terminal && !path.matches("/tmp/void-studio-export/void-studio-debug-[A-Za-z0-9-]{1,80}\\.txt"))
+            return null;
+        try {
+            File tmp = XServerService.tmpDir(context).getCanonicalFile();
+            File file = new File(tmp, path.substring(5));
+            if (!file.equals(file.getCanonicalFile()) || !file.toPath().startsWith(tmp.toPath())
+                    || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS))
+                return null;
+            return file;
+        } catch (java.io.IOException | SecurityException e) {
+            return null;
+        }
     }
 
     /** The picker's types for a dialog's extensions ("png,jpg"), or null for any file: an extension Android has no
@@ -109,7 +125,9 @@ public class FilePickerActivity extends Activity {
     /** Off the UI thread. */
     private boolean save(Uri uri) {
         File file = exported();
-        try (InputStream in = new java.io.FileInputStream(file);
+        if (file == null)
+            return false;
+        try (InputStream in = Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS);
              java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
             if (out == null)
                 throw new IllegalStateException("the chosen file could not be written");

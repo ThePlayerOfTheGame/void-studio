@@ -340,7 +340,7 @@ public class TouchInputHandler {
             view.requestFocus();
 
         if (event.getAction() == MotionEvent.ACTION_UP)
-            setCapturingEnabled(true);
+            mActivity.captureAfterClick();
 
         if (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_STYLUS
                 || event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_ERASER)

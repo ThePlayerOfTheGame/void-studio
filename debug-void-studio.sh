@@ -9,6 +9,7 @@
 # memory/storage, and recent log details to help debug issues and tune performance.
 
 set -u
+umask 077
 
 PRINT=0
 OUT=""
@@ -26,27 +27,42 @@ done
 stamp=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo "report")
 
 redact_stream() {
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c '
+    python3 -I -c '
 import re, sys
 s = sys.stdin.read()
+if not s:
+    sys.exit(1)
 s = re.sub(r"-----BEGIN [A-Z ]*-----[\s\S]*?(?:-----END [A-Z ]*-----|\Z)", "...", s)
-s = re.sub(r"(?i)\b(authorization|set-cookie|cookie|x-csrf-token|rbx-authentication-ticket)(\s*:\s*)[^\r\n]+", r"\1\2...", s)
-s = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer ...", s)
-s = re.sub(r"_\|WARNING:-DO-NOT-SHARE[^\s\"\x27;]*", "...", s)
-s = re.sub(r"(?i)(\.ROBLOSECURITY|RBXSessionTracker|RBXEventTracker(?:V2)?|rbxas|GuestData)=[^\s\"\x27;&]+", r"\1=...", s)
-s = re.sub(r"(?i)(\\*\"(?:[a-z_-]*(?:token|ticket|secret|password|sessionid|cookie|authorization|key|code)|user_?name|display_?name)\\*\"\s*:\s*\\*\")[^\"\\\r\n]+", r"\1...", s)
-s = re.sub(r"(?i)\b([a-z_-]*(?:token|ticket|secret|password|sessionid|cookie|authorization|key)=)[^&\s\\\",}\x27]+", r"\1...", s)
-s = re.sub(r"(?i)((?:user|account|creator|group|owner|author|place|universe|game)[ _-]?ids?[\"\x27]?\s*[:=]\s*[\"\x27]?)\d+", r"\1...", s)
-s = re.sub(r"(?i)/(users|groups|places|universes|games|accounts)/\d+", r"/\1/...", s)
+# Drop the whole line for sensitive keys, including escaped JSON and launch URLs.
+sensitive = re.compile(
+    r"(?i)cmdline|command[ _-]?line|https?[:%]|roblox(?:-studio|-player)?(?:-auth)?[:%]|authorization|bearer|"
+    r"cookie|csrf|roblosecurity|do-not-share|rbx(?:session|event)tracker|rbxas|guestdata|"
+    r"fast[ _-]?flags?|\b(?:d|sf)?f(?:flag|int|string|log)|token|ticket|secret|password|session[ _-]?id|auth[ _-]?code|game[ _-]?info|"
+    r"(?:key|code)[\"\x27 ]*[:=]|(?:user|display)[ _-]?name|studio-droid-recent|"
+    r"(?:user|account|creator|group|owner|author|place|universe|game)s?(?:[ _-]?ids?|[\x22\x27 /:=#-]+\d)|"
+    r"\[void-studio\] export:|\beyJ[\w-]+\.[\w-]+\.[\w-]+")
+s = "\n".join("[redacted]" if sensitive.search(line) else line for line in s.splitlines()) + "\n"
 s = re.sub(r"[\w.+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", "...@...", s)
 s = re.sub(r"(?i)([\\/]+(?:storage|sdcard|documents|downloads?|desktop)[\\/]+)[^\"\x27\r\n]+", r"\1...", s)
 s = re.sub(r"(?i)[^\\/\"\x27\r\n:=]{1,100}(\.rbxlx?)\b", r"...\1", s)
 sys.stdout.write(s)
-' 2>/dev/null || cat
-    else
-        cat
+' 2>/dev/null
+}
+
+save_report() {
+    local part
+    part=$(mktemp -- "$OUT.part.XXXXXXXX") || return 1
+    if ! redact_stream > "$part" || [ ! -s "$part" ] || [ -d "$OUT" ] ||
+            ! mv -f -- "$part" "$OUT" ||
+            [ ! -f "$OUT" ] || [ ! -r "$OUT" ]; then
+        rm -f -- "$part"
+        return 1
     fi
+}
+
+fail() {
+    echo "Error: could not redact, save or export the report. Check Python 3 and storage." >&2
+    exit 1
 }
 
 section() {
@@ -57,7 +73,7 @@ run_in_rootfs() {
     # Source env.sh if not already sourced so SD_* and Vulkan vars are populated.
     if [ -z "${SD_ARCH:-}" ] && [ -f /opt/studio-droid/scripts/env.sh ]; then
         # shellcheck disable=SC1091
-        . /opt/studio-droid/scripts/env.sh 2>/dev/null || true
+        . /opt/studio-droid/scripts/env.sh >/dev/null 2>&1 || true
     fi
     [ -n "$OUT" ] || OUT="/root/void-studio-debug-${stamp}.txt"
 
@@ -99,7 +115,7 @@ run_in_rootfs() {
 
         section "RUNTIME MARKERS & OVERRIDES"
         for f in /opt/studio-droid/.rootfs /opt/studio-droid/.engine /opt/studio-droid/.extra-version \
-                 /opt/studio-droid/.ready /root/.studio-droid-fflags.json; do
+                 /opt/studio-droid/.ready; do
             if [ -f "$f" ]; then
                 echo "--- $f ---"
                 cat "$f" 2>/dev/null
@@ -108,10 +124,12 @@ run_in_rootfs() {
                 echo "$f: absent"
             fi
         done
-        for f in /root/.studio-droid-*; do
-            [ -f "$f" ] || continue
-            [ "$f" = "/root/.studio-droid-fflags.json" ] && continue
-            echo "override $(basename "$f")=$(cat "$f" 2>/dev/null | head -n 1)"
+        for f in /root/.studio-droid-{frame-cap,compiler-threads,malloc-arena,tearfree,winesync}; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            value=$(head -n 1 "$f" 2>/dev/null)
+            if [[ $value =~ ^([0-9]{1,4}|none|fsync|ntsync)$ ]]; then
+                echo "override ${f##*/}=$value"
+            fi
         done
 
         section "GPU, VULKAN & TRANSLATOR"
@@ -151,29 +169,16 @@ run_in_rootfs() {
         echo "webview2: $(ls "$prefix/drive_c/webview2" 2>/dev/null | tr '\n' ' ')"
         echo "studio versions: $(ls -td "$prefix"/drive_c/users/user/AppData/Local/Roblox/Versions/version-* 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')"
 
-        section "ACTIVE PROCESSES"
-        for p in /proc/[0-9]*/cmdline; do
-            [ -r "$p" ] || continue
-            cmd=$(tr '\0' ' ' < "$p" 2>/dev/null || true)
-            case "$cmd" in
-                *RobloxStudio*|*wine*|*box64*|*fex*|*fill.py*|*pulseaudio*|*studio.sh*)
-                    pid=$(basename "$(dirname "$p")")
-                    rss=$(awk '/VmRSS/{print $2 $3}' "/proc/$pid/status" 2>/dev/null || echo "?")
-                    echo "pid=$pid rss=$rss cmd=${cmd:0:120}"
-                    ;;
-            esac
-        done
-
         section "LVPSYNC LOG"
         if [ -f /tmp/studio-droid-lvpsync.log ]; then
-            tail -n 40 /tmp/studio-droid-lvpsync.log 2>/dev/null | redact_stream
+            tail -n 40 /tmp/studio-droid-lvpsync.log 2>/dev/null
         else
             echo "(no /tmp/studio-droid-lvpsync.log)"
         fi
 
         section "WINDOW HELPER LOG (fill.py)"
         if [ -f /tmp/studio-droid-fill.log ]; then
-            tail -n 50 /tmp/studio-droid-fill.log 2>/dev/null | redact_stream
+            tail -n 50 /tmp/studio-droid-fill.log 2>/dev/null
         else
             echo "(no /tmp/studio-droid-fill.log)"
         fi
@@ -182,22 +187,25 @@ run_in_rootfs() {
         newest=$(ls -t "$prefix"/drive_c/users/user/AppData/Local/Roblox/logs/*_Studio_*_last.log 2>/dev/null | head -n 1)
         if [ -n "$newest" ] && [ -f "$newest" ]; then
             echo "log file: $(basename "$newest") ($(wc -c < "$newest" 2>/dev/null || echo '?') bytes)"
-            grep -iE 'FLog::Graphics|Vulkan|D3D|llvmpipe|Mesa|swapchain|Hang|Crash|StudioDroidTouch|Minimum|compatible' "$newest" 2>/dev/null | tail -n 60 | redact_stream
+            grep -iE 'FLog::Graphics|Vulkan|D3D|llvmpipe|Mesa|swapchain|Hang|Crash|StudioDroidTouch|Minimum|compatible' "$newest" 2>/dev/null | tail -n 60
             section "STUDIO LOG TAIL (LAST 40 LINES)"
-            tail -n 40 "$newest" 2>/dev/null | redact_stream
+            tail -n 40 "$newest" 2>/dev/null
         else
             echo "(no Studio log found)"
         fi
-    } > "$OUT"
+    } 2>/dev/null | save_report || fail
 
-    tmp_export="/tmp/$(basename "$OUT")"
-    cp -f "$OUT" "$tmp_export" 2>/dev/null || true
-    cp -f "$OUT" /tmp/void-studio-debug.txt 2>/dev/null || true
-    echo "[void-studio] Debug report saved to: $OUT"
-    echo "[void-studio] Sensitive tokens, account IDs, and file paths have been redacted."
-    echo "[void-studio] Opening Android's Save dialog so you can save it to Downloads and upload it..."
+    export_dir=/tmp/void-studio-export
+    [ ! -L "$export_dir" ] && mkdir -p "$export_dir" || fail
+    tmp_export=$(mktemp "$export_dir/void-studio-debug-$stamp-XXXXXXXX.txt") || fail
+    if ! cp -- "$OUT" "$tmp_export" || [ ! -f "$tmp_export" ] || [ ! -s "$tmp_export" ] ||
+            [ ! -r "$tmp_export" ] || [ -L "$tmp_export" ]; then
+        rm -f -- "$tmp_export"
+        fail
+    fi
+    echo "[void-studio] Debug report saved. Review it before sharing."
     echo "[void-studio] export: $tmp_export"
-    if [ "$PRINT" = 1 ]; then cat "$OUT"; fi
+    if [ "$PRINT" = 1 ]; then cat -- "$OUT" || fail; fi
 }
 
 run_via_adb() {
@@ -231,15 +239,15 @@ run_via_adb() {
         adb shell dumpsys meminfo player.studiodroid 2>/dev/null | head -n 35 | tr -d '\r'
 
         section "LOGCAT (VOID STUDIO / DISPLAY / CRASHES)"
-        adb logcat -d -v time -t 250 -s StudioDroid:V gles-renderer:V Xlorie:V LorieNative:W AndroidRuntime:E libc:F 2>/dev/null | tr -d '\r' | redact_stream
-    } > "$OUT"
+        adb logcat -d -v time -t 250 -s StudioDroid:V gles-renderer:V Xlorie:V LorieNative:W AndroidRuntime:E libc:F 2>/dev/null | tr -d '\r'
+    } 2>/dev/null | save_report || fail
 
-    echo "[void-studio] ADB debug report saved to: $OUT"
-    echo "[void-studio] Sensitive tokens, account IDs, and file paths have been redacted."
+    echo "[void-studio] ADB debug report saved. Review it before sharing."
     echo "[void-studio] For full Wine/Vulkan/Studio logs too, run ./debug-void-studio.sh inside Void Studio's built-in Terminal."
-    if [ "$PRINT" = 1 ]; then cat "$OUT"; fi
+    if [ "$PRINT" = 1 ]; then cat -- "$OUT" || fail; fi
 }
 
+command -v python3 >/dev/null 2>&1 || fail
 if [ -d /opt/studio-droid/scripts ]; then
     run_in_rootfs
 else

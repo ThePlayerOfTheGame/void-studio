@@ -2,7 +2,7 @@
 
 Roblox Studio as an Android app: Soda Wine inside a PRoot Linux userland, drawn by an embedded
 Termux:X11 server, with two ways to use it — the full Studio window (desktop mode) and the
-WebStudio touch editor (mobile mode).
+Android touch overlay (mobile mode).
 
 ## How it fits together
 
@@ -10,13 +10,13 @@ WebStudio touch editor (mobile mode).
 |---|---|---|
 | Display | Termux:X11 `lorie` X server, started by the app in a child process (`app_process`) | built into the APK (GPL-3) |
 | Linux userland | Void Linux glibc aarch64 / x86_64 ROOTFS 20250202, run through PRoot (no root) | downloaded on first run, SHA-256 pinned |
-| Wine | Soda 11.0-10 (Bottles' Proton-based Wine, same as the desktop bottle) | Bottles' GitHub release, SHA-256 pinned |
+| Wine | Soda 11.0-39-experimental (Bottles' Proton-based Wine) | Bottles' GitHub release, SHA-256 pinned |
 | Direct3D | DXVK 2.3.1 (the version the desktop bottle settled on) | DXVK's GitHub release, SHA-256 pinned |
 | x86 on ARM | FEX-2610 ARM64EC on ARMv8.1+ CPUs, Box64 0.4.4 on older CPUs | Void-compatible builds in `rootfs-extra-void-aarch64.tgz` |
 | GPU on Adreno | Mesa 26.2.5 Turnip with the kgsl backend | built for the app |
 | GPU elsewhere | Mesa lavapipe (software Vulkan) | Void's `mesa-vulkan-lavapipe` package |
 | Roblox Studio | Roblox's own `RobloxStudioInstaller.exe` | downloaded from `setup.rbxcdn.com` on the device |
-| Touch editor | WebStudio, `android` branch (`WEBSTUDIO_PLATFORM=android`), 127.0.0.1 only | bundled `webstudio.tgz` |
+| Touch plugin theme | WebStudio’s `studiotheme.py` | bundled `webstudio.tgz` |
 
 Everything lives in the app's private directory (`/data/data/player.studiodroid/files`):
 `rootfs-void/` (Linux, Wine, the Wine prefix with Studio in `rootfs-void/root/prefix`), `bin/` (PRoot),
@@ -80,7 +80,7 @@ Linux launcher for Studio) uses. Not legal advice; if this were published, ask R
 
 Other licences if the APK is ever shared: Termux:X11 is GPL-3 (so is this app, source must be
 offered), PRoot GPL-2, talloc LGPL-3, box64/Mesa/FEX/DXVK MIT/zlib; Soda (Wine) is LGPL and is
-downloaded, not bundled. Microsoft's WebView2 is installed by Roblox's installer, not by the app.
+downloaded, not bundled. ARM setup downloads Microsoft's checksum-pinned WebView2 runtime.
 Don't use Roblox's logo as the app icon (trademark); "for Roblox Studio" in text is descriptive.
 
 ## Keeping the sign-in through updates
@@ -90,14 +90,16 @@ Studio keeps its sign-in in Wine's Credential Manager, i.e. the prefix's `user.r
 
 - **Studio's own updates** — new `Versions/version-*` folders, registry untouched; the app always
   starts the newest version.
-- **App updates** — Android keeps app data when the new APK has the same signature. Every build is
-  signed with one key (`/mnt/storage/Android/keys/studio-droid-player.jks`, outside git). Losing that key
-  means the next version must be installed after an uninstall, which deletes the sign-in.
+- **App updates** — Android keeps app data when the new APK has the same signature. Keep the
+  release keystore outside the repository and back it up securely. Losing it can require a
+  reinstall, which deletes the sign-in.
   Verified on the emulator: 0.1.0 → 0.1.6 in place, `user.reg` byte-identical.
-- **Wine (Soda) updates** — Wine updates a prefix in place (`wineboot -u`); the registry stays.
-  Setup never recreates an existing prefix; "Repair setup" only adds what is missing.
+- **In-place Wine updates** normally preserve the registry.
 
-It does not survive: uninstalling, "Clear storage" in Android settings, or a different signing key.
+Switching translators or recovering from interrupted prefix creation rebuilds the Windows
+tree and registry, including `user.reg`. You may need to sign in again even though setup
+keeps the installed Studio files under `drive_c/users`. Uninstalling or clearing storage
+also removes the sign-in.
 `android:allowBackup="false"`, so the tokens are not copied into Google backups.
 
 ## Uninstall
