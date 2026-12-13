@@ -1046,6 +1046,7 @@ public final class MobileOverlay {
 
         cancelPendingMode();
         if (enabled) {
+            activity.setPointerCaptureEnabled(false);
             // Put the cover in the decor before changing X11's resolution. The preference change can
             // trigger a relayout immediately, so the first intermediate Studio frame must already be masked.
             addCover(activity, root);
@@ -1109,6 +1110,18 @@ public final class MobileOverlay {
                 touchDirect = false;
                 activity.setTouchMode("2");
             }
+            // Desktop mode: capture hardware mice for relative camera orbit / Play look, hide the duplicate
+            // Android system cursor, and focus LorieView so hardware keyboard input works immediately.
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                android.view.PointerIcon blank = android.view.PointerIcon.getSystemIcon(activity, android.view.PointerIcon.TYPE_NULL);
+                view.setPointerIcon(blank);
+                if (view.getParent() instanceof View)
+                    ((View) view.getParent()).setPointerIcon(blank);
+            }
+            view.setFocusable(true);
+            view.setFocusableInTouchMode(true);
+            view.requestFocus();
+            activity.setPointerCaptureEnabled(true);
         }
         if (enabled && !signingIn)
             updateChrome(activity);

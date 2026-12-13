@@ -989,6 +989,21 @@ public class MainActivity extends AppCompatActivity {
         showMouseAuxButtons(prefs.showMouseHelper.get());
     }
 
+    /**
+     * Enable or disable hardware pointer capture (Desktop mode uses it so physical mice get
+     * relative motion for Studio's right-click camera orbit and Play mode without hitting screen
+     * edges; pressing Escape releases capture and clicking recaptures).
+     */
+    public void setPointerCaptureEnabled(boolean enabled) {
+        if (prefs == null)
+            return;
+        if (prefs.pointerCapture.get() != enabled)
+            prefs.pointerCapture.put(enabled);
+        if (mInputHandler != null)
+            mInputHandler.reloadPreferences(prefs);
+        setCapturingEnabled(enabled);
+    }
+
     public LorieView getLorieView() {
         return findViewById(R.id.lorieView);
     }
@@ -1163,6 +1178,20 @@ public class MainActivity extends AppCompatActivity {
 
     @SuppressLint("WrongConstant")
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (prefs != null && prefs.pointerCapture.get()) {
+            LorieView lv = getLorieView();
+            View focused = getCurrentFocus();
+            if (lv != null && lv.connected() && focused != lv && !(focused instanceof android.widget.EditText)) {
+                lv.requestFocus();
+                if (handleKey(event))
+                    return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus && mInputHandler != null)
@@ -1175,6 +1204,13 @@ public class MainActivity extends AppCompatActivity {
             LorieView.markUserActivity();
             handler.removeCallbacks(screenIdleTimeoutCheck);
             checkScreenIdleTimeout();
+            if (prefs != null && prefs.pointerCapture.get()) {
+                LorieView lv = getLorieView();
+                if (lv != null) {
+                    lv.requestFocus();
+                    setCapturingEnabled(true);
+                }
+            }
         }
     }
 
@@ -1462,8 +1498,16 @@ public class MainActivity extends AppCompatActivity {
             // We should recover connection in the case if file descriptor for some reason was broken...
             if (!connected)
                 tryConnect();
-            else
-                getLorieView().setPointerIcon(PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL));
+            else {
+                PointerIcon blank = PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL);
+                getLorieView().setPointerIcon(blank);
+                if (getLorieView().getParent() instanceof View)
+                    ((View) getLorieView().getParent()).setPointerIcon(blank);
+                if (prefs.pointerCapture.get()) {
+                    getLorieView().requestFocus();
+                    setCapturingEnabled(true);
+                }
+            }
 
             applyWindowSettings();
         });
