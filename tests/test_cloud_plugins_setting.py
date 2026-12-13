@@ -92,7 +92,9 @@ class CloudPluginsSettingTests(unittest.TestCase):
             (builtins / "UnusedPlugin.rbxm").write_text("dummy")
             cloud_dir = local_app / "Roblox" / "12345" / "InstalledPlugins" / "0" / "555666"
             cloud_dir.mkdir(parents=True)
-            (cloud_dir / "Plugin.rbxm").write_text("dummy")
+            plugin = cloud_dir / "Plugin.rbxm"
+            original = "<roblox!" + "x" * 64   # a real plugin: files of 32 bytes or less are taken for stubs
+            plugin.write_text(original)
 
             def run_trim(cloud_flag: str):
                 script = (
@@ -113,17 +115,18 @@ class CloudPluginsSettingTests(unittest.TestCase):
 
             # First run with cloud plugins ON leaves cloud plugins in place and writes cached profile.
             run_trim("1")
-            self.assertTrue((cloud_dir / "Plugin.rbxm").exists())
+            self.assertEqual(plugin.read_text(), original)
 
-            # Toggling cloud plugins OFF stashes them even on the cached-profile fast path.
+            # Toggling cloud plugins OFF stashes them even on the cached-profile fast path, leaving an
+            # empty model in their place so that Studio doesn't download them again.
             run_trim("0")
             stash_dir = exe_dir / ".studio-droid-mobile-cloud" / "12345" / "InstalledPlugins" / "0" / "555666"
-            self.assertFalse(cloud_dir.exists())
-            self.assertTrue((stash_dir / "Plugin.rbxm").exists())
+            self.assertEqual(plugin.read_text(), "<roblox></roblox>")
+            self.assertEqual((stash_dir / "Plugin.rbxm").read_text(), original)
 
             # Toggling cloud plugins back ON restores them on the cached-profile fast path.
             run_trim("1")
-            self.assertTrue((cloud_dir / "Plugin.rbxm").exists())
+            self.assertEqual(plugin.read_text(), original)
             self.assertFalse(stash_dir.exists())
 
     def test_java_wiring_for_cloud_plugins_and_places_popup(self):

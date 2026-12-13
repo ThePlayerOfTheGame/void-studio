@@ -6,6 +6,7 @@ import player.studiodroid.home.LogoHandoff;
 import player.studiodroid.overlay.MobileOverlay;
 import player.studiodroid.runtime.Runtime;
 import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.settings.FastFlagsActivity;
 import player.studiodroid.settings.StudioSettingsActivity;
 import player.studiodroid.ui.StudioLook;
 import player.studiodroid.ui.StudioMenu;
@@ -83,6 +84,7 @@ public class PlacesActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ExecutorService pool;
+    private TextView templateStatus;
     /** Icon downloads and decodes, apart from pool: a page of icons queued there delayed opening a place. */
     private ExecutorService iconPool;
     /** Decoded icons by URL, for the app's life: each search keystroke redraws every card, and decoded them all
@@ -102,7 +104,6 @@ public class PlacesActivity extends Activity {
     private volatile boolean dead;
     /** A cached signed-out result is not authoritative until this launch checks Studio's registry. */
     private volatile boolean fresh;
-    private volatile boolean refreshing;
     private float dp;
     private LinearLayout list;
     private ScrollView scroll;
@@ -124,6 +125,11 @@ public class PlacesActivity extends Activity {
     private boolean offlineMode;
     private JSONObject offlineCacheStats;
     private volatile boolean cachingOffline;
+    private boolean selectingFiles;
+    private final java.util.LinkedHashSet<String> selectedFiles = new java.util.LinkedHashSet<>();
+    private boolean fileOpRunning;
+    private LinearLayout normalBar, selectionBar, fileActionBar;
+    private TextView selectionCount, selectAllBtn, renameBtn, duplicateBtn, deleteBtn;
 
     private void applyTheme() {
         builtDark = StudioTheme.dark(this);
@@ -222,7 +228,30 @@ public class PlacesActivity extends Activity {
         pageTitle = text(pageName(page), 22, TEXT, true);
         pageTitle.setPadding(px(6), 0, 0, 0);
         bar.addView(pageTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        normalBar = bar;
         root.addView(bar);
+
+        selectionBar = new LinearLayout(this);
+        selectionBar.setGravity(Gravity.CENTER_VERTICAL);
+        selectionBar.setBackgroundColor(NAV);
+        selectionBar.setPadding(px(4), px(6), px(12), px(6));
+        selectionBar.setVisibility(View.GONE);
+        TextView cancelSelect = text("\u2715", 20, TEXT, false);
+        cancelSelect.setGravity(Gravity.CENTER);
+        cancelSelect.setBackground(pressable());
+        cancelSelect.setContentDescription("Cancel selection");
+        cancelSelect.setOnClickListener(v -> exitFileSelection());
+        selectionBar.addView(cancelSelect, new LinearLayout.LayoutParams(px(48), px(48)));
+        selectionCount = text("0 selected", 19, TEXT, true);
+        selectionCount.setPadding(px(6), 0, px(8), 0);
+        selectionBar.addView(selectionCount, new LinearLayout.LayoutParams(0, -2, 1));
+        selectAllBtn = text("Select All", 14, ACCENT, true);
+        selectAllBtn.setGravity(Gravity.CENTER);
+        selectAllBtn.setPadding(px(12), px(10), px(12), px(10));
+        selectAllBtn.setBackground(pressable());
+        selectAllBtn.setOnClickListener(v -> toggleSelectAllFiles());
+        selectionBar.addView(selectAllBtn, new LinearLayout.LayoutParams(-2, -2));
+        root.addView(selectionBar);
 
         // search (filters the page)
         search = new EditText(this);
@@ -244,6 +273,10 @@ public class PlacesActivity extends Activity {
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
         slp.setMargins(px(12), px(2), px(12), px(4));
         root.addView(search, slp);
+        templateStatus = text("", 14, TEXT, false);
+        templateStatus.setPadding(px(16), px(8), px(16), px(8));
+        templateStatus.setVisibility(View.GONE);
+        root.addView(templateStatus, new LinearLayout.LayoutParams(-1, -2));
 
         scroll = new ScrollView(this);
         list = new LinearLayout(this);
@@ -251,6 +284,27 @@ public class PlacesActivity extends Activity {
         list.setPadding(px(12), px(4), px(12), px(28));
         scroll.addView(list);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        fileActionBar = new LinearLayout(this);
+        fileActionBar.setOrientation(LinearLayout.VERTICAL);
+        fileActionBar.setBackgroundColor(NAV);
+        fileActionBar.setVisibility(View.GONE);
+        View actionDivider = new View(this);
+        actionDivider.setBackgroundColor(LINE);
+        fileActionBar.addView(actionDivider, new LinearLayout.LayoutParams(-1, Math.max(1, px(1))));
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+        actionRow.setPadding(px(8), px(6), px(8), px(8));
+        renameBtn = fileActionButton("Rename", TEXT, this::promptRenameSelected);
+        duplicateBtn = fileActionButton("Duplicate", TEXT, this::duplicateSelected);
+        int danger = StudioTheme.pick(this, 0xffff6b6b, 0xffd13438);
+        deleteBtn = fileActionButton("Delete", danger, this::confirmDeleteSelected);
+        actionRow.addView(renameBtn, new LinearLayout.LayoutParams(0, px(44), 1));
+        actionRow.addView(duplicateBtn, new LinearLayout.LayoutParams(0, px(44), 1));
+        actionRow.addView(deleteBtn, new LinearLayout.LayoutParams(0, px(44), 1));
+        fileActionBar.addView(actionRow, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(fileActionBar, new LinearLayout.LayoutParams(-1, -2));
 
         // The side menu slides over the page, with a scrim behind it.
         frame = new FrameLayout(this);
@@ -539,6 +593,10 @@ public class PlacesActivity extends Activity {
     public void onBackPressed() {
         if (drawer.getVisibility() == View.VISIBLE) {
             showDrawer(false);
+            return;
+        }
+        if (selectingFiles) {
+            exitFileSelection();
             return;
         }
         String rootPage = offlineMode ? "files" : "home";
@@ -1031,6 +1089,7 @@ public class PlacesActivity extends Activity {
             return;
         list.removeAllViews();
         drawDrawer();
+        updateSelectionBars();
         if (!fresh) {
             state.setText(offlineMode ? "Loading local files…" : "Checking your Studio sign-in…");
             list.addView(state);
@@ -1250,8 +1309,8 @@ public class PlacesActivity extends Activity {
             shown = shown.subList(0, Math.min(4, shown.size()));
         } else {
             if (offlineMode) list.addView(offlineBanner());
-            list.addView(newFileRow());
-            if (offlineMode) {
+            if (!selectingFiles) list.addView(newFileRow());
+            if (offlineMode && !selectingFiles) {
                 List<JSONObject> templates = filtered(data == null ? null : data.optJSONArray("templates"));
                 if (!templates.isEmpty() && search.getText().length() == 0) {
                     list.addView(heading("Templates", null, () -> goTo("templates")));
@@ -1264,7 +1323,7 @@ public class PlacesActivity extends Activity {
             }
         }
         for (JSONObject item : shown)
-            list.addView(fileRow(item));
+            list.addView(fileRow(item, !onHome));
     }
 
     private View offlineBanner() {
@@ -1329,6 +1388,8 @@ public class PlacesActivity extends Activity {
 
     private void goTo(String next) {
         page = next;
+        selectingFiles = false;
+        selectedFiles.clear();
         search.setText("");
         pageTitle.setText(pageName(next));
         showDrawer(false);
@@ -1607,7 +1668,7 @@ public class PlacesActivity extends Activity {
                     placesMenu(v, item);
             });
         } else {
-            c.setOnClickListener(v -> openTemplate(v, item));
+            c.setOnClickListener(v -> openTemplate(item));
         }
         return c;
     }
@@ -1670,9 +1731,12 @@ public class PlacesActivity extends Activity {
     }
 
     /** Studio copies a template into a new place; here the template's place file becomes a new local file. */
-    private void openTemplate(View trigger, JSONObject item) {
-        trigger.setEnabled(false);
-        Toast.makeText(this, "Copying " + item.optString("name") + "…", Toast.LENGTH_SHORT).show();
+    private void openTemplate(JSONObject item) {
+        // The list may redraw during a refresh. Keep progress and the duplicate-tap guard outside the card.
+        if (templateStatus.getVisibility() == View.VISIBLE) return;
+        String name = item.optString("name");
+        templateStatus.setText("Copying " + name + "…");
+        templateStatus.setVisibility(View.VISIBLE);
         pool.execute(() -> {
             JSONObject made = null;
             try {
@@ -1681,10 +1745,20 @@ public class PlacesActivity extends Activity {
             }
             JSONObject result = made;
             handler.post(() -> {
-                if (dead) return;
-                trigger.setEnabled(true);
+                if (dead || isFinishing()) return;
+                templateStatus.setVisibility(View.GONE);
                 if (result == null || result.optString("file").isEmpty()) {
-                    Toast.makeText(this, "Couldn't copy the template", Toast.LENGTH_SHORT).show();
+                    String reason = result == null ? "" : result.optString("error");
+                    Log.w(TAG, "Template " + item.optLong("placeId") + " failed: " + reason);
+                    String message = offlineMode ? "This template isn't available offline. Connect to the internet and try again."
+                            : reason.contains("No space left") ? "Free up some storage on this device and try again."
+                            : "The template couldn't be downloaded or saved. Check your connection and try again.";
+                    new android.app.AlertDialog.Builder(this, dialogTheme())
+                            .setTitle("Couldn't open " + name)
+                            .setMessage(message)
+                            .setPositiveButton("Retry", (d, w) -> openTemplate(item))
+                            .setNegativeButton("Cancel", null)
+                            .show();
                     return;
                 }
                 open(result.optString("file"), result.optString("name"), item.optString("thumbnail"), null);
@@ -1743,6 +1817,7 @@ public class PlacesActivity extends Activity {
         menu.item(offlineMode ? "Refresh local files" : "Refresh places", null, this::load)
                 .separator()
                 .item("Studio Settings", null, () -> startActivity(new Intent(this, StudioSettingsActivity.class)))
+                .item("Fast Flags", null, () -> startActivity(new Intent(this, FastFlagsActivity.class)))
                 .choice("Theme", new String[] {"Auto", "Light", "Dark"}, Math.max(0, chosen), i -> {
                     StudioTheme.choose(this, choices[i]);
                     if (builtDark != StudioTheme.dark(this))
@@ -1774,18 +1849,348 @@ public class PlacesActivity extends Activity {
         });
     }
 
-    private View fileRow(JSONObject item) {
+    private View fileRow(JSONObject item, boolean allowSelect) {
         LinearLayout row = row(px(56));
+        String filePath = item.optString("file");
+        boolean selected = allowSelect && selectingFiles && selectedFiles.contains(filePath);
+        if (selected) row.setBackground(round(WASH, px(8), 0));
+        if (allowSelect && selectingFiles) {
+            TextView check = text(selected ? "\u2713" : "", 13, Color.WHITE, true);
+            check.setGravity(Gravity.CENTER);
+            check.setBackground(round(selected ? ACCENT : Color.TRANSPARENT, px(11), selected ? 0 : DIM));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(px(22), px(22));
+            clp.rightMargin = px(10);
+            row.addView(check, clp);
+        }
         TextView icon = text("\u25a7", 20, TEXT2, false);
         icon.setGravity(Gravity.CENTER);
         icon.setBackground(round(RAISE, px(6), 0));
         row.addView(icon, new LinearLayout.LayoutParams(px(40), px(40)));
         long when = item.optLong("modified");
         String sub = when > 0 ? "Modified " + java.time.Instant.ofEpochSecond(when).atZone(java.time.ZoneId.systemDefault())
-                .format(java.time.format.DateTimeFormatter.ofPattern("MM/dd/yyyy h:mm a", java.util.Locale.US)) : item.optString("file");
+                .format(java.time.format.DateTimeFormatter.ofPattern("MM/dd/yyyy h:mm a", java.util.Locale.US)) : filePath;
         row.addView(words(item.optString("name"), sub), new LinearLayout.LayoutParams(0, -2, 1));
-        row.setOnClickListener(v -> open(item.optString("file"), item.optString("name")));
+        if (allowSelect) {
+            row.setOnClickListener(v -> {
+                if (selectingFiles) toggleFileSelection(filePath);
+                else open(filePath, item.optString("name"));
+            });
+            row.setOnLongClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                if (!selectingFiles) enterFileSelection(filePath);
+                else toggleFileSelection(filePath);
+                return true;
+            });
+        } else {
+            row.setOnClickListener(v -> open(filePath, item.optString("name")));
+        }
         return row;
+    }
+
+    private TextView fileActionButton(String label, int color, Runnable action) {
+        TextView btn = text(label, 14, color, true);
+        btn.setGravity(Gravity.CENTER);
+        btn.setBackground(pressable());
+        btn.setOnClickListener(v -> {
+            if (btn.isEnabled()) action.run();
+        });
+        return btn;
+    }
+
+    private List<JSONObject> visibleLocalFiles() {
+        JSONObject files = section("files");
+        return filtered(files == null ? null : files.optJSONArray("items"));
+    }
+
+    private JSONObject findLocalFile(String filePath) {
+        JSONObject files = section("files");
+        JSONArray items = files == null ? null : files.optJSONArray("items");
+        for (int i = 0; items != null && i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item != null && filePath.equals(item.optString("file"))) return item;
+        }
+        return null;
+    }
+
+    private void enterFileSelection(String filePath) {
+        selectingFiles = true;
+        selectedFiles.clear();
+        if (filePath != null && !filePath.isEmpty()) selectedFiles.add(filePath);
+        draw();
+    }
+
+    private void exitFileSelection() {
+        selectingFiles = false;
+        selectedFiles.clear();
+        draw();
+    }
+
+    private void toggleFileSelection(String filePath) {
+        if (selectedFiles.contains(filePath)) selectedFiles.remove(filePath);
+        else selectedFiles.add(filePath);
+        draw();
+    }
+
+    private void toggleSelectAllFiles() {
+        List<JSONObject> visible = visibleLocalFiles();
+        boolean allSelected = !visible.isEmpty();
+        for (JSONObject item : visible) {
+            if (!selectedFiles.contains(item.optString("file"))) {
+                allSelected = false;
+                break;
+            }
+        }
+        if (allSelected) {
+            for (JSONObject item : visible) selectedFiles.remove(item.optString("file"));
+        } else {
+            for (JSONObject item : visible) {
+                String f = item.optString("file");
+                if (!f.isEmpty()) selectedFiles.add(f);
+            }
+        }
+        draw();
+    }
+
+    private void updateSelectionBars() {
+        boolean show = selectingFiles && "files".equals(page);
+        if (normalBar != null) normalBar.setVisibility(show ? View.GONE : View.VISIBLE);
+        if (selectionBar != null) selectionBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (fileActionBar != null) fileActionBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+
+        // Only what is listed stays selected: files that are gone, and files a search hides, so that Delete
+        // and Duplicate never reach a file that isn't on screen.
+        List<JSONObject> visible = visibleLocalFiles();
+        java.util.HashSet<String> listed = new java.util.HashSet<>();
+        for (JSONObject item : visible) listed.add(item.optString("file"));
+        selectedFiles.retainAll(listed);
+
+        int count = selectedFiles.size();
+        selectionCount.setText(count + " selected");
+        boolean allSelected = !visible.isEmpty();
+        for (JSONObject item : visible) {
+            if (!selectedFiles.contains(item.optString("file"))) {
+                allSelected = false;
+                break;
+            }
+        }
+        selectAllBtn.setText(allSelected ? "Deselect All" : "Select All");
+        selectAllBtn.setEnabled(!visible.isEmpty() && !fileOpRunning);
+        selectAllBtn.setAlpha(selectAllBtn.isEnabled() ? 1f : 0.38f);
+
+        setActionEnabled(renameBtn, count == 1 && !fileOpRunning);
+        setActionEnabled(duplicateBtn, count >= 1 && !fileOpRunning);
+        setActionEnabled(deleteBtn, count >= 1 && !fileOpRunning);
+    }
+
+    private static void setActionEnabled(TextView btn, boolean enabled) {
+        btn.setEnabled(enabled);
+        btn.setAlpha(enabled ? 1f : 0.38f);
+    }
+
+    private int dialogTheme() {
+        return StudioTheme.dark(this)
+                ? android.R.style.Theme_Material_Dialog_Alert
+                : android.R.style.Theme_Material_Light_Dialog_Alert;
+    }
+
+    private void confirmDeleteSelected() {
+        if (fileOpRunning || selectedFiles.isEmpty()) return;
+        List<String> targets = new ArrayList<>(selectedFiles);
+        String title;
+        if (targets.size() == 1) {
+            JSONObject item = findLocalFile(targets.get(0));
+            String name = item != null ? item.optString("name", "this file") : "this file";
+            title = "Delete \"" + name + "\"?";
+        } else {
+            title = "Delete " + targets.size() + " files?";
+        }
+        new android.app.AlertDialog.Builder(this, dialogTheme())
+                .setTitle(title)
+                .setMessage("This permanently removes the selected local place "
+                        + (targets.size() == 1 ? "file" : "files") + " from this phone.")
+                .setPositiveButton("Delete", (d, w) -> runBatchFileOp("delete", targets))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void duplicateSelected() {
+        if (fileOpRunning || selectedFiles.isEmpty()) return;
+        runBatchFileOp("duplicate", new ArrayList<>(selectedFiles));
+    }
+
+    private void promptRenameSelected() {
+        if (fileOpRunning || selectedFiles.size() != 1) return;
+        String filePath = selectedFiles.iterator().next();
+        JSONObject item = findLocalFile(filePath);
+        String currentName = item != null ? item.optString("name", "") : "";
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(px(22), px(12), px(22), px(4));
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(currentName);
+        input.setHint("File name");
+        input.setTextColor(TEXT);
+        input.setHintTextColor(DIM);
+        input.setSelectAllOnFocus(true);
+        wrap.addView(input, new LinearLayout.LayoutParams(-1, -2));
+
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this, dialogTheme())
+                .setTitle("Rename file")
+                .setView(wrap)
+                .setPositiveButton("Rename", (d, w) -> {
+                    String next = input.getText().toString().trim();
+                    if (next.isEmpty()) {
+                        Toast.makeText(this, "Enter a file name", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    runRenameFileOp(filePath, next);
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        if (dialog.getWindow() != null)
+            dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        dialog.show();
+        input.requestFocus();
+    }
+
+    static String batchFileOpMessage(String op, JSONObject out) {
+        boolean isDelete = "delete".equals(op);
+        JSONArray errs = out.optJSONArray("errors");
+        int failed = errs == null ? 0 : errs.length();
+        String firstErr = failed > 0 ? errs.optString(0, "") : "";
+        int succeeded;
+        if (isDelete) {
+            succeeded = out.optInt("deleted", 0);
+        } else {
+            JSONArray created = out.optJSONArray("created");
+            succeeded = created == null ? 0 : created.length();
+        }
+        String verb = isDelete ? "Deleted " : "Duplicated ";
+        String fallback = isDelete ? "Couldn't delete files" : "Couldn't duplicate files";
+        if (succeeded > 0) {
+            String okMsg = verb + succeeded + (succeeded == 1 ? " file" : " files");
+            if (failed > 0) {
+                String failMsg = failed + " failed" + (firstErr.isEmpty() ? "" : ": " + firstErr);
+                return okMsg + "; " + failMsg;
+            }
+            if (!out.optBoolean("ok", true)) {
+                return okMsg + "; some files failed";
+            }
+            return okMsg;
+        }
+        if (failed > 0) {
+            if (failed == 1) return firstErr.isEmpty() ? fallback : firstErr;
+            return failed + " failed" + (firstErr.isEmpty() ? "" : ": " + firstErr);
+        }
+        return fallback;
+    }
+
+    private void runBatchFileOp(String op, List<String> targets) {
+        fileOpRunning = true;
+        updateSelectionBars();
+        JSONArray payload = new JSONArray(targets);
+        pool.execute(() -> {
+            JSONObject res = null;
+            try {
+                res = new JSONObject(run(op, payload.toString()));
+            } catch (JSONException ignored) {
+            }
+            JSONObject out = res;
+            handler.post(() -> {
+                if (dead) return;
+                fileOpRunning = false;
+                if (out == null) {
+                    updateSelectionBars();
+                    Toast.makeText(this, "Couldn't " + op + " selected files", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                applyLocalFilesUpdate(out.optJSONArray("files"));
+                boolean isDelete = "delete".equals(op);
+                JSONArray created = out.optJSONArray("created");
+                int succeeded = isDelete
+                        ? out.optInt("deleted", 0)
+                        : (created == null ? 0 : created.length());
+                JSONArray errs = out.optJSONArray("errors");
+                boolean hasErrors = !out.optBoolean("ok") || (errs != null && errs.length() > 0);
+                if (succeeded > 0) exitFileSelection();
+                else draw();
+                Toast.makeText(this, batchFileOpMessage(op, out),
+                        hasErrors ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
+            });
+        });
+    }
+
+    private void runRenameFileOp(String filePath, String newName) {
+        fileOpRunning = true;
+        updateSelectionBars();
+        pool.execute(() -> {
+            JSONObject res = null;
+            try {
+                res = new JSONObject(run("rename", filePath, newName));
+            } catch (JSONException ignored) {
+            }
+            JSONObject out = res;
+            handler.post(() -> {
+                if (dead) return;
+                fileOpRunning = false;
+                if (out == null) {
+                    updateSelectionBars();
+                    Toast.makeText(this, "Couldn't rename file", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                applyLocalFilesUpdate(out.optJSONArray("files"));
+                if (out.optBoolean("ok")) {
+                    exitFileSelection();
+                    Toast.makeText(this, "Renamed to " + out.optString("name", newName), Toast.LENGTH_SHORT).show();
+                } else {
+                    draw();
+                    Toast.makeText(this, out.optString("error", "Couldn't rename file"), Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private void applyLocalFilesUpdate(JSONArray freshItems) {
+        if (freshItems == null) return;
+        if (data == null) {
+            data = new JSONObject();
+            fresh = true;
+        }
+        try {
+            JSONArray secs = data.optJSONArray("sections");
+            if (secs == null) {
+                secs = new JSONArray();
+                data.put("sections", secs);
+            }
+            JSONObject filesSec = null;
+            for (int i = 0; i < secs.length(); i++) {
+                JSONObject s = secs.optJSONObject(i);
+                if (s != null && "files".equals(s.optString("kind"))) {
+                    filesSec = s;
+                    break;
+                }
+            }
+            if (filesSec == null) {
+                filesSec = new JSONObject();
+                filesSec.put("title", "Local files");
+                filesSec.put("kind", "files");
+                secs.put(filesSec);
+            }
+            filesSec.put("items", freshItems);
+            if (!offlineMode) {
+                String snapshot = data.toString();
+                pool.execute(() -> {
+                    try {
+                        Files.write(cacheFile().toPath(), snapshot.getBytes());
+                    } catch (IOException ignored) {
+                    }
+                });
+            }
+        } catch (JSONException ignored) {
+        }
     }
 
     /** Opens it in Studio (started with it if need be) and goes back to the display, which covers
@@ -1801,17 +2206,6 @@ public class PlacesActivity extends Activity {
                 return;
             }
         } else {
-            if (target != null && target.endsWith("MIC-DEV.rbxl") && !refreshing) {
-                refreshing = true;
-                pool.execute(() -> {
-                    run("refresh");   // latest cloud save, without a Team Create session
-                    handler.post(() -> {
-                        refreshing = false;
-                        open(target, name, icon, creator);
-                    });
-                });
-                return;
-            }
             if (!MobileOverlay.credentialsPresent(this)) {
                 // Studio in online mode refuses to open even local files without credentials and
                 // sits on its Login Page behind the loading cover. Prompt for sign-in (or Offline

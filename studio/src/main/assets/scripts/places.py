@@ -16,19 +16,26 @@
     places.py addaccount          no active account: Studio shows its sign-in page and adds the next account
                                   to the list (the others stay signed in)
     places.py settheme THEME      Studio's theme (Default, Light, Dark); it is read when Studio starts
+    places.py delete PATHS_JSON   delete one or more local place files; JSON {ok, deleted, errors, files}
+    places.py duplicate PATHS_JSON
+                                  duplicate one or more local place files; JSON {ok, created, errors, files}
+    places.py rename PATH NEWNAME rename a local place file (keeping its extension); JSON {ok, name, error, files}
 
 It uses the account Studio signed in with: Studio keeps the .ROBLOSECURITY cookie in Wine's Credential
 Manager (the prefix's user.reg; Wine encrypts each password with RC4 under a key stored next to it).
 The cookie is only ever sent to roblox.com over HTTPS, the way Studio itself uses it.
 """
 import concurrent.futures
+import errno
 import http.client
 import io
 import json
 import os
 import re
+import shutil
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -459,20 +466,252 @@ def templates():
     return items
 
 
+def _to_unix_path(windows):
+    """Map a stored local place path (Windows or Unix) to its normalized Unix path, or None."""
+    if not isinstance(windows, str) or not windows.strip():
+        return None
+    path = windows.replace('\\', '/')
+    unix = path
+    if re.match(r'^[A-Za-z]:/', path):
+        unix = os.path.join(PREFIX, 'drive_c' if path[0].lower() == 'c' else 'dosdevices/' + path[0].lower() + ':', path[3:])
+    return os.path.abspath(unix)
+
+
+def resolve_local_file(windows):
+    """Map a local place entry's stored path (Windows or Unix) to its existing Unix path, or None."""
+    unix = _to_unix_path(windows)
+    if not unix or not unix.lower().endswith(('.rbxl', '.rbxlx')) or not os.path.isfile(unix):
+        return None
+    return unix
+
+
+def _sibling_path(original, new_filename):
+    """Build a sibling entry path in ORIGINAL's folder, preserving its Windows or Unix prefix."""
+    head = re.sub(r'[^/\\]+$', '', original)
+    if head:
+        return head + new_filename
+    return os.path.join(os.path.dirname(original), new_filename)
+
+
+def _tracked_files_path():
+    return os.path.join(PREFIX, '.studio-droid-local-files.json')
+
+
+def _is_outside_managed_dirs(unix):
+    folder = os.path.normcase(os.path.abspath(os.path.dirname(unix)))
+    places_dir = os.path.normcase(os.path.abspath(os.path.join(PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places')))
+    imports_dir = os.path.normcase(os.path.abspath(IMPORTS_DIR))
+    return folder not in (places_dir, imports_dir)
+
+
+def _read_tracked_local_files():
+    try:
+        with open(_tracked_files_path(), encoding='utf-8') as f:
+            data = json.load(f)
+        return [p for p in data if isinstance(p, str) and p.strip()] if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _write_tracked_local_files(entries):
+    store = _tracked_files_path()
+    os.makedirs(os.path.dirname(store), exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(store), prefix='.local-files-', suffix='.part')
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            json.dump(entries, out)
+        os.replace(tmp_path, store)
+        tmp_path = None
+    except OSError:
+        pass
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _update_tracked_local_files(add=(), remove=()):
+    """Persist extra local place paths outside Documents/Places and imports across refreshes and restarts."""
+    if not add and not remove:
+        return
+    existing = _read_tracked_local_files()
+    remove_keys = {os.path.normcase(os.path.abspath(u)) for u in remove if u}
+    add_keys = set()
+    for entry in add:
+        u = _to_unix_path(entry)
+        if u:
+            add_keys.add(os.path.normcase(u))
+    updated = []
+    seen = set()
+    for entry in existing:
+        u = _to_unix_path(entry)
+        if not u:
+            continue
+        k = os.path.normcase(u)
+        if k in remove_keys or k in add_keys or k in seen:
+            continue
+        seen.add(k)
+        updated.append(entry)
+    for entry in add:
+        u = _to_unix_path(entry)
+        if not u:
+            continue
+        k = os.path.normcase(u)
+        if k in seen:
+            continue
+        seen.add(k)
+        updated.append(entry)
+    if updated != existing:
+        _write_tracked_local_files(updated)
+
+
+def _clean_stem(unix):
+    stem = os.path.splitext(os.path.basename(unix))[0]
+    if os.path.abspath(os.path.dirname(unix)) == os.path.abspath(IMPORTS_DIR):
+        return re.sub(r'^\d{10,16}-', '', stem) or stem
+    return stem
+
+
+def delete_local_files(paths):
+    """Delete one or more local place files; returns {ok, deleted, errors, files}."""
+    if not isinstance(paths, list) or not paths:
+        return {'ok': False, 'deleted': 0, 'errors': ['No files selected'], 'files': local_files(registry())}
+    deleted, errors, seen, removed = 0, [], set(), []
+    for p in paths:
+        unix = resolve_local_file(p)
+        if not unix:
+            errors.append('File not found: %s' % p)
+            continue
+        key = os.path.normcase(unix)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            os.unlink(unix)
+            deleted += 1
+            removed.append(unix)
+        except OSError as e:
+            errors.append('%s: %s' % (os.path.basename(unix), e.strerror or e))
+    if removed:
+        _update_tracked_local_files(remove=removed)
+    return {'ok': deleted > 0 and not errors, 'deleted': deleted, 'errors': errors, 'files': local_files(registry())}
+
+
+def _publish_duplicate(src_unix, folder, base, ext):
+    """Copy SRC_UNIX to a temp file in FOLDER, then publish it under an unused Copy name without overwriting."""
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=folder, prefix='.copy-', suffix='.part')
+        os.close(fd)
+        shutil.copyfile(src_unix, tmp_path)
+        try:
+            shutil.copymode(src_unix, tmp_path)
+        except OSError:
+            pass
+        n = 1
+        while True:
+            suffix = ' Copy' if n == 1 else f' Copy {n}'
+            candidate = os.path.join(folder, f'{base}{suffix}{ext}')
+            n += 1
+            if os.path.lexists(candidate):
+                continue
+            try:
+                os.link(tmp_path, candidate)
+                return candidate
+            except FileExistsError:
+                continue
+            except OSError as link_err:
+                if link_err.errno not in (
+                    errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP,
+                    errno.ENOSYS, errno.EXDEV, errno.EMLINK,
+                ):
+                    raise
+                if os.path.lexists(candidate):
+                    continue
+                os.replace(tmp_path, candidate)
+                tmp_path = None
+                return candidate
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def duplicate_local_files(paths):
+    """Duplicate one or more local place files alongside the originals; returns {ok, created, errors, files}."""
+    if not isinstance(paths, list) or not paths:
+        return {'ok': False, 'created': [], 'errors': ['No files selected'], 'files': local_files(registry())}
+    created, errors, seen, tracked_add = [], [], set(), []
+    for p in paths:
+        unix = resolve_local_file(p)
+        if not unix:
+            errors.append('File not found: %s' % p)
+            continue
+        key = os.path.normcase(unix)
+        if key in seen:
+            continue
+        seen.add(key)
+        folder = os.path.dirname(unix)
+        ext = os.path.splitext(unix)[1]
+        base = _clean_stem(unix)
+        try:
+            published = _publish_duplicate(unix, folder, base, ext)
+            created.append(os.path.splitext(os.path.basename(published))[0])
+            if _is_outside_managed_dirs(published):
+                tracked_add.append(_sibling_path(p, os.path.basename(published)))
+        except OSError as e:
+            errors.append('%s: %s' % (os.path.basename(unix), e.strerror or e))
+    if tracked_add:
+        _update_tracked_local_files(add=tracked_add)
+    return {'ok': bool(created) and not errors, 'created': created, 'errors': errors, 'files': local_files(registry())}
+
+
+def rename_local_file(path, new_name):
+    """Rename a local place file (preserving its .rbxl/.rbxlx extension); returns {ok, name, error, files}."""
+    unix = resolve_local_file(path)
+    if not unix:
+        return {'ok': False, 'error': 'File not found', 'files': local_files(registry())}
+    name = (new_name or '').strip()
+    ext = os.path.splitext(unix)[1]
+    if name.lower().endswith(('.rbxl', '.rbxlx')):
+        name = os.path.splitext(name)[0].strip()
+    if not name or name in ('.', '..'):
+        return {'ok': False, 'error': 'Enter a file name', 'files': local_files(registry())}
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+        return {'ok': False, 'error': 'File name contains invalid characters', 'files': local_files(registry())}
+    dst = os.path.join(os.path.dirname(unix), name + ext)
+    if dst == unix:
+        return {'ok': True, 'name': name, 'files': local_files(registry())}
+    if os.path.exists(dst) and os.path.normcase(os.path.abspath(dst)) != os.path.normcase(os.path.abspath(unix)):
+        return {'ok': False, 'error': 'A file with that name already exists', 'files': local_files(registry())}
+    try:
+        os.rename(unix, dst)
+    except OSError as e:
+        return {'ok': False, 'error': e.strerror or str(e), 'files': local_files(registry())}
+    if _is_outside_managed_dirs(dst):
+        _update_tracked_local_files(add=[_sibling_path(path, os.path.basename(dst))], remove=[unix])
+    return {'ok': True, 'name': name, 'files': local_files(registry())}
+
+
 def local_files(text):
     """Place files on this phone: Documents/Places, imported places, plus Studio's recent files, newest first."""
     folder = os.path.join(PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places')
     seen, out = set(), []
 
     def add(windows, display_name=None):
-        path = windows.replace('\\', '/')
-        unix = path
-        if re.match(r'^[A-Za-z]:/', path):
-            unix = os.path.join(PREFIX, 'drive_c' if path[0].lower() == 'c' else 'dosdevices/' + path[0].lower() + ':', path[3:])
-        key = os.path.normcase(os.path.abspath(unix))
+        unix = _to_unix_path(windows)
+        if not unix:
+            return
+        key = os.path.normcase(unix)
         if key in seen or not os.path.isfile(unix):
             return
         seen.add(key)
+        path = windows.replace('\\', '/')
         name = display_name or os.path.splitext(os.path.basename(path))[0]
         out.append({'name': name, 'file': windows,
                     'modified': int(os.path.getmtime(unix))})
@@ -492,6 +731,8 @@ def local_files(text):
     except OSError:
         pass
     for f in recent_files(text):
+        add(f)
+    for f in _read_tracked_local_files():
         add(f)
     out.sort(key=lambda f: -f['modified'])
     return out
@@ -592,11 +833,7 @@ def listing(offline_mode=None):
         g = info.get(u)
         if not g:
             return None
-        card = dict(g, icon=pics.get(u), thumbnail=thumbs.get(u), privacy=private.get(u))
-        if g.get('name') == 'MIC [DEV]' and os.path.exists(os.path.join(
-                PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places', 'MIC-DEV.rbxl')):
-            card['localFile'] = 'C:/users/' + USER + '/Documents/Places/MIC-DEV.rbxl'
-        return card
+        return dict(g, icon=pics.get(u), thumbnail=thumbs.get(u), privacy=private.get(u))
 
     sections = []
     if recent:
@@ -918,18 +1155,23 @@ def from_template(place, name):
         headers = {'User-Agent': 'RobloxStudio/StudioDroid', 'Accept': 'application/octet-stream'}
         if COOKIE:
             headers['Cookie'] = '.ROBLOSECURITY=' + COOKIE
-        req = urllib.request.Request('https://assetdelivery.roblox.com/v1/asset/?id=%d' % place, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=90) as response:
-                data = response.read()
-            if data.startswith(b'<roblox'):
-                off.save_template_cache(place, data, name)
+            # The same template can arrive as gzip or plain bytes on successive requests.
+            _, _, data = off._http_request('https://assetdelivery.roblox.com/v1/asset/?id=%d' % place,
+                                           headers=headers, timeout=90)
+            if not data.startswith(b'<roblox'):
+                raise ValueError('Roblox did not return a place file')
         except Exception:
-            if cached:
-                with open(cached, 'rb') as f:
-                    data = f.read()
-            else:
+            if not cached:
                 raise
+            with open(cached, 'rb') as f:
+                data = f.read()
+        else:
+            # Failure to update the optional offline copy must not discard a valid download.
+            try:
+                off.save_template_cache(place, data, name)
+            except OSError:
+                pass
     if not data or not data.startswith(b'<roblox'):
         raise ValueError('not a place file')
     path = os.path.join(folder, f'{base}{n}.rbxl')
@@ -937,25 +1179,6 @@ def from_template(place, name):
         f.write(data)
     os.replace(path + '.part', path)
     return {'file': 'C:\\users\\' + USER + '\\Documents\\Places\\' + f'{base}{n}.rbxl', 'name': f'{base}{n}'}
-
-
-def refresh_local_mic():
-    """Refresh the runnable local copy of MIC [DEV] from the cloud (latest saved place)."""
-    if not COOKIE:
-        return {'ok': False, 'error': 'not signed in'}
-    folder = os.path.join(PREFIX, 'drive_c', 'users', USER, 'Documents', 'Places')
-    os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, 'MIC-DEV.rbxl')
-    req = urllib.request.Request('https://assetdelivery.roblox.com/v1/asset/?id=109186522155300',
-                                 headers={'Cookie': '.ROBLOSECURITY=' + COOKIE,
-                                          'User-Agent': 'RobloxStudio/StudioDroid',
-                                          'Accept': 'application/octet-stream'})
-    with urllib.request.urlopen(req, timeout=90) as response:
-        data = response.read()
-    with open(path, 'wb') as f:
-        f.write(data)
-    return {'ok': True, 'bytes': len(data),
-            'file': 'C:/users/' + USER + '/Documents/Places/MIC-DEV.rbxl'}
 
 
 def main():
@@ -982,13 +1205,27 @@ def main():
         print(json.dumps(places(int(sys.argv[2]))))
     elif sys.argv[1:2] == ['new']:
         print(json.dumps(new_place()))
+    elif sys.argv[1:2] == ['delete'] and len(sys.argv) == 3:
+        try:
+            paths = json.loads(sys.argv[2])
+        except ValueError as error:
+            print(json.dumps({'ok': False, 'deleted': 0, 'errors': [str(error)], 'files': local_files(registry())}))
+        else:
+            print(json.dumps(delete_local_files(paths)))
+    elif sys.argv[1:2] == ['duplicate'] and len(sys.argv) == 3:
+        try:
+            paths = json.loads(sys.argv[2])
+        except ValueError as error:
+            print(json.dumps({'ok': False, 'created': [], 'errors': [str(error)], 'files': local_files(registry())}))
+        else:
+            print(json.dumps(duplicate_local_files(paths)))
+    elif sys.argv[1:2] == ['rename'] and len(sys.argv) == 4:
+        print(json.dumps(rename_local_file(sys.argv[2], sys.argv[3])))
     elif sys.argv[1:2] == ['template'] and len(sys.argv) == 4:
         try:
             print(json.dumps(from_template(int(sys.argv[2]), sys.argv[3])))
         except Exception as error:  # offline, or Roblox would not hand the template out
             print(json.dumps({'error': str(error)}))
-    elif sys.argv[1:2] == ['refresh']:
-        print(json.dumps(refresh_local_mic()))
     elif sys.argv[1:2] == ['settings'] and len(sys.argv) == 3:
         print(json.dumps(settings(int(sys.argv[2]))))
     elif sys.argv[1:2] == ['setsettings'] and len(sys.argv) == 4:

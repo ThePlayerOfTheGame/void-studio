@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- One-time prompt: let Android stop suspending the app during long Studio loads. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- In-app self-update from GitHub Releases (prompts Android's package installer). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:icon="@mipmap/void_studio"
@@ -81,6 +83,16 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
+        <!-- File > Fast Flags, over the places screen or an open place (configChanges: a turn keeps unsaved picks). -->
+        <!-- MainActivity's affinity, as CreatorHubActivity: closed from an open place, it goes back to Studio. -->
+        <activity
+            android:name=".settings.FastFlagsActivity"
+            android:exported="false"
+            android:taskAffinity=".MainActivity"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
         <!-- Roblox's own links: after a browser sign-in the site opens roblox-studio-auth:. -->
         <activity
             android:name=".runtime.LinkActivity"
@@ -102,6 +114,17 @@
         <service
             android:name=".runtime.RuntimeService"
             android:exported="false" />
+
+        <!-- Downloaded APK updates shared with Android's package installer. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
 
         <!-- Studio's auto-saves in Android's file picker (File > Open Auto Saves), read only. -->
         <provider

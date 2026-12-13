@@ -314,6 +314,7 @@ public class RuntimeService extends Service {
             closeStudio(intent.getBooleanExtra("immediate", false));
         } else if (ACTION_CLOSE_PLACE.equals(action)) {
             closeRequestedAt = android.os.SystemClock.uptimeMillis();
+            MobileOverlay.prepareClosePrompt();
             closePlace();
         }
         else if (ACTION_OPEN.equals(action)) {

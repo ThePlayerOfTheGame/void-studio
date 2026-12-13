@@ -79,7 +79,7 @@ public final class MobileOverlay {
     private static final String CROP = "studio-droid-crop", REQUEST = "studio-droid-request", COVER = "studiodroid-cover",
             COVER_STATUS = "studiodroid-cover-status", COVER_TITLE = "studiodroid-cover-title", SIGNIN = "studio-droid-signin";
 
-    /** The place being opened, for the cover ("Opening MIC [DEV]…"). */
+    /** The place being opened, for the cover ("Opening Baseplate…"). */
     public static volatile String opening;
     private static long openingSince;
     /** The place being opened (last seen), whether Studio has left the previous place for it (its start page
@@ -384,11 +384,17 @@ public final class MobileOverlay {
     /** A Studio dialog's corners, drawn as a card over the place (its frame is Wine's, dark: studiomenu.dll "frame"). */
     private static final int DIALOG_RADIUS_DP = 10;
 
+    public static void prepareClosePrompt() {
+        if (enabled && themeActivity != null && !dialogUp)
+            CloseBackdrop.capture(themeActivity.getLorieView(), handler);
+    }
+
     private static final int EDGE_TRIM = 2;
     private static long layoutSettlingUntil;
 
     /** A new place must not reuse the previous place's crop/readiness. */
     public static void beginPlace() {
+        CloseBackdrop.clear();
         AssistantSettingsNavigation.hide();
         lastViewportCrop = null;
         layoutSettlingUntil = 0;
@@ -779,6 +785,7 @@ public final class MobileOverlay {
     /** Release Activity-scoped views, observers and animators when MainActivity is destroyed. */
     private static void detach(MainActivity activity) {
         if (activity != themeActivity) return;
+        CloseBackdrop.clear();
         themeActivity = null;
         com.termux.x11.input.TouchInputHandler.backHook = null;
         if (cropWatch != null) {
@@ -1029,6 +1036,7 @@ public final class MobileOverlay {
             pendingLayout = () -> {
                 if (!enabled || activity.isDestroyed())
                     return;
+                applyPaneInset(activity);
                 applyMode(activity);
                 applyCrop(activity);
             };
@@ -1068,6 +1076,7 @@ public final class MobileOverlay {
             handler.post(() -> applyCrop(activity));
         } else {
             controls.cancel();
+            CloseBackdrop.clear();
             view.setCodeInput(false);
             view.setCursorHidden(false);
             view.setRegions(null);
@@ -1084,13 +1093,13 @@ public final class MobileOverlay {
                 activity.setTouchMode("2");
             }
         }
-        applyMode(activity);
         if (enabled && !signingIn)
             updateChrome(activity);
         else {
             removeChrome();
             setLorieMargins(activity, 0, 0);
         }
+        applyMode(activity);
         if (!enabled || signingIn)
             addPill(activity, root);
         if (signingIn) {
@@ -2924,6 +2933,7 @@ public final class MobileOverlay {
             updateSplitHandle(activity);
         }
         int[] colorLayers = null;
+        if (dialogCrop == null || settingsWaiting || settingsShown) CloseBackdrop.hideIfShown();
         if (dialogRegion) {
             dialogRegion = false;
             // Replacing the same dialog's regions needs no intermediate blank frame.
@@ -3037,10 +3047,10 @@ public final class MobileOverlay {
             sendPopupFit(editor[0] + " " + editor[1] + " " + srcW + " " + seenH);
         } else if (dialogCrop != null && dialogCrop[2] > 0 && dialogCrop[3] > 0) {
             // Studio's own dialog, drawn over the place it belongs to instead of on
-            // black bars: the whole window as Studio drew it (made larger through Qt first), as wide as the
-            // phone allows. Its taps are DialogTaps' (through StudioInput), mapped through the same rectangle.
+            // black bars. DialogTaps maps input through the same destination rectangle.
             Rect area = view.getAvailableRect();
-            if (!settingsShown && wideTablet(activity) && view.getWidth() > area.width()) {
+            boolean fullWidth = !settingsShown && wideTablet(activity) && view.getWidth() > area.width();
+            if (fullWidth) {
                 // On tablets, floating modal dialogs hide the side panes; center them across the full view
                 // width instead of inside the left-shifted 3D viewport inset.
                 area = new Rect(0, area.top, view.getWidth(), area.bottom);
@@ -3060,6 +3070,13 @@ public final class MobileOverlay {
             boolean tab = settingsShown;
             int[] inner = tab ? dialogInner(dialogInfo) : null;
             int[] src = inner != null ? inner : dialogClient(dialogInfo, dialogCrop);
+            boolean prompt = !tab && src[2] <= 420 && src[3] <= 180;
+            if (prompt && !fullWidth) {
+                // Center across the editor, including the docked panes, without moving the viewport.
+                // (A tablet's room already spans them: adding one pane again put the prompt off centre.)
+                room.left -= view.getExtraLeftInset();
+                room.right += view.getExtraRightInset();
+            }
             if (tab && "assistant".equals(settingsKind))
                 src = AssistantSettingsNavigation.show(activity, root, view, src, room);
             int m = tab ? 0 : dp(activity, 12);
@@ -3075,10 +3092,10 @@ public final class MobileOverlay {
             // the view clear of it instead.
             if (back != null && overlap(src, back) > 0) back = clearOf(back, src);
             int[] place = back != null && back[2] > 64 && back[3] > 64 ? fillCrop(back, area.width(), area.height()) : null;
-            // As wide as the phone allows (the user tried it unzoomed, at the place's scale, and asked for the zoom
-            // back, 2026-11-15). (A tab: the whole of it, its Close button too, even when its shape is not quite the
-            // room's.)
+            // Fit the card without changing the editor's zoom. The same destination maps its taps below.
             float k = Math.min((room.width() - 2f * m) / src[2], (room.height() - 2f * m) / src[3]);
+            // The prompt uses ~15 X pixels for its labels. Match the tabs, even in landscape.
+            if (prompt) k = Math.min(k, tabTextPx(activity) / 15f);
             // On tablets, cap floating modal dialogs (like Auto Recovery) to a comfortable card size
             // so small prompts don't blow up to fill the entire 11" screen.
             if (!tab && Runtime.isTablet(activity)) {
@@ -3111,6 +3128,9 @@ public final class MobileOverlay {
             else view.setRegions(layers);
             view.setRegionCornerRadius(tab ? 0 : dp(activity, DIALOG_RADIUS_DP));   // a card, its corners rounded
             view.setInputMap(src[0], src[1], src[2], src[3], dst);
+            // The frame kept from before a close request is for its prompt: behind any other dialog it is stale.
+            if (prompt) CloseBackdrop.show(view, dst, dp(activity, DIALOG_RADIUS_DP));
+            else CloseBackdrop.hideIfShown();
             dialogRegion = true;
             DialogTaps.show(regions, tab);
         } else if (crop != null) {
@@ -3446,7 +3466,9 @@ public final class MobileOverlay {
         boolean offline = Runtime.offlineMode(activity);
         boolean pendingSep = false;
         String pendingCaption = "";
-        boolean hasAnyRow = false;
+        boolean hasAnyRow = false, flagsRow = false;
+        Runnable fastFlags = () -> activity.startActivity(new Intent(activity, player.studiodroid.settings.FastFlagsActivity.class)
+                .putExtra(player.studiodroid.settings.FastFlagsActivity.EXTRA_FROM_STUDIO, true));
         for (int i = 0; i < rows.length(); i++) {
             org.json.JSONObject row = rows.optJSONObject(i);
             if (row == null) continue;
@@ -3474,8 +3496,15 @@ public final class MobileOverlay {
                 if (!pendingCaption.isEmpty()) { menu.caption(pendingCaption); pendingCaption = ""; }
                 menu.item(item, null, () -> sendCommand(activity, "fileitem:" + item));
                 hasAnyRow = true;
+                // The app's own row, beside Studio's Beta Features.
+                if ("Beta Features".equals(item)) {
+                    menu.item("Fast Flags", null, fastFlags);
+                    flagsRow = true;
+                }
             }
         }
+        if (!flagsRow)
+            menu.separator().item("Fast Flags", null, fastFlags);
         sendCommand(activity, "fileitem:open");   // (closes the Insert or Color menu if one is up)
         menu.show(anchor);
     }
@@ -3669,6 +3698,7 @@ public final class MobileOverlay {
             lastBottomInset = bottomInset;
             activity.getLorieView().setExtraBottomInset(bottomInset);
             if (toolsInset == lastToolsInset) {
+                applyPaneInset(activity);
                 applyMode(activity);
                 applyCrop(activity);
             }
@@ -3686,6 +3716,7 @@ public final class MobileOverlay {
             // when the tools are toggled, which left the picture where it was and a black bar in their place.
             lastToolsInset = toolsInset;
             activity.getLorieView().setExtraTopInset(toolsInset);
+            applyPaneInset(activity);
             applyMode(activity);
             applyCrop(activity);
         }
@@ -5236,10 +5267,16 @@ public final class MobileOverlay {
         return out;
     }
 
-    private static boolean paneOn(MainActivity activity) {
-        return enabled && !signingIn && uiReady && !(playStarting && !playReady)
+    /** Whether the right side pane's room is reserved in the layout (already true while loading in landscape so
+     *  fill.py fits Studio once to the final viewport width instead of resizing again after uiReady). */
+    private static boolean paneReserved(MainActivity activity) {
+        return enabled && !signingIn && !(playStarting && !playReady)
                 && (!playReady || (wideTablet(activity) && playTabs()) || railMode(activity)) && wideBars(activity)
                 && !paneOpen(activity).isEmpty();
+    }
+
+    private static boolean paneOn(MainActivity activity) {
+        return uiReady && paneReserved(activity);
     }
 
     private static boolean inPane(MainActivity activity, String tab) {
@@ -5307,7 +5344,7 @@ public final class MobileOverlay {
         FrameLayout frame = chromeRoot(activity);
         if (frame == null) return 0;
         float frac = paneWidthFrac(activity);
-        if (leftPaneOn(activity)) {
+        if (leftPaneReserved(activity)) {
             float total = frac + leftPaneWidthFrac(activity);
             if (total > MAX_PANES_FRAC) frac = frac * (MAX_PANES_FRAC / total);
         }
@@ -5323,8 +5360,9 @@ public final class MobileOverlay {
      */
     private static int paneMaxWidth(MainActivity activity) {
         int[] size = toolSize;
-        if (Runtime.isTablet(activity) || size == null || size.length < 4 || size[3] <= 0) return 0;
-        int xw = Math.min(PANE_X_WIDTH, size[3] - 8) - 2;   // (the answer's rect: the window's frame left out)
+        if (Runtime.isTablet(activity)) return 0;
+        int colW = size != null && size.length >= 4 && size[3] > 0 ? size[3] - 8 : PANE_X_WIDTH - 16;
+        int xw = Math.min(PANE_X_WIDTH, colW) - 2;   // (the answer's rect: the window's frame left out)
         return Math.round(xw * tabTextPx(activity) / EXPLORER_TEXT_X) + dp(activity, 1);
     }
 
@@ -5348,10 +5386,14 @@ public final class MobileOverlay {
         return leftPaneWidthFrac;
     }
 
-    private static boolean leftPaneOn(MainActivity activity) {
+    private static boolean leftPaneReserved(MainActivity activity) {
         String tab = leftPaneTab(activity);
-        return enabled && !signingIn && uiReady && !playReady && !playStarting
+        return enabled && !signingIn && !playReady && !playStarting
                 && (wideTablet(activity) || railsShown(activity)) && tab != null && openPanels.contains(tab);
+    }
+
+    private static boolean leftPaneOn(MainActivity activity) {
+        return uiReady && leftPaneReserved(activity);
     }
 
     /** The left pane's panel: the Toolbox on tablets, under the rails the one the left rail shows (null: folded). */
@@ -5367,11 +5409,41 @@ public final class MobileOverlay {
         FrameLayout frame = chromeRoot(activity);
         if (frame == null) return 0;
         float frac = leftPaneWidthFrac(activity);
-        if (paneOn(activity)) {
+        if (paneReserved(activity)) {
             float total = frac + paneWidthFrac(activity);
             if (total > MAX_PANES_FRAC) frac = frac * (MAX_PANES_FRAC / total);
         }
-        return Math.round(frame.getWidth() * frac);
+        int w = Math.round(frame.getWidth() * frac), min = leftPaneMinWidth(activity);
+        return min > 0 ? Math.max(w, min) : w;
+    }
+
+    /**
+     * The narrowest the left pane can be without leaving a black bar at the bottom (chrome root pixels; 0: no extra
+     * limit). The panel's X window is capped at one strip row (or two on tablets) in height and >= 260 X px wide, so
+     * a narrower pane has a taller aspect ratio than the window can ever match and letterboxes at the bottom.
+     */
+    private static int leftPaneMinWidth(MainActivity activity) {
+        int[] size = toolSize;
+        FrameLayout frame = chromeRoot(activity);
+        LorieView view = activity.getLorieView();
+        if (size == null || size.length < 5 || size[4] <= 0 || frame == null || view == null) return 0;
+        Rect area = view.getAvailableRect();
+        int[] viewAt = new int[2], base = new int[2];
+        view.getLocationInWindow(viewAt);
+        frame.getLocationInWindow(base);
+        int top = viewAt[1] - base[1] + area.top;
+        if (tabStrip != null && tabStrip.getParent() == frame && tabStrip.getHeight() > 0) top = tabStrip.getTop();
+        int bottom = viewAt[1] - base[1] + area.bottom + toolsBand(activity);
+        int dstH = bottom - top - paneHeadH(activity);
+        if (dstH <= 50) return 0;
+        int rows = size.length > 5 ? size[5] : 1;
+        boolean railPane = railsShown(activity);
+        int maxH = railPane ? Math.max(300, size[4] - 8)
+                : rows > 1 ? Math.max(320, rows * size[4] - 16) : 900;
+        // Floating dock title bar + frame takes ~46 X px vertically; keep 48 for a 2 px safety margin.
+        int maxSrcH = Math.max(200, maxH - 48);
+        int minSrcW = 260;
+        return (int) Math.ceil(dstH * (minSrcW / (float) maxSrcH)) + dp(activity, 1);
     }
 
     private static int[] leftPaneBox(MainActivity activity) {
@@ -5432,7 +5504,8 @@ public final class MobileOverlay {
                 if (fw <= 0) return false;
                 switch (e.getActionMasked()) {
                     case android.view.MotionEvent.ACTION_DOWN: {
-                        leftPaneEdgeStartFrac = leftPaneWidthFrac(activity);
+                        int minW = leftPaneMinWidth(activity);   // (from the width shown, a saved narrower one raised)
+                        leftPaneEdgeStartFrac = minW > 0 ? Math.max(leftPaneWidthFrac(activity), minW / (float) fw) : leftPaneWidthFrac(activity);
                         leftPaneEdgeStartRawX = e.getRawX();
                         if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
                         int[] b = leftPaneBox(activity);
@@ -5441,8 +5514,11 @@ public final class MobileOverlay {
                     }
                     case android.view.MotionEvent.ACTION_MOVE: {
                         float dx = e.getRawX() - leftPaneEdgeStartRawX;
-                        float maxFrac = paneOn(activity) ? Math.min(0.50f, Math.max(0.18f, MAX_PANES_FRAC - paneWidthFrac(activity))) : 0.50f;
-                        float next = Math.max(0.18f, Math.min(maxFrac, leftPaneEdgeStartFrac + dx / fw));
+                        int minW = leftPaneMinWidth(activity);   // (no narrower than the panel's X window can fill vertically)
+                        float minFrac = minW > 0 ? Math.max(0.18f, minW / (float) fw) : 0.18f;
+                        float maxFrac = paneOn(activity) ? Math.min(0.50f, Math.max(minFrac, MAX_PANES_FRAC - paneWidthFrac(activity))) : 0.50f;
+                        minFrac = Math.min(minFrac, maxFrac);
+                        float next = Math.max(minFrac, Math.min(maxFrac, leftPaneEdgeStartFrac + dx / fw));
                         float clampedDx = (next - leftPaneEdgeStartFrac) * fw;
                         v.setTranslationX(clampedDx);
                         leftPaneWidthFrac = next;
@@ -5455,6 +5531,11 @@ public final class MobileOverlay {
                         v.setTranslationX(0);
                         hidePaneResizeGhost();
                         float frac = leftPaneWidthFrac(activity);
+                        if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL
+                                || Math.abs(frac - leftPaneEdgeStartFrac) * fw < 1) {
+                            leftPaneWidthFrac = leftPaneEdgeStartFrac;
+                            return true;
+                        }
                         activity.getSharedPreferences("runtime", Context.MODE_PRIVATE)
                                 .edit().putFloat("leftPaneWidthFrac", frac).apply();
                         leftPaneWanted = null;
@@ -5491,6 +5572,10 @@ public final class MobileOverlay {
         FrameLayout frame = chromeRoot(activity);
         if ((frame != null && frame.isInLayout()) || (leftPaneView != null && leftPaneView.isInLayout())) {
             handler.post(() -> updateLeftPane(activity));
+            return;
+        }
+        if (dialogOverPanes()) {
+            hidePaneChrome();
             return;
         }
         if (!leftPaneOn(activity) || frame == null) {
@@ -5664,7 +5749,12 @@ public final class MobileOverlay {
     private static void placeLeftPaneRegion(MainActivity activity, Rect room) {
         int[] src = leftPaneSrc;
         if (src == null || src[2] <= 0 || src[3] <= 0) return;
-        float k = Math.min(room.width() / (float) src[2], room.height() / (float) src[3]);
+        float kx = room.width() / (float) src[2], ky = room.height() / (float) src[3];
+        if (Math.abs(kx / ky - 1f) <= PANE_FILL_SLACK) {
+            leftPaneDst = new Rect(room);
+            return;
+        }
+        float k = Math.min(kx, ky);
         int w = Math.round(src[2] * k), h = Math.round(src[3] * k);
         leftPaneDst = new Rect(room.left + (room.width() - w) / 2, room.top, room.left + (room.width() - w) / 2 + w, room.top + h);
     }
@@ -5708,7 +5798,7 @@ public final class MobileOverlay {
      *  upright strip, band and tools row on its side until 2026-12-12: Output a strip column wide was stretched
      *  across the screen, the game a sliver between them.) Not while a test starts, nor over the Client's game. */
     private static boolean railsShown(Context ctx) {
-        return ctx != null && enabled && !signingIn && uiReady && railMode(ctx)
+        return ctx != null && enabled && !signingIn && railMode(ctx)
                 && ((!playReady && !playStarting) || playTabs());
     }
 
@@ -6078,11 +6168,13 @@ public final class MobileOverlay {
         }
         boolean on = paneOn(activity);
         boolean leftOn = leftPaneOn(activity);
+        boolean reserve = paneReserved(activity);
+        boolean leftReserve = leftPaneReserved(activity);
         LorieView view = activity.getLorieView();
         if (view == null) return;
         int rail = railW(activity);
-        int want = (on ? paneWidth(activity) : 0) + rail;
-        int leftWant = (leftOn ? leftPaneWidth(activity) : 0) + rail;
+        int want = (reserve ? paneWidth(activity) : 0) + rail;
+        int leftWant = (leftReserve ? leftPaneWidth(activity) : 0) + rail;
         boolean rails = railsShown(activity);
         if (lastRailsShown == null || lastRailsShown != rails) {   // (the strip and the tools row away or back)
             Log.w("SDRAIL", "rails " + rails);   // DEBUG
@@ -6194,9 +6286,7 @@ public final class MobileOverlay {
         return new int[] {right - paneWidth(activity), top, right, bottom};
     }
 
-    /** The pane's own views (its tabs, the line down its left edge) put away while a tab is in front: the tab is drawn
-     *  over the pane's room too, and the line was left down the middle of Studio Settings (2026-12-12). Back with the
-     *  pane after it. */
+    /** The native pane edges sit above the X surface, including any prompt drawn on it. */
     private static boolean paneHiddenForTab;
     private static boolean restoringPane;
 
@@ -6214,21 +6304,19 @@ public final class MobileOverlay {
         return dialogRegion && !colorFront();
     }
 
-    private static void hidePaneForTab() {
-        if (paneView != null && paneView.getVisibility() != View.GONE) {
-            paneView.setVisibility(View.GONE);
-            paneHiddenForTab = true;
-        }
-        if (paneEdgeHandle != null && paneEdgeHandle.getVisibility() != View.GONE) {
-            paneEdgeHandle.setVisibility(View.GONE);
-            paneHiddenForTab = true;
+    private static void hidePaneChrome() {
+        for (View v : new View[] {paneView, paneEdgeHandle, leftPaneView, leftPaneEdgeHandle}) {
+            if (v != null && v.getVisibility() != View.GONE) {
+                v.setVisibility(View.GONE);
+                paneHiddenForTab = true;
+            }
         }
     }
 
     private static void paneUnderTab(MainActivity activity) {
         activity.runOnUiThread(() -> {
-            if (tabOverPane()) {
-                hidePaneForTab();
+            if (tabOverPane() || dialogOverPanes()) {
+                hidePaneChrome();
             } else if (paneHiddenForTab) {
                 paneHiddenForTab = false;
                 // The ribbon inset changes on the next layout. Keep the current native
@@ -6236,9 +6324,10 @@ public final class MobileOverlay {
                 restoringPane = true;
                 handler.postDelayed(() -> {
                     restoringPane = false;
-                    if (activity.isDestroyed() || tabOverPane()) return;
+                    if (activity.isDestroyed() || tabOverPane() || dialogOverPanes()) return;
                     paneViewKey = null;
                     updatePane(activity);
+                    updateLeftPane(activity);
                 }, 100);
             }
         });
@@ -6260,8 +6349,8 @@ public final class MobileOverlay {
             if (paneEdgeHandle != null && paneEdgeHandle.getVisibility() != View.GONE) paneEdgeHandle.setVisibility(View.GONE);
             return;
         }
-        if (tabOverPane()) {
-            hidePaneForTab();
+        if (tabOverPane() || dialogOverPanes()) {
+            hidePaneChrome();
             return;
         }
         int[] box = paneBox(activity);

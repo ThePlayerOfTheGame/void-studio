@@ -34,6 +34,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 
 import java.io.File;
@@ -207,6 +208,15 @@ public class HomeActivity extends Activity {
         statusLp.topMargin = dp(6);
         box.addView(statusBlock, statusLp);
 
+        // Void Studio app update chip / card (from GitHub Releases).
+        appUpdateCard = new LinearLayout(this);
+        appUpdateCard.setOrientation(LinearLayout.VERTICAL);
+        appUpdateCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        appUpdateCard.setVisibility(View.GONE);
+        LinearLayout.LayoutParams appUpdateLp = new LinearLayout.LayoutParams(-1, -2);
+        appUpdateLp.topMargin = dp(14);
+        box.addView(appUpdateCard, appUpdateLp);
+
         // Update chip / compact card (1I hairline pill when available; expands cleanly while downloading/building).
         updateCard = new LinearLayout(this);
         updateCard.setOrientation(LinearLayout.VERTICAL);
@@ -287,6 +297,38 @@ public class HomeActivity extends Activity {
         page.setOnScrollChangeListener((v, sx, sy, osx, osy) -> ambientBg.invalidate());
         mark.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> ambientBg.invalidate());
         root.addView(page, new FrameLayout.LayoutParams(-1, -1));
+
+        // Top-right settings gear (app updates, auto-update, and future home settings).
+        FrameLayout gearWrap = new FrameLayout(this);
+        gearWrap.setClickable(true);
+        gearWrap.setFocusable(true);
+        gearWrap.setContentDescription("Settings");
+        GradientDrawable gearMask = new GradientDrawable();
+        gearMask.setShape(GradientDrawable.OVAL);
+        gearMask.setColor(Color.WHITE);
+        gearWrap.setBackground(new RippleDrawable(
+                ColorStateList.valueOf((LIGHT & 0x00ffffff) | 0x33000000), null, gearMask));
+        settingsGearIcon = new ImageView(this);
+        settingsGearIcon.setImageResource(R.drawable.ic_settings_gear);
+        settingsGearIcon.setColorFilter(DIM);
+        settingsGearIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        gearWrap.addView(settingsGearIcon, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+        settingsBadge = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(GREEN);
+        settingsBadge.setBackground(dotBg);
+        settingsBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP | Gravity.END);
+        badgeLp.topMargin = dp(8);
+        badgeLp.rightMargin = dp(8);
+        gearWrap.addView(settingsBadge, badgeLp);
+        gearWrap.setOnClickListener(v -> showAppSettingsDialog());
+        FrameLayout.LayoutParams gearLp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
+        gearLp.topMargin = dp(12);
+        gearLp.rightMargin = dp(16);
+        root.addView(gearWrap, gearLp);
+
         setContentView(root);
 
         // Studio is a mouse program: a tap should click where the finger is (Termux:X11's default is
@@ -815,11 +857,337 @@ public class HomeActivity extends Activity {
         }
     }
 
+    // ---- Void Studio app updates (GitHub Releases) & top-right Settings gear ----------------------------------
+
+    private LinearLayout appUpdateCard;
+    private String appUpdateCardKey = "";
+    private ImageView settingsGearIcon;
+    private View settingsBadge;
+    private AlertDialog settingsDialog;
+    private TextView settingsUpdateStatus;
+    private TextView settingsUpdateAction;
+    private final AppUpdater.Listener appUpdateListener = () -> {
+        if (isFinishing() || isDestroyed()) return;
+        showAppUpdateCard();
+        refreshSettingsDialog();
+        if ("ready".equals(AppUpdater.state) && AppUpdater.autoInstallPending) {
+            tryInstallAppUpdate();
+        }
+    };
+
+    private void showAppUpdateCard() {
+        if (appUpdateCard == null) return;
+        String state = AppUpdater.state;
+        AppUpdater.ReleaseInfo rel = AppUpdater.release;
+        String ver = rel != null ? rel.displayVersion() : "";
+        boolean hasUpdate = ("available".equals(state) || "ready".equals(state)) && rel != null;
+        if (settingsBadge != null) settingsBadge.setVisibility(hasUpdate ? View.VISIBLE : View.GONE);
+        if (settingsGearIcon != null) settingsGearIcon.setColorFilter(hasUpdate ? LIGHT : DIM);
+
+        boolean show = !AppUpdater.dismissed
+                && ("available".equals(state) || "downloading".equals(state) || "ready".equals(state)
+                || ("error".equals(state) && (AppUpdater.wasManualCheck() || rel != null)));
+        String key = show + "|" + state + "|" + ver + "|" + AppUpdater.progress + "|" + AppUpdater.error;
+        if (key.equals(appUpdateCardKey)) return;
+        appUpdateCardKey = key;
+        appUpdateCard.removeAllViews();
+        appUpdateCard.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+
+        if ("available".equals(state) && rel != null) {
+            appUpdateCard.setBackground(null);
+            appUpdateCard.setPadding(0, 0, 0, 0);
+            TextView chip = text("Void Studio " + ver + " available  →", 13, LIGHT, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(dp(20), dp(9), dp(20), dp(9));
+            GradientDrawable bg = rounded(CHIP_BG, dp(20), CHIP_EDGE);
+            GradientDrawable mask = new GradientDrawable();
+            mask.setColor(Color.WHITE);
+            mask.setCornerRadius(dp(20));
+            chip.setBackground(new RippleDrawable(ColorStateList.valueOf((LIGHT & 0x00ffffff) | 0x33000000), bg, mask));
+            chip.setClickable(true);
+            chip.setFocusable(true);
+            chip.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("Update Void Studio to " + ver + "?")
+                    .setMessage("A new release is available on GitHub (" + ver + "). "
+                            + "Download and install it now? You can also enable auto-update in Settings.")
+                    .setPositiveButton("Update", (d, w) -> AppUpdater.startDownload(this, true))
+                    .setNeutralButton("Settings", (d, w) -> showAppSettingsDialog())
+                    .setNegativeButton("Not now", null)
+                    .show());
+            appUpdateCard.addView(chip, new LinearLayout.LayoutParams(-2, -2));
+            return;
+        }
+
+        boolean bad = "error".equals(state);
+        appUpdateCard.setPadding(dp(16), dp(14), dp(16), dp(16));
+        appUpdateCard.setBackground(rounded(CARD, dp(16), bad ? DANGER : CARD_EDGE));
+        String title, body;
+        if ("downloading".equals(state)) {
+            title = "Downloading Void Studio " + ver;
+            body = AppUpdater.progress.isEmpty() ? "Starting the download…" : AppUpdater.progress;
+        } else if ("ready".equals(state)) {
+            title = "Void Studio " + ver + " ready";
+            body = "The update is downloaded and verified. Tap below to install it.";
+        } else {
+            title = "App update didn't finish";
+            body = AppUpdater.error.isEmpty() ? "Could not download the release from GitHub." : AppUpdater.error;
+        }
+        appUpdateCard.addView(text(title, 15, bad ? DANGER : TEXT, true));
+        TextView why = text(body, 13, DIM, false);
+        why.setPadding(0, dp(4), 0, 0);
+        appUpdateCard.addView(why);
+
+        if ("downloading".equals(state) && AppUpdater.fraction >= 0) {
+            FrameLayout track = new FrameLayout(this);
+            track.setBackground(rounded(TRACK, dp(3), 0));
+            View fill = new View(this);
+            fill.setBackground(rounded(GREEN, dp(3), 0));
+            track.addView(fill, new FrameLayout.LayoutParams(0, -1));
+            track.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                ViewGroup.LayoutParams lp = fill.getLayoutParams();
+                int w = Math.round((r - l) * AppUpdater.fraction);
+                if (lp.width != w) { lp.width = w; fill.setLayoutParams(lp); }
+            });
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, dp(6));
+            tlp.topMargin = dp(12);
+            appUpdateCard.addView(track, tlp);
+            MobileOverlay.keepAwake(this, 60_000);
+        }
+
+        TextView btn = null;
+        if ("ready".equals(state)) {
+            btn = button("Install update", 0, v -> tryInstallAppUpdate());
+        } else if ("error".equals(state)) {
+            btn = button(rel != null ? "Try again" : "Check again", 1, v -> {
+                if (rel != null) AppUpdater.startDownload(this, true);
+                else AppUpdater.check(this, true);
+            });
+        }
+        if (btn != null) {
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, dp(48));
+            blp.topMargin = dp(12);
+            appUpdateCard.addView(btn, blp);
+        }
+    }
+
+    private AlertDialog installPermissionDialog;
+
+    private void tryInstallAppUpdate() {
+        // Only a missing permission is asked about; launchInstaller says so through waitingForInstallPermission.
+        if (AppUpdater.launchInstaller(this) || !AppUpdater.waitingForInstallPermission) return;
+        if (installPermissionDialog != null && installPermissionDialog.isShowing()) return;
+        installPermissionDialog = new AlertDialog.Builder(this)
+                .setTitle("Allow app updates")
+                .setMessage("Android needs permission for Void Studio to install downloaded updates. "
+                        + "Enable \"Allow from this source\" and return here to continue.")
+                .setPositiveButton("Open Settings", (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName())));
+                    } catch (ActivityNotFoundException ignored) {
+                    }
+                })
+                .setNegativeButton("Cancel", (d, w) -> {
+                    AppUpdater.waitingForInstallPermission = false;
+                    AppUpdater.autoInstallPending = false;
+                })
+                .show();
+    }
+
+    private void showAppSettingsDialog() {
+        if (settingsDialog != null && settingsDialog.isShowing()) {
+            refreshSettingsDialog();
+            return;
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackground(rounded(CARD, dp(20), CARD_EDGE));
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(22), dp(20), dp(22), dp(20));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.addView(text("Settings", 20, TEXT, true));
+        TextView verLine = text("Void Studio " + AppUpdater.currentVersionLabel(this), 12.5f, DIM, false);
+        verLine.setPadding(0, dp(2), 0, 0);
+        titleCol.addView(verLine);
+        header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView closeX = text("✕", 16, DIM, false);
+        closeX.setGravity(Gravity.CENTER);
+        closeX.setContentDescription("Close settings");
+        GradientDrawable xMask = new GradientDrawable();
+        xMask.setShape(GradientDrawable.OVAL);
+        xMask.setColor(Color.WHITE);
+        closeX.setBackground(new RippleDrawable(
+                ColorStateList.valueOf((LIGHT & 0x00ffffff) | 0x33000000), null, xMask));
+        closeX.setClickable(true);
+        closeX.setFocusable(true);
+        header.addView(closeX, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        content.addView(header, new LinearLayout.LayoutParams(-1, -2));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(CARD_EDGE);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+        divLp.topMargin = dp(14);
+        divLp.bottomMargin = dp(14);
+        content.addView(divider, divLp);
+
+        content.addView(text("App Updates", 13.5f, LIGHT, true));
+        settingsUpdateStatus = text("", 13, DIM, false);
+        settingsUpdateStatus.setPadding(0, dp(4), 0, dp(10));
+        content.addView(settingsUpdateStatus);
+
+        content.addView(settingsSwitchRow(
+                "Auto-update",
+                "Download and install new GitHub releases automatically",
+                AppUpdater.isAutoUpdate(this),
+                checked -> AppUpdater.setAutoUpdate(this, checked)));
+
+        content.addView(settingsSwitchRow(
+                "Include pre-releases",
+                "Also check pre-release builds on GitHub",
+                AppUpdater.includePrereleases(this),
+                checked -> AppUpdater.setIncludePrereleases(this, checked)));
+
+        settingsUpdateAction = button("Check for updates", 0, v -> {
+            String s = AppUpdater.state;
+            if ("ready".equals(s)) {
+                tryInstallAppUpdate();
+            } else if ("available".equals(s) && AppUpdater.release != null) {
+                AppUpdater.startDownload(this, true);
+            } else if (!"checking".equals(s) && !"downloading".equals(s)) {
+                AppUpdater.check(this, true);
+            }
+        });
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(-1, dp(48));
+        actLp.topMargin = dp(14);
+        content.addView(settingsUpdateAction, actLp);
+
+        TextView ghLink = text("View releases on GitHub  →", 13, LIGHT, false);
+        ghLink.setGravity(Gravity.CENTER);
+        ghLink.setPadding(dp(8), dp(14), dp(8), dp(2));
+        ghLink.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(AppUpdater.RELEASES_PAGE_URL)));
+            } catch (ActivityNotFoundException ignored) {
+            }
+        });
+        content.addView(ghLink, new LinearLayout.LayoutParams(-1, -2));
+
+        scroll.addView(content);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(scroll)
+                .create();
+        closeX.setOnClickListener(v -> dialog.dismiss());
+        dialog.setOnDismissListener(d -> {
+            settingsDialog = null;
+            settingsUpdateStatus = null;
+            settingsUpdateAction = null;
+        });
+        settingsDialog = dialog;
+        refreshSettingsDialog();
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        }
+    }
+
+    private LinearLayout settingsSwitchRow(String title, String subtitle, boolean initial,
+                                           java.util.function.Consumer<Boolean> onToggle) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(text(title, 14.5f, TEXT, true));
+        TextView sub = text(subtitle, 12, DIM, false);
+        sub.setPadding(0, dp(2), dp(12), 0);
+        labels.addView(sub);
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        Switch sw = new Switch(this);
+        sw.setChecked(initial);
+        int[][] states = new int[][] {new int[] {android.R.attr.state_checked}, new int[0]};
+        sw.setThumbTintList(new ColorStateList(states, new int[] {LIGHT, DIM}));
+        sw.setTrackTintList(new ColorStateList(states, new int[] {GREEN, TRACK}));
+        sw.setOnCheckedChangeListener((b, checked) -> onToggle.accept(checked));
+        row.addView(sw, new LinearLayout.LayoutParams(-2, -2));
+        row.setOnClickListener(v -> sw.toggle());
+        return row;
+    }
+
+    private void refreshSettingsDialog() {
+        if (settingsUpdateStatus == null || settingsUpdateAction == null) return;
+        String s = AppUpdater.state;
+        AppUpdater.ReleaseInfo rel = AppUpdater.release;
+        String ver = rel != null ? rel.displayVersion() : "";
+        switch (s) {
+            case "checking":
+                settingsUpdateStatus.setText("Checking GitHub for releases…");
+                settingsUpdateStatus.setTextColor(DIM);
+                settingsUpdateAction.setText("Checking…");
+                settingsUpdateAction.setEnabled(false);
+                settingsUpdateAction.setAlpha(0.6f);
+                break;
+            case "downloading":
+                settingsUpdateStatus.setText("Downloading " + ver
+                        + (AppUpdater.progress.isEmpty() ? "…" : " (" + AppUpdater.progress + ")"));
+                settingsUpdateStatus.setTextColor(LIGHT);
+                settingsUpdateAction.setText("Downloading…");
+                settingsUpdateAction.setEnabled(false);
+                settingsUpdateAction.setAlpha(0.6f);
+                break;
+            case "ready":
+                settingsUpdateStatus.setText("Void Studio " + ver + " is downloaded and ready to install.");
+                settingsUpdateStatus.setTextColor(LIGHT);
+                settingsUpdateAction.setText("Install " + ver);
+                settingsUpdateAction.setEnabled(true);
+                settingsUpdateAction.setAlpha(1f);
+                break;
+            case "available":
+                settingsUpdateStatus.setText("Update available: " + ver);
+                settingsUpdateStatus.setTextColor(LIGHT);
+                settingsUpdateAction.setText("Download & install " + ver);
+                settingsUpdateAction.setEnabled(true);
+                settingsUpdateAction.setAlpha(1f);
+                break;
+            case "up_to_date":
+                settingsUpdateStatus.setText("You're up to date.");
+                settingsUpdateStatus.setTextColor(DIM);
+                settingsUpdateAction.setText("Check for updates");
+                settingsUpdateAction.setEnabled(true);
+                settingsUpdateAction.setAlpha(1f);
+                break;
+            case "error":
+                settingsUpdateStatus.setText(AppUpdater.error.isEmpty()
+                        ? "Couldn't check for updates." : AppUpdater.error);
+                settingsUpdateStatus.setTextColor(DANGER);
+                settingsUpdateAction.setText("Try again");
+                settingsUpdateAction.setEnabled(true);
+                settingsUpdateAction.setAlpha(1f);
+                break;
+            default:
+                settingsUpdateStatus.setText("Updates come from GitHub Releases (void-studio).");
+                settingsUpdateStatus.setTextColor(DIM);
+                settingsUpdateAction.setText("Check for updates");
+                settingsUpdateAction.setEnabled(true);
+                settingsUpdateAction.setAlpha(1f);
+                break;
+        }
+    }
+
     // ---- Roblox Studio updates -------------------------------------------------------------------------------
 
-    /** Where a Studio build Void Studio can't wire multi-touch into sends people: the project's releases.
-     *  TODO: the GitHub repository's address once it exists. */
-    static final String GITHUB_URL = "https://github.com/";
+    /** Where a Studio build Void Studio can't wire multi-touch into sends people: the project's releases. */
+    static final String GITHUB_URL = AppUpdater.RELEASES_PAGE_URL;
     private static final long UPDATE_CHECK_EVERY = 30 * 60_000L;
 
     /** The update's state, kept across this screen being made again (a theme change) while it downloads. */
@@ -837,7 +1205,7 @@ public class HomeActivity extends Activity {
     private String appVersion() {
         try {
             android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
-            return info.versionName + "-" + info.getLongVersionCode();
+            return info.versionName + "-" + androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info);
         } catch (Exception e) {
             return "0";
         }
@@ -1038,10 +1406,23 @@ public class HomeActivity extends Activity {
         handler.post(tick);
         showUpdateCard();
         maybeCheckForUpdate();
+        AppUpdater.addListener(appUpdateListener);
+        AppUpdater.cleanupCache(this);
+        showAppUpdateCard();
+        AppUpdater.maybeCheck(this);
+        if ("ready".equals(AppUpdater.state)) {
+            // An auto-update that finished while this screen was away opens now. Once the install permission
+            // has been asked for, only granting it opens the installer: coming back without it asks nothing.
+            if (AppUpdater.autoInstallPending && !AppUpdater.waitingForInstallPermission)
+                tryInstallAppUpdate();
+            else if (AppUpdater.waitingForInstallPermission && getPackageManager().canRequestPackageInstalls())
+                AppUpdater.launchInstaller(this);
+        }
     }
 
     @Override
     protected void onPause() {
+        AppUpdater.removeListener(appUpdateListener);
         handler.removeCallbacks(tick);
         if (waitingForTrack) {
             waitingForTrack = false;

@@ -320,6 +320,28 @@ class OfflineProxyDispatchTests(unittest.TestCase):
 
 
 class PlacesOfflineIntegrationTests(unittest.TestCase):
+    def test_platformer_decodes_before_validation_and_caching(self):
+        data = b'<roblox!\x89\xff\r\n\x1a\n' + b'platformer'
+        for encoding, body in [("gzip", gzip.compress(data)), ("", data)]:
+            with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(offline, 'CACHE_DIR', str(Path(tmp) / 'cache')), \
+                    mock.patch.object(offline, 'is_offline', return_value=False), \
+                    mock.patch.object(places, 'PREFIX', tmp), \
+                    mock.patch.object(places, '_offline', return_value=offline), \
+                    mock.patch.object(places.urllib.request, 'urlopen') as urlopen:
+                response = urlopen.return_value.__enter__.return_value
+                response.headers = {'Content-Encoding': encoding}
+                response.read.return_value = body
+                result = places.from_template(18636963376, 'Platformer')
+                self.assertEqual(result['name'], 'Platformer1')
+                self.assertEqual(Path(places.resolve_local_file(result['file'])).read_bytes(), data)
+                self.assertEqual(Path(offline.cached_template_path(18636963376)).read_bytes(), data)
+                # A bad CDN response must not overwrite the last known good copy.
+                response.read.return_value = b'<html>Unavailable</html>'
+                retry = places.from_template(18636963376, 'Platformer')
+                self.assertEqual(Path(places.resolve_local_file(retry['file'])).read_bytes(), data)
+                self.assertEqual(Path(offline.cached_template_path(18636963376)).read_bytes(), data)
+
     def test_places_offline_listing_and_cached_templates_without_cookie_or_network(self):
         with tempfile.TemporaryDirectory() as tmp:
             places_dir = Path(tmp) / 'drive_c/users/user/Documents/Places'

@@ -10,7 +10,8 @@ MENU = (ROOT / 'tools/studiowin/studiomenu.c').read_text()
 
 class LandscapePaneTests(unittest.TestCase):
     def test_pane_only_on_its_side_while_editing(self):
-        self.assertIn('wideBars(activity)', OVERLAY[OVERLAY.index('private static boolean paneOn'):][:400])
+        self.assertIn('wideBars(activity)', OVERLAY[OVERLAY.index('private static boolean paneReserved('):][:400])
+        self.assertIn('paneReserved(activity)', OVERLAY[OVERLAY.index('private static boolean paneOn('):][:200])
         self.assertIn('"explorer,properties"', OVERLAY)
 
     def test_picture_gives_its_right_side_to_the_pane(self):

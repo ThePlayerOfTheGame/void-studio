@@ -84,6 +84,15 @@ try:
     flags = json.load(open(path))
 except (OSError, ValueError):
     flags = {}
+# Your own flags (File > Fast Flags, FastFlagsActivity) are laid over the app's further down. What went in last
+# time comes out first, so one removed in the editor doesn't stay behind in Studio's file.
+user_file = os.environ.get('SD_USER_FLAGS', '/root/.studio-droid-fflags.json')
+applied_file = os.path.join(os.path.dirname(path), '.studio-droid-user-flags.json')
+try:
+    for name in json.load(open(applied_file)):
+        flags.pop(name, None)
+except (OSError, ValueError, TypeError):
+    pass
 flags['FIntStudioLoginPageRolloutPercent4'] = 100
 # Under Wine/box64/FEX (especially on low-RAM phones), Studio's startup auth checks can time out
 # while main-thread init and DNS/TLS run (defaults in 0.749: 3 s cookie check, 25 s token refresh).
@@ -286,6 +295,65 @@ flags['DFFlagDebugEnableRemoteProfiling2'] = False
 flags['FIntOpenTelemetrySampleRateHundredthPercent'] = 0
 flags['FIntStudioPluginOTATimerIntervalSeconds'] = 3600
 flags['FIntStudioCheckTeamServerExistsFrequency'] = 60000
+# App-managed flags (assets/fflags.json "app"): required for Studio on a phone, so user overrides never replace
+# or remove them during the startup merge.
+app_managed = {
+    'FIntStudioLoginPageRolloutPercent4',
+    'FIntStudioLoginAccessTokenRefreshTimeoutMs',
+    'FIntStudioValidateCookieOnCachedLoginTimeoutMs',
+    'DFIntUserHttpRequestsPerMinuteLimit',
+    'FStringExternalUserPluginLoadDenyList',
+    'FStringDisableOTAForPlugins',
+    'FIntStudioPluginOTARolloutPercent',
+    'FIntStudioPluginOTAAllUserRolloutPercent',
+    'FIntStudioPluginOTAInternalUserRolloutPercent',
+    'FFlagWebBrowserEnablePreInitialize3',
+    'FFlagWebBrowserEnablePreInitialize4',
+    'FFlagWebBrowserMultiPreload',
+    'FFlagToolboxRemoveWebViewIxp',
+    'FFlagCreatorStoreWVEnableABTest2',
+    'FFlagDebugWebViewMockUnsupported',
+    'DFIntStudioRenderThrottleFocusLossDelaySeconds',
+    'FIntStudioRenderThrottleFocusLossDelaySeconds',
+    'FFlagFoundationPopoverOverlayShadow',
+    'DFFlagDebugEnableRemoteProfiling2',
+    'FIntOpenTelemetrySampleRateHundredthPercent',
+    'FIntStudioPluginOTATimerIntervalSeconds',
+    'FIntStudioCheckTeamServerExistsFrequency',
+    'DFStringHttpCurlProxyHostAndPort',
+    'DFStringHttpCurlProxyHostAndPortForExternalUrl',
+    'DFIntHttp3FtsReqs',
+    'DFIntSQLiteCacheAssetDeliveryResponseTTLSeconds',
+}
+for catalog_path in filter(None, (
+    os.environ.get('SD_FFLAGS_CATALOG', '').strip(),
+    '/opt/studio-droid/fflags.json',
+)):
+    try:
+        catalog = json.load(open(catalog_path, encoding='utf-8'))
+        if isinstance(catalog, dict) and isinstance(catalog.get('app'), list):
+            for entry in catalog['app']:
+                if isinstance(entry, dict) and isinstance(entry.get('name'), str):
+                    app_managed.add(entry['name'])
+            break
+    except (OSError, ValueError):
+        pass
+# Your choices win over editable and custom flags (never over app-managed flags); null takes a flag out,
+# leaving Studio's own default.
+try:
+    user = json.load(open(user_file))
+    user = user if isinstance(user, dict) else {}
+except (OSError, ValueError):
+    user = {}
+applied_user = []
+for name, value in user.items():
+    if not isinstance(name, str) or name in app_managed:
+        continue
+    if value is None:
+        flags.pop(name, None)
+    elif isinstance(value, (bool, int, str)):
+        flags[name] = value
+        applied_user.append(name)
 # Offline mode: route Roblox internal HTTP/HTTPS through the local loopback cache proxy (never
 # external/plugin URLs like 127.0.0.1:8791) and keep Studio's SQLite asset TTLs valid offline.
 # When Studio cannot fetch remote flags offline it reads StudioAppSettings.json instead of
@@ -325,6 +393,8 @@ for target in dict.fromkeys((path, os.path.join(roblox_root, 'ClientSettings', '
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, 'w') as out:
         json.dump(flags, out, indent=1)
+with open(applied_file, 'w') as out:
+    json.dump(applied_user, out)
 PY
 }
 
