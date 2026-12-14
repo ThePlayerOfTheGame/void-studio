@@ -113,6 +113,21 @@ public class FilePickerActivity extends Activity {
         });
     }
 
+    private byte[] readUriBytes(Uri uri, int maxBytes) throws java.io.IOException {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new java.io.IOException("Could not open selected file");
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int total = 0, n;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > maxBytes) throw new java.io.IOException("File exceeds maximum allowed size");
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
     /** The file to export: under the runtime's /tmp (the app's tmp directory), else null. */
     private File exported() {
         return checkedExport(this, getIntent().getStringExtra(EXTRA_FILE),
@@ -230,7 +245,8 @@ public class FilePickerActivity extends Activity {
         String action = getIntent().getStringExtra(EXTRA_ACTION);
         boolean returnOnly = getIntent().getBooleanExtra(EXTRA_RETURN_ONLY, false);
         boolean inPlace = !returnOnly && ("export".equals(action) || "import".equals(action) || "importmodel".equals(action)
-                || "autosaves".equals(action) || "dialogfile".equals(action) || "addplugin".equals(action)   // (cancelled from the open place: back to it)
+                || "autosaves".equals(action) || "dialogfile".equals(action) || "addplugin".equals(action)
+                || "addaddon".equals(action)   // (cancelled from the open place: back to it)
                 || getIntent().getBooleanExtra(EXTRA_FROM_PLACE, false));
         String dialog = getIntent().getStringExtra(EXTRA_DIALOG);
         boolean dialogFile = "dialogfile".equals(action) && dialog != null && dialog.matches("\\d{1,20}");
@@ -277,6 +293,30 @@ public class FilePickerActivity extends Activity {
                 runOnUiThread(() -> {
                     if (path == null)
                         android.widget.Toast.makeText(getApplicationContext(), "Couldn't open the file", android.widget.Toast.LENGTH_LONG).show();
+                    if (!isDestroyed()) {
+                        if (returnOnly) finish();
+                        else backToStudio();
+                    }
+                });
+            });
+            return;
+        }
+        if ("addaddon".equals(action)) {   // In-Studio Community Add-ons tab (+ Upload)
+            copier.execute(() -> {
+                String msg;
+                try {
+                    String name = displayName(uri);
+                    byte[] data = readUriBytes(uri, 2 * 1024 * 1024);
+                    player.studiodroid.settings.AddonStore.AddonEntry added =
+                            player.studiodroid.settings.AddonStore.installCustomFile(getApplicationContext(), name, data);
+                    msg = "Uploaded " + (added != null ? added.name : name);
+                } catch (Exception ex) {
+                    msg = "Upload failed: " + ex.getMessage();
+                }
+                final String toastMsg = msg;
+                runOnUiThread(() -> {
+                    android.widget.Toast.makeText(getApplicationContext(), toastMsg, android.widget.Toast.LENGTH_LONG).show();
+                    player.studiodroid.overlay.MobileOverlay.refreshAddonsPanel();
                     if (!isDestroyed()) {
                         if (returnOnly) finish();
                         else backToStudio();

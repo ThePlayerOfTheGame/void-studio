@@ -78,6 +78,40 @@ class StripLayoutTests(unittest.TestCase):
             fill.TOOL_WINDOW.clear()
             fill.TOOL_WINDOW.update(old_tw)
 
+    def test_phone_portrait_script_size_avoids_min_width_clamp_and_black_bar(self):
+        # POCO F1 portrait with Output docked: screen height 951 -> row height 473.
+        # Staying in row 1 shrunk the script window to ~250x434, which Qt clamped to 302x424
+        # (editor 298x386), distorting the 1080:1670 aspect ratio and leaving a 271 px black bar.
+        m = ['mobile', '648', '713', '1080', '1188', '154', '34', '154', '1670', '154']
+        old_tw = dict(fill.TOOL_WINDOW)
+        old_chrome = list(fill.SCRIPT_CHROME)
+        try:
+            fill.SCRIPT_CHROME[:] = [4, 48]
+            fill.TOOL_WINDOW.update({'x': 964, 'slot': 648, 'row': 473, 'k': 2.272, 'size': (287, 465)})
+            with mock.patch.object(fill, 'TABLET', False), \
+                    mock.patch.object(fill, 'SIDE', 2592):
+                sx, sy, ww, wh = fill.script_size((648, 1002), 1080, (3552, 951), m)
+            editor_w = ww - fill.SCRIPT_CHROME[0]
+            editor_h = wh - fill.SCRIPT_CHROME[1]
+            self.assertEqual(sy, 4)
+            self.assertGreaterEqual(editor_w, fill.SCRIPT_MIN_W)
+            self.assertLessEqual(sy + wh, 951 - 40)
+            self.assertLessEqual(sx + ww, 3552 - 8)
+            # Aspect ratio matches the phone's 1080x1670 room so no black bar appears below it.
+            rendered_h = round(editor_h * 1080 / editor_w)
+            self.assertAlmostEqual(rendered_h, 1670, delta=6)
+
+            # Portrait-only strip layout reserves enough column width for SCRIPT_MIN_W too.
+            with mock.patch.object(fill, 'TABLET', False), \
+                    mock.patch.object(fill, 'strip_slots', return_value={}):
+                layout = fill.strip_layout(m, 951)
+            self.assertIsNotNone(layout)
+            self.assertGreaterEqual(layout[1], fill.SCRIPT_MIN_W + 4 + 8)
+        finally:
+            fill.TOOL_WINDOW.clear()
+            fill.TOOL_WINDOW.update(old_tw)
+            fill.SCRIPT_CHROME[:] = old_chrome
+
 
 if __name__ == '__main__':
     unittest.main()

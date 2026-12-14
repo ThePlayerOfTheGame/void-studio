@@ -78,10 +78,15 @@ local function matchRojoWidget(widget)
 	end
 	-- Rojo's Roact helper/tooltip/modal widgets use random UUID names.
 	if isUuidName(name) and hasRojoMainWidget() then
+		local api = getApi()
+		local ignoreHelpers = not (api and api.getOption and tostring(api.getOption("rojo", "ignoreHelpers", "on")) == "off")
 		if title ~= "" or hasVisibleButtons(widget) then
 			return "allow"
 		end
-		return "ignore"
+		if ignoreHelpers then
+			return "ignore"
+		end
+		return nil
 	end
 	return nil
 end
@@ -97,6 +102,9 @@ local function watchToastButton(btn)
 	table.insert(conns, btn.MouseButton1Down:Connect(function()
 		local api = getApi()
 		if api then
+			if api.getOption and tostring(api.getOption("rojo", "connectToast", "on")) == "off" then
+				return
+			end
 			api.markUiTap()
 			api.allowWidgets(15)
 		end
@@ -153,6 +161,7 @@ local addonSpec = {
 	id = "rojo",
 	name = "Rojo",
 	version = "1.0",
+	formFactors = { phone = true, tablet = true },
 	excludeCoreGuis = { "Rojo" },
 	matchWidget = matchRojoWidget,
 	cleanup = cleanup,

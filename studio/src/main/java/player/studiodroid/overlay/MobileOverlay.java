@@ -477,6 +477,8 @@ public final class MobileOverlay {
     private static String chromeTab = "view";
     private static int lastToolsInset = -1;
     private static View chromePluginsRibbon, chromeZoom;
+    /** In-Studio native "Add-ons" panel tab (1:1 in placement & look with Studio's "Plugins" tab). */
+    private static player.studiodroid.settings.AddonsPanelView addonsPanelView;
     /** Explorer, Properties and Output as tabs of the top strip, in the order opened: their buttons open one (and
      * select it), and close it again when it is the one shown; so do the tabs' close buttons. */
     private static final java.util.LinkedHashSet<String> openPanels = new java.util.LinkedHashSet<>();
@@ -871,6 +873,7 @@ public final class MobileOverlay {
             return;
         if (syncAutoStudioTheme && StudioTheme.AUTO.equals(StudioTheme.choice(activity)))
             StudioTheme.syncStudioTheme(activity);
+        if (addonsPanelView != null) addonsPanelView.retheme();
         StudioTheme.systemBars(activity, C_TITLEBAR);
         boolean dark = Boolean.TRUE.equals(themeDark);
         if (outputHandle != null) outputHandle.setDark(dark);
@@ -1605,6 +1608,16 @@ public final class MobileOverlay {
         if (surface != null && surface.isLayoutRequested() && surface.getHeight() > 0
                 && (surface.getWidth() > surface.getHeight()) != wideBars(activity)) return;
         int[] size = toolSize;
+        // Native Android panel tabs (e.g. Community Add-ons) render directly over panelRoom without a Win32 dock window.
+        syncAddonsPanel(activity);
+        if ("addons".equals(chromeTab)) {
+            if (toolWanted != null || toolCrop != null) {
+                toolWanted = null;
+                toolCrop = null;
+                applyCrop(activity);
+            }
+            return;
+        }
         // A transient crop during a screen change can omit toolsize. Keep the visible
         // window until replacement geometry arrives instead of hiding and reopening it.
         if (size == null && isPanelTab(chromeTab) && pluginPanel == null && !(playStarting && !playReady)) return;
@@ -1667,6 +1680,19 @@ public final class MobileOverlay {
                     for (String other : new String[] {"assets", "assistant", "plugins", "accessory"}) {
                         String otherName = panelName(other);
                         if (openPanels.contains(other) || centerTabMade.contains(otherName))
+                            PluginMenus.ask("tool hide " + otherName);
+                    }
+                    PluginMenus.ask("showscript");
+                });
+            } else if (!Runtime.isTablet(activity) && scriptOpen
+                    && (openPanels.contains("assets") || openPanels.contains("accessory")
+                            || dockMade.contains(panelName("assets")) || dockMade.contains(panelName("accessory")))) {
+                // On phones, a portrait script window may span column 3 (slot 6 + 7) to stay above
+                // Studio's minimum width; hide slot-6 peers and raise the script when returning to it.
+                TOOL_WINDOWS.execute(() -> {
+                    for (String other : new String[] {"assets", "accessory"}) {
+                        String otherName = panelName(other);
+                        if (openPanels.contains(other) || dockMade.contains(otherName))
                             PluginMenus.ask("tool hide " + otherName);
                     }
                     PluginMenus.ask("showscript");
@@ -1799,6 +1825,9 @@ public final class MobileOverlay {
                     if (!other.equals(activeCenterTab) && (openPanels.contains(other) || centerTabMade.contains(otherName)))
                         PluginMenus.ask("tool hide " + otherName);
                 }
+            } else if (!Runtime.isTablet(activity) && place == 6) {
+                scriptHiddenForSlot = true;
+                PluginMenus.ask("hidescript");
             }
             int askW = askW0;
             int askH = pair && combinedH > 100 && known != null ? combinedH
@@ -3169,7 +3198,8 @@ public final class MobileOverlay {
         ScriptEditor.showSwitch(activity, root, APP_SCRIPT_EDITOR && !nativeEditor ? scriptArea : null);
         int[] panelWindow = isPanelTab(chromeTab) ? toolCrop : null;   // a panel's tab over whatever Studio shows
         // A panel's tab whose panel Studio is still making: Studio's loading mark in its place, not the place or black.
-        showPanelLoading(activity, view, ((isPanelTab(chromeTab) && toolCrop == null && pluginPanel == null)
+        showPanelLoading(activity, view, ((isPanelTab(chromeTab) && toolCrop == null && pluginPanel == null
+                && !"addons".equals(chromeTab))
                 || (scriptOpen && editorCrop == null && !isPanelTab(chromeTab) && !playReady
                         && (editorPending || editorWaitUntil != 0)))
                 && dialogCrop == null && !settingsWaiting && enabled && !signingIn);
@@ -3753,6 +3783,7 @@ public final class MobileOverlay {
         boolean hasAnyRow = false, flagsRow = false;
         Runnable fastFlags = () -> activity.startActivity(new Intent(activity, player.studiodroid.settings.FastFlagsActivity.class)
                 .putExtra(player.studiodroid.settings.FastFlagsActivity.EXTRA_FROM_STUDIO, true));
+        Runnable communityAddons = () -> togglePanelTab(activity, "addons");
         for (int i = 0; i < rows.length(); i++) {
             org.json.JSONObject row = rows.optJSONObject(i);
             if (row == null) continue;
@@ -3783,15 +3814,16 @@ public final class MobileOverlay {
                         ? () -> dispatchRequest(activity, directAction)
                         : () -> sendCommand(activity, "fileitem:" + item));
                 hasAnyRow = true;
-                // The app's own row, beside Studio's Beta Features.
+                // The app's own rows, beside Studio's Beta Features.
                 if ("Beta Features".equals(item)) {
                     menu.item("Fast Flags", null, fastFlags);
+                    menu.item("Community Add-ons", null, communityAddons);
                     flagsRow = true;
                 }
             }
         }
         if (!flagsRow)
-            menu.separator().item("Fast Flags", null, fastFlags);
+            menu.separator().item("Fast Flags", null, fastFlags).item("Community Add-ons", null, communityAddons);
         sendCommand(activity, "fileitem:open");   // (closes the Insert or Color menu if one is up)
         menu.show(anchor);
     }
@@ -4360,13 +4392,14 @@ public final class MobileOverlay {
     private static boolean isPanelTab(String tab) {
         return "explorer".equals(tab) || "properties".equals(tab) || "output".equals(tab)
                 || "assistant".equals(tab) || "comments".equals(tab) || "toolbox".equals(tab) || "assets".equals(tab)
-                || "animation".equals(tab) || "accessory".equals(tab) || "terrain".equals(tab) || "plugins".equals(tab);
+                || "animation".equals(tab) || "accessory".equals(tab) || "terrain".equals(tab) || "plugins".equals(tab)
+                || "addons".equals(tab);
     }
 
     /** Panels whose built-in Studio plugin blanks or unmounts its UI while a Play/Server test is running. */
     private static boolean disabledInPlay(String tab) {
         return "toolbox".equals(tab) || "terrain".equals(tab) || "animation".equals(tab)
-                || "accessory".equals(tab) || "comments".equals(tab);
+                || "accessory".equals(tab) || "comments".equals(tab) || "addons".equals(tab);
     }
 
     /** A panel's caption in Studio and its place in the panel strip (fill.py TOOL_PANELS). */
@@ -4384,13 +4417,62 @@ public final class MobileOverlay {
         // Studio's desktop size, its list was clipped at the left edge, too small to read, and Back from it left the
         // place for the home screen (POCO, 2026-11-29): a tab like the Toolbox's instead.
         if ("plugins".equals(tab)) return "Plugin Management";
+        if ("addons".equals(tab)) return "Community Add-ons";
         return "Output";
     }
 
     /** The name on a panel's tab. */
     private static String panelTitle(String tab) {
         if ("plugins".equals(tab)) return "Plugins";
+        if ("addons".equals(tab)) return "Add-ons";
         return panelName(tab);
+    }
+
+    public static void refreshAddonsPanel() {
+        handler.post(() -> {
+            if (addonsPanelView != null) addonsPanelView.refreshAll(false);
+        });
+    }
+
+    private static void syncAddonsPanel(MainActivity activity) {
+        FrameLayout frame = chromeRoot(activity);
+        boolean show = "addons".equals(chromeTab) && !settingsFront() && edit() && !playStarting && !playReady
+                && pluginPanel == null && frame != null;
+        if (!show) {
+            if (addonsPanelView != null) addonsPanelView.setVisibility(View.GONE);
+            return;
+        }
+        if (addonsPanelView == null) {
+            addonsPanelView = new player.studiodroid.settings.AddonsPanelView(
+                    new player.studiodroid.settings.AddonsPanelView.Host() {
+                        @Override public android.app.Activity getActivity() { return activity; }
+                        @Override public void launchFilePicker(Intent intent, int requestCode) {
+                            activity.startActivity(new Intent(activity, player.studiodroid.places.FilePickerActivity.class)
+                                    .putExtra(player.studiodroid.places.FilePickerActivity.EXTRA_ACTION, "addaddon"));
+                        }
+                        @Override public void onOptionsChanged() {
+                            sendCommand(activity, "addonopts");
+                        }
+                    }, true);
+            addonsPanelView.setElevation(dp(activity, 5));
+        }
+        float[] room = panelRoom(activity);
+        if (room == null) return;
+        int left = Math.round(room[0]);
+        int top = Math.round(room[1]);
+        int w = Math.max(100, Math.round(room[2] - room[0]));
+        int h = Math.max(100, Math.round(room[3] - room[1]));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
+        lp.leftMargin = left;
+        lp.topMargin = top;
+        if (addonsPanelView.getParent() != frame) {
+            if (addonsPanelView.getParent() instanceof ViewGroup)
+                ((ViewGroup) addonsPanelView.getParent()).removeView(addonsPanelView);
+            frame.addView(addonsPanelView, lp);
+        } else {
+            addonsPanelView.setLayoutParams(lp);
+        }
+        addonsPanelView.setVisibility(View.VISIBLE);
     }
 
     /** Explorer and Properties combined (the user dropped one tab on the other's panel): Properties docked under
@@ -8696,6 +8778,12 @@ public final class MobileOverlay {
             if (v != null && v.getParent() instanceof ViewGroup)
                 ((ViewGroup) v.getParent()).removeView(v);
         }
+        if (addonsPanelView != null) {
+            addonsPanelView.destroy();
+            if (addonsPanelView.getParent() instanceof ViewGroup)
+                ((ViewGroup) addonsPanelView.getParent()).removeView(addonsPanelView);
+            addonsPanelView = null;
+        }
         chromeTop = chromeBottom = null;
         chromePluginsRibbon = chromeZoom = null;
         tabStrip = null;
@@ -10392,6 +10480,9 @@ public final class MobileOverlay {
 
     /** Use the classic icon when Studio still carries it, otherwise the installed Studio's own icon. */
     private static Bitmap studioIcon(Context ctx, String name) {
+        if ("addons".equals(name)) {
+            return player.studiodroid.ui.AddonIcon.bitmap(ctx, dp(ctx, 20), !Boolean.FALSE.equals(themeDark));
+        }
         if (studioIcons.containsKey(name))
             return studioIcons.get(name);
         Bitmap icon = null;

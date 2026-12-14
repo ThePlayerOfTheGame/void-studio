@@ -94,6 +94,15 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
+        <!-- Plugins > Community Add-ons (also in File menu and Places menu). -->
+        <activity
+            android:name=".settings.AddonsActivity"
+            android:exported="false"
+            android:taskAffinity=".MainActivity"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
         <!-- Roblox's own links: after a browser sign-in the site opens roblox-studio-auth:. -->
         <activity
             android:name=".runtime.LinkActivity"

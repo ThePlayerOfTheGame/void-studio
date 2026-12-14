@@ -26,16 +26,25 @@ local spec = {
 	name = "My Plugin Mobile Add-on",
 	version = "1.0",
 
+	-- Standard form-factor targeting ("phone", "tablet", "all", or { phone = true, tablet = false }).
+	-- Omit (or set both true) to run on both phones and tablets.
+	formFactors = { phone = true, tablet = true },
+
 	-- CoreGui ScreenGui names (exact or substring) managed by this add-on;
 	-- excluded from StudioDroidTouch's automatic UIScale.
 	excludeCoreGuis = { "MyPluginGui" },
 
+	-- Optional DockWidgetPluginGui titles/names whose scale is managed by this add-on
+	-- (prevents StudioDroidTouch from applying its automatic 1.4x tablet / phone UIScale).
+	excludeWidgetScale = { "MyPlugin" },
+
 	-- Optional DockWidgetPluginGui policy:
-	--   "allow"  -> allow opening even without a Plugins-ribbon tap, and keep sibling
-	--               widgets from the same add-on open together (e.g. modal over panel).
-	--   "ignore" -> never hide, auto-scale, or treat as the active plugin panel
-	--               (useful for empty/tooltip helper DockWidgetPluginGuis).
-	--   nil      -> fall back to StudioDroidTouch's default handling.
+	--   "allow"         -> allow opening even without a Plugins-ribbon tap, and keep sibling
+	--                      widgets from the same add-on open together (e.g. modal over panel).
+	--   "allow-noscale" -> like "allow", and also exclude the widget from StudioDroidTouch UIScale.
+	--   "ignore"        -> never hide, auto-scale, or treat as the active plugin panel
+	--                      (useful for empty/tooltip helper DockWidgetPluginGuis).
+	--   nil             -> fall back to StudioDroidTouch's default handling.
 	matchWidget = function(widget)
 		if string.sub(widget.Title, 1, 8) == "MyPlugin" then
 			return "allow"
@@ -43,10 +52,14 @@ local spec = {
 		return nil
 	end,
 
-	-- Called whenever mobile mode, theme, orientation, or safe insets change.
+	-- Called whenever mobile mode, theme, orientation, form factor, or safe insets change.
 	onStateChange = function(state)
-		-- state = { mobile, top, dp, coverUnits, landscape, theme = { bg, bg2, btn, emph, text, ... } }
+		-- state = { mobile, formFactor = "phone"|"tablet", phone, tablet, top, dp, coverUnits, landscape, theme = { ... } }
 	end,
+
+	-- Optional form-factor-specific hooks (invoked automatically for matching devices):
+	onPhoneChange = function(state) end,
+	onTabletChange = function(state) end,
 
 	-- Optional enlarged invisible touch zones for tiny plugin controls:
 	-- returns { { obj = GuiObject, clip = { x, y, w, h }, pad = px }, ... }
@@ -74,8 +87,12 @@ end
 |---|---|
 | `register(spec)` | Registers (or hot-replaces) an add-on; returns an `unregister()` function. |
 | `unregister(id)` | Unregisters an add-on and invokes its `cleanup()`. |
-| `list()` | Returns `{ { id, name, version }, ... }` for all registered add-ons. |
+| `list()` | Returns `{ { id, name, version, formFactors, active }, ... }` for all registered add-ons. |
 | `getState()` | Returns the current mobile state table (`_G.__sdMobile`). |
+| `getFormFactor()` | Returns `"tablet"` or `"phone"`. |
+| `isTablet()` | Returns `true` when running on a tablet form factor. |
+| `isPhone()` | Returns `true` when running on a phone form factor. |
+| `matchesFormFactor(target)` | Returns `true` if `"phone"`, `"tablet"`, `"all"`, or a spec table matches the current device. |
 | `markUiTap()` | Marks a touch as consumed by plugin UI so the 3D camera/selection ignores it. |
 | `notifyLayout()` | Notifies Void Studio that plugin overlay bounds changed. |
 | `allowWidgets(seconds?)` | Opens a temporary window (default 30 s) allowing `DockWidgetPluginGui`s to appear. |

@@ -32,6 +32,7 @@ local CLASS_INDEX = --[[SD_CLASSINDEX]] nil
 local UI_SCALE = --[[SD_UISCALE]] nil   -- Android dp per Studio GUI unit
 local DPI = --[[SD_DPI]] nil            -- Studio's DPI (a GUI unit is DPI / 96 pixels)
 local DISPLAY = --[[SD_DISPLAY]] nil    -- Full Android display pixels { W, H }
+SD_TABLET = --[[SD_TABLET]] nil         -- Android Runtime.isTablet() decision (smallestWidth >= 600dp)
 SD_LOW_MEM = tonumber(--[[SD_LOW_MEMORY]] nil) or 0
 
 local CoreGui = game:GetService("CoreGui")
@@ -107,20 +108,68 @@ local showWidgetFn = nil
 -- Built-in (Animators, SBS, Rojo) and community addons in Studio's Plugins folder register here so they
 -- receive mobile state/theme updates, declare CoreGui exclusions, supply DockWidgetPluginGui rules
 -- ("allow" | "ignore"), and contribute enlarged touch targets without editing StudioDroidTouch.luau.
-local addons, addonOrder = {}, {}
+local addons, addonOrder, addonReg = {}, {}, { options = {}, optionsRaw = "" }
+function addonReg.currentFormFactor(state)
+	local s = state or _G.__sdMobile
+	if type(s) == "table" then
+		if s.formFactor == "tablet" or s.formFactor == "phone" then return s.formFactor end
+		if s.tablet == true then return "tablet" end
+	end
+	return "phone"
+end
+function addonReg.supportsFormFactor(spec, ff)
+	if not spec then return false end
+	local target = ff or addonReg.currentFormFactor()
+	local raw = spec.formFactors
+	if raw == nil then raw = spec.formFactor end
+	if raw == nil then return true end
+	if type(raw) == "string" then
+		local v = string.lower(raw)
+		return v == "all" or v == "both" or v == target
+	end
+	if type(raw) == "table" then
+		if raw[target] ~= nil then return raw[target] == true end
+		local hasAny = false
+		for k, v in raw do
+			if type(k) == "number" and type(v) == "string" then
+				hasAny = true
+				local lv = string.lower(v)
+				if lv == "all" or lv == "both" or lv == target then return true end
+			elseif k == "phone" or k == "tablet" then
+				hasAny = true
+			end
+		end
+		return not hasAny
+	end
+	return true
+end
+function addonReg.dispatchState(spec, state)
+	if not spec or not state then return end
+	local ff = addonReg.currentFormFactor(state)
+	if addonReg.supportsFormFactor(spec, ff) then
+		if type(spec.onStateChange) == "function" then
+			task.defer(function() pcall(spec.onStateChange, state) end)
+		end
+		if ff == "tablet" and type(spec.onTabletChange) == "function" then
+			task.defer(function() pcall(spec.onTabletChange, state) end)
+		elseif ff == "phone" and type(spec.onPhoneChange) == "function" then
+			task.defer(function() pcall(spec.onPhoneChange, state) end)
+		end
+	elseif type(spec.onFormFactorMismatch) == "function" then
+		task.defer(function() pcall(spec.onFormFactorMismatch, state) end)
+	end
+end
 local function notifyAddonsState()
 	local state = _G.__sdMobile
 	for _, id in addonOrder do
-		local spec = addons[id]
-		if spec and type(spec.onStateChange) == "function" then
-			task.defer(function() pcall(spec.onStateChange, state) end)
-		end
+		addonReg.dispatchState(addons[id], state)
 	end
 end
 local function addonCoreGuiExcluded(name)
+	local ff = addonReg.currentFormFactor()
 	for _, id in addonOrder do
 		local spec = addons[id]
-		if spec and type(spec.excludeCoreGuis) == "table" then
+		if spec and addonReg.supportsFormFactor(spec, ff) and type(spec.excludeCoreGuis) == "table" then
 			for _, pat in spec.excludeCoreGuis do
 				if type(pat) == "string" and pat ~= "" and (name == pat or string.find(name, pat, 1, true)) then
 					return true
@@ -131,16 +180,43 @@ local function addonCoreGuiExcluded(name)
 	return false
 end
 local function addonWidgetRule(widget)
+	local ff = addonReg.currentFormFactor()
 	for _, id in addonOrder do
 		local spec = addons[id]
-		if spec and type(spec.matchWidget) == "function" then
+		if spec and addonReg.supportsFormFactor(spec, ff) and type(spec.matchWidget) == "function" then
 			local ok, rule = pcall(spec.matchWidget, widget)
-			if ok and (rule == "allow" or rule == "ignore") then
-				return rule, id
+			if ok and (rule == "allow" or rule == "ignore" or rule == "allow-noscale") then
+				return rule == "allow-noscale" and "allow" or rule, id
 			end
 		end
 	end
 	return nil, nil
+end
+function addonReg.widgetScaleExcluded(widget)
+	if not widget or not widget:IsA("DockWidgetPluginGui") then return false end
+	local ff = addonReg.currentFormFactor()
+	local title = tostring(widget.Title or "")
+	local name = tostring(widget.Name or "")
+	for _, id in addonOrder do
+		local spec = addons[id]
+		if spec and addonReg.supportsFormFactor(spec, ff) then
+			if type(spec.excludeWidgetScale) == "table" then
+				for _, pat in spec.excludeWidgetScale do
+					if type(pat) == "string" and pat ~= ""
+						and (string.find(title, pat, 1, true) or string.find(name, pat, 1, true)) then
+						return true
+					end
+				end
+			end
+			if type(spec.matchWidget) == "function" then
+				local ok, rule = pcall(spec.matchWidget, widget)
+				if ok and (rule == "allow-noscale" or rule == "noscale") then
+					return true
+				end
+			end
+		end
+	end
+	return false
 end
 local function unregisterAddon(id)
 	local old = addons[id]
@@ -159,8 +235,8 @@ local function registerAddon(spec)
 	if addons[id] then unregisterAddon(id) end
 	addons[id] = spec
 	table.insert(addonOrder, id)
-	if _G.__sdMobile and type(spec.onStateChange) == "function" then
-		task.defer(function() pcall(spec.onStateChange, _G.__sdMobile) end)
+	if _G.__sdMobile then
+		addonReg.dispatchState(spec, _G.__sdMobile)
 	end
 	return function() unregisterAddon(id) end
 end
@@ -170,13 +246,55 @@ _G.VoidStudioAddons = {
 	unregister = unregisterAddon,
 	list = function()
 		local out = {}
+		local ff = addonReg.currentFormFactor()
 		for _, id in addonOrder do
 			local s = addons[id]
-			if s then table.insert(out, { id = s.id, name = s.name or s.id, version = s.version or "1.0" }) end
+			if s then
+				table.insert(out, {
+					id = s.id,
+					name = s.name or s.id,
+					version = s.version or "1.0",
+					formFactors = s.formFactors or s.formFactor or "all",
+					active = addonReg.supportsFormFactor(s, ff),
+				})
+			end
 		end
 		return out
 	end,
 	getState = function() return _G.__sdMobile end,
+	getFormFactor = function() return addonReg.currentFormFactor() end,
+	isTablet = function() return addonReg.currentFormFactor() == "tablet" end,
+	isPhone = function() return addonReg.currentFormFactor() == "phone" end,
+	matchesFormFactor = function(specOrTarget)
+		if type(specOrTarget) == "string" then
+			return addonReg.supportsFormFactor({ formFactor = specOrTarget })
+		end
+		return addonReg.supportsFormFactor(specOrTarget)
+	end,
+	getOptions = function(addonId)
+		local tbl = type(addonId) == "string" and addonReg.options[addonId] or nil
+		return type(tbl) == "table" and tbl or {}
+	end,
+	getOption = function(addonId, key, defaultVal)
+		local tbl = type(addonId) == "string" and addonReg.options[addonId] or nil
+		if type(tbl) == "table" and tbl[key] ~= nil then
+			return tbl[key]
+		end
+		return defaultVal
+	end,
+	isEdgeSnapEnabled = function(addonId, key)
+		local tbl = type(addonId) == "string" and addonReg.options[addonId] or nil
+		local raw = (type(tbl) == "table" and tbl[key]) or "auto"
+		if type(raw) == "boolean" then return raw end
+		local v = string.lower(tostring(raw))
+		if v == "on" or v == "true" or v == "all" then return true end
+		if v == "off" or v == "false" or v == "none" then return false end
+		local ff = addonReg.currentFormFactor()
+		if v == "tablet" then return ff == "tablet" end
+		if v == "phone" then return ff == "phone" end
+		-- "auto" default: edge snap ON for phones, OFF for tablets.
+		return ff == "phone"
+	end,
 	markUiTap = function() _G.__sdUiTappedAt = os.clock() end,
 	notifyLayout = function()
 		local f = _G.__sdNotifyLayout
@@ -691,13 +809,20 @@ function rescale()
 	local rawScale = (UI_SCALE or 1) * ((DPI or 96) / 96)
 	local fullW = type(DISPLAY) == "table" and tonumber(DISPLAY[1]) or 0
 	local fullH = type(DISPLAY) == "table" and tonumber(DISPLAY[2]) or 0
-	local isTablet = (fullW > 0 and fullH > 0 and (math.min(fullW, fullH) / math.max(0.5, rawScale)) >= 580)
-		or (displayArea and displayArea.X > 0 and displayArea.Y > 0
-			and (math.min(displayArea.X, displayArea.Y) / math.max(0.5, rawScale)) >= 580)
+	local isTablet
+	if SD_TABLET ~= nil then
+		isTablet = SD_TABLET == true
+	else
+		isTablet = (fullW > 0 and fullH > 0 and (math.min(fullW, fullH) / math.max(0.5, rawScale)) >= 600)
+			or (displayArea and displayArea.X > 0 and displayArea.Y > 0
+				and (math.min(displayArea.X, displayArea.Y) / math.max(0.5, rawScale)) >= 600)
+	end
 	_G.__sdMobile = {
 		ctrl = ctrlEvent,
 		mobile = appMobile,
 		tablet = isTablet == true,
+		phone = not isTablet,
+		formFactor = isTablet and "tablet" or "phone",
 		top = corner.Y.Offset + coverPx,
 		dp = s,
 		coverUnits = coverPx / s,
@@ -3509,9 +3634,10 @@ end
 -- for a finger landing in the zone (StudioControls).
 local function touchSnaps(vs)
 	local list = {}
+	local ff = addonReg.currentFormFactor()
 	for _, id in addonOrder do
 		local spec = addons[id]
-		if spec and type(spec.touchTargets) == "function" then
+		if spec and addonReg.supportsFormFactor(spec, ff) and type(spec.touchTargets) == "function" then
 			local ok, items = pcall(spec.touchTargets)
 			if ok and type(items) == "table" then
 				for _, item in items do table.insert(list, item) end
@@ -4059,6 +4185,10 @@ do
 		return holder ~= nil and box:IsDescendantOf(holder)
 	end
 	on(UIS.TextBoxFocused, function(box)
+		-- Ignore Eclipse Animator's hidden 1x1 clipboard focus sink so taps in Eclipse don't summon the keyboard.
+		if box and box.Name == "Sink" and box.Parent and box.Parent.Name == "EclipseFocusSink" then
+			return
+		end
 		if (shownWidget and box:IsDescendantOf(shownWidget)) or commentBox(box) then
 			if appMobile then keyboard(true) end
 			return
@@ -5178,6 +5308,10 @@ elseif plugin then
 				if mine then mine:Destroy() end
 				return finish()
 			end
+			if g:IsA("DockWidgetPluginGui") and addonReg.widgetScaleExcluded(g) then
+				if mine then mine:Destroy() end
+				return finish()
+			end
 			if mine or unscalable[g.Name] then return finish() end
 			for _, c in g:GetChildren() do
 				if c:IsA("UIScale") then return finish() end
@@ -5363,6 +5497,16 @@ elseif plugin then
 				local view = vw and Vector2.new(tonumber(vw), tonumber(vh)) or nil
 				local viewChanged = view ~= sdEditView
 				sdEditView = view
+				local addonsLine = string.match(result, "\naddons ([^\n]+)") or "{}"
+				if addonsLine ~= addonReg.optionsRaw then
+					addonReg.optionsRaw = addonsLine
+					local okDec, dec = pcall(function() return http:JSONDecode(addonsLine) end)
+					if okDec and type(dec) == "table" then
+						addonReg.options = dec
+						notifyAddonsState()
+						if _G.__sdAnimatorsApply then task.defer(_G.__sdAnimatorsApply) end
+					end
+				end
 				if mobile ~= appMobile or area ~= appArea or display ~= displayArea or coverChanged then
 					displayArea = display
 					appArea, appMobile = area, mobile

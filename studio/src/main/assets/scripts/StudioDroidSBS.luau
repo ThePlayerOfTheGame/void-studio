@@ -123,6 +123,9 @@ end
 local trackedScreen = nil
 local trackedFrame = nil
 local origPos = nil
+local preCollapsePos = nil
+local floatBasePos = nil
+local lastFloatScroll = 0
 local wantedPos = nil
 local positioning = false
 local appliedScale = 0
@@ -304,6 +307,9 @@ local function restoreFrame(sbsDeactivated)
 	trackedScreen = nil
 	trackedFrame = nil
 	origPos = nil
+	preCollapsePos = nil
+	floatBasePos = nil
+	lastFloatScroll = 0
 	wantedPos = nil
 	scrollOffset = 0
 	if _G.__sdStickLeftOffset ~= 0 then
@@ -425,16 +431,65 @@ local function updateLayout()
 	local overflow = isTablet and 0 or math.max(0, scaledH - availH)
 	scrollOffset = math.clamp(scrollOffset, 0, overflow)
 
+	local snapEdge = not (_G.VoidStudioAddons and _G.VoidStudioAddons.isEdgeSnapEnabled)
+		or _G.VoidStudioAddons.isEdgeSnapEnabled("sbs", "edgeSnap")
 	local targetX = collapsed and (-math.ceil(scaledW) - 8) or math.round(4 * dp)
 	local targetY = math.round(topInset + 4 * dp - scrollOffset)
-	wantedPos = UDim2.new(0, targetX, 0, targetY)
-	if frame.Position ~= wantedPos then
-		positioning = true
-		frame.Position = wantedPos
-		positioning = false
+	if collapsed then
+		if not snapEdge and not preCollapsePos and frame.AbsolutePosition.X >= 0 then
+			preCollapsePos = frame.Position
+		end
+		wantedPos = UDim2.new(0, targetX, 0, targetY)
+		if frame.Position ~= wantedPos then
+			positioning = true
+			frame.Position = wantedPos
+			positioning = false
+		end
+	elseif snapEdge then
+		preCollapsePos = nil
+		floatBasePos = nil
+		lastFloatScroll = 0
+		wantedPos = UDim2.new(0, targetX, 0, targetY)
+		if frame.Position ~= wantedPos then
+			positioning = true
+			frame.Position = wantedPos
+			positioning = false
+		end
+	else
+		wantedPos = nil
+		if preCollapsePos then
+			positioning = true
+			frame.Position = preCollapsePos
+			positioning = false
+			preCollapsePos = nil
+			floatBasePos = frame.Position
+			lastFloatScroll = 0
+		elseif frame.AbsolutePosition.X < -scaledW * 0.5 and origPos then
+			positioning = true
+			frame.Position = origPos
+			positioning = false
+			floatBasePos = frame.Position
+			lastFloatScroll = 0
+		end
+		if scrollOffset ~= lastFloatScroll then
+			if not floatBasePos then
+				floatBasePos = frame.Position
+			end
+			positioning = true
+			frame.Position = UDim2.new(
+				floatBasePos.X.Scale, floatBasePos.X.Offset,
+				floatBasePos.Y.Scale, floatBasePos.Y.Offset - scrollOffset
+			)
+			positioning = false
+			lastFloatScroll = scrollOffset
+		elseif scrollOffset == 0 then
+			floatBasePos = frame.Position
+		end
 	end
 
-	local wantStickOff = (not collapsed) and math.max(0, math.round(targetX + scaledW + 8 * dp)) or 0
+	local visX = (not collapsed and not snapEdge) and math.max(0, math.round(frame.AbsolutePosition.X)) or targetX
+	local visY = (not collapsed and not snapEdge) and math.max(topInset, math.round(frame.AbsolutePosition.Y)) or math.round(topInset + 6 * dp)
+	local wantStickOff = (not collapsed and snapEdge) and math.max(0, math.round(targetX + scaledW + 8 * dp)) or 0
 	if math.abs((_G.__sdStickLeftOffset or 0) - wantStickOff) > 4 then
 		_G.__sdStickLeftOffset = wantStickOff
 		notifyTouchLayout()
@@ -443,8 +498,8 @@ local function updateLayout()
 	styleControls(dp)
 	local pillW = math.clamp(math.round((collapsed and 56 or 30) * dp), collapsed and 48 or 28, 108)
 	local pillH = math.clamp(math.round(36 * dp), 34, 68)
-	local pillX = collapsed and math.round(4 * dp) or math.round(targetX + scaledW + 6 * dp)
-	local pillY = math.round(topInset + 6 * dp)
+	local pillX = collapsed and math.round(4 * dp) or math.clamp(math.round(visX + scaledW + 6 * dp), 4, math.max(4, vp.X - pillW - 4))
+	local pillY = collapsed and math.round(topInset + 6 * dp) or math.clamp(visY, math.round(topInset + 4 * dp), math.max(math.round(topInset + 4 * dp), vp.Y - pillH - 4))
 
 	pillBtn.Text = collapsed and "SBS ›" or "‹"
 	pillBtn.Size = UDim2.new(0, pillW, 0, pillH)
@@ -519,6 +574,7 @@ local addonSpec = {
 	id = "sbs",
 	name = "Studio Build Suite",
 	version = "1.0",
+	formFactors = { phone = true, tablet = true },
 	excludeCoreGuis = { "StudioDroidSBSBar", "Panel" },
 	onStateChange = function()
 		if alive then

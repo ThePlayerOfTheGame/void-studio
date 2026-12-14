@@ -383,6 +383,10 @@ public final class PluginMenus {
             activity.runOnUiThread(() -> PluginsFolder.show(activity));
             return;
         }
+        if (toolbar == null && "Community Add-ons".equals(clean(button))) {
+            MobileOverlay.togglePanelTab(activity, "addons");
+            return;
+        }
         // A panel the button opens stays open (the touch plugin hides other plugins' panels in mobile mode).
         MobileOverlay.sendCommand(activity, "pluginpress");
         // The button's action triggered (studiomenu.dll pluginpress), no menu opened, when the DLL read it.
@@ -655,6 +659,9 @@ public final class PluginMenus {
     /** Qt's menu pixmaps can retain light-theme black details. Prefer Studio's actual themed artwork for its
      * own management actions; plugin-provided icons and the raw-pixmap fallback stay untouched. */
     private static Bitmap themedIcon(Context ctx, String action) {
+        if ("Community Add-ons".equals(action)) {
+            return player.studiodroid.ui.AddonIcon.bitmap(ctx, dp(ctx, 26), StudioTheme.dark(ctx));
+        }
         if (!StudioPluginIcons.themed(action)) return null;
         File versions = new File(Runtime.rootfs(ctx), "root/prefix/drive_c/users/user/AppData/Local/Roblox/Versions");
         boolean dark = StudioTheme.dark(ctx);
@@ -734,12 +741,15 @@ public final class PluginMenus {
     private static void fillRibbon(MainActivity activity, JSONArray items) {
         if (ribbonGroups == null) return;
         ribbonGroups.removeAllViews();
-        // The Plugins menu's own items (Manage Plugins, Plugins Folder): Studio's "Tools" group.
+        // The Plugins menu's own items (Manage Plugins, Plugins Folder) + Void Studio's Community Add-ons.
         JSONArray tools = new JSONArray();
         for (int i = 0; i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
             if (item != null && !item.optBoolean("separator") && !item.optBoolean("submenu")) tools.put(item);
         }
+        try {
+            tools.put(new JSONObject().put("name", "Community Add-ons").put("enabled", true));
+        } catch (JSONException ignored) {}
         addGroup(activity, "Tools", null, tools);
         for (int i = 0; i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);

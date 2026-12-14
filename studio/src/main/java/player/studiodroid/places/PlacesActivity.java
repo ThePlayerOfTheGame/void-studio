@@ -6,6 +6,7 @@ import player.studiodroid.home.LogoHandoff;
 import player.studiodroid.overlay.MobileOverlay;
 import player.studiodroid.runtime.Runtime;
 import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.settings.AddonsActivity;
 import player.studiodroid.settings.FastFlagsActivity;
 import player.studiodroid.settings.StudioSettingsActivity;
 import player.studiodroid.ui.StudioLook;
@@ -1823,6 +1824,7 @@ public class PlacesActivity extends Activity {
                 .separator()
                 .item("Studio Settings", null, () -> startActivity(new Intent(this, StudioSettingsActivity.class)))
                 .item("Fast Flags", null, () -> startActivity(new Intent(this, FastFlagsActivity.class)))
+                .item("Community Add-ons", null, () -> startActivity(new Intent(this, AddonsActivity.class)))
                 .choice("Theme", new String[] {"Auto", "Light", "Dark"}, Math.max(0, chosen), i -> {
                     StudioTheme.choose(this, choices[i]);
                     if (builtDark != StudioTheme.dark(this))

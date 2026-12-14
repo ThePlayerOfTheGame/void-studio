@@ -1957,6 +1957,30 @@ def server_commands(wait):
             SERVER_WAKE.wait(min(1.0, end - now))
 
 
+ADDONS_STATE_PATH = os.environ.get('STUDIO_DROID_ADDONS_STATE', '/root/.studio-droid-addons.json')
+_ADDONS_OPTS_CACHE = [None, '{}']
+
+
+def addon_options_json():
+    """Compact JSON of per-addon feature options from /root/.studio-droid-addons.json (mtime-cached)."""
+    try:
+        st = os.stat(ADDONS_STATE_PATH)
+        key = (st.st_mtime_ns, st.st_size)
+        if _ADDONS_OPTS_CACHE[0] == key:
+            return _ADDONS_OPTS_CACHE[1]
+        with open(ADDONS_STATE_PATH, encoding='utf-8') as f:
+            data = json.load(f)
+        opts = data.get('options') if isinstance(data, dict) else None
+        encoded = json.dumps(opts if isinstance(opts, dict) else {}, separators=(',', ':'), sort_keys=True)
+        _ADDONS_OPTS_CACHE[0] = key
+        _ADDONS_OPTS_CACHE[1] = encoded
+        return encoded
+    except Exception:
+        _ADDONS_OPTS_CACHE[0] = None
+        _ADDONS_OPTS_CACHE[1] = '{}'
+        return '{}'
+
+
 class ModeHandler(BaseHTTPRequestHandler):
     """Loopback display state, plugin commands and accumulated editor-camera input."""
     protocol_version = 'HTTP/1.1'   # responses set Content-Length, so keep-alive is safe
@@ -2061,6 +2085,9 @@ class ModeHandler(BaseHTTPRequestHandler):
                 text = mode() + '\ntheme ' + theme() + '\n'
                 if EDIT_VIEW[0]:
                     text += 'view %d %d\n' % EDIT_VIEW[0]
+                opts_json = addon_options_json()
+                if opts_json != '{}':
+                    text += 'addons ' + opts_json + '\n'
                 if text != have or time.monotonic() >= end:
                     break
                 with MODE_COND:
@@ -2584,13 +2611,14 @@ def start_menu_job(*args, **kwargs):
 
 SCRIPT_WINDOW = {'rect': None, 'want': False, 'busy': False, 'place_at': 0.0, 'dock': False}   # the floating script window (studiomenu.dll)
 SCRIPT_CHROME = [4, 42]   # its title and tab bars around the editor (Studio 0.7xx on a POCO F1), measured again
+SCRIPT_MIN_W = 304        # Studio's minimum floating script editor width at 96 DPI (~298 px measured; window ~302 px)
 # The measured bars, kept across Studio starts: measured anew in each, the first script of every session was floated,
 # docked back and floated again (three resizes on screen) when they differed from the default.
 SCRIPT_CHROME_FILE = '/tmp/studio-droid-script-chrome'
 try:
     with open(SCRIPT_CHROME_FILE) as _f:
         _cw, _ch = (int(v) for v in _f.read().split()[:2])
-    if 0 <= _cw <= 40 and 0 <= _ch <= 120:
+    if 1 <= _cw <= 40 and 10 <= _ch <= 120:
         SCRIPT_CHROME[:] = [_cw, _ch]
 except (OSError, ValueError):
     pass
@@ -2638,7 +2666,11 @@ def script_size(target, phone_w, screen, m):
             W, H = max(1, round(W * f)), max(1, round(H * f))
         return sx, sy, min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
     W, H = script_area(target, phone_w, TOOL_WINDOW['k'] if stacked and TOOL_WINDOW['k'] else panel_scale(), m)
-    W, H = min(W, screen[0] - 16), min(H, screen[1] - 16)
+    min_w = round(SCRIPT_MIN_W * dpi_scale())
+    if W > 0 and W < min_w:
+        f = min_w / W
+        W, H = min_w, max(1, round(H * f))
+    W, H = min(W, screen[0] - 16 - cw), min(H, screen[1] - 16 - ch)
     # Its place in the panel strip, right of Studio's window (the 3D view is never under it), after the panels.
     sx, sy = strip_place(SCRIPT_SLOT) if stacked else (6, 4)
     # As tall as one row of the strip at most, and above the screen's bottom edge: smaller, the same shape (the app
@@ -2646,10 +2678,22 @@ def script_size(target, phone_w, screen, m):
     # (40: Wine puts the window's frame a little below the place asked, ~11 px, and the editor's bottom stayed on the
     # screen only with room to spare; the app makes up the slight difference in shape.)
     tallest = min(TOOL_WINDOW['row'] - 8 if stacked else screen[1], screen[1] - sy - 40)
-    if H + SCRIPT_CHROME[1] > tallest:
-        f = (tallest - SCRIPT_CHROME[1]) / max(1, H)
-        W, H = max(1, round(W * f)), max(1, round(H * f))
-    return sx, sy, min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
+    if H + ch > tallest:
+        f = (tallest - ch) / max(1, H)
+        if stacked and sy > 4 and round(W * f) < min_w:
+            # One strip row is too short to keep the script window above Studio's minimum width
+            # (~302 px at 96 DPI): shrinking below it lets Qt clamp the width while keeping the
+            # reduced height, distorting the aspect ratio and leaving a black bar under the editor.
+            # Use the full height of column 3 (sy = 4) instead; slot 6 panels hide the script when open.
+            sy = 4
+            tallest = screen[1] - sy - 40
+        if H + ch > tallest:
+            f = (tallest - ch) / max(1, H)
+            W, H = max(1, round(W * f)), max(1, round(H * f))
+    ww, wh = min(screen[0] - 16, W + cw), min(screen[1] - 16, H + ch)
+    if stacked and sx + ww > screen[0] - 8:
+        sx = max(TOOL_WINDOW['x'], screen[0] - ww - 8)
+    return sx, sy, ww, wh
 
 
 def tab_specs():
@@ -2841,7 +2885,9 @@ def arrange_script_window(target, phone_w, screen, active, m=None):
                 cw, ch = SCRIPT_CHROME
                 if not editor or (abs(editor[2] - (ww - cw)) <= 3 and abs(editor[3] - (wh - ch)) <= 3) or attempt:
                     break
-                SCRIPT_CHROME[:] = [max(0, ww - editor[2]), max(0, wh - editor[3])]
+                new_cw = ww - editor[2] if editor[2] <= ww else SCRIPT_CHROME[0]
+                new_ch = wh - editor[3] if editor[3] <= wh else SCRIPT_CHROME[1]
+                SCRIPT_CHROME[:] = [max(0, min(40, new_cw)), max(0, min(120, new_ch))]
                 try:
                     with open(SCRIPT_CHROME_FILE, 'w') as f:
                         f.write('%d %d\n' % tuple(SCRIPT_CHROME))
@@ -2956,9 +3002,10 @@ def script_window_step(m, size):
         threading.Thread(target=dock_script_window, name='script window', daemon=True).start()
         return
     if mobile and SCRIPT and len(m) >= 10:
-        # The ribbon folded or opened over a script (or on tablets, a side pane changed width or col 2 occupancy):
-        # its window made the new room's size (arrange_script_window).
-        room = (m[7], m[8], m[9], m[1], m[3], '!col2' in combined_panels()) if TABLET else (m[7], m[8], m[9])
+        # The ribbon folded or opened over a script (or the screen/strip changed, e.g. Output docked/undocked,
+        # or on tablets a side pane changed width or col 2 occupancy): resize the script window for the room.
+        room = (m[7], m[8], m[9], m[1], m[3], size, TOOL_WINDOW['x'], TOOL_WINDOW['row'],
+                '!col2' in combined_panels() if TABLET else False)
         if SCRIPT_WINDOW['rect'] and SCRIPT_WINDOW.get('room') not in (None, room):
             SCRIPT_WINDOW['want'] = True
         SCRIPT_WINDOW['room'] = room
@@ -3313,6 +3360,9 @@ def strip_layout(m, height, remember=False):
     k = max(k, target[0] / PANEL_MAX_W)
     W, H = round(target[0] / k), round(target[1] / k)
     slot = (W + cw + 8 + 7) // 8 * 8
+    if not TABLET:
+        min_slot = (round(SCRIPT_MIN_W * dpi_scale()) + max(4, SCRIPT_CHROME[0]) + 8 + 7) // 8 * 8
+        slot = max(slot, min_slot)
     cols = -(-(SCRIPT_SLOT + 1) // STRIP_ROWS)
     # Spaced for the phone's other shape too (STRIP_SLOTS): the strip keeps its width when the phone turns.
     shape = 'wide' if target[0] > target[1] else 'tall'
@@ -3767,6 +3817,9 @@ def handle_command(tree):
         answer = MENUS.ask('qaction ' + action, 3)
         if answer and answer.get('ok') is False and not answer.get('found'):
             display().press(0xffc2)  # older Studio with only the toggle
+    elif cmd == 'addonopts':
+        _ADDONS_OPTS_CACHE[0] = None
+        mode_changed()
     elif cmd == 'stop':
         CONTROLS.set_paused(True)        # Revoke/release native touches before changing DataModels.
         # Studio's own Stop (Test > Stop), triggered through its action: Shift+F5 went to whichever window had the

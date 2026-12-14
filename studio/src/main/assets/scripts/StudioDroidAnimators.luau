@@ -20,6 +20,7 @@ if game:GetService("RunService"):IsRunning() then
 end
 
 local CoreGui = game:GetService("CoreGui")
+local PluginGuiService = game:GetService("PluginGuiService")
 local UIS = game:GetService("UserInputService")
 local Http = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
@@ -378,10 +379,28 @@ local Eclipse = {
 	timeLabel = nil,
 }
 
+local function isEclipseDockWidget(w)
+	if not (w and w:IsA("DockWidgetPluginGui")) then return false end
+	local title = tostring(w.Title or "")
+	local name = tostring(w.Name or "")
+	return string.find(title, "Eclipse Animator", 1, true) ~= nil
+		or string.find(title, "Eclipse Editor", 1, true) ~= nil
+		or string.find(name, "Eclipse Animator", 1, true) ~= nil
+		or string.find(name, "Eclipse Editor", 1, true) ~= nil
+end
+
 function Eclipse.gui()
 	for _, c in CoreGui:GetChildren() do
 		if c:IsA("ScreenGui") and c.Enabled and string.find(c.Name, "Eclipse Editor", 1, true) then
 			return c
+		end
+	end
+	local ok, widgets = pcall(function() return PluginGuiService:GetChildren() end)
+	if ok then
+		for _, w in widgets do
+			if isEclipseDockWidget(w) and w.Enabled then
+				return w
+			end
 		end
 	end
 	return nil
@@ -392,29 +411,47 @@ function Eclipse.tabs(gui)
 	if not gui then return nil, nil end
 	local floating = gui:FindFirstChild("EclipseFloatingVisibility")
 	local root = (floating and floating:FindFirstChild("Frame")) or gui:FindFirstChild("Frame")
-	local tabs = root and root:FindFirstChild("Tabs")
-	return tabs, root
-end
-
-function Eclipse.find()
-	local gui = Eclipse.gui()
-	local tabs = Eclipse.tabs(gui)
-	if not tabs then return nil end
-	-- Eclipse wraps Animator inside Tabs.EclipseTransformVisibility.Animator (or directly under Tabs).
-	local host = tabs:FindFirstChild("EclipseTransformVisibility")
-	local animator = tabs:FindFirstChild("Animator") or (host and host:FindFirstChild("Animator"))
-	if animator and animator:IsA("GuiObject") and animator.Visible then
-		return animator, gui
+	local tabs = (root and root:FindFirstChild("Tabs")) or gui:FindFirstChild("Tabs")
+	if not tabs and gui:IsA("DockWidgetPluginGui") then
+		tabs = gui:FindFirstChild("Tabs", true)
 	end
-	return nil
+	return tabs, root
 end
 
 function Eclipse.findPrimary()
 	local gui = Eclipse.gui()
+	if not gui then return nil end
 	local tabs = Eclipse.tabs(gui)
 	local primary = tabs and tabs:FindFirstChild("Primary")
+	if not primary and gui:IsA("DockWidgetPluginGui") then
+		primary = gui:FindFirstChild("Primary", true)
+	end
 	if primary and primary:IsA("GuiObject") and primary.Visible then
 		return primary, gui
+	end
+	return nil
+end
+
+function Eclipse.find()
+	local gui = Eclipse.gui()
+	if not gui then return nil end
+	local tabs = Eclipse.tabs(gui)
+	local animator = nil
+	if tabs then
+		-- Eclipse wraps Animator inside Tabs.EclipseTransformVisibility.Animator (or directly under Tabs).
+		local host = tabs:FindFirstChild("EclipseTransformVisibility")
+		animator = tabs:FindFirstChild("Animator") or (host and host:FindFirstChild("Animator"))
+	end
+	if not animator and gui:IsA("DockWidgetPluginGui") then
+		animator = gui:FindFirstChild("Animator", true)
+	end
+	if animator and animator:IsA("GuiObject") and animator.Visible then
+		return animator, gui
+	end
+	-- When Eclipse runs inside a DockWidgetPluginGui and is not on its Home/Primary screen,
+	-- treat the active timeline widget as live so the right-edge transport/toggle bar stays available.
+	if gui:IsA("DockWidgetPluginGui") and not Eclipse.findPrimary() and Eclipse.api() then
+		return gui, gui
 	end
 	return nil
 end
@@ -1069,16 +1106,37 @@ end
 
 local dockButtons = { playBtn, fwdBtn, backBtn, incBtn, modeBtn }
 
-local function layoutDock(x, topOffset, panelW, panelH, dp, topPadExtra, sideDp)
+local function layoutDock(x, topOffset, panelW, panelH, dp, topPadExtra, sideDp, horizontal)
 	panelScale.Scale = dp
 	panel.AnchorPoint = Vector2.zero
 	panel.Position = UDim2.fromOffset(math.floor(x), math.floor(topOffset))
+	local pad = 3
+	local topExtra = topPadExtra or 0
+	if horizontal then
+		local w = math.max(100, panelW / dp)
+		local h = math.max(24, panelH / dp)
+		panel.Size = UDim2.fromOffset(w, h)
+		local availW = math.max(80, w - 2 * pad)
+		local availH = math.max(16, h - 2 * pad - topExtra)
+		local side = math.min(sideDp or BTN_MAX_DP, availH, (availW - 8) / 5)
+		side = math.max(16, math.floor(side))
+		local gap = math.clamp((availW - 5 * side) / 4, 1.5, 8)
+		local totalRowW = 5 * side + 4 * gap
+		local startX = pad + math.max(0, (availW - totalRowW) * 0.5)
+		local by = pad + topExtra + math.max(0, (availH - side) * 0.5)
+		local ic = math.clamp(math.floor(side * 0.62 + 0.5), 12, 22)
+		for i, entry in dockButtons do
+			local b = entry.button
+			b.Position = UDim2.fromOffset(startX + (i - 1) * (side + gap), by)
+			b.Size = UDim2.fromOffset(side, side)
+			entry.icon.Size = UDim2.fromOffset(ic, ic)
+		end
+		return
+	end
 	local w = math.max(26, panelW / dp)
 	local h = math.max(70, panelH / dp)
 	panel.Size = UDim2.fromOffset(w, h)
 
-	local pad = 3
-	local topExtra = topPadExtra or 0
 	local availH = math.max(50, h - 2 * pad - topExtra)
 	local side = math.min(sideDp or BTN_MAX_DP, w - 2 * pad, (availH - 8) / 5)
 	side = math.max(16, math.floor(side))
@@ -1110,9 +1168,9 @@ local function forget(frame)
 	restoreFonts(frame)
 	applying = true
 	pcall(function()
-		frame.AnchorPoint = s.AnchorPoint
-		frame.Position = s.Position
-		frame.Size = s.Size
+		if s.AnchorPoint ~= nil then frame.AnchorPoint = s.AnchorPoint end
+		if s.Position ~= nil then frame.Position = s.Position end
+		if s.Size ~= nil then frame.Size = s.Size end
 		if s.gui and s.gui.Parent then
 			if s.guiScreenInsets ~= nil then s.gui.ScreenInsets = s.guiScreenInsets end
 			if s.guiIgnoreInset ~= nil then s.gui.IgnoreGuiInset = s.guiIgnoreInset end
@@ -1217,7 +1275,10 @@ local function ensureWatched(frame, isTimeline)
 	}
 end
 
-local function placeTimeline(kind, frame, gui, area, topAbsY, topOffset, dp, landscape)
+local function placeTimeline(kind, frame, gui, area, topAbsY, topOffset, dp, landscape, tablet, edge, wantTransportBar)
+	edge = edge or "right"
+	local showBar = wantTransportBar ~= false
+	local horizontal = edge == "top" or edge == "bottom"
 	local s = saved[frame]
 	if not s then
 		s = {
@@ -1314,19 +1375,35 @@ local function placeTimeline(kind, frame, gui, area, topAbsY, topOffset, dp, lan
 	end
 	height = math.clamp(height, math.min(MIN_DOCK_H, math.floor(availH * 0.5)), math.floor(availH * MAX_SHARE))
 
-	-- Slim square icon column width: 5 true square buttons + 3dp padding each side (~38-40dp total, leaving ~90% width!).
+	-- Transport bar sizing & placement along the preferred edge (right, left, top, or bottom).
 	local padDp = 3
 	local topExtraDp = kind == Moon and 3 or 0
-	local dockAvailDp = math.max(50, (height - 2) / dp - 2 * padDp - topExtraDp - 10)
-	local sideDp = math.clamp(math.floor(dockAvailDp / 5), BTN_MIN_DP, BTN_MAX_DP)
-	local panelW = math.clamp(math.floor((sideDp + 2 * padDp) * dp + 0.5), 44, math.floor(area.X * 0.14))
-	local animW = math.max(240, area.X - panelW - 3)
+	local btnMaxDp = tablet and 26 or BTN_MAX_DP
+	local sideDp, panelW, barH
+	if showBar and horizontal then
+		sideDp = math.clamp(tablet and 24 or 28, BTN_MIN_DP, btnMaxDp)
+		barH = math.clamp(math.floor((sideDp + 2 * padDp + topExtraDp) * dp + 0.5), 36, math.floor(area.Y * 0.14))
+		panelW = 0
+	elseif showBar then
+		local dockAvailDp = math.max(50, (height - 2) / dp - 2 * padDp - topExtraDp - 10)
+		sideDp = math.clamp(math.floor(dockAvailDp / 5), BTN_MIN_DP, btnMaxDp)
+		panelW = math.clamp(math.floor((sideDp + 2 * padDp) * dp + 0.5), 44, math.floor(area.X * 0.14))
+		barH = 0
+	else
+		sideDp, panelW, barH = btnMaxDp, 0, 0
+	end
+	local animW = (showBar and not horizontal) and math.max(240, area.X - panelW - 3) or math.max(240, area.X)
+	local animX = (showBar and edge == "left") and (panelW + 3) or 0
+	local animY = (showBar and edge == "top") and (topOffset + barH + 2) or topOffset
+	if showBar and horizontal then
+		height = math.min(height, math.max(MIN_DOCK_H, availH - barH - 12))
+	end
 
-	-- Optimal 112% mobile readability scale, gently clamped only when needed so shorter heights keep tracks visible.
+	-- Optimal readability scale: 112% on phones, compact ~1.0x on tablets so the UI is never overscaled.
 	local minW, minH = kind.minW, kind.minH
 	if kind.minSize then minW, minH = kind.minSize() end
-	local baseK = math.clamp(dp * 0.84, 1.05, 1.55)
-	local desiredK = baseK * TEXT_FACTOR
+	local baseK = tablet and math.clamp(dp * 0.62, 0.90, 1.10) or math.clamp(dp * 0.84, 1.05, 1.55)
+	local desiredK = tablet and baseK or (baseK * TEXT_FACTOR)
 	local maxSafeK = math.max(0.75, math.min(animW / minW, height / minH))
 	local k = math.clamp(desiredK, 0.70, maxSafeK)
 	local logW = math.floor(animW / k)
@@ -1361,7 +1438,7 @@ local function placeTimeline(kind, frame, gui, area, topAbsY, topOffset, dp, lan
 
 	local anchor = Vector2.zero
 	-- Both Moon's ScreenGui and Eclipse's full-screen wrapper start at (0, 0) of their ScreenInsets.None ScreenGui.
-	local pos = UDim2.fromOffset(0, math.floor(topOffset / divide))
+	local pos = UDim2.fromOffset(math.floor(animX / divide), math.floor(animY / divide))
 	local size = UDim2.fromOffset(logW, logH)
 	local sizeChanged = frame.Size ~= size
 	if frame.AnchorPoint ~= anchor then frame.AnchorPoint = anchor end
@@ -1449,23 +1526,55 @@ local function placeTimeline(kind, frame, gui, area, topAbsY, topOffset, dp, lan
 	-- Pass overflow (desiredK / k) to applyFontScale so micro-text and Eclipse labels match crisp 112% readability.
 	applyFontScale(frame, desiredK / k, k)
 
-	local dockX = math.min(animW + 2, math.floor(logW * k) + 2)
-	local dockW = math.max(40, area.X - dockX - 1)
-	local dockH = math.max(76, math.floor(logH * k) - 2)
-	layoutDock(dockX, topOffset + 1, dockW, dockH, dp, topExtraDp, sideDp)
+	local animVisW = math.floor(logW * k)
+	local animVisH = math.max(76, math.floor(logH * k))
+	local totalH = animVisH
+	local gripX = animX
+	local gripSpanW = animVisW
+	local gripY = animY + animVisH + 1
 
-	lastTimelineH = dockH + 2
+	if showBar then
+		if edge == "left" then
+			local dockW = math.max(40, panelW)
+			local dockH = math.max(76, animVisH - 2)
+			layoutDock(1, topOffset + 1, dockW, dockH, dp, topExtraDp, sideDp, false)
+			totalH = dockH + 2
+			gripY = topOffset + dockH + 1
+		elseif edge == "top" then
+			local barW = math.clamp(math.floor((sideDp * 5 + 2 * padDp + 24) * dp + 0.5), 140, area.X - 4)
+			local bx = math.floor((area.X - barW) * 0.5)
+			layoutDock(bx, topOffset + 1, barW, barH, dp, topExtraDp, sideDp, true)
+			totalH = (barH + 2) + animVisH
+			gripY = animY + animVisH + 1
+		elseif edge == "bottom" then
+			local barW = math.clamp(math.floor((sideDp * 5 + 2 * padDp + 24) * dp + 0.5), 140, area.X - 4)
+			local bx = math.floor((area.X - barW) * 0.5)
+			layoutDock(bx, animY + animVisH + 2, barW, barH, dp, topExtraDp, sideDp, true)
+			totalH = animVisH + barH + 2
+			gripY = animY + animVisH + barH + 3
+		else
+			local dockX = math.min(animW + 2, animVisW + 2)
+			local dockW = math.max(40, area.X - dockX - 1)
+			local dockH = math.max(76, animVisH - 2)
+			layoutDock(dockX, topOffset + 1, dockW, dockH, dp, topExtraDp, sideDp, false)
+			totalH = dockH + 2
+			gripSpanW = dockX
+			gripY = topOffset + dockH + 1
+		end
+	end
+
+	lastTimelineH = animVisH
 	lastTimelineAvailH = availH
-	local gripW = math.clamp(math.floor(dockX * 0.45), 110, 240)
+	local gripW = math.clamp(math.floor(gripSpanW * 0.45), 110, 240)
 	local gripH = math.max(14, math.floor(11 * dp))
-	resizeGrip.Position = UDim2.fromOffset(math.floor((dockX - gripW) * 0.5), math.floor(topOffset + dockH + 1))
+	resizeGrip.Position = UDim2.fromOffset(math.floor(gripX + (gripSpanW - gripW) * 0.5), math.floor(gripY))
 	resizeGrip.Size = UDim2.fromOffset(gripW, gripH)
 	gripPill.Size = UDim2.fromOffset(math.clamp(math.floor(34 * dp), 36, 68), 3)
-	return dockH + 2, k
+	return totalH, k
 end
 
 -- Fit Eclipse's Home / Recovery / Settings screen (Primary) cleanly on-screen when no Eclipse timeline is open.
-local function placeEclipsePrimary(primary, gui, area, topAbsY, topOffset, dp)
+local function placeEclipsePrimary(primary, gui, area, topAbsY, topOffset, dp, tablet)
 	local s = saved[primary]
 	if not s then
 		s = {
@@ -1498,7 +1607,7 @@ local function placeEclipsePrimary(primary, gui, area, topAbsY, topOffset, dp)
 	local baseH = math.max(280, s.Size.Y.Offset > 100 and s.Size.Y.Offset or 355)
 	local availW = math.max(240, area.X - 12)
 	local availH = math.max(180, (area.Y - topOffset) * 0.58)
-	local k = math.clamp(math.min(availW / baseW, availH / baseH), 0.50, 1.25)
+	local k = math.clamp(math.min(availW / baseW, availH / baseH), 0.50, tablet and 1.0 or 1.25)
 
 	applying = true
 	if gui and gui.Parent then
@@ -1518,7 +1627,43 @@ local function placeEclipsePrimary(primary, gui, area, topAbsY, topOffset, dp)
 	applying = false
 
 	ensureWatched(primary, false)
-	applyFontScale(primary, math.clamp(1.08 * TEXT_FACTOR, 0.85, 1.35), k)
+	applyFontScale(primary, tablet and 1.0 or math.clamp(1.08 * TEXT_FACTOR, 0.85, 1.35), k)
+end
+
+-- Fits Eclipse Animator when running inside a Studio DockWidgetPluginGui (e.g. tablet floating
+-- window): removes StudioDroidTouch's blind 1.4x tablet scale that clips the 3rd column, and
+-- scales <= 1.0x if the widget is narrower than Eclipse's fixed content width.
+local function fitEclipseDockWidget(widget, isPrimary)
+	if not (widget and widget:IsA("DockWidgetPluginGui")) then return end
+	local stale = widget:FindFirstChild("StudioDroidScale")
+	if stale and stale:IsA("UIScale") then
+		pcall(function() stale:Destroy() end)
+	end
+	local s = saved[widget]
+	if not s then
+		s = { gui = widget }
+		local gScale = widget:FindFirstChild("StudioDroidEclipseFit")
+		if not (gScale and gScale:IsA("UIScale")) then
+			gScale = Instance.new("UIScale")
+			gScale.Name = "StudioDroidEclipseFit"
+			gScale.Archivable = false
+			gScale.Parent = widget
+			s.createdScale = true
+		end
+		s.scaleObj = gScale
+		s.scale = gScale.Scale
+		saved[widget] = s
+	end
+	local sz = widget.AbsoluteSize
+	local k = 1.0
+	if sz.X > 60 and sz.Y > 60 then
+		local baseW = isPrimary and 686 or 520
+		local baseH = isPrimary and 355 or 180
+		k = math.clamp(math.min(1.0, (sz.X - 4) / baseW, (sz.Y - 4) / baseH), 0.55, 1.0)
+	end
+	if s.scaleObj and s.scaleObj.Parent == widget and math.abs(s.scaleObj.Scale - k) > 1e-3 then
+		s.scaleObj.Scale = k
+	end
 end
 
 -- Keep Moon Animator modals & MenuBar dropdowns readable and inside the phone viewport.
@@ -1692,7 +1837,7 @@ function fixMoonSelBox(frame)
 	end)
 end
 
-local function fitMoonSubwindows(area, top, dockH, dp, mainScale)
+local function fitMoonSubwindows(area, top, dockH, dp, mainScale, tablet)
 	local g = Moon.global()
 	if not g then return end
 	local keep = {}
@@ -1704,29 +1849,46 @@ local function fitMoonSubwindows(area, top, dockH, dp, mainScale)
 			local f = win.UI
 			keep[f] = true
 			local u = f:FindFirstChildOfClass("UIScale")
-			if u then
-				local mg = win.ScreenGui
-				if not moonModals[f] then
-					moonModals[f] = {
-						scaleObj = u, scale = u.Scale, created = false,
-						gui = mg, screenInsets = mg and mg.ScreenInsets, ignoreInset = mg and mg.IgnoreGuiInset,
-					}
-				end
-				if mg and mg.Parent then
-					if mg.ScreenInsets ~= Enum.ScreenInsets.None then mg.ScreenInsets = Enum.ScreenInsets.None end
-					if not mg.IgnoreGuiInset then mg.IgnoreGuiInset = true end
-				end
-				local bw = math.max(80, f.Size.X.Offset)
-				local bh = math.max(60, f.Size.Y.Offset)
-				local maxK = math.min(availW / bw, availH / bh)
-				local k = math.clamp(math.min(dp * 0.84 * TEXT_FACTOR, maxK), 0.72, math.max(0.72, maxK))
-				if math.abs(u.Scale - k) > 1e-3 then u.Scale = k end
-				local sw, sh = bw * k, bh * k
-				local x = math.clamp(f.Position.X.Offset, 6, math.max(6, math.floor(area.X - sw - 6)))
-				local y = math.clamp(f.Position.Y.Offset, minY, math.max(minY, math.floor(area.Y - sh - 6)))
-				local p = UDim2.fromOffset(x, y)
-				if f.Position ~= p then f.Position = p end
+			local created = false
+			if not u then
+				u = Instance.new("UIScale")
+				u.Name = "StudioDroidSubwinScale"
+				u.Archivable = false
+				u.Parent = f
+				created = true
 			end
+			local mg = win.ScreenGui
+			if not moonModals[f] then
+				moonModals[f] = {
+					scaleObj = u, scale = u.Scale, created = created,
+					gui = mg, screenInsets = mg and mg.ScreenInsets, ignoreInset = mg and mg.IgnoreGuiInset,
+				}
+			end
+			if mg and mg.Parent then
+				if mg.ScreenInsets ~= Enum.ScreenInsets.None then mg.ScreenInsets = Enum.ScreenInsets.None end
+				if not mg.IgnoreGuiInset then mg.IgnoreGuiInset = true end
+			end
+			local bw = math.max(80, f.Size.X.Offset)
+			local bh = math.max(60, f.Size.Y.Offset)
+			local maxK = math.min(availW / bw, availH / bh)
+			-- Scale Character Inserter, Easy Weld, and other Moon tool windows generously to fit comfortably.
+			local lowerName = string.lower(tostring(name))
+			local isToolWin = string.find(lowerName, "char", 1, true) ~= nil
+				or string.find(lowerName, "insert", 1, true) ~= nil
+				or string.find(lowerName, "weld", 1, true) ~= nil
+			local targetK
+			if isToolWin then
+				targetK = tablet and math.clamp(dp * 0.78, 1.15, 1.38) or math.clamp(dp * 0.96 * TEXT_FACTOR, 1.15, 1.65)
+			else
+				targetK = tablet and math.clamp(dp * 0.68, 0.95, 1.18) or (dp * 0.84 * TEXT_FACTOR)
+			end
+			local k = math.clamp(math.min(targetK, maxK), 0.72, math.max(0.72, maxK))
+			if math.abs(u.Scale - k) > 1e-3 then u.Scale = k end
+			local sw, sh = bw * k, bh * k
+			local x = math.clamp(f.Position.X.Offset, 6, math.max(6, math.floor(area.X - sw - 6)))
+			local y = math.clamp(f.Position.Y.Offset, minY, math.max(minY, math.floor(area.Y - sh - 6)))
+			local p = UDim2.fromOffset(x, y)
+			if f.Position ~= p then f.Position = p end
 		end
 	end
 	-- Scale and clamp open Moon MenuBar dropdowns (children of MoonAnimator.ScreenGui other than Frame)
@@ -1898,6 +2060,189 @@ end
 local shown = {}   -- [frame] = true
 local lastLayoutKey = ""
 
+local function animOpt(key, defaultVal)
+	local api = _G.VoidStudioAddons
+	if api and api.getOption then
+		return api.getOption("animators", key, defaultVal)
+	end
+	return defaultVal
+end
+
+local function edgeSnapFor(candidate, tablet)
+	local key = candidate == Moon and "moonEdgeSnap" or "eclipseEdgeSnap"
+	local api = _G.VoidStudioAddons
+	if api and api.isEdgeSnapEnabled then
+		return api.isEdgeSnapEnabled("animators", key)
+	end
+	return not tablet
+end
+
+local function controlsEdgeFor(candidate)
+	local key = candidate == Moon and "moonControlsEdge" or "eclipseControlsEdge"
+	local v = string.lower(tostring(animOpt(key, "right")))
+	if v == "left" or v == "top" or v == "bottom" or v == "right" then
+		return v
+	end
+	return "right"
+end
+
+-- Eclipse Animator maintains a hidden 1x1 TextBox ("EclipseFocusSink.Sink") and calls CaptureFocus()
+-- whenever the pointer is over its UI so desktop Ctrl+C/V/A shortcuts work. On Android that marks Qt's
+-- viewport ImEnabled=true and pulls up the on-screen keyboard on every tap. Neutralize only that hidden
+-- focus sink in mobile mode so real Eclipse text fields (search, rename, numbers) still work normally.
+local neutralizedSinks = setmetatable({}, { __mode = "k" })
+
+local function isEclipseFocusSink(obj)
+	return obj ~= nil and obj:IsA("TextBox") and obj.Name == "Sink"
+		and obj.Parent ~= nil and obj.Parent.Name == "EclipseFocusSink"
+end
+
+local function neutralizeSinkBox(box)
+	if not isEclipseFocusSink(box) then return end
+	if not neutralizedSinks[box] then
+		neutralizedSinks[box] = { Visible = box.Visible, TextEditable = box.TextEditable }
+	end
+	pcall(function()
+		if box.TextEditable then box.TextEditable = false end
+		if box.Visible then box.Visible = false end
+		if box:IsFocused() then box:ReleaseFocus() end
+	end)
+end
+
+local function neutralizeEclipseFocusSinks(mobile)
+	if not mobile then
+		for box, orig in neutralizedSinks do
+			neutralizedSinks[box] = nil
+			pcall(function()
+				if box and box.Parent then
+					box.Visible = orig.Visible
+					box.TextEditable = orig.TextEditable
+				end
+			end)
+		end
+		return
+	end
+	for _, holder in CoreGui:GetChildren() do
+		if holder.Name == "EclipseFocusSink" then
+			local sink = holder:FindFirstChild("Sink")
+			if sink then neutralizeSinkBox(sink) end
+		end
+	end
+	local gui = Eclipse.gui()
+	if gui and gui:IsA("DockWidgetPluginGui") then
+		local holder = gui:FindFirstChild("EclipseFocusSink")
+		local sink = holder and holder:FindFirstChild("Sink")
+		if sink then neutralizeSinkBox(sink) end
+	end
+	local focused = UIS:GetFocusedTextBox()
+	if focused and isEclipseFocusSink(focused) then
+		neutralizeSinkBox(focused)
+	end
+end
+
+local eclipseFocusConn = UIS.TextBoxFocused:Connect(function(box)
+	if not alive then return end
+	local m = _G.__sdMobile
+	if type(m) == "table" and m.mobile == true and isEclipseFocusSink(box) then
+		neutralizeSinkBox(box)
+		task.defer(function()
+			if alive and box and box.Parent and box:IsFocused() then
+				pcall(function() box:ReleaseFocus() end)
+			end
+		end)
+	end
+end)
+
+-- Track a floating (non-snapped) animator window's live position & size so the attached control bar
+-- follows smoothly on every frame as the user drags or resizes Moon Animator or Eclipse Animator.
+local floatingWatch = { frame = nil, conns = {}, kind = nil, area = nil, topOffset = 0, dp = 1, tablet = false, edge = "right" }
+local layoutFloatingDock -- forward
+
+local function unwatchFloatingFrame()
+	for _, c in floatingWatch.conns do c:Disconnect() end
+	floatingWatch.conns = {}
+	floatingWatch.frame = nil
+end
+
+local function watchFloatingFrame(kind, frame, area, topOffset, dp, tablet, edge)
+	floatingWatch.kind = kind
+	floatingWatch.area = area
+	floatingWatch.topOffset = topOffset
+	floatingWatch.dp = dp
+	floatingWatch.tablet = tablet
+	floatingWatch.edge = edge
+	if floatingWatch.frame == frame then return end
+	unwatchFloatingFrame()
+	if not (frame and frame:IsA("GuiObject")) then return end
+	floatingWatch.frame = frame
+	local function reposition()
+		if not alive or not bar.Enabled or floatingWatch.frame ~= frame or not frame.Parent then return end
+		layoutFloatingDock(floatingWatch.kind, frame, floatingWatch.area, floatingWatch.topOffset, floatingWatch.dp, floatingWatch.tablet, floatingWatch.edge)
+	end
+	table.insert(floatingWatch.conns, frame:GetPropertyChangedSignal("AbsolutePosition"):Connect(reposition))
+	table.insert(floatingWatch.conns, frame:GetPropertyChangedSignal("AbsoluteSize"):Connect(reposition))
+end
+
+layoutFloatingDock = function(kind, frame, area, topOffset, dp, tablet, edge)
+	edge = edge or "right"
+	local horizontal = edge == "top" or edge == "bottom"
+	local padDp = 3
+	local topExtraDp = kind == Moon and 3 or 0
+	local sideDp = tablet and 24 or 28
+	local gapPx = 3
+	local hasFrame = frame ~= nil and frame:IsA("GuiObject") and frame.AbsoluteSize.X > 40 and frame.AbsoluteSize.Y > 40
+	local fx, fy, fw, fh
+	if hasFrame then
+		local barPos = bar.AbsolutePosition
+		fx = frame.AbsolutePosition.X - barPos.X
+		fy = frame.AbsolutePosition.Y - barPos.Y
+		fw = frame.AbsoluteSize.X
+		fh = frame.AbsoluteSize.Y
+	end
+
+	if horizontal then
+		local dockH = math.clamp(math.floor((sideDp + 2 * padDp + topExtraDp) * dp + 0.5), 36, math.floor(area.Y * 0.14))
+		local idealW = math.floor((sideDp * 5 + 2 * padDp + 16) * dp + 0.5)
+		local dockW = math.clamp(idealW, 136, math.max(136, area.X - 8))
+		local dockX, dockY
+		if hasFrame then
+			dockX = math.clamp(fx + (fw - dockW) * 0.5, 2, math.max(2, area.X - dockW - 2))
+			if edge == "top" then
+				dockY = math.clamp(fy - dockH - gapPx, topOffset + 2, math.max(topOffset + 2, area.Y - dockH - 2))
+			else
+				dockY = math.clamp(fy + fh + gapPx, topOffset + 2, math.max(topOffset + 2, area.Y - dockH - 2))
+			end
+		else
+			dockX = math.max(2, math.floor((area.X - dockW) * 0.5))
+			dockY = edge == "top" and (topOffset + 4) or math.max(topOffset + 4, area.Y - dockH - 4)
+		end
+		layoutDock(dockX, dockY, dockW, dockH, dp, topExtraDp, sideDp, true)
+	else
+		local dockW = math.clamp(math.floor((sideDp + 2 * padDp) * dp + 0.5), 36, math.floor(area.X * 0.14))
+		local idealH = math.floor((sideDp * 5 + 2 * padDp + topExtraDp + 16) * dp + 0.5)
+		local maxH = math.max(120, area.Y - topOffset - 8)
+		local dockH = math.clamp(idealH, 120, maxH)
+		if hasFrame and fh < dockH then
+			dockH = math.clamp(fh, math.min(110, maxH), maxH)
+		end
+		local dockX, dockY
+		if hasFrame then
+			if edge == "left" then
+				dockX = math.clamp(fx - dockW - gapPx, 2, math.max(2, area.X - dockW - 2))
+			else
+				dockX = math.clamp(fx + fw + gapPx, 2, math.max(2, area.X - dockW - 2))
+			end
+			dockY = math.clamp(fy, topOffset + 2, math.max(topOffset + 2, area.Y - dockH - 2))
+		else
+			dockX = edge == "left" and 2 or math.max(2, area.X - dockW - 2)
+			dockY = topOffset + 6
+		end
+		layoutDock(dockX, dockY, dockW, dockH, dp, topExtraDp, sideDp, false)
+	end
+end
+
+local ensurePresetScrollOverlay -- forward
+
 function _G.__sdAnimatorsApply()
 	if not alive then return end
 	local m = _G.__sdMobile
@@ -1907,6 +2252,13 @@ function _G.__sdAnimatorsApply()
 	local kindGui = nil
 	local dockH = 0
 	local owns3D = false
+	local wantTransportBar = tostring(animOpt("transportBar", "on")) ~= "off"
+	local wantDockFit = tostring(animOpt("dockWidgetFit", "on")) ~= "off"
+	local floatingDockActive = false
+	neutralizeEclipseFocusSinks(mobile)
+	if ensurePresetScrollOverlay then
+		ensurePresetScrollOverlay(mobile)
+	end
 
 	if mobile then
 		local camera = workspace.CurrentCamera
@@ -1918,48 +2270,100 @@ function _G.__sdAnimatorsApply()
 		local topAbsY = bar.AbsolutePosition.Y + topOffset
 		local dp = math.max(0.1, tonumber(m.dp) or 1)
 		local landscape = m.landscape == true or area.X > area.Y * 1.15
+		local tablet = (_G.VoidStudioAddons and _G.VoidStudioAddons.isTablet and _G.VoidStudioAddons.isTablet())
+			or m.formFactor == "tablet" or m.tablet == true
 
 		if area.X > 100 and area.Y > 100 then
 			-- 1. Check active timeline animators (Moon first if both timelines are open).
 			for _, candidate in { Moon, Eclipse } do
 				local frame, gui = candidate.find()
 				if frame then
+					local edge = controlsEdgeFor(candidate)
 					if candidate == Eclipse then
 						Eclipse.watchTimeLabel(frame)
 					end
-					local mainScale
-					dockH, mainScale = placeTimeline(candidate, frame, gui, area, topAbsY, topOffset, dp, landscape)
-					now[frame] = true
-					kind = candidate
-					kindGui = gui
-					owns3D = candidate.owns3DTap()
-					if candidate == Moon then
-						fitMoonSubwindows(area, topOffset, dockH, dp, mainScale)
-						fixMoonSelBox(frame)
-						watchMoonTargets(frame)
+					if candidate == Eclipse and gui and gui:IsA("DockWidgetPluginGui") then
+						if wantDockFit then
+							fitEclipseDockWidget(gui, false)
+							now[gui] = true
+						end
+						dockH = 0
+						kind = candidate
+						kindGui = gui
+						owns3D = candidate.owns3DTap()
+						if wantTransportBar then
+							layoutFloatingDock(candidate, nil, area, topOffset, dp, tablet, edge)
+						end
+						break
+					end
+					if edgeSnapFor(candidate, tablet) then
+						local mainScale
+						dockH, mainScale = placeTimeline(candidate, frame, gui, area, topAbsY, topOffset, dp, landscape, tablet, edge, wantTransportBar)
+						now[frame] = true
+						kind = candidate
+						kindGui = gui
+						owns3D = candidate.owns3DTap()
+						if candidate == Moon then
+							fitMoonSubwindows(area, topOffset, dockH, dp, mainScale, tablet)
+							fixMoonSelBox(frame)
+							watchMoonTargets(frame)
+						else
+							clampEclipsePopups(gui, area, topAbsY)
+						end
 					else
-						clampEclipsePopups(gui, area, topAbsY)
+						-- Edge snap is off (default on tablets): leave the animator window floating freely,
+						-- while attaching the transport/toggle bar directly to the window's preferred edge.
+						dockH = 0
+						kind = candidate
+						kindGui = gui
+						owns3D = candidate.owns3DTap()
+						if wantTransportBar then
+							layoutFloatingDock(candidate, frame, area, topOffset, dp, tablet, edge)
+							watchFloatingFrame(candidate, frame, area, topOffset, dp, tablet, edge)
+							floatingDockActive = true
+						end
+						if candidate == Moon then
+							fitMoonSubwindows(area, topOffset, 0, dp, 1.0, tablet)
+							fixMoonSelBox(frame)
+							watchMoonTargets(frame)
+						end
 					end
 					break
 				end
 			end
 
+			-- Also fit standalone Moon tool windows (Character Inserter, Easy Weld) even when
+			-- Moon Animator's main timeline is not open.
+			if kind ~= Moon and Moon.global() then
+				fitMoonSubwindows(area, topOffset, dockH, dp, nil, tablet)
+			end
+
 			-- 2. If Eclipse's Home/Recovery/Settings screen (Primary) is open while no Eclipse timeline is active,
-			--    fit it cleanly inside the phone viewport (below Moon if Moon is also open) so "New Animation"
-			--    never clips off the right edge.
+			--    fit it cleanly when edge snap is enabled (Phone default) or inside a DockWidgetPluginGui.
 			if kind ~= Eclipse then
 				local primary, gui = Eclipse.findPrimary()
 				if primary then
-					local primTop = kind ~= nil and (topOffset + dockH + 4) or topOffset
-					placeEclipsePrimary(primary, gui, area, topAbsY, primTop, dp)
-					now[primary] = true
-					clampEclipsePopups(gui, area, topAbsY)
+					if gui and gui:IsA("DockWidgetPluginGui") then
+						if wantDockFit then
+							fitEclipseDockWidget(gui, true)
+							now[gui] = true
+						end
+					elseif edgeSnapFor(Eclipse, tablet) then
+						local primTop = kind ~= nil and (topOffset + dockH + 4) or topOffset
+						placeEclipsePrimary(primary, gui, area, topAbsY, primTop, dp, tablet)
+						now[primary] = true
+						clampEclipsePopups(gui, area, topAbsY)
+					end
 				end
 			end
 		end
 	end
 
-	if kind ~= Moon then
+	if not floatingDockActive then
+		unwatchFloatingFrame()
+	end
+
+	if not mobile or (kind ~= Moon and not Moon.global()) then
 		restoreMoonModals(nil)
 	end
 
@@ -1981,12 +2385,12 @@ function _G.__sdAnimatorsApply()
 		syncEclipseCtrl()
 	end
 
-	local wantBar = kind ~= nil
+	local wantBar = kind ~= nil and wantTransportBar
 	if bar.Enabled ~= wantBar then
 		bar.Enabled = wantBar
 		changed = true
 	end
-	local wantGrip = wantBar and (resizing or not hasOpenPopup(kind, kindGui))
+	local wantGrip = wantBar and (dockH > 0) and not (kindGui and kindGui:IsA("DockWidgetPluginGui")) and (resizing or not hasOpenPopup(kind, kindGui))
 	if resizeGrip.Visible ~= wantGrip then
 		resizeGrip.Visible = wantGrip
 		changed = true
@@ -1995,7 +2399,9 @@ function _G.__sdAnimatorsApply()
 	_G.__sdAnimatorOwns3DTap = owns3D
 
 	-- Notify StudioDroidTouch to refresh Android touch blocks immediately whenever animator geometry changes.
-	local key = string.format("%s:%s:%s:%d:%d", kind and kind.name or "none", tostring(wantBar), tostring(wantGrip), dockH, next(shown) and 1 or 0)
+	local edgeNow = kind and controlsEdgeFor(kind) or "none"
+	local pPos = panel.Position
+	local key = string.format("%s:%s:%s:%s:%d:%d:%d:%d", kind and kind.name or "none", edgeNow, tostring(wantBar), tostring(wantGrip), dockH, next(shown) and 1 or 0, pPos.X.Offset, pPos.Y.Offset)
 	if changed or key ~= lastLayoutKey then
 		lastLayoutKey = key
 		notifyTouchLayout()
@@ -2034,7 +2440,7 @@ local function moonViews()
 		local sg = type(w) == "table" and w.ScreenGui
 		if typeof(sg) == "Instance" and sg.Parent then
 			for _, d in sg:GetDescendants() do
-				if d.Name == "View" and d:IsA("GuiObject") and d:FindFirstChild("Canvas") and d.Parent
+				if d.Name == "View" and d:IsA("GuiObject") and d.Parent
 					and d.Parent:FindFirstChild("ScrollbarFrame") then
 					table.insert(views, d)
 				end
@@ -2045,10 +2451,110 @@ local function moonViews()
 	return views
 end
 
+-- Moon's Character Inserter -> Presets tab connects ViewportFrame.InputBegan (fires immediately on finger-down!),
+-- so any scroll drag starting on a preset immediately inserted a rig before travel reached MOON_SCROLL_SLOP.
+-- Place a transparent Active TextButton overlay directly over Presets' View while its Canvas is mounted so
+-- finger-down is absorbed by the overlay; drags scroll cleanly without inserting, and taps (< slop) invoke
+-- CharacterInserter.ParentRig on release for the preset under the tap point.
+local presetOverlays = setmetatable({}, { __mode = "k" }) -- [view] = TextButton
+
+local function findMoonPresetsView()
+	local g = Moon.global()
+	if not (g and type(g.Windows) == "table") then return nil, nil end
+	local function extract(ci)
+		if type(ci) ~= "table" or not ci.Visible or type(ci.ParentRig) ~= "function" then return nil, nil end
+		local presets = type(ci.g_e) == "table" and ci.g_e.Presets or nil
+		local ui = type(presets) == "table" and presets.UI or (typeof(presets) == "Instance" and presets or nil)
+		local view = typeof(ui) == "Instance" and ui:FindFirstChild("View") or nil
+		if view and view:IsA("GuiObject") then
+			return view, ci
+		end
+		return nil, nil
+	end
+	local v, w = extract(g.Windows.CharacterInserter)
+	if v then return v, w end
+	for _, win in pairs(g.Windows) do
+		v, w = extract(win)
+		if v then return v, w end
+	end
+	return nil, nil
+end
+
+local function clearPresetOverlays()
+	for view, ov in presetOverlays do
+		presetOverlays[view] = nil
+		if ov and ov.Parent then
+			pcall(function() ov:Destroy() end)
+		end
+	end
+end
+
+ensurePresetScrollOverlay = function(mobile)
+	if not mobile then
+		clearPresetOverlays()
+		return
+	end
+	local view = findMoonPresetsView()
+	for v, ov in presetOverlays do
+		if v ~= view or not (v and v.Parent) then
+			presetOverlays[v] = nil
+			if ov and ov.Parent then pcall(function() ov:Destroy() end) end
+		end
+	end
+	if not view then return end
+	local hasCanvas = view:FindFirstChild("Canvas") ~= nil
+	local ov = presetOverlays[view]
+	if not (ov and ov.Parent == view) then
+		ov = view:FindFirstChild("StudioDroidPresetScrollOverlay")
+		if not (ov and ov:IsA("TextButton")) then
+			ov = Instance.new("TextButton")
+			ov.Name = "StudioDroidPresetScrollOverlay"
+			ov.Text = ""
+			ov.AutoButtonColor = false
+			ov.BackgroundTransparency = 1
+			ov.BorderSizePixel = 0
+			ov.Active = true
+			ov.Size = UDim2.fromScale(1, 1)
+			ov.ZIndex = 9999
+			ov.Archivable = false
+			ov.Parent = view
+		end
+		presetOverlays[view] = ov
+	end
+	if ov.Visible ~= hasCanvas then
+		ov.Visible = hasCanvas
+		moonViewCache.at = 0
+	end
+end
+
+local function insertMoonPresetAt(view, ciWin, p)
+	local g = Moon.global()
+	local rigs = g and g.rigs
+	local canvas = view and view:FindFirstChild("Canvas")
+	if not (rigs and type(ciWin) == "table" and type(ciWin.ParentRig) == "function" and canvas) then
+		return
+	end
+	for _, ch in canvas:GetChildren() do
+		if ch:IsA("GuiObject") and ch.Visible then
+			local pos, sz = ch.AbsolutePosition, ch.AbsoluteSize
+			if p.X >= pos.X and p.Y >= pos.Y and p.X < pos.X + sz.X and p.Y < pos.Y + sz.Y then
+				local template = typeof(rigs) == "Instance" and rigs:FindFirstChild(ch.Name)
+					or (type(rigs) == "table" and rigs[ch.Name] or nil)
+				if template then
+					pcall(function()
+						ciWin.ParentRig(template:Clone())
+					end)
+				end
+				return
+			end
+		end
+	end
+end
+
 local function moonViewAt(p)
 	local best, bestArea = nil, math.huge
 	for _, v in moonViews() do
-		if v.Parent then
+		if v.Parent and v:FindFirstChild("Canvas") then
 			local pos, size = v.AbsolutePosition, v.AbsoluteSize
 			if p.X >= pos.X and p.Y >= pos.Y and p.X < pos.X + size.X and p.Y < pos.Y + size.Y
 				and size.X * size.Y < bestArea and shownOnScreen(v) then
@@ -2081,19 +2587,80 @@ local function pointerY(input)
 	return input.UserInputType == Enum.UserInputType.Touch and input.Position.Y or UIS:GetMouseLocation().Y
 end
 
+local function releaseMoonScrollShield(d)
+	if not d then return end
+	if d.shield and d.shield.Parent then
+		pcall(function() d.shield:Destroy() end)
+	end
+	d.shield = nil
+	if d.mutedButtons then
+		for _, btn in d.mutedButtons do
+			pcall(function()
+				if btn and btn.Parent then btn.Active = true end
+			end)
+		end
+		d.mutedButtons = nil
+	end
+end
+
+local function activateMoonScrollShield(d)
+	if not (d and d.view and d.view.Parent) then return end
+	-- Suppress button clicks (e.g. Character Inserter R6 preset buttons) once a vertical drag
+	-- becomes a scroll, by muting child GuiButtons and absorbing the pointer release on a shield.
+	local muted = {}
+	local canvas = d.view:FindFirstChild("Canvas")
+	if canvas then
+		for _, desc in canvas:GetDescendants() do
+			if desc:IsA("GuiButton") and desc.Active then
+				pcall(function()
+					desc.Active = false
+					table.insert(muted, desc)
+				end)
+			end
+		end
+	end
+	d.mutedButtons = muted
+	local shield = Instance.new("TextButton")
+	shield.Name = "StudioDroidScrollShield"
+	shield.Text = ""
+	shield.AutoButtonColor = false
+	shield.BackgroundTransparency = 1
+	shield.BorderSizePixel = 0
+	shield.Size = UDim2.fromScale(1, 1)
+	shield.ZIndex = 9999
+	shield.Archivable = false
+	shield.Parent = d.view
+	d.shield = shield
+end
+
+local function pointerPos(input)
+	if input.UserInputType == Enum.UserInputType.Touch then
+		return Vector2.new(input.Position.X, input.Position.Y)
+	end
+	return UIS:GetMouseLocation()
+end
+
 local moonScrollBegan = UIS.InputBegan:Connect(function(input)
 	local kind = input.UserInputType
 	if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then return end
-	moonDrag = nil
-	if not Moon.window() then return end
-	local p = kind == Enum.UserInputType.Touch and Vector2.new(input.Position.X, input.Position.Y) or UIS:GetMouseLocation()
+	if moonDrag then
+		releaseMoonScrollShield(moonDrag)
+		moonDrag = nil
+	end
+	if not Moon.global() then return end
+	local p = pointerPos(input)
 	local view = moonViewAt(p)
 	if not view then return end
-	local canvas = view.Canvas
+	local canvas = view:FindFirstChild("Canvas")
+	if not canvas then return end
 	local scale = canvas.Size.Y.Offset > 0 and canvas.AbsoluteSize.Y / canvas.Size.Y.Offset or 1
-	if canvas.Size.Y.Offset <= view.AbsoluteSize.Y / math.max(scale, 0.01) then return end   -- all of it shows
-	moonDrag = { view = view, input = kind == Enum.UserInputType.Touch and input or nil, startY = p.Y,
-		startPos = -canvas.Position.Y.Offset, scale = math.max(scale, 0.01), scrolling = false }
+	local scrollable = canvas.Size.Y.Offset > view.AbsoluteSize.Y / math.max(scale, 0.01)
+	local presetView, ciWin = findMoonPresetsView()
+	local isPreset = (view == presetView) and presetOverlays[view] ~= nil and presetOverlays[view].Visible
+	if not scrollable and not isPreset then return end   -- all of it shows
+	moonDrag = { view = view, input = kind == Enum.UserInputType.Touch and input or nil, startY = p.Y, startP = p,
+		startPos = -canvas.Position.Y.Offset, scale = math.max(scale, 0.01), scrolling = false, moved = false,
+		scrollable = scrollable, presetWin = isPreset and ciWin or nil }
 end)
 
 local moonScrollChanged = UIS.InputChanged:Connect(function(input)
@@ -2104,13 +2671,25 @@ local moonScrollChanged = UIS.InputChanged:Connect(function(input)
 	elseif input.UserInputType ~= Enum.UserInputType.MouseMovement then
 		return
 	end
-	if not d.view.Parent then moonDrag = nil return end
-	local dy = pointerY(input) - d.startY
+	if not d.view.Parent then
+		releaseMoonScrollShield(d)
+		moonDrag = nil
+		return
+	end
+	local cur = pointerPos(input)
+	if not d.moved and (cur - d.startP).Magnitude >= MOON_SCROLL_SLOP then
+		d.moved = true
+	end
+	if not d.scrollable then return end
+	local dy = cur.Y - d.startY
 	if not d.scrolling then
 		if math.abs(dy) < MOON_SCROLL_SLOP then return end
 		d.scrolling = true
+		if not d.presetWin then
+			activateMoonScrollShield(d)
+		end
 		d.startY += dy > 0 and MOON_SCROLL_SLOP or -MOON_SCROLL_SLOP   -- no jump by the slop
-		dy = pointerY(input) - d.startY
+		dy = cur.Y - d.startY
 	end
 	moonSetCanvas(d.view, d.startPos - dy / d.scale)
 end)
@@ -2119,12 +2698,31 @@ local moonScrollEnded = UIS.InputEnded:Connect(function(input)
 	local d = moonDrag
 	if d and (input == d.input or (not d.input and input.UserInputType == Enum.UserInputType.MouseButton1)) then
 		moonDrag = nil
+		if d.scrolling then
+			-- Release after the current frame so Roblox finishes dispatching MouseButton1Up onto the shield.
+			task.delay(0.06, function() releaseMoonScrollShield(d) end)
+		else
+			local endP = pointerPos(input)
+			local dragged = d.moved or (endP - d.startP).Magnitude >= MOON_SCROLL_SLOP
+			if not dragged and d.presetWin and d.view and d.view.Parent then
+				local vp, vs = d.view.AbsolutePosition, d.view.AbsoluteSize
+				if endP.X >= vp.X and endP.Y >= vp.Y and endP.X < vp.X + vs.X and endP.Y < vp.Y + vs.Y then
+					insertMoonPresetAt(d.view, d.presetWin, d.startP)
+				end
+			end
+			releaseMoonScrollShield(d)
+		end
 	end
 end)
 
 local function cleanup()
 	if not alive then return end
 	alive = false
+	unwatchFloatingFrame()
+	neutralizeEclipseFocusSinks(false)
+	clearPresetOverlays()
+	if eclipseFocusConn then eclipseFocusConn:Disconnect() end
+	releaseMoonScrollShield(moonDrag)
 	moonDrag = nil
 	unfixMoonSelBox()
 	unwatchMoonTargets()
@@ -2162,8 +2760,16 @@ _G.__sdAnimatorsCleanup = cleanup
 local addonSpec = {
 	id = "animators",
 	name = "Moon & Eclipse Animators",
-	version = "1.0",
+	version = "1.3",
+	formFactors = { phone = true, tablet = true },
 	excludeCoreGuis = { "StudioDroidAnimatorBar", "MoonAnimator", "Eclipse" },
+	excludeWidgetScale = { "Eclipse Animator", "Eclipse Editor" },
+	matchWidget = function(widget)
+		if isEclipseDockWidget(widget) then
+			return "allow-noscale"
+		end
+		return nil
+	end,
 	onStateChange = function()
 		if alive and _G.__sdAnimatorsApply then
 			pcall(_G.__sdAnimatorsApply)

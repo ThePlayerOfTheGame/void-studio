@@ -742,7 +742,9 @@ install_touch() {
     [ "$theme" = light ] || theme=dark
     local lowmem=${SD_LOW_MEMORY:-0}
     case "$lowmem" in ''|*[!0-9]*) lowmem=0 ;; esac
-    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$theme|q$quality|lm$lowmem"
+    local sd_tablet=false
+    [ "${SD_TABLET:-0}" = 1 ] && sd_tablet=true
+    local key="$basekey|${SD_DISPLAY_W:-0}x${SD_DISPLAY_H:-0}|$theme|q$quality|lm$lowmem|t$sd_tablet"
     local have_stamp=
     [ -f "$stamp" ] && IFS= read -r have_stamp < "$stamp" || true
     if [ -f "$dir/StudioDroidTouch.lua" ] && [ "$have_stamp" = "$key" ]; then
@@ -752,9 +754,48 @@ install_touch() {
     # cached path's cost.)
     scale=$(python3 -c "print(round(${SD_DENSITY:-160} / 160 / (${SD_DPI:-96} / 96), 3))")
     sed -e "s/--\[\[SD_CLASSIC\]\] nil/$classic/" -e "s/--\[\[SD_EDIT_QUALITY\]\] nil/$quality/" -e "s/--\[\[SD_LOW_MEMORY\]\] nil/$lowmem/" -e "s/--\[\[SD_UISCALE\]\] nil/$scale/" -e "s/--\[\[SD_DPI\]\] nil/${SD_DPI:-96}/" \
-        -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" -e "s/--\[\[SD_THEME\]\] nil/\"$theme\"/" "$base" > "$dir/StudioDroidTouch.lua.part" \
+        -e "s/--\[\[SD_DISPLAY\]\] nil/{ ${SD_DISPLAY_W:-0}, ${SD_DISPLAY_H:-0} }/" -e "s/--\[\[SD_TABLET\]\] nil/$sd_tablet/" -e "s/--\[\[SD_THEME\]\] nil/\"$theme\"/" "$base" > "$dir/StudioDroidTouch.lua.part" \
         && mv "$dir/StudioDroidTouch.lua.part" "$dir/StudioDroidTouch.lua"
     printf '%s' "$key" > "$stamp"
+}
+
+# Loads disabled add-on names from /root/.studio-droid-addons.json once per launch
+# (avoiding repeated Python/PRoot startups across install_animators/install_sbs/install_addons).
+_DISABLED_ADDONS_LOADED=0
+_DISABLED_ADDONS=""
+load_disabled_addons() {
+    [ "$_DISABLED_ADDONS_LOADED" = 1 ] && return 0
+    _DISABLED_ADDONS_LOADED=1
+    local cfg=/root/.studio-droid-addons.json
+    [ -f "$cfg" ] || return 0
+    _DISABLED_ADDONS=$(python3 - "$cfg" <<'PY' 2>/dev/null
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+for item in (data.get("disabled") or []):
+    if isinstance(item, str) and item.strip():
+        print(item.strip())
+PY
+)
+}
+
+# Returns 0 if the addon plugin filename (e.g. StudioDroidAnimators.lua) is disabled.
+addon_is_disabled() {
+    load_disabled_addons
+    [ -n "$_DISABLED_ADDONS" ] || return 1
+    local target="$1" stem="${1%.lua}"
+    case "
+$_DISABLED_ADDONS
+" in
+        *"
+$target
+"*|*"
+$stem
+"*) return 0 ;;
+    esac
+    return 1
 }
 
 # Moon Animator 2 / Eclipse Animator laid out for the phone in mobile mode (StudioDroidAnimators.luau: their window
@@ -764,6 +805,10 @@ install_animators() {
     local src=/opt/studio-droid/scripts/StudioDroidAnimators.luau
     [ -f "$src" ] || return 0
     [ -d "$dir" ] || mkdir -p "$dir"
+    if addon_is_disabled "StudioDroidAnimators.lua"; then
+        rm -f "$dir/StudioDroidAnimators.lua"
+        return 0
+    fi
     cmp -s "$src" "$dir/StudioDroidAnimators.lua" 2>/dev/null || cp -f "$src" "$dir/StudioDroidAnimators.lua"
 }
 
@@ -774,6 +819,10 @@ install_sbs() {
     local src=/opt/studio-droid/scripts/StudioDroidSBS.luau
     [ -f "$src" ] || return 0
     [ -d "$dir" ] || mkdir -p "$dir"
+    if addon_is_disabled "StudioDroidSBS.lua"; then
+        rm -f "$dir/StudioDroidSBS.lua"
+        return 0
+    fi
     cmp -s "$src" "$dir/StudioDroidSBS.lua" 2>/dev/null || cp -f "$src" "$dir/StudioDroidSBS.lua"
 }
 
@@ -796,6 +845,10 @@ install_addons() {
             StudioDroidPlay.luau) rm -f "$src" "$dir/StudioDroidPlay.lua"; continue ;;
         esac
         dest="$dir/${name%.luau}.lua"
+        if addon_is_disabled "${name%.luau}.lua"; then
+            rm -f "$dest"
+            continue
+        fi
         cmp -s "$src" "$dest" 2>/dev/null || cp -f "$src" "$dest"
     done
     for src in "$community"/*.luau "$community"/*.lua /root/.studio-droid-addons/*.luau /root/.studio-droid-addons/*.lua; do
@@ -803,6 +856,10 @@ install_addons() {
         name="${src##*/}"
         name="${name%.luau}"; name="${name%.lua}"
         dest="$dir/$name.lua"
+        if addon_is_disabled "$name.lua"; then
+            rm -f "$dest"
+            continue
+        fi
         cmp -s "$src" "$dest" 2>/dev/null || cp -f "$src" "$dest"
     done
 }
