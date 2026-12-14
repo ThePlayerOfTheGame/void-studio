@@ -232,13 +232,16 @@ def tool_surface(w):
     panel's size there (or zoomed by panel_zoom, or stacked when combined with Properties). The 3D view is
     always lower down, below Studio's ribbon."""
     size = TOOL_WINDOW['size']
-    if not size or w.y >= 60:
+    scale = dpi_scale()
+    cw, ch = tool_chrome()
+    tol = max(4, round(8 * scale))
+    if not size or w.y >= round(60 * scale):
         return False
     for sw, sh in {size, panel_window_size('Explorer', size)}:
-        if abs(w.w - (sw - TOOL_CHROME[0])) <= 4 and abs(w.h - (sh - TOOL_CHROME[1])) <= 4:
+        if abs(w.w - (sw - cw)) <= tol and abs(w.h - (sh - ch)) <= tol:
             return True
-    # Combined Explorer+Properties or landscape side pane: Explorer sits right under its 24 px floating title bar.
-    return w.y <= 36 and w.w <= max(size[0], 420) and w.h <= (TOOL_WINDOW['row'] or size[1])
+    # Combined Explorer+Properties or landscape side pane: Explorer sits right under its floating title bar.
+    return w.y <= round(36 * scale) and w.w <= max(size[0], round(420 * scale)) and w.h <= (TOOL_WINDOW['row'] or size[1])
 
 
 def uncover(tree, view):
@@ -3011,8 +3014,26 @@ SCRIPT_SLOT = 7
 LAZY_PANELS = ('Assistant', 'Comments', 'Toolbox', 'Asset Manager', 'Animation Editor', 'Accessory Fitting Tool',
                'Terrain Editor', 'Plugin Management')
 TOOL_WINDOW = {'size': None, 'x': 6, 'slot': 0, 'row': 0, 'k': None, 'busy': False, 'park_at': 0.0}
-TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel
-TOOL_MIN_H = 616        # the shortest window Qt lets Properties have (615 measured), title bar included
+TOOL_CHROME = (2, 24)   # a tool window's title bar and edges around its panel at 96 DPI
+TOOL_MIN_H = 616        # the shortest window Qt lets Properties have at 96 DPI (615 measured), title bar included
+
+
+def dpi_scale():
+    """Windows DPI scale factor (SD_DPI / 96, at least 1.0) for Qt title bars and minimum panel sizes."""
+    try:
+        return max(1.0, int(os.environ.get('SD_DPI', '96') or 96) / 96.0)
+    except ValueError:
+        return 1.0
+
+
+def tool_chrome():
+    scale = dpi_scale()
+    return (max(TOOL_CHROME[0], round(TOOL_CHROME[0] * scale)),
+            max(TOOL_CHROME[1], round(TOOL_CHROME[1] * scale)))
+
+
+def tool_min_h():
+    return round(TOOL_MIN_H * dpi_scale())
 # The panel strip's windows (each panel, then the scripts) in columns of STRIP_ROWS, filled top to bottom: the
 # second window goes under the first, the third starts a column right of them. In one row the strip was four
 # windows wide (emulator: a 2912 x 1299 X screen for a 1408-wide Studio); stacked it is two (2160 x 1299,
@@ -3121,7 +3142,8 @@ def panel_window_size(name, size):
     z = panel_zoom()
     if name != 'Explorer' or z <= 1.0:
         return size
-    return (round((size[0] - TOOL_CHROME[0]) / z) + TOOL_CHROME[0], round((size[1] - TOOL_CHROME[1]) / z) + TOOL_CHROME[1])
+    cw, ch = tool_chrome()
+    return (round((size[0] - cw) / z) + cw, round((size[1] - ch) / z) + ch)
 
 
 def tool_window(w):
@@ -3131,8 +3153,9 @@ def tool_window(w):
         return False
     if w.x >= 4100:   # off the screen (studiomenu.dll AWAY_X): never something to answer
         return True
-    return w.x >= TOOL_WINDOW['x'] - 16 and any(abs(w.y - (4 + r * TOOL_WINDOW['row'])) <= 16 for r in range(STRIP_ROWS)) \
-        and any(abs(w.w - s[0]) <= 16 and abs(w.h - s[1]) <= 16 for s in {panel_window_size(n, size) for n in TOOL_PANELS})
+    tol = max(16, round(16 * dpi_scale()))
+    return w.x >= TOOL_WINDOW['x'] - tol and any(abs(w.y - (4 + r * TOOL_WINDOW['row'])) <= tol for r in range(STRIP_ROWS)) \
+        and any(abs(w.w - s[0]) <= tol and abs(w.h - s[1]) <= tol for s in {panel_window_size(n, size) for n in TOOL_PANELS})
 
 
 # Written by the app while its Explorer and Properties tabs are combined ("Explorer|Properties": Properties docked
@@ -3266,17 +3289,19 @@ def strip_layout(m, height, remember=False):
     # Stacked STRIP_ROWS high, each window gets that share of the screen's height: where the panel would be taller,
     # it is drawn smaller still (the app shows it larger by as much, its shape unchanged).
     row = (height - 4) // STRIP_ROWS
-    k = max(panel_scale(), target[1] / max(1, row - 8 - TOOL_CHROME[1]))
-    # Never shorter than Properties can be: Qt keeps its window at least TOOL_MIN_H tall (Studio 0.747, POCO F1,
-    # 2026-11-14: asked for 530, it stayed 615). Made shorter, Explorer took the size but Properties kept its old
+    cw, ch = tool_chrome()
+    min_h = tool_min_h()
+    k = max(panel_scale(), target[1] / max(1, row - 8 - ch))
+    # Never shorter than Properties can be: Qt keeps its window at least tool_min_h() tall (Studio 0.747, POCO F1,
+    # 2026-11-14: asked for 530, it stayed 615 at 96 DPI). Made shorter, Explorer took the size but Properties kept its old
     # height, so it had another shape than the room and was shown narrower, black down the right. Drawn larger
     # instead, it keeps the room's shape (its text a little smaller), as long as the strip's rows have the height.
-    k = max(target[1] / max(1, row - 8 - TOOL_CHROME[1]), min(k, target[1] / (TOOL_MIN_H - TOOL_CHROME[1])))
+    k = max(target[1] / max(1, row - 8 - ch), min(k, target[1] / max(1, min_h - ch)))
     # Turned, the room is wide and low: kept that tall the panels came out 2950 wide, the strip 8900 on a screen of
     # 2100, and Studio's window had no room left (no 3D view at all). Their width is what is kept to then.
     k = max(k, target[0] / PANEL_MAX_W)
     W, H = round(target[0] / k), round(target[1] / k)
-    slot = (W + TOOL_CHROME[0] + 8 + 7) // 8 * 8
+    slot = (W + cw + 8 + 7) // 8 * 8
     cols = -(-(SCRIPT_SLOT + 1) // STRIP_ROWS)
     # Spaced for the phone's other shape too (STRIP_SLOTS): the strip keeps its width when the phone turns.
     shape = 'wide' if target[0] > target[1] else 'tall'
@@ -3321,8 +3346,9 @@ def update_tool_geometry(m, size):
         screen(size)
         return
     SIDE, slot, row, k, W, H = layout
+    cw, ch = tool_chrome()
     TOOL_WINDOW['x'], TOOL_WINDOW['slot'], TOOL_WINDOW['row'], TOOL_WINDOW['k'] = max(6, size[0] - SIDE + 4), slot, row, k
-    want = (W + TOOL_CHROME[0], min(row - 8, H + TOOL_CHROME[1] + folded_room(m, W)))
+    want = (W + cw, min(row - 8, H + ch + folded_room(m, W)))
     old = TOOL_WINDOW['size']
     if old and abs(want[0] - old[0]) <= 4 and abs(want[1] - old[1]) <= 4:
         # The same area to a pixel or two (the tools' band rounds differently shown and hidden): made again for
