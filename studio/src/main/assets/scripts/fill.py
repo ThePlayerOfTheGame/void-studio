@@ -1674,6 +1674,11 @@ class MobileFit:
         portrait_on_wide_screen = H > W and sw > sh * 1.2
         if portrait_on_wide_screen:
             chrome_w, chrome_h = min(chrome_w, 320), min(chrome_h, 460)
+        # Exiting split-screen (or landscape) back to portrait can leave a wide, short simulated-phone
+        # viewport (vw > vh * 1.5) letterboxed vertically inside a portrait X screen (sw <= sh * 1.2).
+        # Its empty vertical space is letterbox, not Studio chrome; clamp chrome_h just like `wide`.
+        if H > W and vw > vh * 1.5:
+            chrome_h = min(chrome_h, 460)
         low_mem_2 = os.environ.get('SD_LOW_MEMORY') == '2'
         budget = 1_000_000 if low_mem_2 else (2_000_000 if os.environ.get('SD_LOW_MEMORY', '0') != '0' else 6_000_000)
         # A play-test client or a stale surface can be larger than the current X screen. Grow the
