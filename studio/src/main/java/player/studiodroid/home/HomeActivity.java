@@ -5,6 +5,7 @@ import player.studiodroid.overlay.MobileOverlay;
 import player.studiodroid.places.PlacesActivity;
 import player.studiodroid.runtime.Runtime;
 import player.studiodroid.runtime.RuntimeService;
+import player.studiodroid.runtime.SignInReport;
 import player.studiodroid.runtime.StudioAudio;
 import player.studiodroid.runtime.XServerService;
 import player.studiodroid.ui.StudioTheme;
@@ -598,7 +599,8 @@ public class HomeActivity extends Activity {
         String[] lines = text.split("[\r\n]+");
         for (int i = lines.length - 1; i >= 0; i--) {
             String l = lines[i].trim();
-            if (!l.isEmpty() && !CURL.matcher(lines[i]).find() && !l.startsWith("%") && !l.startsWith("Dload"))
+            if (!l.isEmpty() && !CURL.matcher(lines[i]).find() && !l.startsWith("%") && !l.startsWith("Dload")
+                    && !SignInReport.isLoadingNoise(l))
                 return l.replace("[studio-droid] ", "");
         }
         return "";
@@ -722,7 +724,8 @@ public class HomeActivity extends Activity {
 
         detailsToggle.setText(showLog ? "Hide details" : "Show details");
         if (showLog)
-            showLogText(tail(Runtime.logFile(this, busy || !installed || failed ? "setup" : "studio"), 6000));
+            showLogText(SignInReport.filterLogForDisplay(
+                    tail(Runtime.logFile(this, busy || !installed || failed ? "setup" : "studio"), 6000)));
         if (ready && installed && !busy)
             maybeAskBatteryOptimization();
     }

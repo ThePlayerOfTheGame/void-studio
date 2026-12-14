@@ -75,3 +75,78 @@ echo "safe diagnostic"''')
         result = self.report(True)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('[void-studio] export:', result.stdout)
+
+    def test_performance_flag_measures_live_fps_and_memory(self):
+        import json
+        import socket
+        import threading
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(('127.0.0.1', 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+        calls = [0]
+
+        def serve():
+            for _ in range(2):
+                conn, _ = srv.accept()
+                with conn:
+                    req = conn.recv(128)
+                    calls[0] += 1
+                    presents = 0 if calls[0] == 1 else 24
+                    payload = json.dumps({'ok': True, 'hooked': 3, 'cap': 0, 'presents': presents}) + '\n'
+                    conn.sendall(payload.encode('utf-8'))
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            source = SCRIPT.read_text()
+            source = source.replace('/tmp/', str(self.base) + '/').replace('/root/', str(self.base) + '/')
+            source = source.replace('/opt/studio-droid/scripts', str(self.base))
+            env = dict(self.env, SD_MENU_PORT=str(port), SD_PERF_SECONDS='0.2', SD_ENGINE='fex')
+            res = subprocess.run(['bash', '-c', source, 'report', '--performance'],
+                                 env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn('Void Studio Performance Snapshot (rootfs)', res.stdout)
+            self.assertIn('=== PERFORMANCE (FPS & MEMORY) ===', res.stdout)
+            self.assertIn('24 frames in', res.stdout)
+            self.assertIn('frame_cap=off, hooked=3', res.stdout)
+            self.assertIn('ram: used=', res.stdout)
+            self.assertIn('app_processes: count=', res.stdout)
+            self.assertNotIn('[void-studio] export:', res.stdout)
+        finally:
+            srv.close()
+            t.join(timeout=2)
+
+    def test_adb_performance_flag_redacts_and_includes_section(self):
+        result = subprocess.run(['bash', str(SCRIPT), '--performance'],
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Void Studio Performance Snapshot (adb)', result.stdout)
+        self.assertIn('=== PERFORMANCE (FPS & MEMORY) ===', result.stdout)
+        for secret in ('ABC123', 'mockvalue', 'example.invalid', 'synthetic', '987654', '123456', 'abcdef'):
+            self.assertNotIn(secret, result.stdout)
+
+    def test_non_adreno_platform_diagnostics_present(self):
+        res_rootfs = self.report(True)
+        self.assertEqual(res_rootfs.returncode, 0, res_rootfs.stderr)
+        for field in (
+            'page_size_bytes:',
+            'lse_atomics:',
+            'gpu_nodes:',
+            'android_vendor_gpu_libs:',
+            'expected_backend:',
+            'lvpsync_spoof_gpu:',
+            'wine_sync:',
+            '=== X11 DISPLAY & RENDERING ===',
+        ):
+            self.assertIn(field, res_rootfs.stdout)
+
+        res_adb = self.report(False)
+        self.assertEqual(res_adb.returncode, 0, res_adb.stderr)
+        for section in (
+            '=== ANDROID GPU & VULKAN ===',
+            '=== XLORIE / RENDERER PROBE ===',
+            '=== PERFORMANCE (FPS & MEMORY) ===',
+        ):
+            self.assertIn(section, res_adb.stdout)

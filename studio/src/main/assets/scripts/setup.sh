@@ -65,6 +65,23 @@ void_prepare() {
         > /etc/xbps.d/90-studio-droid.conf
     rm -f /etc/resolv.conf
     printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf
+    ensure_machine_id
+}
+
+ensure_machine_id() {
+    # Wine, PulseAudio, and Mesa look up /etc/machine-id and log a scary-looking error when absent.
+    # Void's minimal rootfs has no systemd/dbus init, so create a 32-hex ID once.
+    if [ ! -s /etc/machine-id ]; then
+        local mid=
+        if [ -r /proc/sys/kernel/random/uuid ]; then
+            mid=$(tr -d '-\n' < /proc/sys/kernel/random/uuid 2>/dev/null) || mid=
+        fi
+        if [ -z "$mid" ] && command -v python3 >/dev/null 2>&1; then
+            mid=$(python3 -c 'import uuid; print(uuid.uuid4().hex)' 2>/dev/null) || mid=
+        fi
+        [ -n "$mid" ] || mid=00000000000000000000000000000001
+        printf '%s\n' "$mid" > /etc/machine-id 2>/dev/null || true
+    fi
 }
 
 case "$1" in
@@ -114,6 +131,7 @@ audio)
     say "audio done"
     ;;
 components)
+    ensure_machine_id
     mkdir -p /opt/downloads
     cd /opt/downloads
     # The two Soda artifacts have different trees: ARM64EC/FEX ships aarch64-unix, x86_64 (box64

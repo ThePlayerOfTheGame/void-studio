@@ -250,13 +250,36 @@ public final class SignInReport {
         return out.toString();
     }
 
-    private static boolean isLoadingNoise(String line) {
-        return line.contains(":fixme:")
-                || line.contains("err:seh:install_bpf")
-                || line.startsWith("[BOX64] Using ")
-                || line.startsWith("[BOX64] Rename process")
-                || line.startsWith("[BOX64] Warning:")
-                || line.startsWith("Failed to open /etc/machine-id");
+    /**
+     * Harmless warnings from Box64, Wine, PRoot, or missing /etc/machine-id that have no effect on
+     * Void Studio. Filtered from user-facing status/details views while raw logs remain intact on disk.
+     */
+    public static boolean isLoadingNoise(String line) {
+        if (line == null) return false;
+        String s = line.trim();
+        return s.contains(":fixme:")
+                || s.contains("err:seh:install_bpf")
+                || s.startsWith("[BOX64] Using ")
+                || s.startsWith("[BOX64] Rename process")
+                || s.startsWith("[BOX64] Warning:")
+                || s.startsWith("[BOX64] Error initializing native libGL.so")
+                || s.startsWith("[BOX64] Error initializing native libSDL2")
+                || s.startsWith("[BOX64] Error initializing native libusb")
+                || s.startsWith("Failed to open /etc/machine-id")
+                || s.startsWith("proot warning:")
+                || s.equals("wineserver: using server-side synchronization.");
+    }
+
+    /** Strip known harmless warning lines for user-facing log boxes (raw log files are untouched). */
+    public static String filterLogForDisplay(String text) {
+        if (text == null || text.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(text.length());
+        for (String line : text.split("\n", -1)) {
+            if (isLoadingNoise(line)) continue;
+            if (out.length() > 0) out.append('\n');
+            out.append(line);
+        }
+        return out.toString();
     }
 
     private static void section(StringBuilder out, String name, String text) {
