@@ -53,6 +53,7 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertIn("SHA-256", text)
         self.assertIn("application/vnd.android.package-archive", text)
         self.assertIn("canRequestPackageInstalls()", text)
+        self.assertIn("getBoolean(KEY_AUTO_UPDATE, true)", text)
 
     def test_home_activity_has_top_right_gear_and_settings_dialog(self):
         self.assertTrue(GEAR_ICON.is_file())

@@ -21,28 +21,73 @@ public final class Runtime {
 
     private static Boolean lseAtomics;
 
+    private static byte[] readVirtualFile(String path) throws java.io.IOException {
+        try (java.io.InputStream in = new java.io.FileInputStream(path);
+             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            for (int n; (n = in.read(buf)) != -1; )
+                out.write(buf, 0, n);
+            return out.toByteArray();
+        }
+    }
+
+    static Boolean auxvHasLseAtomics(byte[] auxv) {
+        if (auxv == null || auxv.length < 16)
+            return null;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(auxv).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        while (b.remaining() >= 16) {
+            long type = b.getLong(), value = b.getLong();
+            if (type == 0) break;   // AT_NULL
+            if (type == 16)         // AT_HWCAP
+                return (value & (1L << 8)) != 0;
+        }
+        return null;
+    }
+
+    static boolean cpuinfoHasLseAtomics(String cpuinfo) {
+        if (cpuinfo == null || cpuinfo.isEmpty())
+            return false;
+        boolean sawFeatures = false;
+        for (String line : cpuinfo.split("\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 0) continue;
+            if (!line.substring(0, colon).trim().equalsIgnoreCase("Features")) continue;
+            sawFeatures = true;
+            boolean hasAtomics = false;
+            for (String token : line.substring(colon + 1).trim().split("\\s+")) {
+                if (token.equals("atomics")) {
+                    hasAtomics = true;
+                    break;
+                }
+            }
+            if (!hasAtomics)
+                return false;
+        }
+        return sawFeatures;
+    }
+
     /**
      * ARMv8.1 LSE atomics (HWCAP_ATOMICS). Wine's ARM64 build uses them unconditionally (its
      * ntdll contains `casal`), so it dies with SIGILL on ARMv8.0 CPUs such as the Cortex-A53 in a
-     * Galaxy A20. HWCAP is the only reliable test: /proc/cpuinfo omits "lse" even on newer cores.
+     * Galaxy A20. Release APKs run with PR_SET_DUMPABLE=0 so /proc/self/auxv is unreadable
+     * (EACCES); fall back to /proc/cpuinfo where Linux arm64 exposes HWCAP_ATOMICS as "atomics".
      */
     static synchronized boolean lseAtomics() {
         if (lseAtomics != null)
             return lseAtomics;
+        try {
+            Boolean fromAuxv = auxvHasLseAtomics(readVirtualFile("/proc/self/auxv"));
+            if (fromAuxv != null)
+                return lseAtomics = fromAuxv;
+        } catch (Exception ignored) {
+            // Release builds set PR_SET_DUMPABLE=0, denying /proc/self/auxv; fall back below.
+        }
         boolean supported = false;
         try {
-            byte[] auxv = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("/proc/self/auxv"));
-            java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(auxv).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-            while (b.remaining() >= 16) {
-                long type = b.getLong(), value = b.getLong();
-                if (type == 0) break;   // AT_NULL
-                if (type == 16) {       // AT_HWCAP
-                    supported = (value & (1L << 8)) != 0;
-                    break;
-                }
-            }
+            String cpuinfo = new String(readVirtualFile("/proc/cpuinfo"), java.nio.charset.StandardCharsets.UTF_8);
+            supported = cpuinfoHasLseAtomics(cpuinfo);
         } catch (Exception ignored) {
-            // Unreadable auxv: box64 is the safe choice, it runs on every ARMv8 phone.
+            // Unreadable cpuinfo: box64 is the safe choice, it runs on every ARMv8 phone.
         }
         return lseAtomics = supported;
     }

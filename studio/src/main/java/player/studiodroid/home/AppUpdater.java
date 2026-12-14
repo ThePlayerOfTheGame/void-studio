@@ -123,7 +123,7 @@ public final class AppUpdater {
     }
 
     public static boolean isAutoUpdate(Context ctx) {
-        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_UPDATE, false);
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_UPDATE, true);
     }
 
     public static void setAutoUpdate(Context ctx, boolean enabled) {
