@@ -538,7 +538,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     // the way Studio does on the desktop, Ctrl + mouse wheel. Studio's own editor and its autocomplete do the rest.
     private static final int NONE = 0, TAP = 1, SCROLL = 2, SELECT = 3, PINCH = 4, RIGHT_HOLD = 5;
     private int scriptGesture = NONE;
-    private float scriptDownX, scriptDownY, scriptLastY, scriptSpan;
+    private float scriptDownX, scriptDownY, scriptLast, scriptSpan;
     /**
      * Scrolling follows the finger a line at a time: a wheel notch (one line: studio.sh sets Windows' lines per
      * notch to 1 in mobile mode) per LINE_X of Studio's pixels of travel, whatever the zoom; a fling keeps going
@@ -547,11 +547,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private static final float LINE_X = 18f;
     private android.view.VelocityTracker scrollVelocity;
     private float scrollAcc, flingVelocity, flingX, flingY;
+    private ScriptPan pan;
+    private PanSender panSender;
     private long flingLast;
     private final Runnable fling = new Runnable() {
         @Override public void run() {
             MainActivity activity = owner.get();
-            if (activity == null || Math.abs(flingVelocity) < 40 * activity.getResources().getDisplayMetrics().density) {
+            float minV = activity != null ? 40 * activity.getResources().getDisplayMetrics().density : 0f;
+            if (activity == null || Math.abs(flingVelocity) < minV) {
+                finishPan();
                 if (!paneGesture) paneMap = null;   // (a pane fling over: the crop's mapping again)
                 return;
             }
@@ -559,7 +563,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             float dt = Math.min(50, now - flingLast) / 1000f;
             flingLast = now;
             scrollBy(activity, activity.getLorieView(), flingX, flingY, flingVelocity * dt);
-            flingVelocity *= (float) Math.pow(0.05, dt);   // about 95% of the speed gone each second
+            float decay = (float) Math.pow(0.05, dt);   // about 95% of the speed gone each second
+            flingVelocity *= decay;
             handler.postDelayed(this, 16);
         }
     };
@@ -594,9 +599,60 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         });
     }
 
-    /** DY phone pixels of finger travel (down: content down) as wheel notches, with the pointer at X, Y. */
-    private void scrollBy(MainActivity activity, LorieView view, float x, float y, float dy) {
-        float[] a = toX(x, y), b = toX(x, y + 100);
+    /** One outstanding request per gesture. Merge motion while Studio is busy drawing. */
+    private static final class PanSender {
+        final String command;
+        final boolean vertical;
+        private int pending;
+        private boolean busy, settle;
+
+        PanSender(float x, float y, boolean vertical) {
+            this.vertical = vertical;
+            command = "scriptpan " + Math.round(x) + " " + Math.round(y) + (vertical ? " 0 " : " ");
+        }
+
+        synchronized void add(int delta) {
+            pending += delta;
+            dispatch();
+        }
+
+        synchronized void finish() {
+            settle = vertical;
+            dispatch();
+        }
+
+        private void dispatch() {
+            if (busy || (pending == 0 && !settle)) return;
+            busy = true;
+            int send = pending;
+            pending = 0;
+            if (send == 0) settle = false;
+            WHEEL.execute(() -> {
+                PluginMenus.ask(command + send);
+                synchronized (this) {
+                    busy = false;
+                    dispatch();
+                }
+            });
+        }
+    }
+
+    private void finishPan() {
+        if (panSender != null) panSender.finish();
+        panSender = null;
+    }
+
+    private void scrollBy(MainActivity activity, LorieView view, float x, float y, float distance) {
+        float[] a = toX(x, y);
+        if (pan.editor) {
+            if (panSender == null) panSender = new PanSender(a[0], a[1], !pan.horizontal);
+            float scale = pan.horizontal ? Math.abs(toX(x + 100, y)[0] - a[0]) / 100f
+                    : Math.abs(toX(x, y + 100)[1] - a[1]) / 100f;
+            panSender.add(pan.pixels(distance * scale));
+            return;
+        }
+        float dy = distance;
+        float[] b = toX(x, y + 100);
         float xPerPx = Math.abs(b[1] - a[1]) / 100f;
         float step = xPerPx > 0 ? LINE_X / xPerPx : 40 * activity.getResources().getDisplayMetrics().density;
         view.sendMouseEvent(a[0], a[1], InputStub.BUTTON_UNDEFINED, false, false);
@@ -608,17 +664,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         while (scrollAcc > step) { view.sendMouseWheelEvent(0, -120); scrollAcc -= step; }
         while (scrollAcc < -step) { view.sendMouseWheelEvent(0, 120); scrollAcc += step; }
     }
-    /**
-     * Studio rebuilds its script editor's text for every zoom step, about a second each under FEX on a POCO
-     * F1, so a pinch sent live (a step per 6% of spread, back and forth) kept Studio busy for many seconds.
-     * The pinch only counts steps (shown in a label); the net change goes to Studio when the fingers lift.
-     */
-    private static final float ZOOM_STEP = 1.09f;
-    private static final int ZOOM_MAX = 8;
-    private int zoomSteps;
-    /** The pinch's middle (view pixels): the wheel goes to the window under the X pointer, so the pointer is put there
-     *  first. Left where the last tap was (the place, a tab), the notches went to the 3D view, not the script's own
-     *  window in the panel strip, and the text kept its size. */
+    // Commit one net change to the editor under the pinch, regardless of mouse focus.
+    private int zoomSteps, zoomGeneration;
     private float pinchX, pinchY;
     private android.widget.TextView zoomLabel;
     private final Runnable hideZoomLabel = () -> { if (zoomLabel != null) zoomLabel.setVisibility(android.view.View.GONE); };
@@ -742,11 +789,12 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     bandStepping = bandReleasing = false;
                 }
                 handler.removeCallbacks(fling);   // a finger down stops a fling
+                finishPan();
                 flingVelocity = 0;
                 wheelAcc = 0;
                 scriptGesture = TAP;
                 scriptDownX = event.getX();
-                scriptDownY = scriptLastY = event.getY();
+                scriptDownY = event.getY();
                 scrollAcc = 0;
                 if (scrollVelocity == null) scrollVelocity = android.view.VelocityTracker.obtain();
                 scrollVelocity.clear();
@@ -769,6 +817,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 } else if (!editorSurface()) {
                     scriptGesture = NONE;
                 } else if (scriptGesture != PINCH) {
+                    finishPan();
+                    zoomGeneration++;
                     scriptGesture = PINCH;
                     scriptSpan = span(event);
                     zoomSteps = 0;
@@ -780,8 +830,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             case MotionEvent.ACTION_MOVE:
                 if (scrollVelocity != null) scrollVelocity.addMovement(event);
                 if (scriptGesture == PINCH && event.getPointerCount() >= 2) {
-                    int steps = Math.round((float) (Math.log(span(event) / Math.max(1f, scriptSpan)) / Math.log(ZOOM_STEP)));
-                    steps = Math.max(-ZOOM_MAX, Math.min(ZOOM_MAX, steps));
+                    int steps = ScriptPan.zoomSteps(scriptSpan, span(event), zoomSteps);
                     if (steps != zoomSteps) {
                         zoomSteps = steps;
                         showZoomLabel(activity, zoomText(steps), 0);
@@ -789,6 +838,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 } else if (scriptGesture == TAP && Math.hypot(event.getX() - scriptDownX, event.getY() - scriptDownY) > slop) {
                     handler.removeCallbacks(scriptHold);
                     scriptGesture = SCROLL;
+                    pan = new ScriptPan(editorSurface(), event.getX() - scriptDownX, event.getY() - scriptDownY);
+                    scriptLast = pan.along(scriptDownX, scriptDownY);
                     if (paneGesture && bandEditor
                             && Math.abs(event.getX() - scriptDownX) > Math.abs(event.getY() - scriptDownY)) {
                         // Pressed where the finger came down, then dragged with it as a hand moves a mouse: over the
@@ -850,8 +901,16 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 if (scriptGesture == SCROLL) {
                     // Anchor wheel events to where the scroll started so dragging past a stacked panel's
                     // divider or edge (e.g. Explorer/Properties, Output) keeps scrolling the original panel.
-                    scrollBy(activity, view, scriptDownX, scriptDownY, event.getY() - scriptLastY);
-                    scriptLastY = event.getY();
+                    float position = pan.along(event.getX(), event.getY());
+                    scrollBy(activity, view, scriptDownX, scriptDownY, position - scriptLast);
+                    scriptLast = position;
+                }
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                if (scriptGesture == PINCH && event.getActionIndex() < 2) {
+                    zoomSteps = ScriptPan.zoomSteps(scriptSpan, span(event), zoomSteps);
+                    commitZoom(activity);
+                    scriptGesture = NONE;
                 }
                 break;
             case MotionEvent.ACTION_UP:
@@ -921,18 +980,19 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     if (isOutputSurface())
                         showOutputActionMode(activity, view, scriptDownX, scriptDownY, event.getX(), event.getY());
                 } else if (scriptGesture == PINCH) {
-                    commitZoom(activity, view);
+                    commitZoom(activity);
                 } else if (scriptGesture == SCROLL && scrollVelocity != null) {
                     scrollVelocity.addMovement(event);
                     scrollVelocity.computeCurrentVelocity(1000);
-                    float v = scrollVelocity.getYVelocity();
-                    if (Math.abs(v) > 300 * activity.getResources().getDisplayMetrics().density) {
-                        flingVelocity = v;
+                    float velocity = pan.along(scrollVelocity.getXVelocity(), scrollVelocity.getYVelocity());
+                    float minFling = 300 * activity.getResources().getDisplayMetrics().density;
+                    if (Math.abs(velocity) > minFling) {
+                        flingVelocity = velocity;
                         flingX = scriptDownX;
                         flingY = scriptDownY;
                         flingLast = android.os.SystemClock.uptimeMillis();
                         handler.postDelayed(fling, 16);
-                    }
+                    } else finishPan();
                 }
                 scriptGesture = NONE;
                 break;
@@ -998,6 +1058,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         return true;
     }
 
+    private void outputCommand(LorieView view, String slot, int scanCode, int keyCode) {
+        WHEEL.execute(() -> {
+            JSONObject reply = PluginMenus.ask("textslot " + slot);
+            if (reply != null && !reply.optBoolean("ok")) handler.post(() -> {
+                if (view.isAttachedToWindow() && isOutputSurface()) sendCtrlKey(view, scanCode, keyCode);
+            });
+        });
+    }
+
     private static void sendCtrlKey(LorieView view, int scanCode, int keyCode) {
         view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, true);
         view.sendKeyEvent(scanCode, keyCode, true);
@@ -1031,17 +1100,17 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             @Override public boolean onActionItemClicked(android.view.ActionMode mode, android.view.MenuItem item) {
                 int id = item.getItemId();
                 if (id == android.R.id.copy) {
-                    sendCtrlKey(view, 46, android.view.KeyEvent.KEYCODE_C);
+                    outputCommand(view, "copy", 46, android.view.KeyEvent.KEYCODE_C);
                     mode.finish();
                     return true;
                 }
                 if (id == android.R.id.paste) {
-                    sendCtrlKey(view, 47, android.view.KeyEvent.KEYCODE_V);
+                    outputCommand(view, "paste", 47, android.view.KeyEvent.KEYCODE_V);
                     mode.finish();
                     return true;
                 }
                 if (id == android.R.id.selectAll) {
-                    sendCtrlKey(view, 30, android.view.KeyEvent.KEYCODE_A);
+                    outputCommand(view, "selectAll", 30, android.view.KeyEvent.KEYCODE_A);
                     return true;
                 }
                 return false;
@@ -1065,16 +1134,22 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         return steps == 0 ? "Text size" : steps > 0 ? "Text size  +" + steps : "Text size  \u2212" + -steps;
     }
 
-    /** The pinch's net steps to Studio, one Ctrl+wheel notch at a time; the label stays while Studio resizes. */
-    private void commitZoom(MainActivity activity, LorieView view) {
+    private void commitZoom(MainActivity activity) {
         int steps = zoomSteps;
         zoomSteps = 0;
-        if (steps == 0) { handler.post(hideZoomLabel); return; }
+        if (steps == 0) { hideZoomLabel.run(); return; }
         float[] at = toX(pinchX, pinchY);
-        view.sendMouseEvent(at[0], at[1], InputStub.BUTTON_UNDEFINED, false, false);
-        for (int i = 0; i < Math.abs(steps); i++)
-            handler.postDelayed(() -> ctrlWheel(view, steps > 0 ? -1 : 1), 40L + 40L * i);
-        showZoomLabel(activity, "Resizing text\u2026", 1100L * Math.abs(steps));
+        String command = "scriptzoom " + Math.round(at[0]) + " " + Math.round(at[1]) + " " + steps;
+        int generation = zoomGeneration;
+        showZoomLabel(activity, "Resizing text…", 3500);
+        WHEEL.execute(() -> {
+            JSONObject result = PluginMenus.ask(command);
+            handler.post(() -> {
+                if (generation != zoomGeneration || owner.get() != activity || activity.isDestroyed()) return;
+                if (result != null && result.optBoolean("ok")) hideZoomLabel.run();
+                else showZoomLabel(activity, "Couldn’t resize text", 1200);
+            });
+        });
     }
 
     /** A small label at the top of the editor; HIDE_AFTER 0 keeps it up. */
@@ -1108,12 +1183,6 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         zoomLabel.bringToFront();
         handler.removeCallbacks(hideZoomLabel);
         if (hideAfter > 0) handler.postDelayed(hideZoomLabel, hideAfter);
-    }
-
-    private static void ctrlWheel(LorieView view, int notches) {
-        view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, true);
-        view.sendMouseWheelEvent(0, notches * 120);
-        view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, false);
     }
 
     private static void showKeyboard(MainActivity activity, LorieView view) {
@@ -1329,6 +1398,12 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     }
 
     @Override public void cancel() {
+        handler.removeCallbacks(fling);
+        finishPan();
+        if (scriptGesture == PINCH) {
+            scriptGesture = NONE;
+            handler.post(hideZoomLabel);
+        }
         controls.cancel();
         raw.cancel();
         nativeTouch.cancel();

@@ -1,13 +1,14 @@
 /*
  * studiomenu.dll: Roblox Studio's Qt menus for the app's native menus (the Plugins bar, and the menus
  * plugins show with PluginMenu:ShowAsync). Loaded into Studio by studiomultitouch-load.exe; Studio's own
- * menu stays out of sight behind the app, which shows the same items and answers with a click on the item
- * Studio drew (so Studio sees an ordinary click on its own menu).
+ * menu stays out of sight behind the app. The app invokes the matching Qt action or button by accessible ID.
+ * Custom widgets without an action can still receive a pointer event.
  *
  * One request per connection on 127.0.0.1:8793 (loopback only), a line answered with one JSON line:
  *   read      the open popup menus, topmost first: {"menus":[{"hwnd":N,"rect":[x,y,w,h],"items":[...]}],
  *             "cursor":[x,y]} (cursor: where a context menu opens, QCursor::pos for PluginMenu:ShowAsync)
  *   menubar   the main window's menu bar: {"items":[...]} (File, Edit, View, Plugins, ...)
+ *   invoke HWND ID         Qt button or menu item from the dialog/read response, scoped to that window
  *   click HWND X Y         a left click at screen point X,Y of that menu window (mouse messages posted to it,
  *                          so it works wherever the window is)
  *   clickmenubar NAME      a click on that menu bar item (opens its menu)
@@ -126,12 +127,11 @@ typedef void *(*ActionsFn)(const void *, void *);        /* QWidget::actions() c
 typedef void *(*ActionTextFn)(const void *, void *);     /* QAction::text() const -> QString */
 typedef char (*ActionBoolFn)(const void *);              /* QAction::isSeparator/isEnabled/isCheckable/isChecked */
 typedef void *(*ActionMenuFn)(const void *);             /* QAction::menu() const */
-typedef void (*ActionTriggerFn)(void *);                 /* QAction::trigger() */
 static ActionsFn qt_widget_actions;
 static ActionTextFn qt_action_text;
 static ActionBoolFn qt_action_separator, qt_action_enabled, qt_action_checkable, qt_action_checked, qt_action_visible;
 static ActionMenuFn qt_action_menu;
-static ActionTriggerFn qt_action_trigger;
+static int queue_action(void *action);
 typedef void *(*MenuActionGeomFn)(const void *, int *, void *);     /* QMenu::actionGeometry(QAction *) const -> QRect */
 typedef void *(*ActionShortcutFn)(const void *, void *);            /* QAction::shortcut() const -> QKeySequence */
 typedef void *(*KeySeqToStringFn)(const void *, void *, int);       /* QKeySequence::toString(SequenceFormat) const -> QString */
@@ -245,6 +245,9 @@ static void (*qt_add_strut)(void *, int);          /* QBoxLayout::addStrut(int) 
 static char (*qt_layout_activate)(void *);         /* QLayout::activate() */
 static const void *qt_widget_meta;                 /* QWidget::staticMetaObject */
 /* Pixel scrolling of a dialog's list under a finger ("scrollby"). */
+static SetIntFn qt_plain_zoom, qt_text_zoom;
+static int *(*qt_cursor_rect)(const void *, int *);
+static void *(*qt_hscrollbar)(const void *);
 static void *(*qt_vscrollbar)(const void *);       /* QAbstractScrollArea::verticalScrollBar() const */
 static int (*qt_slider_value)(const void *);       /* QAbstractSlider::value() const */
 static int (*qt_slider_min)(const void *);
@@ -615,8 +618,7 @@ static int press_plugin_named(const char *want)
         if (!strcmp(got, want)) found = plugin_actions[i];
         qt_string_dtor(&name);
     }
-    if (found && qt_action_trigger) qt_action_trigger(found);
-    return found && qt_action_trigger;
+    return queue_action(found);
 }
 
 /* MENU's actions as JSON items; PARENT the index of MENU's own action in the Plugins menu (-1: it is that), TOOLBAR its
@@ -720,10 +722,20 @@ static void *find_action(void *menu, const char *names, int depth)
     return NULL;
 }
 
-/* An action pressed after the request has answered (a menu item that opens a modal dialog runs its own loop until
-   the dialog closes: pressed during the request, the request would wait for that). */
-static void *deferred_action;
-#define DEFERRED_PRESS 0x5d2
+/* Queue slots on the receiver's own Qt event loop. Each request owns its delivery and
+   Qt cancels it if the receiver dies before it runs (e.g. a menu closed meanwhile). */
+static void (*qt_single_shot)(int, const void *, const char *);
+static unsigned (*qt_access_id)(void *);
+static void *(*qt_access_by_id)(unsigned);
+static void (*qt_menu_active)(void *, void *);
+
+static int queue_action(void *action)
+{
+    if (!action || !qt_single_shot || (qt_action_enabled && !qt_action_enabled(action))) return 0;
+    qt_single_shot(0, action, "1trigger()");
+    return 1;
+}
+
 /* A click let go in a popup (Explorer's Insert Object list): after it is handled, was it on the text field with the
    focus (the list's "Search object"; it has the focus from the first, so a click elsewhere in the list is not)?
    Counted in "popups": the app brings up Android's keyboard. */
@@ -856,6 +868,15 @@ static void *qt_metacast_obj(void *obj, const char *cls)
 }
 
 /* One child of a menu or menu bar as JSON; returns 0 if it is neither an item nor a separator. */
+/* Only advertise controls we can invoke. Custom-drawn items retain their pointer path. */
+static void emit_control_id(void *iface)
+{
+    if (qt_access_id && qt_access_by_id && qt_single_shot) {
+        unsigned id = qt_access_id(iface);
+        if (id) emit(",\"control\":%u", id);
+    }
+}
+
 static int emit_item(void *item, int first, void *menu_widget, const RECT *menu_rect)
 {
     int role = VCALL(item, V_ROLE, RoleFn)(item);
@@ -912,6 +933,10 @@ static int emit_item(void *item, int first, void *menu_widget, const RECT *menu_
     emit(",\"rect\":[%d,%d,%d,%d],\"enabled\":%s", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1,
          enabled ? "true" : "false");
     if (checkable) emit(",\"checked\":%s", checked ? "true" : "false");
+    if (action && qt_metacast_obj(menu_widget, "QMenu") &&
+            (!qt_metacast_obj(action, "QWidgetAction") ||
+             qt_metacast_obj(widget_action_widget(action, menu_widget), "QAbstractButton")))
+        emit_control_id(item);
     if (from_widget) emit(",\"widget\":true");
     if (state >> ST_HASPOPUP & 1 || VCALL(item, V_CHILDCOUNT, CountFn)(item) > 0) emit(",\"submenu\":true");
     if (action && qt_action_shortcut && qt_keyseq_tostring && qt_keyseq_dtor) {
@@ -980,6 +1005,8 @@ static int dialog_items(void *iface, int want, int depth)
                     emit_utf16(s);
                     emit(",\"rect\":[%d,%d,%d,%d],\"enabled\":%s", r[0], r[1], r[2] - r[0] + 1, r[3] - r[1] + 1,
                          state >> ST_DISABLED & 1 ? "false" : "true");
+                    if (qt_metacast_obj(VCALL(c, V_OBJECT, ObjectFn)(c), "QAbstractButton"))
+                        emit_control_id(c);
                     if (want == ROLE_CHECKBOX) emit(",\"on\":%s", state >> ST_CHECKED & 1 ? "true" : "false");
                     emit("}");
                 }
@@ -2769,10 +2796,61 @@ static int lvp_sync_install(void)
     return lvp_sync_hooked;
 }
 
+static void *script_editor_at(int x, int y)
+{
+    if (!qt_find_children || !qt_widget_meta || !qt_null_string || !qt_list_null) return NULL;
+    void *panels[64];
+    int n = document_panels(panels, 64);
+    for (int i = 0; i < n; i++) {
+        int r[4];
+        if (!panel_bounds(panels[i], r) || x < r[0] || x >= r[0] + r[2]
+                || y < r[1] || y >= r[1] + r[3]) continue;
+        void *root = qtn_widget(panels[i]);
+        if (qt_metacast_obj(root, "StudioScriptEditor")) return root;
+        const void *any = qt_null_string;
+        ListData *list = (ListData *)qt_list_null;
+        qt_find_children(root, &any, qt_widget_meta, &list, 1);
+        void *editor = NULL;
+        for (int k = list->begin; k < list->end && !editor; k++)
+            if (qt_metacast_obj(list->array[k], "StudioScriptEditor")) editor = list->array[k];
+        list_release(list);
+        if (editor) return editor;
+    }
+    return NULL;
+}
+
+/* QPlainTextEdit counts lines. Keep the partial line clipped by the parent during a drag,
+   then settle on the nearest line when the sender finishes (zero delta). */
+static void plain_scroll(void *plain, void *bar, int dy)
+{
+    static void *last;
+    static int offset, top;
+    if (!qt_frame_geometry || !qt_set_geometry || !qt_cursor_rect || !qt_slider_max) return;
+    int cursor[4], frame[4];
+    qt_cursor_rect(plain, cursor);
+    qt_frame_geometry(plain, frame);
+    int line = max(1, cursor[3] - cursor[1] + 1);
+    if (plain != last || frame[1] != top - offset) {
+        last = plain;
+        top = frame[1];
+        offset = 0;
+    }
+    int pixels = offset - dy;
+    if (!dy) pixels = offset >= (line + 1) / 2 ? line : 0;
+    int lines = pixels >= 0 ? pixels / line : -((-pixels + line - 1) / line);
+    int target = qt_slider_value(bar) + lines;
+    offset = target < 0 || target >= qt_slider_max(bar) ? 0 : pixels - lines * line;
+    qt_slider_set(bar, target);
+    if (frame[1] != top - offset) {
+        frame[1] = top - offset;
+        qt_set_geometry(plain, frame);
+    }
+}
+
 /* Commands that need no list of Studio's windows (only main_window, a window they are given, or none). */
 static int needs_windows(const char *cmd)
 {
-    static const char *const without[] = {"idle ", "framecap ", "imfocus", "scrollby ", "moveto ", "closewin ",
+    static const char *const without[] = {"idle ", "framecap ", "imfocus", "scriptpan ", "scriptzoom ", "scrollby ", "moveto ", "closewin ",
                                           "assistsize ", "popupat ", "tabfit ", "modeless ", "qchecked ", "hide 0",
                                           "wheel ", "settheme "};
     if (!strncmp(cmd, "hide 1", 6) && hide_menus) return 0;   /* already on: nothing to look for */
@@ -2820,6 +2898,47 @@ static BOOL CALLBACK find_file_types(HWND c, LPARAM data)
     return FALSE;
 }
 
+/* Never retain a pointer from the earlier read, or replay a stale selection as a click.
+   QMenu's accessible children refer to QActions which can be shared by several menus. */
+static int invoke_control(HWND hwnd, unsigned id)
+{
+    DWORD pid = 0;
+    if (!id || !qt_access_by_id || !qt_single_shot || !IsWindowVisible(hwnd)) return 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return 0;
+    void *root = qt_find((uintptr_t)hwnd);
+    void *iface = root ? qt_access_by_id(id) : NULL;
+    if (!iface) return 0;
+    uint64_t state = 0;
+    VCALL(iface, V_STATE, StateFn)(iface, &state);
+    if (state & ((1ULL << ST_DISABLED) | (1ULL << ST_INVISIBLE))) return 0;
+    void *obj = VCALL(iface, V_OBJECT, ObjectFn)(iface);
+    void *button = qt_metacast_obj(obj, "QAbstractButton");
+    void *menu = qt_metacast_obj(root, "QMenu");
+    if (menu && qt_metacast_obj(obj, "QAction")) {
+        void *list = iface_of(hwnd);
+        int count = list ? VCALL(list, V_CHILDCOUNT, CountFn)(list) : 0;
+        int i = 0;
+        while (i < count && VCALL(list, V_CHILD, ChildFn)(list, i) != iface) i++;
+        if (i == count || !qt_action_enabled || !qt_action_visible || !qt_action_enabled(obj) || !qt_action_visible(obj)) return 0;
+        if (qt_metacast_obj(obj, "QWidgetAction")) {
+            button = qt_metacast_obj(widget_action_widget(obj, menu), "QAbstractButton");
+        } else if (qt_action_menu && qt_action_menu(obj)) {
+            if (!qt_menu_active) return 0;
+            qt_menu_active(menu, obj);
+            return 1;
+        } else {
+            if (!queue_action(obj)) return 0;
+            for (void *m = menu; m; m = qt_metacast_obj(qt_parent(m), "QMenu"))
+                qt_single_shot(0, m, "1close()");
+            return 1;
+        }
+    }
+    if (!button || !inside(button, root) || !qt_widget_enabled || !qt_widget_enabled(button)) return 0;
+    qt_single_shot(0, button, "1click()");
+    return 1;
+}
+
 static void run(const char *cmd)
 {
     outlen = 0;
@@ -2849,6 +2968,22 @@ static void run(const char *cmd)
         emit("{\"items\":[");
         if (bar) emit_children(bar, NULL);
         emit("]}\n");
+    } else if (!strcmp(cmd, "dismissmenus")) {
+        int closed = 0;
+        for (int i = 0; i < nwindows && qt_single_shot; i++) {
+            if (!popup_candidate(windows[i])) continue;
+            void *menu = qt_metacast_obj(qt_find((uintptr_t)windows[i]), "QMenu");
+            if (menu) {
+                qt_single_shot(0, menu, "1close()");
+                closed++;
+            }
+        }
+        emit("{\"ok\":%s}\n", closed ? "true" : "false");
+    } else if (!strncmp(cmd, "invoke ", 7)) {
+        unsigned long long hwnd;
+        unsigned id;
+        int ok = sscanf(cmd + 7, "%llu %u", &hwnd, &id) == 2 && invoke_control((HWND)(uintptr_t)hwnd, id);
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
     } else if (!strncmp(cmd, "click ", 6)) {
         unsigned long long hwnd = 0;
         int x = 0, y = 0;
@@ -2859,26 +2994,11 @@ static void run(const char *cmd)
             emit("{\"ok\":false}\n");
         }
     } else if (!strncmp(cmd, "clickmenubar ", 13)) {
-        void *root = main_window ? iface_of(main_window) : NULL, *bar = root ? find_menubar(root) : NULL;
-        int done = 0, n = bar ? VCALL(bar, V_CHILDCOUNT, CountFn)(bar) : 0;
-        for (int i = 0; i < n && !done; i++) {
-            void *item = VCALL(bar, V_CHILD, ChildFn)(bar, i);
-            if (!item) continue;
-            void *name = NULL;
-            VCALL(item, V_TEXT, TextFn)(item, &name, 0);
-            char utf8[256] = {0};
-            int k = 0;
-            for (const unsigned short *c = qt_utf16(&name); c && *c && k < 250; c++)
-                if (*c != '&' && *c < 0x80) utf8[k++] = (char)*c;
-            qt_string_dtor(&name);
-            if (!strcmp(utf8, cmd + 13)) {
-                int r[4] = {0};
-                VCALL(item, V_RECT, RectFn)(item, r);
-                post_click(main_window, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2);
-                done = 1;
-            }
-        }
-        emit("{\"ok\":%s}\n", done ? "true" : "false");
+        void *menu = menubar_menu(cmd + 13);
+        int at[2] = {0, 0};
+        int ok = menu && qt_menu_popup;
+        if (ok) qt_menu_popup(menu, at, NULL);
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
     } else if (!strncmp(cmd, "find ", 5) || !strncmp(cmd, "float ", 6) || !strncmp(cmd, "dock ", 5)) {
         /* find TITLE: the panel's rect. float W H TITLE: a docked panel is a strip beside the viewport, so it is
          * floated (Studio docks with Qtitan, built into Studio: dragged off by its title bar) and its window sized
@@ -3820,8 +3940,7 @@ static void run(const char *cmd)
                 if (sub && qt_menu_about_to_show) qt_menu_about_to_show(sub);
                 action = sub ? action_at(sub, b) : NULL;
             }
-            if (action && qt_action_trigger) qt_action_trigger(action);
-            emit("{\"ok\":%s}\n", action && qt_action_trigger ? "true" : "false");
+            emit("{\"ok\":%s}\n", queue_action(action) ? "true" : "false");
             return;
         }
         emit("{\"items\":[");
@@ -3838,11 +3957,8 @@ static void run(const char *cmd)
         if (menu && qt_menu_about_to_show) qt_menu_about_to_show(menu);
         void *action = menu ? find_action(menu, bar + 1, 0) : NULL;
         int enabled = action && (!qt_action_enabled || qt_action_enabled(action));
-        if (enabled && qt_action_trigger && main_window) {
-            deferred_action = action;
-            PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_PRESS);
-        }
-        emit("{\"ok\":%s,\"enabled\":%s}\n", enabled && qt_action_trigger ? "true" : "false", enabled ? "true" : "false");
+        emit("{\"ok\":%s,\"enabled\":%s,\"found\":%s}\n", queue_action(action) ? "true" : "false",
+             enabled ? "true" : "false", action ? "true" : "false");
     } else if (!strcmp(cmd, "pluginactions") || !strncmp(cmd, "pluginaction ", 13)) {
         /* pluginactions: every plugin action (PluginQAction, built-in plugins' too), whether or not a menu or toolbar
            shows it: {"actions":[{"name":objectName,"text":..,"checked":b|null}]}.
@@ -3880,12 +3996,8 @@ static void run(const char *cmd)
         if (list) {
             emit("]}\n");
         } else {
-            int ok = found && qt_action_trigger && main_window && (!qt_action_enabled || qt_action_enabled(found));
-            if (ok) {
-                deferred_action = found;
-                PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_PRESS);
-            }
-            emit("{\"ok\":%s}\n", ok ? "true" : "false");
+            int ok = queue_action(found);
+            emit("{\"ok\":%s,\"found\":%s}\n", ok ? "true" : "false", found ? "true" : "false");
         }
     } else if (!strncmp(cmd, "qactions ", 9) || !strncmp(cmd, "qaction ", 8)) {
         /* qactions TEXT: every object under Studio's windows whose objectName, or action text, contains TEXT (ASCII,
@@ -3894,7 +4006,8 @@ static void run(const char *cmd)
         int list = cmd[7] == 's';
         const char *want = cmd + (list ? 9 : 8);
         size_t wn = strlen(want);
-        void *found = NULL;
+        /* Exact object names avoid converting every action's label on every tap. */
+        void *found = !list && wn >= 6 && !strcmp(want + wn - 6, "Action") ? action_named(want) : NULL;
         int shown = 0;
         if (list) emit("{\"found\":[");
         for (int w = 0; w < nwindows && !found && wn && qt_find && qt_find_children && qt_object_meta && qt_object_name
@@ -3943,12 +4056,8 @@ static void run(const char *cmd)
         if (list) {
             emit("]}\n");
         } else {
-            int ok = found && qt_action_trigger && main_window && (!qt_action_enabled || qt_action_enabled(found));
-            if (ok) {
-                deferred_action = found;
-                PostMessageW(main_window, WM_STUDIOMENU, 0, DEFERRED_PRESS);
-            }
-            emit("{\"ok\":%s}\n", ok ? "true" : "false");
+            int ok = queue_action(found);
+            emit("{\"ok\":%s,\"found\":%s}\n", ok ? "true" : "false", found ? "true" : "false");
         }
     } else if (!strncmp(cmd, "qchecked ", 9)) {
         /* qchecked NAME: the QAction with exactly that objectName: {"found":b,"checked":b|null} (null: not checkable). */
@@ -4261,6 +4370,24 @@ static void run(const char *cmd)
         emit(",\"types\":");
         emit_utf16((const unsigned short *)types.text);
         emit("}\n");
+    } else if (!strncmp(cmd, "filecancel ", 11)) {
+        HWND h = (HWND)(uintptr_t)strtoull(cmd + 11, NULL, 10);
+        DWORD pid = 0;
+        int shell = 0;
+        if (h && IsWindowVisible(h)) GetWindowThreadProcessId(h, &pid);
+        if (pid == GetCurrentProcessId()) EnumChildWindows(h, find_shell_view, (LPARAM)&shell);
+        HWND cancel = shell ? GetDlgItem(h, IDCANCEL) : NULL;
+        int ok = cancel && PostMessageW(h, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), (LPARAM)cancel);
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
+    } else if (!strncmp(cmd, "textslot ", 9)) {
+        /* Output's selection toolbar. Do not run a global Paste on a scene selection. */
+        void *w = qt_focus();
+        const char *slot = !strcmp(cmd + 9, "copy") ? "1copy()" : !strcmp(cmd + 9, "paste") ? "1paste()" :
+                           !strcmp(cmd + 9, "selectAll") ? "1selectAll()" : NULL;
+        int ok = slot && qt_single_shot && (qt_metacast_obj(w, "QPlainTextEdit") ||
+                 qt_metacast_obj(w, "QTextEdit") || qt_metacast_obj(w, "QLineEdit"));
+        if (ok) qt_single_shot(0, w, slot);
+        emit("{\"ok\":%s}\n", ok ? "true" : "false");
     } else if (!strncmp(cmd, "filesubmit ", 11)) {
         /* filesubmit HWND PATH: a Win32 Open/Save dialog answered without being on screen: PATH (UTF-8) put in its
            "File name:" box (cmb13, or edt1 in the old style) and its OK button pressed. fill.py keeps the dialog off
@@ -4411,6 +4538,33 @@ static void run(const char *cmd)
             else PostMessageW(at, WM_MOUSEWHEEL, wp, lp);
         }
         emit("{\"ok\":%s,\"hwnd\":%lu}\n", at ? "true" : "false", (unsigned long)(uintptr_t)at);
+    } else if (!strncmp(cmd, "scriptpan ", 10) || !strncmp(cmd, "scriptzoom ", 11)) {
+        /* scriptpan X Y DX [DY] or scriptzoom X Y STEPS. Resolve at the touch origin, independent of focus. */
+        int zoom = cmd[6] == 'z', x, y, dx, dy = 0, moved = 0, ok = 0;
+        int fields = sscanf(cmd + (zoom ? 11 : 10), "%d %d %d %d", &x, &y, &dx, &dy);
+        void *editor = fields >= 3 ? script_editor_at(x, y) : NULL;
+        void *area = qt_metacast_obj(editor, "QAbstractScrollArea");
+        void *plain = qt_metacast_obj(editor, "QPlainTextEdit");
+        if (area && zoom) {
+            void *text = plain ? plain : qt_metacast_obj(editor, "QTextEdit");
+            SetIntFn resize = plain ? qt_plain_zoom : qt_text_zoom;
+            if (text && resize && dx >= -8 && dx <= 8) {
+                resize(text, dx);
+                ok = 1;
+            }
+        } else if (area && qt_hscrollbar && qt_vscrollbar && qt_slider_value && qt_slider_set) {
+            void *bar = fields == 4 ? qt_vscrollbar(area) : qt_hscrollbar(area);
+            if (bar) {
+                int was = qt_slider_value(bar);
+                int delta = fields == 4 ? dy : dx;
+                delta = max(-30000, min(30000, delta));
+                if (fields == 4 && plain) plain_scroll(plain, bar, delta);
+                else qt_slider_set(bar, was - delta);
+                moved = qt_slider_value(bar) - was;
+                ok = 1;
+            }
+        }
+        emit("{\"ok\":%s,\"moved\":%d,\"plain\":%d}\n", ok ? "true" : "false", moved, plain != NULL);
     } else if (!strncmp(cmd, "scrollby ", 9)) {
         /* scrollby X Y DY: the scroll area under screen point X,Y (a dialog's list: Beta Features, Studio Settings)
            scrolled by DY pixels, as a finger dragging its content DY down. A wheel notch moved it a whole line at a
@@ -4718,6 +4872,11 @@ static void run(const char *cmd)
 /* A request handed to the UI thread: the hook sees the posted message and runs it there. */
 static char pending[512];
 static HANDLE done_event;
+/* Posted requests use a shared command and reply buffer. Only the matching message may
+   claim the buffer. A message left behind by a timeout must never run the next action. */
+static volatile LONG waiting_ticket;
+static LONG next_ticket;
+static int finishing_request;
 static HHOOK hook;
 static DWORD hooked_thread;
 
@@ -4740,7 +4899,8 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
                 text_taps++;
         }
     }
-    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == 0x5d1) {
+    if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == 0x5d1
+            && msg->wParam && InterlockedCompareExchange(&waiting_ticket, 0, (LONG)msg->wParam) == (LONG)msg->wParam) {
         /* The requests that float or place panels themselves (a plugin's button pressed, "pluginpress", opens the
            plugin's panel the way Studio does). */
         in_run = !strncmp(pending, "tool ", 5) || !strncmp(pending, "float", 5) || !strncmp(pending, "docfloat ", 9)
@@ -4749,10 +4909,6 @@ static LRESULT CALLBACK on_message(int code, WPARAM wp, LPARAM lp)
         run(pending);
         in_run = 0;
         SetEvent(done_event);
-    } else if (code == HC_ACTION && wp == PM_REMOVE && msg->message == WM_STUDIOMENU && msg->lParam == DEFERRED_PRESS) {
-        void *action = deferred_action;
-        deferred_action = NULL;
-        if (action && qt_action_trigger) qt_action_trigger(action);
     }
     return CallNextHookEx(hook, code, wp, lp);
 }
@@ -4778,6 +4934,10 @@ static int popup_up(void)
 
 static int request(const char *cmd)
 {
+    if (finishing_request) {
+        if (WaitForSingleObject(done_event, 0) != WAIT_OBJECT_0) return 0;
+        finishing_request = 0;
+    }
     if (!lvp_sync_done) lvp_sync_install();
     if (!strcmp(cmd, "lvpsync")) {
         outlen = 0;
@@ -4841,8 +5001,13 @@ static int request(const char *cmd)
     }
     snprintf(pending, sizeof pending, "%s", cmd);
     ResetEvent(done_event);
-    PostMessageW(main_window, WM_STUDIOMENU, 0, 0x5d1);
-    return WaitForSingleObject(done_event, 3000) == WAIT_OBJECT_0;
+    LONG ticket = next_ticket = next_ticket == LONG_MAX ? 1 : next_ticket + 1;
+    InterlockedExchange(&waiting_ticket, ticket);
+    if (PostMessageW(main_window, WM_STUDIOMENU, ticket, 0x5d1)
+            && WaitForSingleObject(done_event, 3000) == WAIT_OBJECT_0) return 1;
+    /* Cancel if still queued. If already running, leave its buffers alone until it finishes. */
+    finishing_request = InterlockedCompareExchange(&waiting_ticket, 0, ticket) != ticket;
+    return 0;
 }
 
 static int resolve(void)
@@ -4850,6 +5015,10 @@ static int resolve(void)
     HMODULE core = GetModuleHandleW(L"Qt5Core.dll"), gui = GetModuleHandleW(L"Qt5Gui.dll"),
             widgets = GetModuleHandleW(L"Qt5Widgets.dll");
     if (!core || !gui || !widgets) return 0;
+    qt_single_shot = (void (*)(int, const void *, const char *))(void *)GetProcAddress(core, "?singleShot@QTimer@@SAXHPEBVQObject@@PEBD@Z");
+    qt_access_id = (unsigned (*)(void *))(void *)GetProcAddress(gui, "?uniqueId@QAccessible@@SAIPEAVQAccessibleInterface@@@Z");
+    qt_access_by_id = (void *(*)(unsigned))(void *)GetProcAddress(gui, "?accessibleInterface@QAccessible@@SAPEAVQAccessibleInterface@@I@Z");
+    qt_menu_active = (void (*)(void *, void *))(void *)GetProcAddress(widgets, "?setActiveAction@QMenu@@QEAAXPEAVQAction@@@Z");
     qt_find = (FindFn)(void *)GetProcAddress(widgets, "?find@QWidget@@SAPEAV1@_K@Z");
     qt_query = (QueryFn)(void *)GetProcAddress(gui, "?queryAccessibleInterface@QAccessible@@SAPEAVQAccessibleInterface@@PEAVQObject@@@Z");
     qt_utf16 = (Utf16Fn)(void *)GetProcAddress(core, "?utf16@QString@@QEBAPEBGXZ");
@@ -4857,6 +5026,11 @@ static int resolve(void)
     qt_focus = (FocusFn)(void *)GetProcAddress(widgets, "?focusWidget@QApplication@@SAPEAVQWidget@@XZ");
     qt_set_app_state = (AppStateFn)(void *)GetProcAddress(gui, "?setApplicationState@QGuiApplicationPrivate@@SAXW4ApplicationState@Qt@@_N@Z");
     qt_parent = (ParentFn)(void *)GetProcAddress(widgets, "?parentWidget@QWidget@@QEBAPEAV1@XZ");
+    qt_plain_zoom = (SetIntFn)(void *)GetProcAddress(widgets, "?zoomIn@QPlainTextEdit@@QEAAXH@Z");
+    qt_text_zoom = (SetIntFn)(void *)GetProcAddress(widgets, "?zoomIn@QTextEdit@@QEAAXH@Z");
+    qt_cursor_rect = (int *(*)(const void *, int *))(void *)GetProcAddress(widgets, "?cursorRect@QPlainTextEdit@@QEBA?AVQRect@@XZ");
+    qt_hscrollbar = (void *(*)(const void *))(void *)GetProcAddress(widgets,
+        "?horizontalScrollBar@QAbstractScrollArea@@QEBAPEAVQScrollBar@@XZ");
     qt_vscrollbar = (void *(*)(const void *))(void *)GetProcAddress(widgets,
         "?verticalScrollBar@QAbstractScrollArea@@QEBAPEAVQScrollBar@@XZ");
     qt_slider_value = (int (*)(const void *))(void *)GetProcAddress(widgets, "?value@QAbstractSlider@@QEBAHXZ");
@@ -4874,7 +5048,6 @@ static int resolve(void)
     qt_action_checked = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isChecked@QAction@@QEBA_NXZ");
     qt_action_visible = (ActionBoolFn)(void *)GetProcAddress(widgets, "?isVisible@QAction@@QEBA_NXZ");
     qt_action_menu = (ActionMenuFn)(void *)GetProcAddress(widgets, "?menu@QAction@@QEBAPEAVQMenu@@XZ");
-    qt_action_trigger = (ActionTriggerFn)(void *)GetProcAddress(widgets, "?trigger@QAction@@QEAAXXZ");
     qt_menu_action_geom = (MenuActionGeomFn)(void *)GetProcAddress(widgets, "?actionGeometry@QMenu@@QEBA?AVQRect@@PEAVQAction@@@Z");
     qt_action_shortcut = (ActionShortcutFn)(void *)GetProcAddress(widgets, "?shortcut@QAction@@QEBA?AVQKeySequence@@XZ");
     qt_keyseq_tostring = (KeySeqToStringFn)(void *)GetProcAddress(gui, "?toString@QKeySequence@@QEBA?AVQString@@W4SequenceFormat@1@@Z");

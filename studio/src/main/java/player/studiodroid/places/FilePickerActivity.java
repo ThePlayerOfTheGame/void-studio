@@ -75,6 +75,44 @@ public class FilePickerActivity extends Activity {
         startActivityForResult(picker, PICK);
     }
 
+    /** Keep Studio foregrounded while Wine waits for the path. A separate picker activity
+     * can return to the launcher task when the user cancels. */
+    public static void showPlaceName(Activity activity, String dialog, String extension, String name) {
+        if (name == null || name.isEmpty()) name = "Place";
+        name = name.replaceFirst("(?i)_AutoRecovery_\\d+$", "-Recovered")
+                .replaceAll("[<>:\"/\\\\|?*\\p{Cntrl}]", "_");
+        android.widget.EditText placeName = new android.widget.EditText(activity);
+        placeName.setSingleLine(true);
+        placeName.setHint("Place name");
+        placeName.setText(name);
+        placeName.selectAll();
+        int pad = Math.round(24 * activity.getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout content = new android.widget.FrameLayout(activity);
+        content.setPadding(pad, 0, pad, 0);
+        content.addView(placeName);
+        android.app.AlertDialog prompt = new android.app.AlertDialog.Builder(activity, android.app.AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Save to Local Files")
+                .setMessage("Saves a new ." + extension + " file. Duplicate names get a number.")
+                .setView(content)
+                .setPositiveButton("Save", null)
+                .setNegativeButton("Cancel", (d, which) -> d.cancel())
+                .setOnCancelListener(d -> {
+                    answerDialog(activity.getApplicationContext(), dialog, "cancel");
+                }).create();
+        prompt.setCanceledOnTouchOutside(false);
+        prompt.show();
+        prompt.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String base = placeName.getText().toString().trim().replaceFirst("(?i)\\.rbxlx?$", "").trim();
+            if (!base.matches("[^<>:\"/\\\\|?*\\p{Cntrl}]{1,100}") || base.endsWith(".")
+                    || base.matches("(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?")) {
+                placeName.setError("Enter a valid file name of up to 100 characters");
+                return;
+            }
+            answerDialog(activity.getApplicationContext(), dialog, "save:" + base);
+            prompt.dismiss();
+        });
+    }
+
     /** The file to export: under the runtime's /tmp (the app's tmp directory), else null. */
     private File exported() {
         return checkedExport(this, getIntent().getStringExtra(EXTRA_FILE),

@@ -379,7 +379,7 @@ JOB_DIALOGS = set()
 FILE_DIALOG_HIDE = 600.0
 
 
-def check_file_dialogs(tree, main):
+def check_file_dialogs(tree, main, mobile=False):
     """A new Win32 file dialog the app did not open itself (its File > Import answers its own): Android's picker asked."""
     live = {w.id for w in tree if w.viewable}
     now = time.monotonic()
@@ -395,14 +395,24 @@ def check_file_dialogs(tree, main):
     for w in tree:
         if w.id in FILE_DIALOGS_SEEN or not is_dialog(w, main):
             continue
+        info = MENUS.ask('filedialog %d' % w.id, 6)
+        if not info:
+            continue  # Studio may still be constructing the dialog.
         FILE_DIALOGS_SEEN.add(w.id)
-        info = MENUS.ask('filedialog %d' % w.id, 6) or {}
-        if not info.get('file') or 'save' in (info.get('ok') or '').lower():
-            continue   # (Save As: shown as Studio drew it, for now)
+        if not info.get('file'):
+            continue
+        types = sorted({t.lower() for t in re.findall(r'\*\.([A-Za-z0-9]{1,8})\b', info.get('types') or '')})
+        saving = 'save' in (info.get('ok') or '').lower()
+        if saving and not (mobile and info.get('hwnd') and set(types) & {'rbxl', 'rbxlx'}):
+            continue  # Leave desktop saves and non-place formats to their original dialogs.
         FILE_DIALOGS[w.id] = {'hwnd': info.get('hwnd'), 'at': now, 'home': (w.x, w.y)}
+        if saving:
+            FILE_DIALOGS[w.id]['save'] = 'rbxl' if 'rbxl' in types else 'rbxlx'
         if info.get('hwnd'):   # (off the screen while the picker is up: X draws it over the place otherwise)
             MENUS.ask('moveto %d %d %d' % (info['hwnd'], SETTINGS_AWAY_X, w.y), 2)
-        types = sorted({t.lower() for t in re.findall(r'\*\.([A-Za-z0-9]{1,8})\b', info.get('types') or '')})
+        if saving:
+            request('saveplace %d %s' % (w.id, FILE_DIALOGS[w.id]['save']))
+            continue
         print('file dialog %r: Android picker for %s' % (info.get('title'), ','.join(types) or 'any file'), flush=True)
         request('pickfile %d %s' % (w.id, ','.join(types[:16]) or '*'))
 
@@ -450,9 +460,20 @@ def check_audience_window():
     request('creatorhub publishing %d' % UNIVERSE[0])
 
 
+def local_save_path(name, extension):
+    """A new file in Local Files. Never redirect a recovery save over an existing project."""
+    user = os.environ.get('USER', 'user')
+    folder = os.path.join(os.environ.get('WINEPREFIX', '/root/prefix'), 'drive_c', 'users', user, 'Documents', 'Places')
+    os.makedirs(folder, exist_ok=True)
+    taken = {entry.casefold() for entry in os.listdir(folder)}
+    for i in range(1, len(taken) + 2):
+        filename = (name if i == 1 else '%s (%d)' % (name, i)) + '.' + extension
+        if filename.casefold() not in taken and (filename + '.lock').casefold() not in taken:
+            return 'C:\\users\\%s\\Documents\\Places\\%s' % (user, filename)
+
+
 def answer_picked_file(xid, path):
-    """The file picked in Android's picker typed into file dialog XID, as File > Import's (answer_file_dialog); with
-    PATH None (the picker cancelled) the dialog closed. The dialog waits off the screen (check_file_dialogs)."""
+    """Submit the Android selection to this file dialog, or cancel it when PATH is None."""
     info = FILE_DIALOGS.get(xid) or {}
     hwnd = info.get('hwnd')
     xd = xlib.Display()
@@ -469,7 +490,7 @@ def answer_picked_file(xid, path):
         return find() is None
 
     def bring_back():
-        # Back where it was, for keys: XTest's pointer can't reach it off the screen.
+        # Restore the original position if the native operation failed.
         hx, hy = info.get('home') or (40, 40)
         if hwnd:
             MENUS.ask('moveto %d %d %d' % (hwnd, max(0, hx), max(0, hy)), 2)
@@ -481,39 +502,29 @@ def answer_picked_file(xid, path):
         if dlg is None:
             return
         if path is None:
-            # WM_CLOSE first; should the dialog still be there (a busy dialog, a lost message), Escape on it, then
-            # Alt+F4. Left open, it holds Studio modal, off the screen where nobody can close it.
+            # Address only this dialog. Global Escape or Alt+F4 can hit a different window.
             if hwnd:
-                MENUS.ask('closewin %d' % hwnd, 6)
-                if gone(2.0):
-                    print('file dialog: cancelled', flush=True)
-                    return
-            for keys in ((0xff1b, False), (0xffc1, True)):   # Escape, Alt+F4
-                dlg = bring_back()
-                if dlg is None:
-                    return
-                xd.click_paced(dlg.x + dlg.w // 2, dlg.y + 10)
-                time.sleep(0.3)
-                xd.press(keys[0], alt=keys[1])
-                if gone(2.0):
-                    print('file dialog: cancelled by keys', flush=True)
-                    return
+                for operation in ('closewin', 'filecancel'):
+                    MENUS.ask('%s %d' % (operation, hwnd), 6)
+                    if gone(2.0):
+                        return
+            bring_back()
             print('file dialog: could not close it; shown again', flush=True)
+            return
+        if info.get('save'):
+            # The app supplies only a basename. Never type into a window after a failed/late submission.
+            try:
+                target = local_save_path(path, info['save'])
+                if submit_file_dialog(xd, xid, hwnd, target, info['home']):
+                    return
+            except OSError:
+                bring_back()
+            request('toast Could not submit the save name. Check the Save As window.')
             return
         if hwnd and submit_file_dialog(xd, xid, hwnd, path, info.get('home') or (40, 40)):
             print('file dialog: answered with %s' % path, flush=True)
-            return
-        dlg = find() or dlg
-        # The dialog may not have the keyboard: a click on its title bar, Alt+N to "File name:", Ctrl+A.
-        xd.click_paced(dlg.x + dlg.w // 2, dlg.y + 10)
-        time.sleep(0.4)
-        xd.press(0x6e, alt=True)
-        time.sleep(0.2)
-        xd.press(0x61, ctrl=True)
-        xd.type_text(windows_path(path))
-        time.sleep(0.2)
-        xd.press(0xff0d)   # Return
-        print('file dialog: answered with %s' % path, flush=True)
+        else:
+            request('toast Could not submit the selected file. Check the file window.')
     finally:
         xd.close()
         FILE_DIALOGS.pop(xid, None)
@@ -521,8 +532,9 @@ def answer_picked_file(xid, path):
 
 def submit_file_dialog(xd, xid, hwnd, path, home=None):
     """PATH put into Win32 file dialog XID (HWND) and OK pressed through Win32 (studiomenu.dll "filesubmit"), the
-    dialog off the screen. True once it closed; otherwise it is put back at HOME (its place) for typing."""
-    ok = (MENUS.ask('filesubmit %d %s' % (hwnd, windows_path(path)), 4) or {}).get('ok')
+    dialog off the screen. Restore its position if Studio still needs the user to answer."""
+    target = path if path.startswith('C:\\') else windows_path(path)
+    ok = (MENUS.ask('filesubmit %d %s' % (hwnd, target), 4) or {}).get('ok')
     if ok:
         end = time.monotonic() + 4
         while time.monotonic() < end:
@@ -541,9 +553,24 @@ def file_dialog_answer(cmd):
     if '|' not in cmd:
         return False
     xid, path = cmd.split('|', 1)
-    if not (xid.isdigit() and (path == 'cancel' or (path.startswith('/root/imports/') and '..' not in path))):
+    if not re.fullmatch(r'[0-9]{1,20}', xid):
         return False
-    threading.Thread(target=answer_picked_file, args=(int(xid), None if path == 'cancel' else path),
+    cancelled = path == 'cancel'
+    info = FILE_DIALOGS.get(int(xid), {})
+    if info.get('save'):
+        if info.get('answered'):
+            return False
+        if path != 'cancel':
+            if not path.startswith('save:'):
+                return False
+            path = path[5:].strip()
+            if (not re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]{1,100}', path) or path.endswith('.')
+                    or re.match(r'(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)', path)):
+                return False
+        info['answered'] = True
+    elif path != 'cancel' and not (path.startswith('/root/imports/') and '..' not in path):
+        return False
+    threading.Thread(target=answer_picked_file, args=(int(xid), None if cancelled else path),
                      name='file dialog', daemon=True).start()
     return True
 
@@ -1473,7 +1500,11 @@ class MobileFit:
             # dialogs are not for the user: the app keeps its cover instead of showing Studio's desktop.
             if dlg and ui:
                 PLUGIN_INIT_TRIES[1] += 1
-                display().click(dlg.x + dlg.w - 60, dlg.y + dlg.h - 38)
+                info = MENUS.ask('dialog %d %d %d' % (dlg.w, dlg.h, dlg.id)) or {}
+                for button in info.get('buttons', []):
+                    if button.get('name', '').replace('&', '').lower() == 'cancel':
+                        DIALOG.invoke(info, button)
+                        break
             if dlg:
                 publish_crop('crop off', ui)
             else:
@@ -2275,9 +2306,10 @@ STUDIO_KEYS = {
 
 
 STUDIO_QACTIONS = {
+    'save': 'savePlaceAction',
     'publish': 'publishToRobloxAction',
     'publishas': 'publishToRobloxAsAction',
-    'saveas': 'saveToRobloxAsAction',
+    'saveas': 'savePlaceToRobloxAsAction',
 }
 
 
@@ -2289,12 +2321,14 @@ def studio_key(name):
     if not key:
         return False
     if not (TESTING or PLAY):
-        act = STUDIO_QACTIONS.get(name)
-        if act:
-            res = MENUS.ask('qaction ' + act)
-            if res and res.get('ok'):
-                return True
-        display().press(key[0], **key[1])
+        res = MENUS.ask('qaction ' + STUDIO_QACTIONS[name])
+        # A lost response can mean the modal action already ran. Only retry an explicitly missing action.
+        if res is None:
+            request('toast Could not confirm the Studio action')
+        elif res.get('ok') is False and not res.get('found'):
+            display().press(key[0], **key[1])
+        elif not res.get('ok'):
+            request('toast Not available now')
     return True
 
 
@@ -2362,8 +2396,7 @@ POPUP_TEXT = [None, False]
 
 
 def click_studio_menu(name, menu='File'):
-    """Click MENU > NAME in Studio's menu bar (studiomenu.dll); False when it is not there or disabled.
-    NAME can be a tuple of names, the first one present is clicked."""
+    """Activate the first available action in MENU. NAME can be a tuple of alternative labels."""
     open(MENU_JOB_FLAG, 'w').close()
     MENU_WAIT[0] = time.monotonic() + 6
     MAIN_WAKE.set()
@@ -2378,46 +2411,29 @@ def click_studio_menu(name, menu='File'):
             pass
         if not clicked:
             MENU_WAIT[0] = 0.0
-        # Where Studio's menu was (taken off screen as it opened), the 3D view drawn again: it stayed black.
-        CONTROLS.redraw()
-        threading.Timer(0.4, CONTROLS.redraw).start()
 
 
 def click_studio_menu_item(name, menu):
     names = name if isinstance(name, tuple) else (name,)
-    # Pressed through its action, the menu never opened (opened, it showed for a moment and left a black block
-    # where it had been). The menu's own click is the way when the action is not found.
-    pressed = MENUS.ask('menupress %s|%s' % (menu, '|'.join(names)), 15) or {}
-    if pressed.get('ok'):
-        return True
-    # Newer Studio draws its File menu in a built-in plugin (SystemMenu): there is no Qt menu bar to find the item in
-    # (studiomenu.dll's "menubar" answered no items on the POCO's and the emulator's Studio, 2026-12-12, and Studio
-    # Settings could not be opened), but the menu's items are still Studio's QActions: pressed by their text.
-    for n in names:
-        for target in (STUDIO_ACTION_NAMES.get(n), n):
-            if target and (MENUS.ask('qaction ' + target, 15) or {}).get('ok'):
-                return True
-    # Generous timeouts: in a play test Studio's UI thread can take seconds to answer studiomenu.dll.
-    if not (MENUS.ask('clickmenubar ' + menu, 15) or {}).get('ok'):
-        return False
-    for _ in range(20):
-        time.sleep(0.15)
-        for m in MENUS.menus(15):
-            for item in m.get('items', []):
-                if item.get('name') in names and not item.get('separator') and item.get('enabled', True):
-                    x, y, w, h = item['rect']
-                    MENUS.ask('click %d %d %d' % (m['hwnd'], x + w // 2, y + h // 2), 15)
-                    return True
-    xd = xlib.Display()
-    try:
-        xd.press(0xff1b)   # Escape: the menu is open without the item
-    finally:
-        xd.close()
+    # Prefer the exact action: several File and selection commands have the same label.
+    for label in names:
+        target = STUDIO_ACTION_NAMES.get(label)
+        if target:
+            result = MENUS.ask('qaction ' + target, 15)
+            if not result or result.get('ok') or result.get('found'):
+                return bool(result and result.get('ok'))
+    result = MENUS.ask('menupress %s|%s' % (menu, '|'.join(names)), 15)
+    if not result or result.get('ok') or result.get('found'):
+        return bool(result and result.get('ok'))
+    for label in names:
+        result = MENUS.ask('qaction ' + label, 15)
+        if not result or result.get('ok') or result.get('found'):
+            return bool(result and result.get('ok'))
     return False
 
 
 def answer_file_dialog(xd, path, before, timeout=30):
-    """Type PATH into the file dialog Studio opened (a dialog that was not open before) and press Enter."""
+    """Submit PATH to a newly opened Win32 file dialog by its handle."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         time.sleep(0.15)   # (soon after it appears: the app zooms onto a new dialog until it is taken off the screen)
@@ -2438,22 +2454,12 @@ def answer_file_dialog(xd, path, before, timeout=30):
                 JOB_DIALOGS.add(dlg.id)
                 threading.Timer(15, JOB_DIALOGS.discard, (dlg.id,)).start()   # (shown again should it stay up)
                 MENUS.ask('moveto %d %d %d' % (info['hwnd'], SETTINGS_AWAY_X, dlg.y), 2)
-                time.sleep(0.8)   # Wine fills the dialog in
                 if submit_file_dialog(xd, dlg.id, info['hwnd'], path, (dlg.x, dlg.y)):
-                    return True
-                dlg = next((w for w in xd.tree() if w.id == dlg.id and w.viewable), dlg)
-            time.sleep(1.2)   # Wine fills the dialog in
-            # The dialog may not have the keyboard (the app's picture is over Studio): a click on its title
-            # bar gives it the focus, Alt+N goes to "File name:", Ctrl+A selects the name Studio suggests.
-            xd.click_paced(dlg.x + dlg.w // 2, dlg.y + 10)
-            time.sleep(0.4)
-            xd.press(0x6e, alt=True)
-            time.sleep(0.2)
-            xd.press(0x61, ctrl=True)
-            xd.type_text(windows_path(path))
-            time.sleep(0.2)
-            xd.press(0xff0d)   # Return
-            return True
+                    return True  # keep stale snapshots hidden until the timer expires
+                JOB_DIALOGS.discard(dlg.id)
+                return False
+            # No handle yet: wait for Wine to finish constructing the dialog.
+
     return False
 
 
@@ -3398,9 +3404,10 @@ def show_place(caption, x, y):
     """The app's place tab: the floated script back in the main window and the place's document made active
     (studiomenu.dll), so nothing floats over the 3D view; else a click on Studio's own place tab above the
     editor of the main window."""
-    if caption and (SCRIPT_WINDOW['rect'] or SCRIPT_WINDOW.get('opening')):
+    if caption:
         # The script window stays in its place in the panel strip (the app shows the 3D view at once).
-        if (MENUS.ask('showplace ' + caption, timeout=6) or {}).get('ok'):
+        result = MENUS.ask('showplace ' + caption, timeout=6)
+        if result is None or result.get('ok'):
             return
     if x >= 0 and y >= 20:
         click_place_tab(x, y)
@@ -3614,8 +3621,7 @@ def view_report():
 
 def dialog_click(cmd):
     """"dialog click X Y" (a tap on Studio's dialog, drawn by the app over the place: MobileOverlay, DialogTaps), taken
-    by tab_commands at once: in the main loop it waited for the round under way. A paced XTest click there, the kind
-    Studio's Qt under Wine takes; then, for 2.5 s, the dialog watched for closing (not Studio Settings: a tab)."""
+    by tab_commands at once. Invoke the Qt control if available and watch for the dialog closing."""
     try:
         x, y = (int(v) for v in cmd.split()[2:4])
     except ValueError:
@@ -3629,18 +3635,25 @@ def dialog_click(cmd):
             # which follows a mouse and picks where it is let go (a finger's tap picked the button's own grey).
             request('colorpick')
             return
-        if (DIALOG.info or {}).get('profile') == 'color_picker':
-            xd.click_paced(x, y)  # no dropdown hold on the color plane or numeric fields
+        info = placed(DIALOG.info, xd)
+        handled = False
+        if not DIALOG_HELD[0] and info.get('window') == window:
+            for item in info.get('buttons', []) + info.get('checks', []):
+                left, top, width, height = item['rect']
+                if left <= x < left + width and top <= y < top + height:
+                    handled = DIALOG.invoke(info, item)
+                    break
+        if not handled and info.get('profile') == 'color_picker':
+            xd.click_paced(x, y)  # color plane and numeric fields
             return
         if not window or window in (SETTINGS['id'], DIALOG.settings):
-            if dialog_tap(x, y, xd) and window in DIALOG.tabs:   # (its dropdowns: held open, dialog_tap)
-                SETTINGS['check'] = 0.0   # Cancel or Save may have closed it: looked for once Studio has the click
+            if (handled or dialog_tap(x, y, xd)) and window in DIALOG.tabs:
+                SETTINGS['check'] = 0.0
                 threading.Timer(0.2, MAIN_WAKE.set).start()
             return
-        # Other dialogs have no dropdowns to hold open (Auto Recovery, save prompts): clicked at once, not after
-        # dialog_tap's third of a second.
         DIALOG_HELD[0] = None
-        xd.click_paced(x, y)
+        if not handled:
+            xd.click_paced(x, y)  # custom-drawn controls without Qt objects
         end = time.monotonic() + 2.5
         while time.monotonic() < end:
             if not xd.viewable(window):
@@ -3707,8 +3720,7 @@ def play_side(cmd):
 
 
 def handle_command(tree):
-    """Studio-level controls from the app's top bar. F5 plays or pauses, Shift+F5 stops (Studio's own
-    shortcuts); Client and Server are the play test's tabs, above the 3D view."""
+    """Studio actions from the top bar, including play controls and the Client and Server tabs."""
     cmd = read_command()
     dialog_let_go(tree)
     if cmd and TESTING and play_side(cmd):
@@ -3751,14 +3763,17 @@ def handle_command(tree):
         return
     if cmd in ('pause', 'resume'):
         CONTROLS.set_paused(cmd == 'pause')
-        display().press(0xffc2)           # F5: play/pause
+        action = 'simulationPauseAllAction' if cmd == 'pause' else 'simulationResumeAllAction'
+        answer = MENUS.ask('qaction ' + action, 3)
+        if answer and answer.get('ok') is False and not answer.get('found'):
+            display().press(0xffc2)  # older Studio with only the toggle
     elif cmd == 'stop':
         CONTROLS.set_paused(True)        # Revoke/release native touches before changing DataModels.
         # Studio's own Stop (Test > Stop), triggered through its action: Shift+F5 went to whichever window had the
         # keyboard focus, and in a play test on the POCO that was not one that ends it (Stop did nothing,
         # 2026-11-29). The key only when the action can't be reached.
-        answer = MENUS.ask('qaction simulationResetAction', 3) or {}
-        if not answer.get('ok'):
+        answer = MENUS.ask('qaction simulationResetAction', 3)
+        if answer and answer.get('ok') is False and not answer.get('found'):
             display().press(0xffc2, shift=True)
     elif cmd in STUDIO_KEYS:
         studio_key(cmd)
@@ -4061,7 +4076,7 @@ def main():
                     maybe_end_hung_shutdown(shutdown_state, True, 'at' in shutdown_state or log.exiting(),
                                             log.path, wine_cmd)
                 continue
-            check_file_dialogs(tree, win)
+            check_file_dialogs(tree, win, mobile=m[0] == 'mobile')
             if m[0] == 'mobile':   # (desktop mode lets Studio try its own WebView2)
                 check_manage_audience(tree)
             events = log.poll()

@@ -52,6 +52,12 @@ class SplitScreenResizeTests(unittest.TestCase):
         # asked_h is 1724 instead of exploding past 2300.
         self.assertEqual((asked_w, asked_h), (1152, 1724))
 
+    def test_mobile_overlay_hides_stale_rail_panels_when_strip_x_shifts(self):
+        overlay = (ROOT / "studio/src/main/java/player/studiodroid/overlay/MobileOverlay.java").read_text(encoding="utf-8")
+        self.assertIn("lastStripX > 0 && toolSize[2] != lastStripX", overlay)
+        self.assertIn("for (String t : railPlaced)", overlay)
+        self.assertIn('PluginMenus.ask("tool hide " + panelName(t));', overlay)
+
 
 if __name__ == "__main__":
     unittest.main()

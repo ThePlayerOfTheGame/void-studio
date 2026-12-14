@@ -1234,6 +1234,17 @@ public final class MobileOverlay {
             ColorPicker.start(activity, chromeRoot(activity));
         } else if (action.startsWith("toast ")) {
             android.widget.Toast.makeText(activity, action.substring(6), android.widget.Toast.LENGTH_LONG).show();
+        } else if ("savelocal".equals(action)) {
+            if (playReady || playStarting) return;
+            TOOL_WINDOWS.execute(() -> {
+                org.json.JSONObject result = PluginMenus.ask("qaction fileSaveAction");
+                if (result == null || !result.optBoolean("ok"))
+                    activity.runOnUiThread(() -> android.widget.Toast.makeText(activity,
+                            "Couldn’t confirm Save. Check Studio’s Output.", android.widget.Toast.LENGTH_LONG).show());
+            });
+        } else if (action.matches("saveplace \\d{1,20} rbxlx?")) {
+            String[] words = action.split(" ");
+            FilePickerActivity.showPlaceName(activity, words[1], words[2], placeName);
         } else if ("closeplace".equals(action)) {
             // Keep the editor visible for Studio's save/discard/cancel dialog. Only go to the picker
             // after Studio actually exits; Cancel leaves the current place and its edits untouched.
@@ -3011,13 +3022,42 @@ public final class MobileOverlay {
         toolSize = tool != null && tool[0] > 100 && tool[1] > 100 ? tool : null;
         if (!pairPrepared && uiReady && toolSize != null && toolSize[2] >= 480 && !atHome)
             preparePanelPair(activity, toolSize);
-        if (prevToolSize != null && toolSize != null && toolSize[2] != prevToolSize[2]
-                && combinedMade && !paneOn(activity) && !pairTab(chromeTab)) {
-            // Strip X shifted (e.g. viewport grew after closing/opening another panel): move the parked combined
-            // Explorer|Properties window off-screen so it never peeks into the right edge of the 3D viewport.
-            String expPrefix = panelName("explorer") + "|";
-            toolRects.keySet().removeIf(k -> k.startsWith(expPrefix));
-            TOOL_WINDOWS.execute(() -> PluginMenus.ask("tool hide " + panelName("explorer")));
+        boolean stripXChanged = toolSize != null && lastStripX > 0 && toolSize[2] != lastStripX;
+        if (toolSize != null) lastStripX = toolSize[2];
+        if (stripXChanged) {
+            if (combinedMade && !paneOn(activity) && !pairTab(chromeTab)) {
+                // Strip X shifted (e.g. viewport grew after closing/opening another panel): move the parked combined
+                // Explorer|Properties window off-screen so it never peeks into the right edge of the 3D viewport.
+                String expPrefix = panelName("explorer") + "|";
+                toolRects.keySet().removeIf(k -> k.startsWith(expPrefix));
+                TOOL_WINDOWS.execute(() -> PluginMenus.ask("tool hide " + panelName("explorer")));
+            }
+            // Any inactive railPlaced panel (e.g. Explorer opened on its own in the right rail, then folded away
+            // before split-screen grew the X screen) is excluded from fill.py's parker via studio-droid-combined
+            // and would stay at the old stripX right on top of the 3D viewport's right edge. Move it off-screen
+            // via "tool hide" while keeping railPlaced ownership so fill.py cannot overwrite shared-slot peers.
+            java.util.List<String> staleRail = new java.util.ArrayList<>();
+            boolean rOn = paneOn(activity), lOn = leftPaneOn(activity);
+            String docked = outputDockedView(activity) ? dockShown(activity) : null;
+            synchronized (railPlaced) {
+                for (String t : railPlaced) {
+                    if ((rOn && (t.equals(railRight) || (paneMerged(activity) && pairTab(t))))
+                            || (lOn && t.equals(railLeft))
+                            || t.equals(docked) || t.equals(chromeTab))
+                        continue;
+                    staleRail.add(t);
+                }
+            }
+            if (!staleRail.isEmpty()) {
+                for (String t : staleRail) {
+                    String prefix = panelName(t) + " ";
+                    toolRects.keySet().removeIf(k -> k.startsWith(prefix));
+                }
+                TOOL_WINDOWS.execute(() -> {
+                    for (String t : staleRail)
+                        PluginMenus.ask("tool hide " + panelName(t));
+                });
+            }
         }
         aeBorderX = aeBorder > 0 ? aeBorder : 0;
         updateTabStrip(activity);
@@ -3759,6 +3799,8 @@ public final class MobileOverlay {
     /** File menu entries handled directly on Android without waiting for the Luau plugin's /plugincmd poll. */
     private static String directFileMenuRequest(String item) {
         switch (item) {
+            case "Save": // Only local places have this label. Cloud saves have their own commands.
+                return "savelocal";
             case "Exit":
             case "Close Place":
                 return "closeplace";
@@ -6064,6 +6106,8 @@ public final class MobileOverlay {
     private static String railLeft, railRight = "explorer";
     /** Panels a rail's pane has placed: the app's from then on (fill.py leaves them where they are while open). */
     private static final java.util.Set<String> railPlaced = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    /** Last valid strip X (toolSize[2]) seen, preserved across transient null toolSize reports. */
+    private static int lastStripX = -1;
 
     private static boolean railMode(Context ctx) {
         return wideBars(ctx) && !Runtime.isTablet(ctx);
@@ -10125,8 +10169,7 @@ public final class MobileOverlay {
     private static void onPlay(MainActivity activity) {
         if (android.os.SystemClock.uptimeMillis() < playGuardUntil) return;
         if (playReady) {
-            // F5 in Studio toggles pause and resume.
-            sendCommand(activity, "pause");
+            sendCommand(activity, chromePaused ? "resume" : "pause");
             chromePaused = !chromePaused;
         } else if (!playStarting) {
             playStarting = true;

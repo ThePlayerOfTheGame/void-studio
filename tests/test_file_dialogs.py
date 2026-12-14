@@ -41,10 +41,10 @@ class FileDialogTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def check(self, answer, *windows):
+    def check(self, answer, *windows, mobile=False):
         with mock.patch.object(self.fill.MENUS, 'ask', return_value=answer) as ask, \
                 mock.patch.object(self.fill.os.path, 'exists', return_value=False):
-            self.fill.check_file_dialogs([self.main, *windows], self.main)
+            self.fill.check_file_dialogs([self.main, *windows], self.main, mobile=mobile)
         self._ask = ask
         return ask
 
@@ -66,6 +66,42 @@ class FileDialogTests(unittest.TestCase):
         self.check({'file': True, 'hwnd': 5, 'ok': '&Save', 'types': '*.rbxl'}, window(12, 'Save As'))
         self.assertEqual(self.requests, [])
         self.assertEqual(self.fill.FILE_DIALOGS, {})
+
+    def test_mobile_place_save_hidden_and_answered_without_taps(self):
+        dlg = window(42, 'Save As')
+        self.check({'file': True, 'hwnd': 7, 'ok': '&Save', 'types': 'Roblox Place Files (*.rbxl)'}, dlg, mobile=True)
+        self.assertEqual(self.requests, ['saveplace 42 rbxl'])
+        self.assertFalse(self.fill.is_dialog(dlg, self.main))
+        self._ask.assert_any_call('moveto 7 %d 0' % self.fill.SETTINGS_AWAY_X, 2)
+        display = mock.Mock()
+        display.tree.side_effect = [[dlg], []]
+        with mock.patch.object(self.fill.xlib, 'Display', return_value=display, create=True), \
+                mock.patch.object(self.fill.MENUS, 'ask', return_value={'ok': True}) as ask, \
+                mock.patch.dict(self.fill.os.environ, USER='user', WINEPREFIX='/prefix'), \
+                mock.patch.object(self.fill.os, 'makedirs'), \
+                mock.patch.object(self.fill.os, 'listdir', return_value=['PLACE.rbxl', 'Place (2).rbxl.lock']):
+            self.fill.answer_picked_file(42, 'Place')
+        ask.assert_called_once_with(r'filesubmit 7 C:\users\user\Documents\Places\Place (3).rbxl', 4)
+        display.click_paced.assert_not_called()
+        display.type_text.assert_not_called()
+        self.assertNotIn(42, self.fill.FILE_DIALOGS)
+
+    def test_mobile_place_save_rejects_paths_and_replays(self):
+        self.check({'file': True, 'hwnd': 8, 'ok': 'Save', 'types': '*.rbxlx'}, window(14), mobile=True)
+        self.assertEqual(self.requests, ['saveplace 14 rbxlx'])
+        with mock.patch.object(self.fill.threading, 'Thread') as thread:
+            for answer in ('save:../foo', 'save:C:\\bad', 'save:CON', 'save:', 'save:bad\nname', '/root/imports/file'):
+                self.assertFalse(self.fill.file_dialog_answer('14|' + answer))
+            self.assertFalse(self.fill.file_dialog_answer('15|save:Test'))
+            thread.assert_not_called()
+            self.assertTrue(self.fill.file_dialog_answer('14|save:My place'))
+            self.assertFalse(self.fill.file_dialog_answer('14|save:My place'))
+            self.assertEqual(thread.call_args.kwargs['args'], (14, 'My place'))
+
+    def test_mobile_non_place_save_keeps_its_dialog(self):
+        self.check({'file': True, 'hwnd': 8, 'ok': 'Save', 'types': '*.rbxm'}, window(15), mobile=True)
+        self.assertEqual(self.requests, [])
+        self.assertFalse(self.fill.FILE_DIALOGS)
 
     def test_the_apps_own_file_menu_job_answers_its_dialog(self):
         job = mock.Mock()
@@ -105,26 +141,27 @@ class FileDialogTests(unittest.TestCase):
         self.assertEqual(self.fill.FILE_DIALOGS, {})
 
     def cancel(self, closes_on):
-        # The dialog stays until the closes_on-th way of closing it (1: WM_CLOSE, 2: Escape, 3: Alt+F4).
+        # The dialog stays until the closes_on-th way of closing it (1: WM_CLOSE, 2: IDCANCEL).
         dlg = window(16)
         tries = []
         self.fill.FILE_DIALOGS[16] = {'hwnd': 9, 'at': 0, 'home': (10, 20)}
         display = mock.Mock()
         display.tree.side_effect = lambda: [] if len(tries) >= closes_on else [dlg]
         display.press.side_effect = lambda *a, **k: tries.append(('key', a, k))
-        ask = mock.Mock(side_effect=lambda cmd, t: tries.append(cmd) if cmd.startswith('closewin') else {})
+        ask = mock.Mock(side_effect=lambda cmd, t: tries.append(cmd) if cmd.startswith(('closewin', 'filecancel')) else {})
         with mock.patch.object(self.fill.xlib, 'Display', return_value=display), \
                 mock.patch.object(self.fill.MENUS, 'ask', ask), mock.patch.object(self.fill.time, 'sleep'):
             self.fill.answer_picked_file(16, None)
         self.assertEqual(self.fill.FILE_DIALOGS, {})
+        display.click_paced.assert_not_called()
+        display.press.assert_not_called()
         return tries
 
     def test_cancel_closes_the_dialog(self):
         self.assertEqual(self.cancel(1), ['closewin 9'])
 
-    def test_cancel_falls_back_to_keys(self):
-        tries = self.cancel(3)
-        self.assertEqual(tries[1:], [('key', (0xff1b,), {'alt': False}), ('key', (0xffc1,), {'alt': True})])
+    def test_cancel_falls_back_to_the_same_dialog(self):
+        self.assertEqual(self.cancel(2), ['closewin 9', 'filecancel 9'])
 
 
 class JobDialogTests(unittest.TestCase):

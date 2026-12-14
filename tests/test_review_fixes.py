@@ -176,7 +176,7 @@ class ChromeTests(unittest.TestCase):
         # 2. MobileOverlay hides parked combined Explorer|Properties when stripX shifts,
         #    parks dock panels on first open on both phones and tablets, reopens the active dock
         #    panel (not hardcoded output), and rejects off-screen rects (< -100).
-        self.assertIn('toolSize[2] != prevToolSize[2]', OVERLAY)
+        self.assertIn('lastStripX > 0 && toolSize[2] != lastStripX', OVERLAY)
         self.assertIn('String cmd = !dockSeen.contains(name) ? "tool park " : "tool size ";', OVERLAY)
         self.assertIn('reopenStudioPanel(panel);', OVERLAY)
         self.assertIn('rect.optInt(0) >= -100', OVERLAY)

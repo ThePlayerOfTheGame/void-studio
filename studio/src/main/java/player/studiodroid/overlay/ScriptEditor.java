@@ -534,9 +534,11 @@ public final class ScriptEditor {
             setTextColor(C_TEXT);
             setBackgroundColor(C_BG);
             setGravity(Gravity.TOP | Gravity.START);
-            setHorizontallyScrolling(true);
             setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+            // Must be set AFTER setInputType(...MULTI_LINE), which resets horizontallyScrolling to false.
+            setHorizontallyScrolling(true);
+            setHorizontalScrollBarEnabled(true);
             setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN);
             setHighlightColor(C_SELECTION);
             numbers.setTypeface(Typeface.MONOSPACE);

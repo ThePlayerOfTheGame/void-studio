@@ -178,15 +178,23 @@ public final class PluginMenus {
 
     // ---- input into Studio -----------------------------------------------------------------------------
 
-    /** A click on a menu item where Studio drew it: mouse messages posted to that menu window by the DLL (the
-     * window is off screen in mobile mode, so not an X click). Runs on {@code io}. */
-    private static void click(long hwnd, JSONArray rect) {
+    /** Use the exact action in this popup, including when labels are duplicated or the popup moved. */
+    private static void activate(long hwnd, JSONObject item) {
+        long control = item.optLong("control");
+        if (control != 0) {
+            ask("invoke " + hwnd + " " + control);
+            return;
+        }
+        // Custom-painted rows without a Qt button or action still need their pointer event.
+        JSONArray rect = item.optJSONArray("rect");
         if (rect == null || rect.length() < 4) return;
         int x = rect.optInt(0) + rect.optInt(2) / 2, y = rect.optInt(1) + rect.optInt(3) / 2;
         ask("click " + hwnd + " " + x + " " + y);
     }
 
     private static void escape(MainActivity activity, int times) {
+        JSONObject result = ask("dismissmenus");
+        if (result == null || result.optBoolean("ok")) return;
         ui.post(() -> {
             if (activity.isFinishing()) return;
             LorieView view = activity.getLorieView();
@@ -349,7 +357,7 @@ public final class PluginMenus {
             closeAndWait(activity, open != null ? open.length() : 0);
             return null;
         }
-        click(root.optLong("hwnd"), target.optJSONArray("rect"));
+        activate(root.optLong("hwnd"), target);
         JSONObject got = waitForMenus(2, 2500);
         JSONArray now = got != null ? got.optJSONArray("menus") : null;
         if (now == null || now.length() < 2) {
@@ -402,7 +410,7 @@ public final class PluginMenus {
                     JSONObject root = open != null && open.length() > 0 ? open.optJSONObject(open.length() - 1) : null;
                     JSONObject target = root != null ? find(root.optJSONArray("items"), button) : null;
                     if (target == null) { closeAndWait(activity, open != null ? open.length() : 0); return; }
-                    click(root.optLong("hwnd"), target.optJSONArray("rect"));
+                    activate(root.optLong("hwnd"), target);
                     waitClosed();
                     refreshToggles(activity);
                     return;
@@ -411,6 +419,12 @@ public final class PluginMenus {
                 if (sub == null) return;
                 JSONObject target = find(sub.optJSONArray("items"), button);
                 if (target == null || !target.optBoolean("enabled", true)) { closeAndWait(activity, sub.optInt("depth")); return; }
+                if (target.has("control")) {
+                    activate(sub.optLong("hwnd"), target);
+                    waitClosed();
+                    refreshToggles(activity);
+                    return;
+                }
                 // The DLL moves Studio's menus off screen again 300 ms after a click (the submenu opened while they
                 // were back): read where the submenu is now, then click the button there.
                 sleep(400);
@@ -418,7 +432,7 @@ public final class PluginMenus {
                 JSONObject menu = now.length() > 0 ? now.optJSONObject(0) : null;
                 JSONObject moved = menu != null ? find(menu.optJSONArray("items"), button) : null;
                 if (moved == null) { closeAndWait(activity, now.length()); return; }
-                click(menu.optLong("hwnd"), moved.optJSONArray("rect"));
+                activate(menu.optLong("hwnd"), moved);
                 waitClosed();
                 refreshToggles(activity);
             } finally {
@@ -755,7 +769,7 @@ public final class PluginMenus {
                 return;
             }
             ui.post(() -> pluginItems = root.optJSONArray("items"));
-            click(root.optLong("hwnd"), target.optJSONArray("rect"));
+            activate(root.optLong("hwnd"), target);
             if (!target.optBoolean("submenu")) {   // Manage Plugins, Plugins Folder: done
                 waitClosed();
                 busy = false;
@@ -985,7 +999,7 @@ public final class PluginMenus {
                     // place if Studio keeps the menu open; dismiss if Studio closed it on click.
                     busy = true;
                     io.execute(() -> {
-                        click(hwnd, pick.optJSONArray("rect"));
+                        activate(hwnd, pick);
                         JSONObject latest = null;
                         int latestDepth = depth;
                         long end = System.currentTimeMillis() + 400;
@@ -1043,7 +1057,7 @@ public final class PluginMenus {
                     });
                     return;
                 }
-                io.execute(() -> click(hwnd, pick.optJSONArray("rect")));
+                io.execute(() -> activate(hwnd, pick));
                 if (pick.optBoolean("submenu")) {
                     // Studio opens the submenu; show it in turn.
                     io.execute(() -> {

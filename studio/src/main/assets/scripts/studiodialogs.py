@@ -278,6 +278,14 @@ class DialogMirror:
         busy = getattr(self, 'thread', None) is not None and self.thread.is_alive()
         return self.info is None and (busy or self.tries < 4)
 
+    def invoke(self, info, item):
+        """A recognized control consumes the tap even if it disappeared or the reply was lost."""
+        if not info.get('hwnd') or not item.get('control') or not self.menus:
+            return False
+        if item.get('enabled', True):
+            self.menus.ask('invoke %d %d' % (info['hwnd'], item['control']))
+        return True
+
     def answer(self, cmd):
         """"dialog press N" / "dialog toggle N" from the app's sheet, on the dialog last read."""
         parts = cmd.split()
@@ -285,13 +293,15 @@ class DialogMirror:
         if not info or len(parts) != 3 or parts[1] not in ('press', 'toggle') or not parts[2].isdigit():
             return
         n = int(parts[2])
-        # Read through Qt (no UI Automation patterns): a click where Studio drew it, as for a missing Invoke.
-        done = None if info.get('via') == 'qt' else \
-            self.helper(parts[1], info['title'], info['rect'][2], info['rect'][3], n)
-        if not done or done.returncode != 0:
-            items = placed(info, self.display()).get('buttons' if parts[1] == 'press' else 'checks', [])
-            if n < len(items):
-                x, y, w, h = items[n]['rect']
+        key = 'buttons' if parts[1] == 'press' else 'checks'
+        items = info.get(key, [])
+        if n >= len(items):
+            return
+        if not self.invoke(info, items[n]):
+            done = None if info.get('via') == 'qt' else self.helper(
+                parts[1], info['title'], info['rect'][2], info['rect'][3], n)
+            if not done or done.returncode != 0:
+                x, y, w, h = placed(info, self.display())[key][n]['rect']
                 self.display().click(x + w // 2, y + h // 2)
         if parts[1] == 'toggle':
             self.key = None   # read again: the checkbox changed

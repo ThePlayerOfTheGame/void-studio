@@ -89,7 +89,7 @@ class DialogProfilesTests(unittest.TestCase):
         src = (SCRIPTS / 'fill.py').read_text(encoding='utf-8')
         self.assertIn("'publish': 'publishToRobloxAction'", src)
         self.assertIn("'publishas': 'publishToRobloxAsAction'", src)
-        self.assertIn("'saveas': 'saveToRobloxAsAction'", src)
+        self.assertIn("'saveas': 'savePlaceToRobloxAsAction'", src)
 
     def test_experience_settings_back_returns_to_main_activity(self):
         src = (ROOT / 'studio/src/main/java/player/studiodroid/settings/ExperienceSettingsActivity.java').read_text(encoding='utf-8')

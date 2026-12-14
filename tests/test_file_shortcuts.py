@@ -22,7 +22,8 @@ S, P = 0x73, 0x70
 class FileShortcutTests(unittest.TestCase):
     def setUp(self):
         self.display = MagicMock()
-        for p in [patch.object(fill, 'display', lambda: self.display),
+        self.ask = MagicMock(return_value={'ok': False, 'found': False})
+        for p in [patch.object(fill.MENUS, 'ask', self.ask), patch.object(fill, 'display', lambda: self.display),
                   patch.object(fill, 'TESTING', False), patch.object(fill, 'PLAY', False)]:
             p.start()
             self.addCleanup(p.stop)
@@ -34,6 +35,52 @@ class FileShortcutTests(unittest.TestCase):
             self.display.reset_mock()
             self.assertTrue(fill.studio_key(name))
             self.display.press.assert_called_once_with(keysym, **mods)
+
+    def test_actions_take_priority_over_keys(self):
+        self.ask.return_value = {'ok': True}
+        for command, name in [('save', 'savePlaceAction'), ('saveas', 'savePlaceToRobloxAsAction'),
+                              ('publish', 'publishToRobloxAction'), ('publishas', 'publishToRobloxAsAction')]:
+            self.assertTrue(fill.studio_key(command))
+            self.ask.assert_called_with('qaction ' + name)
+        self.display.press.assert_not_called()
+
+    def test_do_not_replay_disabled_or_unconfirmed_actions(self):
+        with patch.object(fill, 'request'):
+            for reply in (None, {'ok': False, 'found': True}):
+                self.ask.return_value = reply
+                fill.studio_key('publish')
+                self.ask.reset_mock()
+                self.assertFalse(fill.click_studio_menu_item('Export as glTF', 'File'))
+                self.ask.assert_called_once_with('qaction exportPlaceAsGltfAction', 15)
+        self.display.press.assert_not_called()
+
+    def test_explicit_pause_and_resume(self):
+        self.ask.return_value = {'ok': True}
+        for cmd, action in [('pause', 'simulationPauseAllAction'), ('resume', 'simulationResumeAllAction')]:
+            with patch.object(fill, 'read_command', return_value=cmd), patch.object(fill, 'clear_command'), \
+                    patch.object(fill.CONTROLS, 'set_paused') as paused:
+                fill.handle_command([])
+                self.ask.assert_called_with('qaction ' + action, 3)
+                paused.assert_called_once_with(cmd == 'pause')
+        self.display.press.assert_not_called()
+
+    def test_qt_controls_do_not_use_coordinates(self):
+        for reply in ({'ok': True}, {'ok': False}, None):
+            self.ask.return_value = reply
+            mirror = fill.DialogMirror(menus=fill.MENUS, display=lambda: self.display)
+            mirror.info = {'hwnd': 55, 'via': 'qt', 'buttons': [{'control': 4294967100}]}
+            mirror.answer('dialog press 0')
+            self.ask.assert_called_with('invoke 55 4294967100')
+        self.display.click.assert_not_called()
+
+    def test_bridge_does_not_repeat_a_timed_out_action(self):
+        client = fill.StudioMenus()
+        with patch.object(client, '_ask', return_value=None) as send, patch.object(client, '_load') as load:
+            for cmd in ('invoke 123 765', 'qaction publishToRobloxAction', 'filesubmit 123 name'):
+                send.reset_mock()
+                self.assertIsNone(client.ask(cmd))
+                send.assert_called_once_with(cmd, 3)
+            load.assert_not_called()
 
     def test_other_words_press_nothing(self):
         for name in ('ui', 'touch', 'places', '', 'Save'):

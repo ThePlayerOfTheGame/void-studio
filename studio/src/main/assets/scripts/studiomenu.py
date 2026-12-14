@@ -77,6 +77,10 @@ class StudioMenus:
         TIMEOUT: seconds for the answer (Studio's UI thread answers late during a play test on a slow phone)."""
         answer = self._ask(what, timeout)
         if answer is None:
+            # A modal action may already have run before the socket timed out. Never replay it.
+            if what.startswith(('qaction ', 'menupress ', 'invoke ', 'filesubmit ', 'filecancel ', 'closewin ',
+                                'pluginpress ', 'pluginaction ', 'scriptzoom ', 'scriptpan ')):
+                return None
             try:
                 if not self._load():
                     return None
