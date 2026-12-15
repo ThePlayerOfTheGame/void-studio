@@ -11,12 +11,16 @@ within a fixed framebuffer budget (Studio's panels around it keep their sizes) a
 /tmp/studio-droid-crop for the app ("screen SW SH", "crop X Y W H"). While a Studio dialog is open the
 crop is lifted ("crop off") so the dialog can be reached.
 """
+import base64
 import ctypes
+import hashlib
 import importlib.util
 import os
 import re
 import math
 import json
+import socket
+import struct
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
@@ -2000,6 +2004,7 @@ def comment_cursor():
 # Wakes a /plugincmd long poll: a command or the comment cursor written (WATCH), a camera zoom posted.
 PLUGIN_WAKE = threading.Condition()
 PLUGIN_WAIT_MAX = 15.0 if LOW_MEM_2 else 5.0
+WS_STATE_WAKE = [False]   # mode/plugin state changed: the WebSocket push loop checks it at once
 
 # Explorer multi-select toggle state shared between Explorer's button (/multiselect/on|off, /multiselect?wait=5&have=..)
 # and Android's ExplorerMultiSelect (request("multiselect on|off") and ?sync=1 back from Android).
@@ -2027,6 +2032,9 @@ def wait_multiselect(have=None, wait=0.0):
 def wake_plugin():
     with PLUGIN_WAKE:
         PLUGIN_WAKE.notify_all()
+    WS_STATE_WAKE[0] = True
+    with CONTROLS.cv:
+        CONTROLS.cv.notify_all()
 
 
 def plugin_takes(cmd):
@@ -2055,6 +2063,187 @@ def plugin_wait(wait, have):
 
 CAMERA_ZOOM_LOCK = threading.Lock()  # requests are served in parallel (the editor poll waits)
 CONTROLS = Controls()
+
+# Studio's HttpService under Wine spends several ms of CPU on every request (HttpClient and its
+# handlers busy-poll sockets and wineserver pipes), so a 60 Hz editor poll cost ~40% of a core on
+# the POCO F1. Studio plugins can open one persistent WebSocket via HttpService:CreateWebStreamClient
+# (Studio 0.750+); push the editor camera stream over it instead, with the HTTP poll as fallback
+# (the touch plugin keeps polling if CreateWebStreamClient/the stream is unavailable).
+WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+WS_LOCK = threading.Lock()
+WS_CLIENT = [None]
+
+
+class WSClient:
+    """One WebSocket connection from the touch plugin, pushing Controls.editor() updates."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.write_lock = threading.Lock()
+        self.closed = False
+        self.pusher = None
+
+    def send_frame(self, opcode, payload):
+        if isinstance(payload, str):
+            payload = payload.encode('utf-8')
+        n = len(payload)
+        if n < 126:
+            head = bytes((0x80 | opcode, n))
+        elif n < 65536:
+            head = struct.pack('!BBH', 0x80 | opcode, 126, n)
+        else:
+            head = struct.pack('!BBQ', 0x80 | opcode, 127, n)
+        with self.write_lock:
+            if self.closed:
+                return False
+            try:
+                self.sock.sendall(head + payload)
+                return True
+            except OSError:
+                self.closed = True
+                return False
+
+    def send_json(self, value):
+        return self.send_frame(1, json.dumps(value, separators=(',', ':')))
+
+    def close(self):
+        with self.write_lock:
+            was_closed = self.closed
+            self.closed = True
+        if not was_closed:
+            try:
+                self.sock.sendall(bytes((0x88, 0)))
+            except OSError:
+                pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def start(self):
+        with WS_LOCK:
+            old = WS_CLIENT[0]
+            WS_CLIENT[0] = self
+        if old is not None:
+            old.close()
+        self.pusher = threading.Thread(target=self.push_loop, daemon=True)
+        self.pusher.start()
+
+    def push_loop(self):
+        last_move = (0.0, 0.0)
+        last_mode = None
+        last_plugin = None
+        next_state = 0.0
+        while not self.closed:
+            if last_mode is not None:
+                with CONTROLS.cv:
+                    CONTROLS.cv.wait(0.05)
+            if self.closed:
+                break
+            result = CONTROLS.editor(0)
+            move = result.get('move') or [0.0, 0.0]
+            look = result.get('look') or [0.0, 0.0]
+            zoom = float(result.get('zoom') or 0.0)
+            redraw = bool(result.get('redraw'))
+            cur_move = (round(float(move[0]), 6), round(float(move[1]), 6))
+            if cur_move != last_move or look[0] != 0 or look[1] != 0 or zoom != 0 or redraw:
+                last_move = cur_move
+                msg = {'t': 'editor', 'move': [cur_move[0], cur_move[1]],
+                       'look': [float(look[0]), float(look[1])], 'zoom': zoom}
+                if redraw:
+                    msg['redraw'] = True
+                if not self.send_json(msg):
+                    break
+            now = time.monotonic()
+            if WS_STATE_WAKE[0]:
+                WS_STATE_WAKE[0] = False
+                next_state = 0.0
+            if now < next_state:
+                continue
+            next_state = now + 0.1
+            text = mode_state_text()
+            if text != last_mode:
+                last_mode = text
+                if not self.send_json({'t': 'mode', 'text': text}):
+                    break
+            pbody = plugin_state_body()
+            if pbody != last_plugin:
+                last_plugin = pbody
+                if not self.send_json({'t': 'plugin', 'body': pbody}):
+                    break
+
+    def read_loop(self, rfile):
+        """Serve the client side (close/ping); the plugin never sends camera data this way."""
+        try:
+            while not self.closed:
+                head = rfile.read(2)
+                if not head or len(head) < 2:
+                    break
+                b1, b2 = head[0], head[1]
+                opcode = b1 & 0x0f
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7f
+                if length == 126:
+                    ext = rfile.read(2)
+                    if not ext or len(ext) < 2:
+                        break
+                    length = struct.unpack('!H', ext)[0]
+                elif length == 127:
+                    ext = rfile.read(8)
+                    if not ext or len(ext) < 8:
+                        break
+                    length = struct.unpack('!Q', ext)[0]
+                if length > (16 << 20):
+                    break
+                mask = rfile.read(4) if masked else b''
+                if masked and len(mask) < 4:
+                    break
+                payload = rfile.read(length) if length else b''
+                if length and len(payload) < length:
+                    break
+                if masked:
+                    payload = bytes(payload[i] ^ mask[i & 3] for i in range(length))
+                if opcode == 8:   # close
+                    try:
+                        self.sock.sendall(bytes((0x88, 0)))
+                    except OSError:
+                        pass
+                    break
+                if opcode == 9:   # ping
+                    self.send_frame(10, payload)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.close()
+            with WS_LOCK:
+                if WS_CLIENT[0] is self:
+                    WS_CLIENT[0] = None
+
+
+def handle_websocket(handler):
+    key = handler.headers.get('Sec-WebSocket-Key')
+    if not key or handler.headers.get('Upgrade', '').lower() != 'websocket':
+        return False
+    accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode('ascii')).digest()).decode('ascii')
+    sock = handler.connection
+    try:
+        sock.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                      'Connection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n').encode('ascii'))
+    except OSError:
+        return True
+    try:
+        sock.settimeout(None)
+    except OSError:
+        pass
+    handler.close_connection = True
+    client = WSClient(sock)
+    client.start()
+    client.read_loop(handler.rfile)
+    return True
 
 # The play test server's touch plugin asks for its commands itself (/playcmd, a long poll): the Server view's bars and
 # ribbon then need no Studio MCP, which is not there without the Assistant plugin (offline mode: the ribbon in Server
@@ -2119,6 +2308,48 @@ def addon_options_json():
         return '{}'
 
 
+def mode_state_text():
+    """The /mode body: phone area/mode, theme, edit view size and addon options."""
+    text = mode() + '\ntheme ' + theme() + '\n'
+    if EDIT_VIEW[0]:
+        text += 'view %d %d\n' % EDIT_VIEW[0]
+    opts_json = addon_options_json()
+    if opts_json != '{}':
+        text += 'addons ' + opts_json + '\n'
+    return text
+
+
+def plugin_state_body():
+    """Take any pending plugin command/zoom and return the /plugincmd body."""
+    global CAMERA_ZOOM
+    cmd = read_command()
+    # (A script tab is fill.py's own: handle_command, show_script. In a play test, the bars' and the
+    # ribbon's commands are the side on screen's: handle_command, not the edit DataModel's plugin.)
+    if plugin_takes(cmd):
+        # Taken, not removed: a command the app wrote after the read above (a second ribbon tap) was
+        # removed unread, and the tap was lost. A newer one goes back for the plugin's next poll.
+        taken = take_command()
+        if taken and taken != cmd:
+            write_command(taken)
+        if cmd.startswith('tab:'):
+            PANEL_TAB[0] = cmd in PANEL_TABS
+            SMALL_TEXT_TAB[0] = cmd in SMALL_TEXT_TABS
+        elif cmd == 'act:zoom':
+            PANEL_TAB[0] = False
+        if cmd in PANEL_TABS:
+            # Studio's own panel is the tab (the app shows its window): the touch plugin stays on its 3D
+            # view under it. (It has no copy of its own any more: before the panel's size was known, its old
+            # Explorer showed for a moment, then Studio's.)
+            cmd = 'tab:view'
+    else:
+        cmd = ''
+    with CAMERA_ZOOM_LOCK:
+        zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
+    now = time.monotonic()
+    text_size = text_size_now(now)
+    return cmd + '\nzoom %.9f\ntextsize %d\ncommentcursor %d\n' % (zoom, text_size, comment_cursor())
+
+
 class ModeHandler(BaseHTTPRequestHandler):
     """Loopback display state, plugin commands and accumulated editor-camera input."""
     protocol_version = 'HTTP/1.1'   # responses set Content-Length, so keep-alive is safe
@@ -2129,6 +2360,10 @@ class ModeHandler(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
 
     def do_GET(self):
+        if self.path.split('?')[0] == '/ws':
+            if not handle_websocket(self):
+                self.send_error(400)
+            return
         if self.path == '/playcmd' or self.path.startswith('/playcmd?'):
             q = parse_qs(self.path[9:]) if '?' in self.path else {}
             try:
@@ -2145,33 +2380,7 @@ class ModeHandler(BaseHTTPRequestHandler):
                 wait = 0.0
             if wait:
                 plugin_wait(wait, q.get('have', [''])[0])
-            cmd = read_command()
-            # (A script tab is fill.py's own: handle_command, show_script. In a play test, the bars' and the
-            # ribbon's commands are the side on screen's: handle_command, not the edit DataModel's plugin.)
-            if plugin_takes(cmd):
-                # Taken, not removed: a command the app wrote after the read above (a second ribbon tap) was
-                # removed unread, and the tap was lost. A newer one goes back for the plugin's next poll.
-                taken = take_command()
-                if taken and taken != cmd:
-                    write_command(taken)
-                if cmd.startswith('tab:'):
-                    PANEL_TAB[0] = cmd in PANEL_TABS
-                    SMALL_TEXT_TAB[0] = cmd in SMALL_TEXT_TABS
-                elif cmd == 'act:zoom':
-                    PANEL_TAB[0] = False
-                if cmd in PANEL_TABS:
-                    # Studio's own panel is the tab (the app shows its window): the touch plugin stays on its 3D
-                    # view under it. (It has no copy of its own any more: before the panel's size was known, its old
-                    # Explorer showed for a moment, then Studio's.)
-                    cmd = 'tab:view'
-            else:
-                cmd = ''
-            global CAMERA_ZOOM
-            with CAMERA_ZOOM_LOCK:
-                zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
-            now = time.monotonic()
-            text_size = text_size_now(now)
-            body = (cmd + '\nzoom %.9f\ntextsize %d\ncommentcursor %d\n' % (zoom, text_size, comment_cursor())).encode()
+            body = plugin_state_body().encode()
         elif self.path == '/scriptedit':
             # The app editor's latest edit, once (long poll: answered when there is one, else after a second). With
             # the watch, the file is opened only once it was written. (The touch plugin doesn't ask while the
@@ -2220,12 +2429,7 @@ class ModeHandler(BaseHTTPRequestHandler):
             end = time.monotonic() + MODE_WAIT_MAX
             while True:
                 seen = MODE_CHANGED[0]
-                text = mode() + '\ntheme ' + theme() + '\n'
-                if EDIT_VIEW[0]:
-                    text += 'view %d %d\n' % EDIT_VIEW[0]
-                opts_json = addon_options_json()
-                if opts_json != '{}':
-                    text += 'addons ' + opts_json + '\n'
+                text = mode_state_text()
                 if text != have or time.monotonic() >= end:
                     break
                 with MODE_COND:
@@ -3696,6 +3900,9 @@ def mode_changed():
         MODE_CHANGED[0] += 1
         MODE_COND.notify_all()
     MAIN_WAKE.set()
+    WS_STATE_WAKE[0] = True
+    with CONTROLS.cv:
+        CONTROLS.cv.notify_all()
 COMMAND_SEEN = threading.Event()   # tab_commands saw a command that is not its own: the main loop answers now
 
 

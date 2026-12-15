@@ -3733,6 +3733,105 @@ function editLayout(prev)
 end
 if not PLAY_DM then task.spawn(function()
 	local http = game:GetService("HttpService")
+	-- Studio's HttpService request cost under Wine is several ms of CPU per call (a 60 Hz editor poll
+	-- spent ~40% of a core in HttpClient/handlers/wineserver). Stream the editor camera updates over
+	-- one persistent WebSocket instead (CreateWebStreamClient is Studio-plugin-only, 0.750+); the HTTP
+	-- long poll below remains as the fallback while connecting, after an error, or on older Studio.
+	local ws, wsOpen, wsSupported, wsRetryAt = nil, false, true, 0
+	local camMove, camDx, camDy, camZoom, camRedraw, camPending = nil, 0, 0, 0, false, false
+	local stream = { open = false, modeText = nil, modeDirty = false, pluginBody = nil, pluginDirty = false }
+	_G.__sdStream = stream
+	local function wsClose()
+		wsOpen = false
+		stream.open = false
+		if _G.__sdStream == stream then _G.__sdStream = nil end
+		if ws then
+			local client = ws
+			ws = nil
+			pcall(function() client:Close() end)
+		end
+	end
+	_G.__sdCloseStream = wsClose
+	local function wsMessage(msg)
+		local ok, data = pcall(function() return http:JSONDecode(msg) end)
+		if not ok or type(data) ~= "table" then return end
+		if data.t == "mode" then
+			stream.modeText = tostring(data.text or "")
+			stream.modeDirty = true
+			return
+		elseif data.t == "plugin" then
+			stream.pluginBody = tostring(data.body or "")
+			stream.pluginDirty = true
+			return
+		end
+		if type(data.move) == "table" then
+			camMove = data.move
+			camPending = true
+		end
+		local look = data.look
+		if type(look) == "table" then
+			local dx, dy = tonumber(look[1]) or 0, tonumber(look[2]) or 0
+			if dx ~= 0 or dy ~= 0 then
+				camDx += dx
+				camDy += dy
+				camPending = true
+			end
+		end
+		local z = tonumber(data.zoom) or 0
+		if z ~= 0 then
+			camZoom = math.clamp(camZoom + z, -4, 4)
+			camPending = true
+		end
+		if data.redraw then
+			camRedraw = true
+			camPending = true
+		end
+	end
+	local function takeEditor()
+		if not camPending then return nil end
+		local result = { move = camMove or { 0, 0 }, look = { camDx, camDy }, zoom = camZoom }
+		if camRedraw then result.redraw = true end
+		camPending, camDx, camDy, camZoom, camRedraw = false, 0, 0, 0, false
+		return result
+	end
+	local function tryStream()
+		if ws or not wsSupported or os.clock() < wsRetryAt then return end
+		wsRetryAt = os.clock() + 2
+		local ok, client = pcall(function()
+			return http:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket,
+				{ Url = "ws://127.0.0.1:8791/ws" })
+		end)
+		if not ok or not client then
+			wsSupported = false
+			return
+		end
+		ws = client
+		client.Opened:Connect(function()
+			if ws == client then
+				wsOpen = true
+				stream.open = true
+			end
+		end)
+		client.MessageReceived:Connect(function(msg)
+			if ws == client then wsMessage(msg) end
+		end)
+		client.Closed:Connect(function()
+			if ws == client then
+				ws, wsOpen = nil, false
+				stream.open = false
+				wsRetryAt = os.clock() + 1
+			end
+		end)
+		client.Error:Connect(function(_, err)
+			if ws == client then
+				ws, wsOpen = nil, false
+				stream.open = false
+				wsRetryAt = os.clock() + 2
+				pcall(function() client:Close() end)
+			end
+			warn("[StudioDroid] camera stream: " .. tostring(err))
+		end)
+	end
 	local sent, layout, scannedAt, posting, stale = nil, nil, 0, false, false
 	-- Scans in a row that found the same layout: a still screen is scanned every 2 s, not every second (each
 	-- scan walks all of the layout's descendants). Anything added or removed scans again at the next turn.
@@ -3824,6 +3923,7 @@ if not PLAY_DM then task.spawn(function()
 	end
 	local movingSig = nil
 	while alive do
+		tryStream()
 		-- Handles moving on screen (camera orbiting/flying or handles dragged): the grips once they settle
 		-- (gripsAfterSettle), not every 0.15 s; 1-2 s once still so holding a selection with Move/Scale/Rotate
 		-- stays quiet at idle.
@@ -3837,12 +3937,18 @@ if not PLAY_DM then task.spawn(function()
 			scan()
 		end
 		if layout and layout.camera then
-			local ok, result = pcall(function()
-				-- Long poll: answered at once when the app has input or the stick changes, every 0.25 s
-				-- while it is held, else after half a second (2 s when idle on SD_LOW_MEMORY=2).
-				local pollWait = (SD_LOW_MEM == 2 and not handlesUp and same >= 3) and "2" or "0.5"
-				return http:JSONDecode(http:GetAsync("http://127.0.0.1:8791/controls/editor?wait=" .. pollWait, true))
-			end)
+			local ok, result
+			if wsOpen then
+				ok, result = true, takeEditor()
+			else
+				ok, result = pcall(function()
+					-- Fallback long poll: answered at once when the app has input or the stick changes,
+					-- every 0.25 s while it is held, else after half a second (2 s when idle on
+					-- SD_LOW_MEMORY=2).
+					local pollWait = (SD_LOW_MEM == 2 and not handlesUp and same >= 3) and "2" or "0.5"
+					return http:JSONDecode(http:GetAsync("http://127.0.0.1:8791/controls/editor?wait=" .. pollWait, true))
+				end)
+			end
 			if ok and type(result) == "table" and not testing and RunService:IsEdit() then
 				local m, l, z = result.move, result.look, tonumber(result.zoom)
 				local movedCam = false
@@ -3879,8 +3985,13 @@ if not PLAY_DM then task.spawn(function()
 				releaseStick()   -- no answer: never keep flying on the last one
 			end
 			if not ok and layoutLost then layoutLost() end
-			-- The poll itself waits at the bridge; a fixed 1/30 s here only delayed the next answer.
-			task.wait(ok and 0 or 0.1)
+			-- With the stream, yield once per frame so pushes are applied as they arrive; the HTTP
+			-- fallback long poll waits at the bridge (a fixed 1/30 s here only delayed its answer).
+			if wsOpen then
+				task.wait(0)
+			else
+				task.wait(ok and 0 or 0.1)
+			end
 		else
 			if appStick.axis.Magnitude > 0 and not stickHeld then releaseStick() end
 			task.wait(0.5)
@@ -4277,6 +4388,11 @@ on(gui:GetPropertyChangedSignal("AbsoluteSize"), rescale)
 ---------------------------------------------------------------- mount / unmount
 function unmount()
 	alive = false
+	if _G.__sdCloseStream then
+		local close = _G.__sdCloseStream
+		_G.__sdCloseStream = nil
+		pcall(close)
+	end
 	for _, c in conns do c:Disconnect() end
 	table.clear(conns)
 	gui:Destroy()
@@ -5468,11 +5584,24 @@ elseif plugin then
 		local warned = false
 		local modeSeen: string? = nil
 		while alive do
-			-- The bridge holds the answer (a second at most) until it differs from the last one: a new area is
-			-- here at once, so the simulated phone is resized while Studio's window is, not a second after.
-			local ok, result = pcall(function()
-				return http:GetAsync("http://127.0.0.1:8791/mode" .. (modeSeen and "?" .. http:UrlEncode(modeSeen) or ""), true)
-			end)
+			local ok, result, streamClosed
+			local streamRef = _G.__sdStream
+			if streamRef and streamRef.open then
+				while alive and streamRef.open and not streamRef.modeDirty do task.wait(0.05) end
+				if not alive then break end
+				if streamRef.open then
+					streamRef.modeDirty = false
+					ok, result = true, streamRef.modeText
+				else
+					ok, result, streamClosed = false, "", true
+				end
+			else
+				-- The bridge holds the answer (a second at most) until it differs from the last one: a new area is
+				-- here at once, so the simulated phone is resized while Studio's window is, not a second after.
+				ok, result = pcall(function()
+					return http:GetAsync("http://127.0.0.1:8791/mode" .. (modeSeen and "?" .. http:UrlEncode(modeSeen) or ""), true)
+				end)
+			end
 			if not alive then break end
 			if ok then
 				modeSeen = result
@@ -5523,11 +5652,15 @@ elseif plugin then
 					enableEditorTouch()
 				end
 				warned = false
-			elseif not warned then
+			elseif not streamClosed and not warned then
 				warn("[StudioDroid] mode unavailable: " .. tostring(result))
 				warned = true
 			end
-			task.wait(ok and 0.05 or 1)
+			if streamClosed then
+				task.wait(0.1)
+			elseif not (streamRef and streamRef.open) then
+				task.wait(ok and 0.05 or 1)
+			end
 		end
 	end)
 	-- The plugin owns the editor chrome in both desktop and mobile mode. The app still accepts commands for
@@ -5658,13 +5791,27 @@ elseif plugin then
 		-- ask, and the one after a failure, is answered at once.
 		local have = nil
 		while alive do
-			local url = "http://127.0.0.1:8791/plugincmd" .. (have and "?wait=5&have=" .. have or "")
-			local ok, body = pcall(function() return http:GetAsync(url, true) end)
+			local ok, body, streamClosed
+			local streamRef = _G.__sdStream
+			if streamRef and streamRef.open then
+				while alive and streamRef.open and not streamRef.pluginDirty do task.wait(0.05) end
+				if not alive then break end
+				if streamRef.open then
+					streamRef.pluginDirty = false
+					ok, body = true, streamRef.pluginBody
+				else
+					ok, body, streamClosed = false, "", true
+				end
+			else
+				local url = "http://127.0.0.1:8791/plugincmd" .. (have and "?wait=5&have=" .. have or "")
+				ok, body = pcall(function() return http:GetAsync(url, true) end)
+			end
+			if not alive then break end
 			if ok then
 				have = (body:match("\ntextsize (%d)") or "0") .. "," .. (body:match("\ncommentcursor (%d)") or "0")
 			else
 				have = nil
-				if layoutLost then layoutLost() end
+				if not streamClosed and layoutLost then layoutLost() end
 			end
 			local cmd = ok and (string.match(body, "^[^\r\n]*") or "") or ""
 			local zoomInput = ok and tonumber(body:match("\nzoom ([^\r\n]+)")) or nil
@@ -5788,8 +5935,12 @@ elseif plugin then
 					warn("[StudioDroid] command failed (" .. cmd .. "): " .. tostring(problem))
 				end
 			end
-			-- (The wait is fill.py's now; a short pause only after a failure.)
-			task.wait(ok and 0 or 0.5)
+			if streamClosed then
+				task.wait(0.1)
+			elseif not (streamRef and streamRef.open) then
+				-- (The HTTP long poll waits at fill.py; a short pause only after a failure.)
+				task.wait(ok and 0 or 0.5)
+			end
 		end
 	end)
 	-- A script open in Studio's editor: the app shows the editor instead of the 3D view (fill.py follows
