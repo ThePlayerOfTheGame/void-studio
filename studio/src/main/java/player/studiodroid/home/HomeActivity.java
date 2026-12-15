@@ -2,6 +2,7 @@ package player.studiodroid.home;
 
 import player.studiodroid.R;
 import player.studiodroid.overlay.MobileOverlay;
+import player.studiodroid.places.FilePickerActivity;
 import player.studiodroid.places.PlacesActivity;
 import player.studiodroid.runtime.Runtime;
 import player.studiodroid.runtime.RuntimeService;
@@ -1024,6 +1025,64 @@ public class HomeActivity extends Activity {
                 .show();
     }
 
+    private boolean exportingLogs;
+    private TextView exportButton;
+
+    private void exportLogs() {
+        if (exportingLogs) return;
+        if (!RuntimeService.ready(this)) {
+            android.widget.Toast.makeText(this, "Finish setup before exporting logs.",
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        exportingLogs = true;
+        updateExportButton();
+        new Thread(() -> {
+            String report = null;
+            try {
+                RuntimeService.installAssets(getApplicationContext(), Runtime.rootfs(this));
+                Process process = Runtime.script(this, false, "debug-void-studio.sh").start();
+                try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(process.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+                    String marker = "[void-studio] export: ";
+                    String path = null;
+                    for (String line; (line = reader.readLine()) != null; )
+                        if (line.startsWith(marker)) path = line.substring(marker.length()).trim();
+                    if (process.waitFor() == 0 && FilePickerActivity.checkedExport(this, path, true) != null)
+                        report = path;
+                } finally {
+                    process.destroy();
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (java.io.IOException | RuntimeException error) {
+                android.util.Log.w("StudioDroid", "Could not generate diagnostic report", error);
+            }
+            String file = report;
+            handler.post(() -> {
+                exportingLogs = false;
+                if (isFinishing() || isDestroyed()) return;
+                updateExportButton();
+                if (settingsDialog == null || !settingsDialog.isShowing()) return;
+                if (file == null) {
+                    android.widget.Toast.makeText(this, "Could not export logs. Try again from the Terminal.",
+                            android.widget.Toast.LENGTH_LONG).show();
+                    return;
+                }
+                startActivity(new Intent(this, FilePickerActivity.class)
+                        .putExtra(FilePickerActivity.EXTRA_ACTION, "export")
+                        .putExtra(FilePickerActivity.EXTRA_FILE, file)
+                        .putExtra(FilePickerActivity.EXTRA_RETURN_ONLY, true));
+            });
+        }, "debug-report").start();
+    }
+
+    private void updateExportButton() {
+        if (exportButton == null) return;
+        exportButton.setEnabled(!exportingLogs);
+        exportButton.setText(exportingLogs ? "Preparing logs…" : "Export logs");
+    }
+
     private void showAppSettingsDialog() {
         if (settingsDialog != null && settingsDialog.isShowing()) {
             refreshSettingsDialog();
@@ -1125,6 +1184,12 @@ public class HomeActivity extends Activity {
                 getSharedPreferences("runtime", MODE_PRIVATE).getBoolean("legacyDrawing", false),
                 this::setCompatibilityDisplay));
 
+        exportButton = button("Export logs", 1, v -> exportLogs());
+        updateExportButton();
+        content.addView(exportButton, new LinearLayout.LayoutParams(-1, dp(48)));
+        TextView review = text("Save a diagnostic report as a text file. Review it before sharing.", 13, DIM, false);
+        review.setPadding(0, dp(6), 0, 0);
+        content.addView(review);
         scroll.addView(content);
         card.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         AlertDialog dialog = new AlertDialog.Builder(this)
@@ -1133,6 +1198,7 @@ public class HomeActivity extends Activity {
         closeX.setOnClickListener(v -> dialog.dismiss());
         dialog.setOnDismissListener(d -> {
             settingsDialog = null;
+            exportButton = null;
             settingsUpdateStatus = null;
             settingsUpdateAction = null;
         });

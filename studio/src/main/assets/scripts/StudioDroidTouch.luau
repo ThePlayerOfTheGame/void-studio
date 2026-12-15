@@ -1266,8 +1266,11 @@ function play(area)
 	configuringEditorTouch = false
 	task.defer(enableEditorTouch)
 	local ok, err = pcall(function() (game:GetService("StudioTestService") :: any):ExecutePlayModeAsync({}) end)
+	-- Record the return separately: simulator teardown can stall before playend.
+	signal(ok and "playreturned" or "playfailed")
 	if simulated then
-		pcall(function() sim:StopSimulationAsync() end)
+		local stopped = pcall(function() sim:StopSimulationAsync() end)
+		if not stopped then signal("playsimstopfailed") end
 		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
 		pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
 	end
@@ -1278,6 +1281,7 @@ function play(area)
 	editorTouchAttempted, editorDeviceName = false, nil
 	enableEditorTouch()
 	rescale()
+	signal(RunService:IsEdit() and "playeditready" or "playeditmissing")
 	if not ok then say(tostring(err)) end
 end
 onTap(playBtn, function() task.spawn(play) end)
@@ -3739,7 +3743,7 @@ if not PLAY_DM then task.spawn(function()
 	-- long poll below remains as the fallback while connecting, after an error, or on older Studio.
 	local ws, wsOpen, wsSupported, wsRetryAt = nil, false, true, 0
 	local camMove, camDx, camDy, camZoom, camRedraw, camPending = nil, 0, 0, 0, false, false
-	local stream = { open = false, modeText = nil, modeDirty = false, pluginBody = nil, pluginDirty = false }
+	local stream = { open = false, modeText = nil, modeDirty = false, pluginQueue = {} }
 	_G.__sdStream = stream
 	local function wsClose()
 		wsOpen = false
@@ -3760,8 +3764,8 @@ if not PLAY_DM then task.spawn(function()
 			stream.modeDirty = true
 			return
 		elseif data.t == "plugin" then
-			stream.pluginBody = tostring(data.body or "")
-			stream.pluginDirty = true
+			-- More than one tap can arrive before the consumer resumes.
+			table.insert(stream.pluginQueue, tostring(data.body or ""))
 			return
 		end
 		if type(data.move) == "table" then
@@ -5793,12 +5797,11 @@ elseif plugin then
 		while alive do
 			local ok, body, streamClosed
 			local streamRef = _G.__sdStream
-			if streamRef and streamRef.open then
-				while alive and streamRef.open and not streamRef.pluginDirty do task.wait(0.05) end
+			if streamRef and (streamRef.open or #streamRef.pluginQueue > 0) then
+				while alive and streamRef.open and #streamRef.pluginQueue == 0 do task.wait(0.05) end
 				if not alive then break end
-				if streamRef.open then
-					streamRef.pluginDirty = false
-					ok, body = true, streamRef.pluginBody
+				if #streamRef.pluginQueue > 0 then
+					ok, body = true, table.remove(streamRef.pluginQueue, 1)
 				else
 					ok, body, streamClosed = false, "", true
 				end

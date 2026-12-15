@@ -168,6 +168,7 @@ public class FilePickerActivity extends Activity {
 
     private static String mimeType(String name) {
         String n = name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".txt")) return "text/plain";
         if (n.endsWith(".zip")) return "application/zip";
         if (n.endsWith(".glb")) return "model/gltf-binary";
         if (n.endsWith(".gltf")) return "model/gltf+json";

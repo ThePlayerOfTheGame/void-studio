@@ -114,14 +114,17 @@ Run the tests with `python3 -m unittest discover -s tests`.
 
 ## Debugging and performance reports
 
-If you hit a bug, crash, or slow performance (especially on Mali or PowerVR devices), generate a diagnostic report with Python 3. **Review the file before attaching it to an issue.** Automatic redaction can miss personal information in logs.
+On the Void Studio home screen, open **Settings → Troubleshooting → Export logs**. Once the report is ready, choose a folder such as **Downloads** in Android’s Save dialog and tap **Save**. This runs the same diagnostic command as the built-in Terminal. It requires the installed Void runtime and saves a text file locally.
 
-- **On the phone (no computer needed):** open Void Studio's built-in **Terminal** from the home screen and run:
+If Studio gets stuck after you tap **Stop**, wait about 15 seconds for the follow-up checks, then export from Home before restarting Studio if possible. The **Play / Stop timeline** shows how far the transition got, including the input mode, visible overlays and viewport changes. It also includes recent five-second frame counts if Android still has them. Include what you tapped and what stayed on screen. A screenshot or short recording helps show what the logs cannot.
+
+**Review the file before sharing it.** The report includes device and graphics details, performance data and recent log excerpts. Automatic redaction can miss personal information, script names and error messages.
+
+- **From the built-in Terminal**, run the following command to open the same Save dialog. Add `--print` to display the report in the Terminal too.
   ```sh
   ./debug-void-studio.sh
   ```
-  This generates a redacted `void-studio-debug-<timestamp>.txt` report (hardware, CPU/RAM/storage, translator, Vulkan/lavapipe, Wine prefix, and Studio logs) and opens Android's **Save** dialog so you can save it straight to your phone's **Downloads** folder. Pass `--print` to also print it in the Terminal.
-- **From a computer over ADB:** with Python 3 and platform-tools installed, run `./debug-void-studio.sh` from the repository root with your device connected to save `void-studio-debug-<timestamp>.txt` locally (device properties, memory/storage, and filtered `logcat`).
+- **From a computer over ADB**, with Python 3 and platform-tools installed, run `./debug-void-studio.sh` from the repository root with your device connected to save `void-studio-debug-<timestamp>.txt` locally (device properties, memory/storage, and filtered `logcat`).
 
 ## Documentation
 

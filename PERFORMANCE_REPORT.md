@@ -223,19 +223,23 @@ Interpretation:
 
 ## Remaining opportunities
 
-1. **Native Vulkan path**: test `FFlagDebugGraphicsPreferVulkan=true` + `FFlagDebugGraphicsDisableDirect3D11=true`
-   at 40%/100% on this Adreno/Turnip device (already used on software-Vulkan/low-memory tiers; not A/B tested
-   here). Bypassing DXVK could reduce Main/DXVK thread work and help the 40-100% scene-bound cases.
-2. **FEX tuning**: `FEX_MULTIBLOCK`, `FEX_DYNAMICL1CACHE`, TSO/host-feature options, disk-cache settings; one
-   restart each to measure. Main thread still executes 70%+ of cycles in FEX JIT code.
-3. **Wine/PRoot sync and syscall overhead**: wineserver (~16% corrected at 10%) and PRoot (~23% corrected)
-   remain large; investigate syscall counts, path/mmap caching, Wine topology/scheduling, and whether some
-   helpers can avoid PRoot. Big cores are only CPU6-7 for the app.
+1. **Native Vulkan path (tested, no gain)**: adding `FFlagDebugGraphicsPreferVulkan=true` +
+   `FFlagDebugGraphicsDisableDirect3D11=true` switched Studio to its own Vulkan renderer on Turnip/Adreno 630
+   (`Using graphics mode 6-Vulkan`, no `dxvk-*` threads, no crashes) and cut total app CPU use by about 9%, but the
+   frame rate did not improve. At 40% it tied DXVK (slow swipe 51.9 vs 51.1 FPS, 60 Hz drag 52.1 vs 52.4) and at
+   100% it was slower on the slow swipe (37.9 vs 41.9 FPS) with only a marginal drag gain (46.7 vs 45.6). At 100%
+   the GPU usually ran at 342 MHz with DXVK and 257 MHz with Vulkan during slow swipes. DXVK remains the default.
+2. **FEX tuning (tested, no gain retained)**. Multiblock is active. The block-size, lookup-cache and
+   fixed-clock tests below found no reliable FPS gain, and an upstream FEX-2612.1 build did not separate
+   from FEX-2610 on the same drag. Time spent running translated Studio code includes the application's
+   own work.
+3. **Wine and PRoot scheduling**. The POCO uses Wine server synchronization. The experiments below
+   measure time spent waiting and waking threads and test a faster CPU set for the PRoot tracer.
 4. **WebSocket receive cost**: Studio receives 60 Hz WebSocket messages during a drag; `HttpClient` still
    spends ~6.7% avg (10% during active sampling) receiving them. A lower message rate with interpolation or
    binary/simple payloads could shave a few more percent, balanced against camera latency.
 5. **Scene-bound 40-100%**: GPU/raster and Main/worker costs dominate there; profile Workerdraw/render passes
-   and test Fast Flags (MSAA, lighting/shadows) or Vulkan backend.
+   and test Fast Flags (MSAA, lighting/shadows); the Vulkan backend was tested (item 1) and did not help.
 6. **Audio pipeline**: PulseAudio + parec + Studio audio thread ~10-15% CPU for silence; consider idle
    suspend without breaking sound in Play.
 7. **Idle behaviour**: Studio renders ~50-60 fps while active but idles slowly (20 s backoff); measure/consider
@@ -264,3 +268,200 @@ Temporary test setup was restored after validation: app force-stopped; `runtime.
 knob `.studio-droid-frame-relock` removed; `BenchSpin.lua`, `TestWSProbe.lua` and Bench copies/command files
 removed; the only device-side files left are the installed test APK (same version/signing, data preserved) and
 the backup directory under `/data/local/tmp/backup/`.
+
+## Follow-up on the 40% camera regression
+
+On the POCO F1, the portrait Baseplate viewport stayed at 432 × 644 throughout each sample.
+The slow gesture alternated `input swipe 600 1100 770 1100 2350` and its reverse. The second
+gesture used a 60 Hz touch injector between x=250 and 800 at y=1000. These gestures differ
+in speed and injection method. Compare builds within a gesture. Each sample covers about
+18 seconds of SurfaceFlinger presentation timestamps after two seconds of movement.
+The percentage counts intervals longer than 25 ms.
+
+| Build | Slow swipe FPS | Slow frames | 60 Hz drag FPS |
+|---|---:|---:|---:|
+| Published 0.0.8 | 52.7–52.9 | 12.8–12.9% | 53.0 |
+| 6017d6e | 44.1–44.2 | 32.8–33.0% | — |
+| Stream fixes alone | 43.3–44.1 | 33.2–34.7% | 52.8 |
+| Stream fixes and frame-paced camera | 50.5 | 16.5% | 53.8 |
+
+The Android worker could send multiple camera requests between display frames. Accumulating
+look and zoom deltas until the next frame reduced Python CPU on the slow swipe from about
+29% to 11% of one core. The initial paced build also measured 50.9 FPS before the final
+finger-lift fix. Reverting the graphics synchronization path alone (42.9 FPS) or restoring
+the old HTTP touch scripts alone (43.1 FPS) did not recover the baseline. Input timing
+accounts for much of the gap. The remaining ~2 FPS varied between sessions.
+
+The stream now refreshes a held stick before the plugin timeout and queues repeated commands.
+The camera worker allows one request in flight. A normal lift preserves pending motion,
+and cancellation clears it. Stick and button updates take their own path.
+
+### Repeat comparison at 40%
+
+Each run used a fresh Baseplate and the same slow swipe. Studio extracted its own scripts.
+After launch, the tester checked the installed APK and matched the deployed fill.py,
+StudioDroidTouch.luau and explorer_search.luau against that APK.
+
+| Run | Build | Battery temperature | FPS | Intervals over 25 ms |
+|---|---|---:|---:|---:|
+| A | Published 0.0.8 | 41.0 °C | 52.36 | 12.8% |
+| B | Patched | 43.8 °C | 50.55 | 16.5% |
+| C | Patched | 41.8 °C | 52.32 | 14.0% |
+| D | Published 0.0.8 | 40.8 °C | 52.47 | 13.4% |
+
+Near 41 °C, the patched run fell within 0.15 FPS of both published runs. The warmer
+patched run had more long frames. Heat may contribute, but only one patched run was
+sampled at each temperature and CPU/GPU temperatures were unavailable for this comparison.
+The earlier 41.84 FPS result after manually copying scripts did not repeat.
+
+### Native Vulkan instead of DXVK at 40% and 100%
+
+The next untested lever was Studio's own Vulkan renderer. Studio was already shipping the
+two flags on its software-Vulkan and low-memory tiers, so the change was config only:
+`FFlagDebugGraphicsPreferVulkan` and `FFlagDebugGraphicsDisableDirect3D11` added to the
+user Fast Flags. The original flags file was backed up and restored afterwards.
+
+The switch worked. The Studio log changed from `Using graphics mode 2-Direct3D11` with
+`dxvk-submit`, `dxvk-cs` and `dxvk-queue` threads to `Using graphics mode 6-Vulkan` with
+`Vulkan Device: Turnip Adreno (TM) 630` and no `dxvk-*` threads, with no device loss or
+render errors. Total app CPU use fell from about 3.00–3.10 cores to 2.73–2.83 cores,
+a saving of roughly 0.27 core or 9% of the baseline.
+
+| Scale and gesture | DXVK | Native Vulkan | Difference |
+|---|---:|---:|---:|
+| 40% slow swipe | 51.06 | 51.86 | +0.80 |
+| 40% 60 Hz drag | 52.42 | 52.12 | -0.30 |
+| 100% slow swipe | 41.91 | 37.89 | -4.02 |
+| 100% 60 Hz drag | 45.55 | 46.69 | +1.14 |
+
+Each row averages two runs taken at matched starting temperature, alternating the backend
+order. Slow-swipe samples vary by 1-2 FPS between runs, so the 40% rows and the 100% drag
+row are ties. The 100% slow-swipe loss repeated in both pairs (-4.39 and -3.64 FPS) and is
+larger than that spread. At 100% the DXVK runs mostly held a 342 MHz GPU clock while the
+Vulkan runs stayed at 257 MHz, which fits the loss, but the clock was sampled rather than
+forced. The backend was not adopted, so the app keeps DXVK.
+
+### FEX block size and lookup caches on the POCO F1
+
+The original FEX disk cache header and the file open in Studio both recorded
+`Multiblock=true` and `MaxInst=5000`. Soda's packaged Config.json lists 500.
+Setting `FEX_MAXINST=500` created a separate cache with 500 in its header.
+The tests preserved TSO, host feature detection, DXVK and user Fast Flags.
+
+Nine fresh Baseplate launches used the patched APK. Each measurement used 18 seconds
+of SurfaceFlinger presentation times after warmup. At 40%, the first 60 Hz drag
+screen measured 50.57 FPS on default settings, 50.34 with explicit 5000, 51.95 with
+500, 51.44 with L2 enabled and 50.28 with a fixed L1. Enabling L2 added 29.8 MiB
+of resident lookup memory. Fixed L1 used 32.4 MiB compared with 4.1 MiB by default.
+
+The remaining four launches compared warm caches. Each cell lists the default
+first and 500 second. Slow frames took over 25 ms.
+
+| Scale and gesture | FPS | Slow frames | 1% low FPS | Mean battery °C |
+|---|---:|---:|---:|---:|
+| 40% drag | 50.63 / 51.13 | 15.4% / 13.7% | 15.39 / 15.39 | 42.2 / 41.1 |
+| 40% slow swipe | 50.01 / 51.56 | 17.4% / 13.9% | 18.57 / 17.37 | 42.4 / 41.3 |
+| 100% drag | 44.90 / 43.81 | 29.2% / 30.8% | 15.96 / 13.30 | 43.4 / 44.3 |
+| 100% slow swipe | 44.65 / 43.79 | 30.3% / 32.7% | 17.10 / 16.51 | 43.9 / 44.7 |
+
+At 40% (432 × 644), 500 ran first. At 100% (1072 × 1598), the default ran first.
+The cooler run won every pair. One pair per gesture and scale cannot separate
+temperature, run order and block size. The initial drop in JIT memory with 500
+also disappeared on repeat. No FEX changes were retained.
+
+### Wine and PRoot scheduling on the POCO F1
+
+The kernel probe selected server synchronization. The Studio process had WINEESYNC,
+WINEFSYNC and WINENTSYNC all set to 0. A nine-second simpleperf profile during a 60 Hz
+Baseplate camera drag sampled only the main PRoot tracer and wineserver. Of 2,176 samples
+weighted by cycles, kernel symbols accounted for 74% of the two processes' combined work.
+The largest entries were try_to_wake_up (14.3%), __wake_up_sync_key (11.7%) and
+wait_consider_task (11.1%). These percentages do not describe total app CPU usage.
+
+The first 40% session allowed CPUs 0–3 and 6–7. The table averages 18-second SurfaceFlinger
+windows using the same 60 Hz drag. The order was default, Wine, PRoot, both, both on little
+cores, default, then the reverse sequence. The separate audio tracer stayed unchanged.
+
+| CPU placement | Runs | FPS | Intervals over 25 ms | PRoot CPU (% of one core) |
+|---|---:|---:|---:|---:|
+| Default | 3 | 51.59 | 14.0% | 25.6 |
+| wineserver on fast cores | 2 | 52.73 | 12.6% | 22.2 |
+| PRoot on fast cores | 2 | 53.21 | 10.6% | 15.5 |
+| Both on fast cores | 2 | 51.67 | 14.3% | 14.8 |
+| Both on little cores | 2 | 51.70 | 13.9% | 26.3 |
+
+With only the tracer on fast cores, its mean time waiting in the run queue fell from
+2.47 to 1.57 seconds per ~21-second gesture (Linux schedstat). A separate priority check
+at nice −4 on both, wineserver alone or PRoot alone gave 51.39, 51.81 and 51.72 FPS
+respectively, versus 50.95 in the trailing default sample. Priority remains unchanged.
+
+In the repeat sessions Android allowed CPUs 0–7. The experimental setting used 4–7 for
+the tracer. Each row averages three 18-second samples per setting within the same session,
+using the same camera drag. The 100% session ran first, starting at the default. The 40%
+session started with the experimental setting. The first column of each pair is the default.
+
+| Scale | FPS | Intervals over 25 ms | 1% low FPS | Battery °C |
+|---|---:|---:|---:|---:|
+| 40% | 52.90 / 52.18 | 11.9% / 13.8% | 20.01 / 21.57 | 45.7 / 45.7 |
+| 100% | 48.28 / 49.25 | 22.6% / 20.1% | 19.71 / 19.95 | 45.2 / 45.3 |
+
+The initial gain at 40% reversed on repeat. The 100% difference is small compared with the
+spread within each group. Lower tracer CPU time on fast cores does not establish a battery
+saving. Keep normal scheduling by default.
+
+For a local experiment, run `echo 1 > /root/.studio-droid-proot-fast` in the built-in
+Terminal and restart Studio. Remove it with `rm -f /root/.studio-droid-proot-fast` and
+restart to revert. At launch the window helper checks its own tracer's name and UID.
+It requires at least two permitted cores with maximum frequencies at least 25% above
+the slowest permitted core. Unsupported or inaccessible CPU information leaves scheduling
+unchanged. Look for `PRoot tracer CPUs` in the window helper log to verify activation.
+
+### Fixed-clock FEX follow-up and upstream FEX-2612.1
+
+The earlier FEX tuning runs used one fresh session per setting and let the CPU governor vary
+between starts. A follow-up locked the little cluster to 1.5168 GHz and the big cluster to
+2.0928 GHz (`userspace`; `schedutil` restored after each run), kept the GPU at its 257 MHz
+40% clock, and measured two 18 s real 60 Hz touch-drag windows per session after a 12 s
+warm-up. The viewport was 432 × 644 and battery temperatures were 40.7–41.8 °C. The order was
+FEX-2610 default, L2 enabled, L2 enabled, FEX-2610 default.
+
+| FEX configuration | Sessions / windows | FPS mean (range) | Jank | Studio CPU (% of one core) |
+|---|---:|---:|---:|---:|
+| FEX-2610 default | 2 / 4 | 51.25 (50.89–51.49) | 14.1% | 213.7% |
+| FEX-2610 `FEX_DISABLEL2CACHE=0` | 2 / 4 | 51.73 (51.07–52.45) | 13.4% | 215.7% |
+| FEX-2612.1 default | 2 / 4 | 51.38 (50.74–51.86) | 14.0% | 212.2% |
+
+Enabling L2 added 30–32 MB of resident lookup memory but did not lower CPU use. Its 0.48 FPS
+mean difference is smaller than the 1.38 FPS spread within the L2 group, and the two L2
+sessions disagreed (one near 51.2 FPS, the other near 52.3 FPS). Other single fixed-clock screens also stayed
+inside the default range: `FEX_MAXINST=5000` measured 52.02 FPS and 211.4% Studio CPU,
+`FEX_PROFILESTATS=0` measured 51.50 FPS and 213.1%, and
+`FEX_DYNAMICL1CACHEINCREASECOUNTHEURISTIC=10` with `...DECREASECOUNTHEURISTIC=0` measured
+52.02 FPS and 216.8%. The dynamic-L1 heuristic never grew the 8K-entry minimum (L1 mapping
+RSS stayed at about 4.4 MB across the process). These are single 18 s windows and are not
+claims of a win.
+
+The same follow-up built upstream **FEX-2612.1** from tag `FEX-2612.1` using the documented
+llvm-mingw 20261006 toolchain (clang 23.1.3, Release, `ENABLE_LTO=False`, generic/no CPU
+tuning), matching `.github/workflows/wine_build`. `Source/Windows/UnixLib` was cross-compiled
+for AArch64 with Arm GNU Toolchain 13.3.1. Upstream 2611/2612 include several code-generation
+changes over the bundled FEX-2610: a syscall-return L1 fast path, inline 128-bit division,
+SHA1/SHA256 peepholes, SHUFPS lowering, `preserve_all` enabled on MinGW, a Wine CPU-count
+fix and the cache-maintenance-op correction. The new ARM64EC/WOW64 DLLs and UnixLib `.so`
+files were installed temporarily across all ten on-device FEX copies, with the original
+files and the 547 MB FEX-2610 disk cache backed up first. FEX-2612.1 bumped the disk-cache
+format from 30 to 52, so it started from a fresh cache (314 MB after three launches).
+
+FEX-2612.1 loaded cleanly (no crashpad/logcat fatal events, same 432 × 644 viewport, same
+FEX environment). A cold-cache launch took 114.7 s; two warm launches took 94.7 s and
+104.8 s, comparable to FEX-2610's 97.7–104.8 s warm launches with the same locked clocks.
+The steady 40% touch-drag result is the table above: +0.13 FPS mean and −0.7% Studio CPU
+relative to FEX-2610, well within session spread. The new `FEXMem_ThreadState` mapping was
+smaller (~0.5 MB versus ~0.8 MB), but `FEXMemJIT` RSS was unchanged (~195 MB). None of the
+workloads exercised here (Baseplate camera drag) showed a measurable FPS gain, and upgrading
+would force a disk-cache rebuild, so FEX-2610 remains bundled.
+
+All ten FEX binaries, the original 547 MB disk cache, `env.sh` and `runtime.xml` were restored
+and hash-verified after the follow-up; temporary places and device harness files were removed.
+Raw sessions, logs and the built artifacts are in `/tmp/opencode/fex-followup/` (evidence
+under `evidence/`, artifacts under `fex2612/`).

@@ -428,11 +428,23 @@ collect_performance_adb() {
     adb shell "dumpsys thermalservice 2>/dev/null | grep -E 'Thermal Status:|Current temperatures' | head -n 3; printf 'low_power=%s\n' \"\$(settings get global low_power 2>/dev/null)\"" 2>/dev/null | tr -d '\r' | sed 's/^/  /' || true
 }
 
+# The display server already logs these five-second windows. Restrict the
+# output to frame counts, including when adb has access to other apps' logs.
+renderer_windows() {
+    awk '$2 ~ /^[0-9]+$/ && $5 == "LorieNative:" && $6 ~ /^[0-9]+$/ &&
+         $7 == "frames" && $8 == "in" && $9 == "5.0" && $10 == "seconds" &&
+         $12 ~ /^[0-9]+[.][0-9]+$/ && $1 ~ /^[0-9]+[.][0-9]+$/ {
+             printf "%.0f renderer frames=%s fps=%s window=5s\n", $1 * 1000, $6, $12
+         }' | tail -n 36
+}
+
 run_in_rootfs() {
     # Source env.sh if not already sourced so SD_* and Vulkan vars are populated.
-    if [ -z "${SD_ARCH:-}" ] && [ -f /opt/studio-droid/scripts/env.sh ]; then
+    if [ -z "${WINEPREFIX:-}" ] && [ -f /opt/studio-droid/scripts/env.sh ]; then
+        set +u
         # shellcheck disable=SC1091
         . /opt/studio-droid/scripts/env.sh >/dev/null 2>&1 || true
+        set -u
     fi
 
     if [ "$PERF_ONLY" = 1 ]; then
@@ -526,7 +538,7 @@ run_in_rootfs() {
                 echo "$f: absent"
             fi
         done
-        for f in /root/.studio-droid-{frame-cap,compiler-threads,malloc-arena,tearfree,winesync,draw-on-demand,post-swap-clear,idle-backoff,frame-relock}; do
+        for f in /root/.studio-droid-{frame-cap,compiler-threads,malloc-arena,tearfree,winesync,draw-on-demand,post-swap-clear,idle-backoff,frame-relock,proot-fast}; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             value=$(head -n 1 "$f" 2>/dev/null)
             if [[ $value =~ ^(-?[0-9]{1,4}|none|fsync|ntsync)$ ]]; then
@@ -572,6 +584,23 @@ run_in_rootfs() {
             echo "(no /tmp/studio-droid-lvpsync.log)"
         fi
 
+        section "PLAY / STOP TIMELINE (Unix milliseconds)"
+        # Keep the most recent events from each side even when the helper log is noisy.
+        {
+            # Android restricts this to the app's own UID. Empty windows may be absent.
+            if [ -x /system/bin/logcat ]; then
+                timeout 3 env -i /system/bin/logcat -d -v epoch -s LorieNative:I | renderer_windows
+            fi
+            for trace in /tmp/void-play.previous /tmp/void-play.log; do
+                [ -f "$trace" ] && tail -n 80 "$trace" | grep -E '^[0-9]{13} android '
+            done
+            for trace in /tmp/void-play-bridge.log.previous /tmp/void-play-bridge.log; do
+                [ -f "$trace" ] && tail -n 100 "$trace" | grep -E '^[0-9]{13} bridge '
+            done
+        } 2>/dev/null | sort -sn | tail -n 180
+        section "LATEST VIEWPORT (last published, may be stale)"
+        grep -E '^(screen|crop|behind|ui|play|testing|loading|script|reopening) ([0-9 -]+( dialog)?|off|dialog)$' /tmp/studio-droid-crop || true
+
         section "WINDOW HELPER LOG (fill.py)"
         if [ -f /tmp/studio-droid-fill.log ]; then
             tail -n 50 /tmp/studio-droid-fill.log 2>/dev/null
@@ -584,6 +613,8 @@ run_in_rootfs() {
         if [ -n "$newest" ] && [ -f "$newest" ]; then
             echo "log file: $(basename "$newest") ($(wc -c < "$newest" 2>/dev/null || echo '?') bytes)"
             grep -iE 'FLog::Graphics|Vulkan|D3D|llvmpipe|Mesa|swapchain|Hang|Crash|StudioDroidTouch|Minimum|compatible' "$newest" 2>/dev/null | tail -n 60
+            section "PLAY TEST / SCRIPT ERRORS"
+            grep -iE 'StudioTestService|PlaySolo|PlayMode|simulationReset|is not a valid member|Stack (Begin|End)|Script .*Line [0-9]+|Assistant plugin version changed|\[StudioDroid\] play' "$newest" | tail -n 60
             section "STUDIO LOG TAIL (LAST 40 LINES)"
             tail -n 40 "$newest" 2>/dev/null
         else
@@ -690,6 +721,12 @@ for dev in devs[:4]:
         section "XLORIE / RENDERER PROBE"
         adb logcat -d -v time -s gles-renderer:V Xlorie:V LorieNative:W 2>/dev/null | tr -d '\r' | \
             grep -E 'Xlorie: probing|Initialized EGL|AHardwareBuffer|legacy drawing|relock|offloaded|GPU fence|broken pixels|not coherent' | tail -n 30 || true
+
+        section "RENDERER (Unix milliseconds)"
+        adb logcat -d -v epoch -s LorieNative:I 2>/dev/null | renderer_windows
+
+        section "PLAY / STOP (Android overlay)"
+        adb logcat -d -v time -s StudioDroid:I 2>/dev/null | grep -F 'PlayTrace ' | tail -n 80 || true
 
         section "LOGCAT (VOID STUDIO / DISPLAY / CRASHES)"
         adb logcat -d -v time -t 250 -s StudioDroid:V gles-renderer:V Xlorie:V LorieNative:W AndroidRuntime:E libc:F 2>/dev/null | tr -d '\r'

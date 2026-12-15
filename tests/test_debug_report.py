@@ -38,6 +38,18 @@ echo "safe diagnostic"''')
         return subprocess.run(['bash', '-c', source, 'report', '--print', self.out],
                               env=self.env, capture_output=True, text=True, timeout=10)
 
+    def test_renderer_windows_keep_only_timing_and_frame_counts(self):
+        self.mock('adb', """case "$*" in
+  *"epoch"*) echo '  1797372775.803 18190 18272 I LorieNative: 31 frames in 5.0 seconds = 6.2 FPS, private'
+              echo '  1797372776.125 18190 18272 I Other: 42 frames in 5.0 seconds = 8.4 FPS';;
+esac""")
+        result = self.report()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.out.read_text()
+        self.assertIn('1797372775803 renderer frames=31 fps=6.2 window=5s', text)
+        self.assertNotIn('renderer frames=42', text)
+        self.assertNotIn('private', text)
+
     def test_adb_all_sections_and_print_are_redacted(self):
         self.assertEqual(SCRIPT.read_bytes(), (ROOT / 'studio/src/main/assets/scripts' / SCRIPT.name).read_bytes())
         result = self.report()
@@ -60,6 +72,29 @@ echo "safe diagnostic"''')
         self.assertIn('[void-studio] export: ' + str(exported), result.stdout)
         self.assertEqual(exported.read_bytes(), self.out.read_bytes())
         self.assertNotIn('private', exported.read_text())
+
+    def test_play_stop_timeline_orders_sources_and_excludes_private_fields(self):
+        (self.base / 'void-play.log').write_text(
+            '1800000000001 android stop-sent toolbarTest=true\n'
+            '1800000000005 android stop+5000ms cover=true\n')
+        (self.base / 'void-play-bridge.log').write_text(
+            '1800000000002 bridge stop-action ok\n1800000000003 bridge plugin-playend\n'
+            '1800000000004 bridge token=private\n')
+        (self.base / 'studio-droid-crop').write_text(
+            'screen 1000 700\ncrop 10 20 400 350\ncaption private\ntabs private\ntesting 0\n')
+        logs = self.base / 'prefix/drive_c/users/user/AppData/Local/Roblox/logs'
+        logs.mkdir(parents=True)
+        (logs / 'x_Studio_1_last.log').write_text(
+            'RightHand is not a valid member\nStack Begin\n' + 'other line\n' * 50)
+        result = self.report(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.out.read_text()
+        events = ['stop-sent', 'stop-action ok', 'plugin-playend', 'stop+5000ms']
+        self.assertEqual(sorted(events, key=text.index), events)
+        self.assertIn('crop 10 20 400 350', text)
+        self.assertIn('testing 0', text)
+        self.assertIn('RightHand is not a valid member', text)
+        self.assertNotIn('private', text)
 
     def test_redaction_and_write_failures_are_closed(self):
         for command in ('python3', 'mv'):

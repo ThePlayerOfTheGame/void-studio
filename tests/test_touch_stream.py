@@ -6,11 +6,77 @@ now keeps one WebSocket (HttpService:CreateWebStreamClient, Studio plugin-only) 
 camera input, mode/theme/view state and plugin commands pushed by fill.py; the HTTP long polls
 stay as fallbacks while connecting/after errors/on older Studio.
 """
+import importlib.util
+import sys
+import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'studio/src/main/assets/scripts'
+
+
+spec = importlib.util.spec_from_file_location('stream_fill', SCRIPTS / 'fill.py')
+fill = importlib.util.module_from_spec(spec)
+with patch.dict(sys.modules, {'xlib': types.ModuleType('xlib')}), patch.object(sys, 'path', sys.path.copy()):
+    spec.loader.exec_module(fill)
+
+
+class PushLoopTests(unittest.TestCase):
+    def run_stream(self, updates, held=False, during_send=None):
+        controls = fill.Controls(threads=False)
+        client = fill.WSClient(None)
+        frames = []
+        clock = [10.0]
+        if held:
+            controls.move, controls.move_at = [1, 0], clock[0]
+
+        def tick(timeout):
+            clock[0] += timeout
+            if clock[0] <= 11.5:  # Android keeps refreshing the same axis, then goes silent
+                controls.move_at = clock[0]
+            if clock[0] > 12.2:
+                client.closed = True
+
+        def send(frame):
+            if during_send and not frames:
+                during_send(controls)
+            frames.append((clock[0], frame))
+            return True
+
+        client.send_json = send
+        with patch.object(fill, 'CONTROLS', controls), patch.object(fill, 'WS_STATE_WAKE', [False]), \
+                patch.object(fill.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(controls.cv, 'wait', side_effect=tick), \
+                patch.object(fill, 'mode_state_text', return_value='mobile'), \
+                patch.object(fill, 'take_plugin_update', side_effect=lambda: updates.pop(0) if updates else ('', 0, 0, 0)):
+            client.push_loop()
+        return frames
+
+    def test_camera_input_arriving_during_send_does_not_wait_for_timeout(self):
+        def drag(controls):
+            with controls.cv:
+                controls.dx = 3
+                controls.cv.notify_all()
+
+        frames = self.run_stream([], during_send=drag)
+        self.assertEqual([(t, f['look']) for t, f in frames if f['t'] == 'editor'],
+                         [(frames[0][0], [3, 0])])
+
+    def test_held_stick_refreshes_then_expires(self):
+        moves = [(t, f['move']) for t, f in self.run_stream([], True) if f['t'] == 'editor']
+        self.assertEqual(moves[-1][1], [0, 0])
+        self.assertGreater(moves[-1][0], 11.9)
+        for (t, axis), (next_t, _) in zip(moves, moves[1:]):
+            self.assertEqual(axis, [1, 0])
+            self.assertLess(next_t - t, 0.75)
+
+    def test_repeated_commands_and_zoom_are_events(self):
+        updates = [('undo', 0, 0, 0)] * 2 + [('', 1, 0, 0)] * 2
+        expected = [fill.plugin_state_body(u) for u in updates]
+        frames = self.run_stream(updates)
+        self.assertEqual([f['body'] for _, f in frames if f['t'] == 'plugin'], expected)
 
 
 class TouchStreamTests(unittest.TestCase):
@@ -29,7 +95,8 @@ class TouchStreamTests(unittest.TestCase):
         self.assertIn('task.wait(0)', touch)
         # Mode/command loops consume pushed state while connected and poll HTTP otherwise.
         self.assertIn('not streamRef.modeDirty do task.wait(0.05)', touch)
-        self.assertIn('not streamRef.pluginDirty do task.wait(0.05)', touch)
+        self.assertIn('table.insert(stream.pluginQueue,', touch)
+        self.assertIn('table.remove(streamRef.pluginQueue, 1)', touch)
         self.assertIn('http://127.0.0.1:8791/mode" .. (modeSeen', touch)
         self.assertIn('/plugincmd" .. (have and "?wait=5&have=" .. have', touch)
         self.assertIn('http://127.0.0.1:8791/playcmd?wait=5', touch)

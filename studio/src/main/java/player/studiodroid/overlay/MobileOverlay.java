@@ -2452,7 +2452,9 @@ public final class MobileOverlay {
         if (title != null)
             title.setText(coverName());
         showSignInHelp(activity, cover);
+        boolean changedCover = show != (cover.getVisibility() == View.VISIBLE);
         cover.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (changedCover) tracePlay(activity, show ? "cover-shown" : "cover-hidden");
         if (coverLine != null) {
             if (show)
                 coverLine.resume();
@@ -2979,7 +2981,59 @@ public final class MobileOverlay {
         applyCrop(activity);
     }
 
+    // Keep a small history across leaving Studio for Home. Never record cropText,
+    // command arguments, place titles or the contents of a user's panels.
+    private static final ExecutorService playLogWriter = Executors.newSingleThreadExecutor();
+    private static int lastPlayFlags = -1;
+    private static int playProbe;
+
+    private static boolean playVisible(View v) {
+        return v != null && v.isShown() && v.getAlpha() > 0;
+    }
+
+    private static void tracePlay(MainActivity activity, String event) {
+        if (activity == null || activity.isDestroyed()) return;
+        LorieView view = activity.getLorieView();
+        View cover = activity.getWindow().getDecorView().findViewWithTag(COVER);
+        String line = System.currentTimeMillis() + " android " + event
+                + " mobile=" + enabled + " ui=" + uiReady + " starting=" + playStarting
+                + " play=" + playReady + " toolbarTest=" + chromeTesting + " paused=" + chromePaused
+                + " client=" + chromeClient + " playBars=" + playBarsShown + " direct=" + touchDirect
+                + " cover=" + playVisible(cover) + " dialog=" + dialogRegion + " script=" + scriptOpen
+                + " top=" + playVisible(chromeTop) + " bottom=" + playVisible(chromeBottom)
+                + " stopVisible=" + playVisible(chromeStop) + " panels=" + openPanels.size()
+                + controls.playDiagnostics()
+                + " crop=" + java.util.Arrays.toString(lastViewportCrop)
+                + (view == null ? " noView" : " source=" + view.getInputSourceRect()
+                + " viewport=" + view.getInputViewport() + " available=" + view.getAvailableRect());
+        Log.i(TAG, "PlayTrace " + line);
+        File dir = XServerService.tmpDir(activity);
+        playLogWriter.execute(() -> {
+            File log = new File(dir, "void-play.log");
+            try {
+                if (log.length() > 64 * 1024)
+                    Files.move(log.toPath(), new File(dir, "void-play.previous").toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                Files.write(log.toPath(), (line + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            } catch (IOException ignored) { /* logcat still has this event */ }
+        });
+    }
+
     private static void applyCrop(MainActivity activity) {
+        try {
+            applyCropState(activity);
+        } finally {
+            int flags = (playReady ? 1 : 0) | (playStarting ? 2 : 0) | (chromeTesting ? 4 : 0)
+                    | (uiReady ? 8 : 0) | (dialogRegion ? 16 : 0) | (enabled ? 32 : 0);
+            if (flags != lastPlayFlags) {
+                lastPlayFlags = flags;
+                tracePlay(activity, "state");
+            }
+        }
+    }
+
+    private static void applyCropState(MainActivity activity) {
         if (!enabled) {
             AssistantSettingsNavigation.hide();
             return;
@@ -4135,6 +4189,9 @@ public final class MobileOverlay {
     }
 
     public static void sendCommand(Context activity, String command) {
+        String action = command != null && command.startsWith("play:") ? "play" : command;
+        boolean trace = activity instanceof MainActivity && ("play".equals(action) || "stop".equals(action)
+                || "pause".equals(action) || "resume".equals(action) || "server".equals(action) || "client".equals(action));
         if ("parts".equals(command) || "insertobject".equals(command)
                 || "act:material".equals(command) || "act:color".equals(command)) {
             menuHintUntil = android.os.SystemClock.uptimeMillis() + 1200;
@@ -4153,7 +4210,20 @@ public final class MobileOverlay {
                 throw new IOException("cannot replace the command");
         } catch (IOException e) {
             Log.e(TAG, "cannot send " + command, e);
+            if (trace) handler.post(() -> tracePlay((MainActivity) activity, action + "-write-failed"));
+            return;
         }
+        if (trace) ((MainActivity) activity).runOnUiThread(() -> {
+            MainActivity main = (MainActivity) activity;
+            tracePlay(main, action + "-sent");
+            if (!"play".equals(action) && !"stop".equals(action)) return;
+            int probe = ++playProbe;
+            for (int ms : new int[] {1000, 5000, 15000}) {
+                handler.postDelayed(() -> {
+                    if (probe == playProbe) tracePlay(main, action + "+" + ms + "ms");
+                }, ms);
+            }
+        });
     }
 
     /** A separate, coalesced input channel: a pinch must not overwrite Play/tool commands. */
@@ -9532,7 +9602,10 @@ public final class MobileOverlay {
         chromeRedo = studioButton(activity, "redo", "Redo", v -> sendCommand(activity, "redo"));
         chromePlay = studioButton(activity, "play", "Play", v -> onPlay(activity));
         chromeStop = studioButton(activity, "stop", "Stop", v -> {
-            if (!playReady && !playStarting) return;
+            if (!playReady && !playStarting) {
+                tracePlay(activity, "stop-ignored");
+                return;
+            }
             chromePaused = false;
             sendCommand(activity, "stop");
             refreshChrome(activity);

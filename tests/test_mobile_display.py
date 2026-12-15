@@ -1,5 +1,6 @@
 """Regression coverage for memory bounds and readiness during mode transitions."""
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,71 @@ with patch.dict(sys.modules, {'xlib': types.ModuleType('xlib')}):
 def window(w, h, *, x=0, y=0, name=None, depth=2, id=2):
     return types.SimpleNamespace(w=w, h=h, x=x, y=y, name=name, cls='', depth=depth, popup=False,
                                  id=id, viewable=True, geometry=lambda: (x, y, w, h))
+
+
+class TracerSchedulingTests(unittest.TestCase):
+    def attempt(self, name='libproot.so', allowed=(0, 2, 3), enabled=True, uid=None):
+        def read(path):
+            if path == '/proc/self/status':
+                return io.StringIO('TracerPid: 77')
+            if path == '/proc/77/comm':
+                return io.StringIO(name)
+            if path.startswith('/sys/devices/system/cpu/cpu'):
+                return io.StringIO('1700000' if 'cpu0/' in path else '2800000')
+            self.fail(path)
+
+        with patch.object(fill.os.path, 'isfile', return_value=enabled), \
+                patch.object(fill, 'open', side_effect=read, create=True), \
+                patch.object(fill.os, 'stat', return_value=types.SimpleNamespace(st_uid=os.getuid() if uid is None else uid)), \
+                patch.object(fill.os, 'sched_getaffinity', return_value=set(allowed)), \
+                patch.object(fill.os, 'sched_setaffinity') as apply:
+            fill.prefer_fast_tracer()
+            return apply
+
+    def test_only_tracer_on_allowed_big_cores(self):
+        self.attempt().assert_called_once_with(77, {2, 3})
+        self.attempt(enabled=False).assert_not_called()
+        self.attempt(name='other').assert_not_called()
+        self.attempt(uid=os.getuid() + 1).assert_not_called()
+        self.attempt(allowed=(0, 3)).assert_not_called()
+        self.attempt(allowed=(2, 3)).assert_not_called()
+
+
+class PlayDiagnosticsTests(unittest.TestCase):
+    def test_only_layout_changes_are_traced_without_titles_or_scripting_content(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(fill, 'CROP', d + '/crop'), \
+                patch.object(fill, 'PLAY_LOG', d + '/trace'), patch.object(fill, '_last_play_crop', None), \
+                patch.object(fill, 'note_edit_view'):
+            crop = 'screen 800 600\ncrop 10 20 640 400\nplay 1\ntesting 1\n'
+            fill.report(crop + 'caption Private Name\ntabs script source\n')
+            fill.report(crop + 'caption Another title\n')
+            fill.report('crop off\nplay 0\ntesting 0\n')
+            lines = Path(fill.PLAY_LOG).read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn('crop 10 20 640 400', lines[0])
+            self.assertIn('crop off play 0 testing 0', lines[1])
+            self.assertNotRegex(' '.join(lines), 'caption|title|Private|script source')
+
+    def test_stop_trace_distinguishes_success_timeout_and_keyboard_fallback(self):
+        for result, status, fallback in (({'ok': True}, 'ok', False),
+                                         (None, 'no-reply', False),
+                                         ({'ok': False, 'found': False}, 'missing', True),
+                                         ({'ok': False, 'found': True}, 'failed', False)):
+            with self.subTest(status=status), patch.object(fill, 'read_command', return_value='stop'), \
+                    patch.object(fill, 'clear_command'), patch.object(fill, 'dialog_let_go'), \
+                    patch.object(fill, 'CONTROLS') as controls, patch.object(fill, 'display') as display, \
+                    patch.object(fill.MENUS, 'ask', return_value=result), patch.object(fill, 'play_trace') as trace:
+                fill.handle_command([])
+                controls.set_paused.assert_called_once_with(True)
+                expected = ['stop-received', 'stop-action ' + status]
+                if fallback:
+                    expected.append('stop-fallback-shift-f5')
+                self.assertEqual([call.args[0] for call in trace.call_args_list], expected)
+                self.assertEqual(display.return_value.press.called, fallback)
+
+    def test_diagnostic_write_failure_is_nonfatal(self):
+        with patch.object(fill, 'PLAY_LOG', '/dev/null/no-directory'):
+            fill.play_trace('stop-received')
 
 
 class RenderWindowTests(unittest.TestCase):

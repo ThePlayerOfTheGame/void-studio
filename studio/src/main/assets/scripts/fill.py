@@ -29,7 +29,7 @@ from urllib.parse import unquote, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xlib  # noqa: E402
-from controlbridge import Controls, panel_call  # noqa: E402
+from controlbridge import Controls, MOVE_REFRESH, panel_call  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
 import pluginicons  # noqa: E402
 from studiolog import LOGS, SIGNIN, StudioLog, plugin_signal  # noqa: E402
@@ -86,6 +86,7 @@ FILE_MENU = '/tmp/studio-droid-filemenu.json'       # the place's File menu rows
 SCRIPT_DOC = '/tmp/studio-droid-script.json'        # the open script, from the touch plugin, for the app's editor
 SCRIPT_EDIT = '/tmp/studio-droid-script-edit.json'  # the app editor's latest edit, for the touch plugin
 CROP = '/tmp/studio-droid-crop'
+PLAY_LOG = '/tmp/void-play-bridge.log'
 # The X screen size. The persistent Windows helper reads it: Wine's monitor list in that long-running
 # process does not follow the app's portrait/landscape resolution changes.
 SCREEN = '/tmp/studio-droid-screen'
@@ -1257,6 +1258,23 @@ def note_edit_view(text):
         mode_changed()
 
 
+def play_trace(event):
+    # Only fixed labels, state flags and geometry. Never print a raw command or caption.
+    try:
+        if os.path.exists(PLAY_LOG) and os.path.getsize(PLAY_LOG) > 65536:
+            os.replace(PLAY_LOG, PLAY_LOG + '.previous')
+        with open(PLAY_LOG, 'a') as log:
+            log.write('%d bridge %s play=%d testing=%d mode=%s view=%s paused=%d\n' %
+                      (int(time.time() * 1000), event, PLAY, TESTING, CONTROLS.mode,
+                       CONTROLS.view, CONTROLS.paused))
+    except OSError:
+        pass  # A full log volume must not block Stop.
+
+
+
+_last_play_crop = None
+
+
 def report(text):
     """Write the crop file only when it changes (the app reloads on every write)."""
     note_edit_view(text)
@@ -1269,6 +1287,12 @@ def report(text):
     with open(CROP + '.part', 'w') as f:
         f.write(text)
     os.replace(CROP + '.part', CROP)
+    global _last_play_crop
+    geometry = tuple(line for line in text.splitlines() if re.fullmatch(
+        r'(?:screen|crop|ui|play|testing|loading|script) (?:[0-9 -]+(?: dialog)?|off|dialog)', line))
+    if geometry != _last_play_crop:
+        _last_play_crop = geometry
+        play_trace('layout ' + ' '.join(geometry))
 
 
 def signin_surface(tree, min_w, min_h):
@@ -2136,12 +2160,17 @@ class WSClient:
     def push_loop(self):
         last_move = (0.0, 0.0)
         last_mode = None
-        last_plugin = None
-        next_state = 0.0
+        last_plugin_state = None
+        next_move_refresh = next_state = 0.0
         while not self.closed:
             if last_mode is not None:
                 with CONTROLS.cv:
-                    CONTROLS.cv.wait(0.05)
+                    # An input notification can arrive during sendall or a state read.
+                    # Check for buffered input under the same lock before sleeping.
+                    if not (WS_STATE_WAKE[0] or (CONTROLS.mode == 'edit' and
+                            (CONTROLS.dx or CONTROLS.dy or CONTROLS.zoom or
+                             CONTROLS.move_seq != CONTROLS.move_sent))):
+                        CONTROLS.cv.wait(0.05)
             if self.closed:
                 break
             result = CONTROLS.editor(0)
@@ -2150,7 +2179,12 @@ class WSClient:
             zoom = float(result.get('zoom') or 0.0)
             redraw = bool(result.get('redraw'))
             cur_move = (round(float(move[0]), 6), round(float(move[1]), 6))
-            if cur_move != last_move or look[0] != 0 or look[1] != 0 or zoom != 0 or redraw:
+            # The plugin releases a silent stick after 750 ms. Mirror the HTTP
+            # heartbeat while held. Controls.editor still expires lost releases.
+            now = time.monotonic()
+            if (cur_move != last_move or (any(cur_move) and now >= next_move_refresh)
+                    or look[0] != 0 or look[1] != 0 or zoom != 0 or redraw):
+                next_move_refresh = now + MOVE_REFRESH
                 last_move = cur_move
                 msg = {'t': 'editor', 'move': [cur_move[0], cur_move[1]],
                        'look': [float(look[0]), float(look[1])], 'zoom': zoom}
@@ -2170,9 +2204,12 @@ class WSClient:
                 last_mode = text
                 if not self.send_json({'t': 'mode', 'text': text}):
                     break
-            pbody = plugin_state_body()
-            if pbody != last_plugin:
-                last_plugin = pbody
+            # Commands and zoom are events. Only persistent state can be coalesced.
+            update = take_plugin_update()
+            command, zoom, *state = update
+            if command or zoom or state != last_plugin_state:
+                last_plugin_state = state
+                pbody = plugin_state_body(update)
                 if not self.send_json({'t': 'plugin', 'body': pbody}):
                     break
 
@@ -2319,8 +2356,8 @@ def mode_state_text():
     return text
 
 
-def plugin_state_body():
-    """Take any pending plugin command/zoom and return the /plugincmd body."""
+def take_plugin_update():
+    """Take pending events together with the current plugin settings."""
     global CAMERA_ZOOM
     cmd = read_command()
     # (A script tab is fill.py's own: handle_command, show_script. In a play test, the bars' and the
@@ -2329,6 +2366,8 @@ def plugin_state_body():
         # Taken, not removed: a command the app wrote after the read above (a second ribbon tap) was
         # removed unread, and the tap was lost. A newer one goes back for the plugin's next poll.
         taken = take_command()
+        if cmd == 'play' or cmd.startswith('play:'):
+            play_trace('play-dispatched' if taken == cmd else 'play-command-changed')
         if taken and taken != cmd:
             write_command(taken)
         if cmd.startswith('tab:'):
@@ -2347,7 +2386,12 @@ def plugin_state_body():
         zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
     now = time.monotonic()
     text_size = text_size_now(now)
-    return cmd + '\nzoom %.9f\ntextsize %d\ncommentcursor %d\n' % (zoom, text_size, comment_cursor())
+    return cmd, zoom, text_size, comment_cursor()
+
+
+def plugin_state_body(update=None):
+    cmd, zoom, text_size, cursor = update or take_plugin_update()
+    return cmd + '\nzoom %.9f\ntextsize %d\ncommentcursor %d\n' % (zoom, text_size, cursor)
 
 
 class ModeHandler(BaseHTTPRequestHandler):
@@ -4209,12 +4253,16 @@ def handle_command(tree):
         _ADDONS_OPTS_CACHE[0] = None
         mode_changed()
     elif cmd == 'stop':
+        play_trace('stop-received')
         CONTROLS.set_paused(True)        # Revoke/release native touches before changing DataModels.
         # Studio's own Stop (Test > Stop), triggered through its action: Shift+F5 went to whichever window had the
         # keyboard focus, and in a play test on the POCO that was not one that ends it (Stop did nothing,
         # 2026-11-29). The key only when the action can't be reached.
         answer = MENUS.ask('qaction simulationResetAction', 3)
+        play_trace('stop-action ' + ('no-reply' if not answer else 'ok' if answer.get('ok')
+                                     else 'failed' if answer.get('found') else 'missing'))
         if answer and answer.get('ok') is False and not answer.get('found'):
+            play_trace('stop-fallback-shift-f5')
             display().press(0xffc2, shift=True)
     elif cmd in STUDIO_KEYS:
         studio_key(cmd)
@@ -4419,9 +4467,41 @@ def maybe_end_hung_shutdown(state, running, exiting_seen, log_path, wine_cmd, no
     return True
 
 
+def prefer_fast_tracer():
+    """Optional experiment. Narrow only our own PRoot tracer, never Wine or Studio."""
+    if not os.path.isfile('/root/.studio-droid-proot-fast'):
+        return
+    try:
+        with open('/proc/self/status') as stream:
+            tracer = next((int(line.split()[1]) for line in stream if line.startswith('TracerPid:')), 0)
+        if tracer <= 0 or os.stat('/proc/%d' % tracer).st_uid != os.getuid():
+            return
+        with open('/proc/%d/comm' % tracer) as stream:
+            if stream.read().strip() != 'libproot.so':
+                return
+        allowed = os.sched_getaffinity(tracer)
+        frequencies = {}
+        for cpu in allowed:
+            with open('/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq' % cpu) as stream:
+                frequencies[cpu] = int(stream.read())
+        # Avoid a single prime core. Require a distinct performance cluster,
+        # with at least two permitted CPUs and a substantial gap to the rest.
+        speeds = sorted(set(frequencies.values()))
+        if len(speeds) < 2 or speeds[0] <= 0:
+            return
+        fast = {cpu for cpu, freq in frequencies.items() if freq >= speeds[0] * 1.25}
+        if len(fast) < 2:
+            return
+        os.sched_setaffinity(tracer, fast)
+        print('[studio-droid] PRoot tracer CPUs', sorted(os.sched_getaffinity(tracer)), flush=True)
+    except (OSError, ValueError, AttributeError):
+        print('[studio-droid] PRoot affinity unavailable', flush=True)
+
+
 def main():
     global PLAY, TESTING, SIGNIN_CARD, SIGNED_IN, SIGNIN_PAGE, SIGNIN_READY_AT, SIGNED_OUT, SCRIPT, PLUGIN_UI
     seen = time.monotonic()
+    prefer_fast_tracer()
     log, log_path, ui = StudioLog(), None, False
     fit = MobileFit()
     try:
@@ -4572,15 +4652,20 @@ def main():
                     request('keyboard ' + what.decode()[8:])   # a play client's text box (StudioDroidTouch)
                 elif what == b'play':
                     PLAY, TESTING = True, True
+                    play_trace('plugin-play')
                     CLIENT_SURFACE[0] = None   # ignore any pre-Play edit surface seen during playstarting
                 elif what == b'playstarting':
                     PLAY, TESTING = False, True
+                    play_trace('plugin-playstarting')
                     # The settings tab is hidden in a play test: a Settings dialog in front had no tab to leave it by.
                     if SETTINGS['id'] and not SETTINGS['away']:
                         settings_front(tree, size, False)
                     CLIENT_SURFACE[0] = None
+                elif what in (b'playreturned', b'playfailed', b'playsimstopfailed', b'playeditready', b'playeditmissing'):
+                    play_trace('plugin-' + what.decode())
                 elif what == b'playend':
                     PLAY, TESTING = False, False
+                    play_trace('plugin-playend')
                     CLIENT_SURFACE[0] = None
                 elif what == b'pluginload':
                     PLUGIN_LOAD[0] = time.monotonic()
@@ -4610,7 +4695,10 @@ def main():
                 # (Client/Server took a minute).
                 MENUS_CHECK[1] = threading.Thread(target=menus_check, daemon=True)
                 MENUS_CHECK[1].start()
+            old_mode = CONTROLS.mode
             CONTROLS.mode_changed(TESTING or PLAY)
+            if CONTROLS.mode != old_mode:
+                play_trace('input-route')
             script_window_step(m, size)
             schedule_tool_windows(size)
             note_panels(tree)

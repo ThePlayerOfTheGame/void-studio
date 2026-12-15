@@ -9,6 +9,7 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.Choreographer;
 import android.view.MotionEvent;
 import com.termux.x11.LorieView;
 import com.termux.x11.MainActivity;
@@ -39,7 +40,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private final ExecutorService states = Executors.newSingleThreadExecutor();
     private final ExecutorService camera = Executors.newSingleThreadExecutor();
     private final ArrayDeque<String> stateQueue = new ArrayDeque<>();
-    private final Object cameraLock = new Object();
+    private boolean cameraQueued;
     private WeakReference<MainActivity> owner = new WeakReference<>(null);
     /** The last edit-mode release (time, place) and the offset of the current press (see the raw sink). */
     private long rawUpAt;
@@ -70,10 +71,19 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             TextFieldKeyboard.checkAfterTap(activity, 150);
         }
     });
-    private boolean enabled, play, sendingStates, sendingCamera;
+    private boolean enabled, play, sendingStates;
+    private volatile boolean sendingCamera;
     /** Whether the latest touch began inside docked Output (lets Output lift above the IME for Filter...). */
     private static volatile boolean lastTapOutput;
     private static volatile boolean lastTapLeftPane;
+    /** Only routing flags, never the session identifier, native token or input contents. */
+    public String playDiagnostics() {
+        return " inputEnabled=" + enabled + " inputPlay=" + play + " nativeReady=" + !nativeToken.isEmpty()
+                + " route=" + (playRoute == PLAY_NATIVE ? "native" : playRoute == PLAY_LEGACY ? "legacy" : "idle")
+                + " held=" + nativeHeld + " stick=" + stickActive + " keys=" + keys.size()
+                + " inputCrop=" + java.util.Arrays.toString(crop);
+    }
+
     public static boolean lastTapWasOutput() { return lastTapOutput; }
     /** Null until the view has been told which touch→mouse mode it should use. */
     private Boolean touchEmulation;
@@ -530,7 +540,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
                 controls.end(id, p[0], p[1], false);
         }
-        if (action == MotionEvent.ACTION_UP) cancel();
+        // A normal lift still owes the camera its final frame of motion.
+        if (action == MotionEvent.ACTION_UP) finishGesture();
         if (visuals != null) visuals.invalidate();
         return true;
     }
@@ -1403,6 +1414,11 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     }
 
     @Override public void cancel() {
+        lookX = lookY = zoom = 0;
+        finishGesture();
+    }
+
+    private void finishGesture() {
         handler.removeCallbacks(fling);
         finishPan();
         if (scriptGesture == PINCH) {
@@ -1458,12 +1474,12 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     }
 
     @Override public void look(float x, float y) {
-        synchronized (cameraLock) { lookX += x; lookY += y; }
+        lookX += x; lookY += y;
         queueCamera();
     }
 
     @Override public void zoom(float amount) {
-        synchronized (cameraLock) { zoom += amount; }
+        zoom += amount;
         queueCamera();
     }
 
@@ -1583,23 +1599,34 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         });
     }
 
+    // Touch callbacks and Choreographer run on the UI thread. Accumulate every
+    // delta, but submit at most one camera request per display frame. Never
+    // queue stale frames behind a slow bridge. Buttons and stick use queueState.
     private void queueCamera() {
-        synchronized (cameraLock) {
-            if (sendingCamera) return;
-            sendingCamera = true;
+        if (cameraQueued) return;
+        cameraQueued = true;
+        Choreographer.getInstance().postFrameCallback(this::sendCameraFrame);
+    }
+
+    private void sendCameraFrame(long frameTimeNanos) {
+        cameraQueued = false;
+        if (lookX == 0 && lookY == 0 && zoom == 0) return;
+        if (sendingCamera) {
+            queueCamera();
+            return;
         }
+        double x = lookX, y = lookY, z = zoom;
+        String targetSession = session;
+        lookX = lookY = zoom = 0;
+        sendingCamera = true;
         camera.execute(() -> {
-            while (true) {
-                double x, y, z;
-                synchronized (cameraLock) {
-                    x = lookX; y = lookY; z = zoom;
-                    lookX = lookY = zoom = 0;
-                    if (x == 0 && y == 0 && z == 0) { sendingCamera = false; return; }
-                }
-                try {
-                    post(new JSONObject().put("session", session).put("look", new JSONArray().put(x).put(y))
-                            .put("zoom", z).toString());
-                } catch (JSONException error) { Log.w("StudioDroid", "invalid camera input", error); }
+            try {
+                post(new JSONObject().put("session", targetSession).put("look", new JSONArray().put(x).put(y))
+                        .put("zoom", z).toString());
+            } catch (JSONException error) {
+                Log.w("StudioDroid", "invalid camera input", error);
+            } finally {
+                sendingCamera = false;
             }
         });
     }
