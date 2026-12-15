@@ -1,5 +1,6 @@
 #pragma once
 #include <fcntl.h>
+#include <stdbool.h>
 #include <linux/ashmem.h>
 #include <android/hardware_buffer.h>
 
@@ -155,6 +156,13 @@ int LorieBuffer_lock(LorieBuffer* _Nullable buffer, void* _Nullable * _Nonnull o
  * @return
  */
 int LorieBuffer_unlock(LorieBuffer* _Nullable buffer);
+
+/**
+ * Clean the CPU cache over a rectangle of a locked buffer's mapping so the GPU sees CPU writes
+ * without releasing the gralloc lock (cheaper than unlock + lock every frame).
+ * Returns false when unsupported on this architecture/buffer, so the caller can fall back.
+ */
+bool LorieBuffer_flushCpuCacheRect(LorieBuffer* _Nullable buffer, int x, int y, int w, int h);
 
 /**
  * Send the AHardwareBuffer to an AF_UNIX socket.

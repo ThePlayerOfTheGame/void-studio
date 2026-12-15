@@ -634,12 +634,30 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
         if (frameRelock < 0) {
             const char *relock = getenv("LORIE_FRAME_AHB_RELOCK");
             int ahb = LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER;
-            frameRelock = relock && *relock ? atoi(relock) != 0 : 1;
-            log(INFO, "Xlorie: per-frame root buffer relock %s (%s; probe: %s)", frameRelock ? "on" : "off",
+            int mode = relock && *relock ? atoi(relock) : 2;
+            // 1: unlock/lock the AHardwareBuffer (gralloc cache maintenance + sync).
+            // 2: keep the lock and clean the CPU cache over the damage rectangles (no gralloc round trip).
+            // 0: neither (kept for experiments; can show stale bands on non-coherent mappings).
+            frameRelock = mode < 0 ? 1 : (mode > 2 ? 2 : mode);
+            log(INFO, "Xlorie: per-frame root buffer sync %s (%s; probe: %s)",
+                frameRelock == 2 ? "cache-flush" : frameRelock ? "relock" : "off",
                 relock && *relock ? "LORIE_FRAME_AHB_RELOCK" : "default",
                 pvfb->frameCoherent && ahb ? "coherent" : "not coherent");
         }
-        if (frameRelock && priv->locked) {
+        bool flushed = false;
+        if (frameRelock == 2 && priv->locked &&
+            LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER) {
+            RegionPtr damaged = DamageRegion(pvfb->damage);
+            int nrects = RegionNumRects(damaged);
+            BoxPtr rects = RegionRects(damaged);
+            flushed = nrects >= 0;
+            for (int r = 0; r < nrects && flushed; r++)
+                flushed = LorieBuffer_flushCpuCacheRect(priv->buffer, rects[r].x1, rects[r].y1,
+                                                        rects[r].x2 - rects[r].x1, rects[r].y2 - rects[r].y1);
+        }
+        if (frameRelock != 0 && priv->locked && !flushed) {
+            // gralloc unlock/lock (mode 1, mode 2 fallback for non-AHB/unsupported CPUs):
+            // needed where the CPU mapping is not cache-managed by our dc civac + dsb.
             LorieBuffer_unlock(priv->buffer);
             status = LorieBuffer_lock(priv->buffer, &priv->locked);
             if (status)

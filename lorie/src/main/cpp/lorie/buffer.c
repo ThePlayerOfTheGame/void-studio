@@ -88,6 +88,63 @@ static void invalidateCpuCache(const void* data, size_t len) {
 #endif
 }
 
+// Cache maintenance over a range without the trailing barrier: the caller adds one barrier after all
+// rectangles of a frame (many damage rectangles only need one wait for completion).
+static void invalidateCpuCacheLines(uint8_t* data, size_t len) {
+#if defined(__aarch64__)
+    if (!data || !len)
+        return;
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uintptr_t line = 4u << ((ctr >> 16) & 0xf), end = (uintptr_t) data + len;
+    for (uintptr_t a = (uintptr_t) data & ~(line - 1); a < end; a += line)
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+#else
+    (void) data; (void) len;
+#endif
+}
+
+static void cacheMaintenanceBarrier(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+// Make CPU writes to the damaged rectangle visible to the GPU without going through
+// AHardwareBuffer_unlock/lock, which can stall on the gralloc lock/fence path every frame. Cleaning only
+// the damaged rows avoids touching the much larger X root (e.g. 27 MB on a 3912x1763 screen).
+// Returns false when this architecture/buffer cannot do the cache maintenance; the caller must then
+// fall back to the gralloc unlock/lock path.
+bool LorieBuffer_flushCpuCacheRect(LorieBuffer* buffer, int x, int y, int w, int h) {
+#if !defined(__aarch64__)
+    (void) buffer; (void) x; (void) y; (void) w; (void) h;
+    return false;
+#else
+    if (!buffer || !buffer->locked || !buffer->lockedData)
+        return false;
+    if (buffer->desc.type != LORIEBUFFER_AHARDWAREBUFFER && buffer->desc.type != LORIEBUFFER_FD)
+        return false;
+    int bw = buffer->desc.width, bh = buffer->desc.height, stride = buffer->desc.stride;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > bw) w = bw - x;
+    if (y + h > bh) h = bh - y;
+    if (w <= 0 || h <= 0)
+        return true;
+    uint8_t* base = (uint8_t*) buffer->lockedData + ((size_t) y * (size_t) stride + (size_t) x) * sizeof(uint32_t);
+    size_t rowBytes = (size_t) w * sizeof(uint32_t);
+    size_t rowPitch = (size_t) stride * sizeof(uint32_t);
+    if (w == stride && w == bw) {
+        invalidateCpuCacheLines(base, rowBytes * (size_t) h);
+    } else {
+        for (int r = 0; r < h; r++)
+            invalidateCpuCacheLines(base + (size_t) r * rowPitch, rowBytes);
+    }
+    cacheMaintenanceBarrier();
+    return true;
+#endif
+}
+
 void LorieBuffer_gpuCopyPendingInc(LorieBuffer* buffer) {
     if (buffer)
         buffer->gpuCopyPending++;
