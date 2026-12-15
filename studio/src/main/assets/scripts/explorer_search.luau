@@ -128,17 +128,15 @@ task.spawn(function()
     connection = host.DescendantAdded:Connect(watch)
     for _, item in ipairs(host:GetDescendants()) do watch(item) end
     while alive do
-        if pending or not next(buttons) then
-            task.wait(0.5)
-        else
-            local before = generation
-            local body = get(base .. "?wait=5&have=" .. (active and "on" or "off"))
-            if not body then
-                task.wait(1)
-            elseif before == generation and not pending then
-                active = body:match("^on") ~= nil
-                render()
-            end
+        -- Short periodic poll instead of a 5 s long poll: pending GetAsync requests keep Studio's
+        -- HttpClient busy-polling under Wine. The toggle changes rarely, so half a second is plenty.
+        task.wait(0.5)
+        if pending or not next(buttons) then continue end
+        local before = generation
+        local body = get(base)
+        if body and before == generation and not pending then
+            active = body:match("^on") ~= nil
+            render()
         end
     end
 end)
