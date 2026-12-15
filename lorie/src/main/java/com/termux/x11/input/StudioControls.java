@@ -53,7 +53,10 @@ public final class StudioControls {
         boolean stickWait;
         /** A snapped finger's raw contact is this far from the finger (to the control it landed near). */
         float offX, offY;
-        long downAt, beganAt;
+        /** Anchor for pinch detection and last meaningful motion (prevents a stationary 2nd finger from pinching). */
+        float pinchStartX, pinchStartY, lastMoveX, lastMoveY;
+        boolean looking;
+        long downAt, beganAt, lastMoveAt;
     }
     /** A transform tool is active: one finger works the tool (raw), two fingers move the camera. */
     private boolean toolMode;
@@ -72,12 +75,19 @@ public final class StudioControls {
     private static final long PRESS_SETTLE_MS = 40;
     /** How long a lone camera finger stays still to be a hold rather than a tap. */
     private static final long HOLD_MS = 450;
+    /** Travel (dp) required from BOTH LOOK fingers before a 2-finger gesture locks into pinch-to-zoom. */
+    private static final float PINCH_MOVE_DP = 10f;
+    /** Minimum smaller/larger travel ratio between the two LOOK fingers to count as a pinch (blocks slow thumb drift). */
+    private static final float PINCH_BALANCE = 0.25f;
+    /** Idle pause (ms) after which a resting finger's pinch anchor resets so slow drift never triggers pinch. */
+    private static final long PINCH_IDLE_MS = 250;
     private final android.os.Handler timer = new android.os.Handler(android.os.Looper.getMainLooper());
     private final Finger[] fingers = new Finger[32];
     private final Sink sink;
     private Rect stick, jump;
     private Rect[] blocks = new Rect[0];
     private float scale = 1, moveX, moveY, span;
+    private boolean pinching;
     /** PlayerModule's size factor: 2 when the game screen's shorter side is over 500 units, else 1. */
     private float unit = 1;
     private float screenWidth, screenHeight;
@@ -175,8 +185,9 @@ public final class StudioControls {
         if (!valid(id)) return;
         if (fingers[id] != null) end(id, fingers[id].x, fingers[id].y, true);
         Finger finger = new Finger();
-        finger.x = finger.startX = x;
-        finger.y = finger.startY = y;
+        finger.x = finger.startX = finger.pinchStartX = finger.lastMoveX = x;
+        finger.y = finger.startY = finger.pinchStartY = finger.lastMoveY = y;
+        finger.lastMoveAt = android.os.SystemClock.uptimeMillis();
         boolean blocked = false;
         if (protectStickBlocks) for (Rect block : blocks) if (block.contains(x, y)) { blocked = true; break; }
         Snap snap = rawId < 0 ? snapAt(x, y) : null;
@@ -249,7 +260,10 @@ public final class StudioControls {
         } else if (finger.role == MOVE) {
             moveStick(x, y);
         }
-        span = spread();
+        float nextSpan = spread();
+        if (nextSpan > 0 && span == 0) resetPinchAnchors(false);
+        else if (nextSpan == 0) pinching = false;
+        span = nextSpan;
         if (span > 0) for (Finger f : fingers) if (f != null && f.role == LOOK && !f.stickWait) f.moved = true;
         state();
     }
@@ -258,10 +272,20 @@ public final class StudioControls {
         if (!valid(id) || fingers[id] == null) return;
         Finger f = fingers[id];
         float dx = x - f.x, dy = y - f.y;
-        long held = android.os.SystemClock.uptimeMillis() - f.downAt;
+        long now = android.os.SystemClock.uptimeMillis();
+        long held = now - f.downAt;
         if (f.role == PENDING && held >= hoverMs
                 && (Math.hypot(x - f.startX, y - f.startY) / scale > 6 || held > pendingMs))
             toTool(id, f);
+        if (Math.hypot(x - f.lastMoveX, y - f.lastMoveY) / scale >= 2f) {
+            if (!pinching && now - f.lastMoveAt > PINCH_IDLE_MS) {
+                f.pinchStartX = f.lastMoveX;
+                f.pinchStartY = f.lastMoveY;
+            }
+            f.lastMoveX = x;
+            f.lastMoveY = y;
+            f.lastMoveAt = now;
+        }
         f.x = x; f.y = y;
         if (f.stickWait && !f.moved && Math.hypot(x - f.startX, y - f.startY) / scale > 4) {
             // A meaningful drag from the stick area: the stick, from where the finger landed (never a camera look).
@@ -270,6 +294,8 @@ public final class StudioControls {
                 f.role = MOVE;
                 moveId = id;
                 stickTouches++;
+            } else {
+                f.role = IGNORE;
             }
         }
         if (Math.hypot(x - f.startX, y - f.startY) / scale > 4) f.moved = true;
@@ -277,19 +303,70 @@ public final class StudioControls {
             moveStick(x, y);
             state();
         } else if (f.role == RAW) {
-            if (android.os.SystemClock.uptimeMillis() - f.beganAt >= PRESS_SETTLE_MS)
+            if (now - f.beganAt >= PRESS_SETTLE_MS)
                 sink.raw(TouchContactState.UPDATE, id, x + f.offX, y + f.offY);
         } else if (f.role == LOOK && !f.stickWait) {   // (a stick-area finger still waiting turns nothing)
-            float next = spread();
+            Finger other = otherLook(id);
+            float next = other != null ? Math.max(1, (float) Math.hypot(other.x - f.x, other.y - f.y)) : 0;
             if (next > 0) {
+                if (pinching && now - other.lastMoveAt > PINCH_IDLE_MS && (dx != 0 || dy != 0)) {
+                    resetPinchAnchors(true);
+                    span = next;
+                    return;
+                }
+                if (!pinching) {
+                    float travelF = (float) Math.hypot(f.x - f.pinchStartX, f.y - f.pinchStartY) / scale;
+                    float travelO = (float) Math.hypot(other.x - other.pinchStartX, other.y - other.pinchStartY) / scale;
+                    boolean fActive = travelF > PINCH_MOVE_DP && now - f.lastMoveAt <= PINCH_IDLE_MS;
+                    boolean otherActive = travelO > PINCH_MOVE_DP && now - other.lastMoveAt <= PINCH_IDLE_MS;
+                    boolean balanced = Math.min(travelF, travelO) >= Math.max(travelF, travelO) * PINCH_BALANCE;
+                    if (fActive && otherActive && balanced) {
+                        pinching = true;
+                    } else {
+                        span = next;
+                        boolean otherIdle = now - other.lastMoveAt > PINCH_IDLE_MS;
+                        boolean otherStationary = travelO <= PINCH_MOVE_DP * 0.5f || travelF > PINCH_MOVE_DP * 2f
+                                || otherIdle;
+                        if ((f.looking || (travelF > PINCH_MOVE_DP && otherStationary)) && (dx != 0 || dy != 0)) {
+                            f.looking = true;
+                            sink.look(dx / scale, dy / scale);
+                        }
+                        if (otherIdle) {
+                            f.pinchStartX = f.x; f.pinchStartY = f.y;
+                            other.pinchStartX = other.x; other.pinchStartY = other.y;
+                        }
+                        return;
+                    }
+                }
                 if (span > 0) sink.zoom((float) Math.max(-0.25, Math.min(0.25, Math.log(next / span))));
                 span = next;
                 // With a tool on, two fingers also turn the camera (half of each finger's move: the midpoint).
                 if (toolMode && (dx != 0 || dy != 0)) sink.look(dx / scale / 2, dy / scale / 2);
             } else if (f.moved && (dx != 0 || dy != 0)) {
+                f.looking = true;
                 sink.look(dx / scale, dy / scale);
             }
         }
+    }
+
+    private void resetPinchAnchors(boolean clearLooking) {
+        pinching = false;
+        long now = android.os.SystemClock.uptimeMillis();
+        for (Finger f : fingers) {
+            if (f != null && f.role == LOOK && !f.stickWait) {
+                f.pinchStartX = f.lastMoveX = f.x;
+                f.pinchStartY = f.lastMoveY = f.y;
+                f.lastMoveAt = now;
+                if (clearLooking) f.looking = false;
+            }
+        }
+    }
+
+    private Finger otherLook(int id) {
+        for (int i = 0; i < fingers.length; i++)
+            if (i != id && fingers[i] != null && fingers[i].role == LOOK && !fingers[i].stickWait)
+                return fingers[i];
+        return null;
     }
 
     /** The distance between the two camera fingers of a pinch, or 0. A finger waiting in the stick area is not one:
@@ -335,6 +412,7 @@ public final class StudioControls {
                     sink.raw(TouchContactState.END, id, f.startX, f.startY);
                 }, wait);
                 span = spread();
+                if (span == 0) pinching = false;
                 state();
                 return;
             }
@@ -374,6 +452,7 @@ public final class StudioControls {
         }
         fingers[id] = null;
         span = spread();
+        if (span == 0) pinching = false;
         state();
     }
 

@@ -1178,6 +1178,18 @@ static int window_off_size(HWND hwnd, int w, int h)
     return abs((at.right - at.left) - w) > 12;
 }
 
+/* Only resize an independent dock in place. A combined window has to
+   go through the normal split/float path to avoid moving its other panel. */
+static int single_dock(void **panels, int count, void *panel, void *own)
+{
+    for (int i = 0; i < count; i++) {
+        if (panels[i] == panel) continue;
+        void *other = qtn_widget(panels[i]);
+        if (other && qt_window_of(other) == own) return 0;
+    }
+    return 1;
+}
+
 /* Whether PANEL's caption is NAME or starts with NAME and a space (ASCII names). */
 static int caption_starts(void *panel, const char *name)
 {
@@ -3611,6 +3623,19 @@ static void run(const char *cmd)
                                  SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 else if (placed && GetWindowRect(placed, &cur) && (cur.left <= OFF_SCREEN / 2 || cur.left >= AWAY_X - 100))
                     SetWindowPos(placed, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                /* Starting in landscape, Explorer can be sized by the rail before
+                   its first background park. Remember that independent window too,
+                   or the first portrait park tears it down and floats it again. */
+                if (slot < 0 && placed && !strcmp(name, "Explorer")
+                        && single_dock(panels, count, panel, top) && GetWindowRect(placed, &cur)
+                        && abs(cur.left - x) <= 16 && abs(cur.top - y) <= 48) {
+                    for (int i = 0; i < 8 && slot < 0; i++)
+                        if (!painted_panels[i]) painted_panels[slot = i] = panel;
+                    if (slot >= 0) {
+                        frame_off[slot].x = cur.left - x;
+                        frame_off[slot].y = cur.top - y;
+                    }
+                }
                 if (slot >= 0) made_size[slot][0] = w, made_size[slot][1] = h;
                 if (qt_show) qt_show(top);
                 if (qt_raise) qt_raise(top);
@@ -3828,19 +3853,22 @@ static void run(const char *cmd)
             if (shown_hwnd) RedrawWindow(shown_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         } else if (!strcmp(op, "park") && app_shown(panel) && hwnd && own && qt_set_geometry && w > 100 && h > 100
                    && panel_slot(panel) >= 0 && frame_off[panel_slot(panel)].x > -10000
-                   && made_size[panel_slot(panel)][0] == w && made_size[panel_slot(panel)][1] != h
-                   && !window_off_size(hwnd, w, h)) {
-            /* Only taller or shorter (the app's ribbon folded or opened: fill.py gives the panels the room it frees):
-               its window resized where it is, in the strip or moved away, not made again (a remake floats it anew,
-               seconds, and was taken for a dialog meanwhile). */
+                   && own != main_widget && IsWindowVisible(hwnd)
+                   && (made_size[panel_slot(panel)][0] != w || made_size[panel_slot(panel)][1] != h)
+                   && single_dock(panels, count, panel, own) && GetWindowRect(hwnd, &wnd_away)) {
+            /* A rotation changes width too. Re-floating an existing dock briefly
+               places a gray Qtitan window over the viewport and relayouts Studio.
+               Keep hidden docks off-screen and visible ones in the current strip.
+               If Qt refuses the width, the next park's window_off_size check
+               still repairs a restored window with stale minimum constraints. */
             int slot = panel_slot(panel);
-            RECT at;
-            if (GetWindowRect(hwnd, &at)) {
-                int ax = at.left - frame_off[slot].x, ay = at.top - frame_off[slot].y;
-                int rect[4] = {ax, ay, ax + w - 1, ay + h - 1};
-                qt_set_geometry(own, rect);
-                made_size[slot][1] = h;
-            }
+            int away = IS_AWAY(wnd_away.left) || wnd_away.left <= OFF_SCREEN / 2;
+            int ax = away ? wnd_away.left - frame_off[slot].x : x;
+            int ay = away ? wnd_away.top - frame_off[slot].y : y;
+            int rect[4] = {ax, ay, ax + w - 1, ay + h - 1};
+            qt_set_geometry(own, rect);
+            made_size[slot][0] = w;
+            made_size[slot][1] = h;
         } else if (!strcmp(op, "park") && app_shown(panel) && !(hwnd && w > 100 && h > 100 && panel_slot(panel) >= 0
                    && (made_size[panel_slot(panel)][0] != w || made_size[panel_slot(panel)][1] != h))
                    && !window_off_size(hwnd, w, h)) {

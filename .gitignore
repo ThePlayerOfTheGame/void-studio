@@ -30,6 +30,9 @@ signing.properties
 .env.*
 void-studio-debug-*.txt
 .opencode/
+.agents/
+.aws/
+.codex/
 
 # Intellij
 .idea/

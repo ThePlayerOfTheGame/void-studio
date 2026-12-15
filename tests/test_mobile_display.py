@@ -42,6 +42,26 @@ class MobileDisplayTests(unittest.TestCase):
         self.now += 4
         return self.reports[-1]
 
+    def test_accessory_keeps_landscape_strip_until_pane_closes(self):
+        mode = 'mobile 634 438 1056 730 0 0 154 730 154'.split()
+        with patch.dict(fill.STRIP_SLOTS, {'wide': 704, 'tall': 376}), patch.object(fill, 'combined_panels') as panels:
+            panels.return_value = {'!accessoryPane'}
+            self.assertEqual(fill.strip_layout(mode, 680)[:2], (2816, 704))
+            panels.return_value = set()
+            self.assertLess(fill.strip_layout(mode, 680)[1], 704)
+
+    def test_accessory_pane_waits_for_simulator_without_moving_strip(self):
+        main = window(1120, 1300, name='Place - Roblox Studio', depth=1, id=1)
+        with patch.object(fill, 'SIDE', 2816), patch.object(fill, 'combined_panels', return_value={'!accessoryPane'}):
+            self.fit.step([main, window(1096, 500, x=14, y=120)], (634, 438), (3936, 1300), main)
+            self.now += 4
+            for height in (500, 600, 720, 757):
+                view = window(1096, height, x=14, y=120)
+                self.fit.step([main, view], (634, 438), (3936, 1300), main, 'place', True)
+                self.assertIsNone(self.fit.pending)
+                self.assertEqual(self.reports[-1][1], 'crop 14 120 1096 %d' % height)
+                self.now += 4
+
     def test_a_tab_left_while_its_window_loaded_is_filled_behind_and_stays_behind(self):
         size, view = (1080, 2028), window(623, 679, x=0, y=249)
         late = window(600, 800, x=40, y=60, name='Beta Features', depth=1, id=7)

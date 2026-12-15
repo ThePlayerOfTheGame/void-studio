@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import re
 import unittest
 from unittest import mock
 
@@ -33,6 +34,48 @@ class StripLayoutTests(unittest.TestCase):
                 mock.patch.object(fill.MENUS, 'ask', side_effect=claim) as ask:
             fill.park_tool_windows((316, 510))
             self.assertEqual(ask.call_count, 1)
+
+    def test_app_looks_for_each_panel_in_the_slot_the_script_parks_it_in(self):
+        overlay = (ROOT / 'studio/src/main/java/player/studiodroid/overlay/MobileOverlay.java').read_text()
+        script = (ROOT / 'studio/src/main/assets/scripts/fill.py').read_text()
+        place = overlay[overlay.index('private static int panelPlace('):
+                        overlay.index('private static String sharedSlotPeer(')]
+        peers = overlay[overlay.index('private static String sharedSlotPeer('):]
+        peers = peers[:peers.index('\n    }\n')]
+        # SD_TABLET is the device, not the way it is held: held upright, a tablet showed another panel's window.
+        for source in (place, peers):
+            self.assertIn('Runtime.isTablet(themeActivity)', source)
+            self.assertNotIn('wideTablet', source)
+        rules = dict(re.findall(r'if \("(\w+)"\.equals\(tab\)\) return ([^;]+);', place))
+        table = re.search(r'^PANEL_SLOTS = (\{.*?^\})', script, re.S | re.M).group(1)
+        names = {'explorer': 'Explorer', 'properties': 'Properties', 'output': 'Output', 'assistant': 'Assistant',
+                 'comments': 'Comments', 'toolbox': 'Toolbox', 'assets': 'Asset Manager',
+                 'animation': 'Animation Editor', 'terrain': 'Terrain Editor',
+                 'accessory': 'Accessory Fitting Tool', 'plugins': 'Plugin Management'}
+        for tablet in (False, True):
+            slots = eval(table, {'TABLET': tablet})
+            for tab, name in names.items():
+                rule = rules.get(tab, '2')   # (Output is what is left)
+                by_device = re.fullmatch(r'tablet \? (\d+) : (\d+)', rule)
+                slot = int(by_device.group(1 if tablet else 2) if by_device else rule)
+                self.assertEqual(slot, slots[name], (name, 'tablet' if tablet else 'phone'))
+
+    def test_a_tablets_two_band_tabs_in_one_slot_do_not_show_each_other(self):
+        self.assertEqual(*(eval(re.search(r'^PANEL_SLOTS = (\{.*?^\})', (ROOT / 'studio/src/main/assets/scripts/fill.py')
+                                          .read_text(), re.S | re.M).group(1), {'TABLET': True})[name]
+                           for name in ('Terrain Editor', 'Accessory Fitting Tool')))
+        overlay = (ROOT / 'studio/src/main/java/player/studiodroid/overlay/MobileOverlay.java').read_text()
+        dock = overlay[overlay.index('private static void syncOutputDock('):]
+        dock = dock[:dock.index('\n    }\n')]
+        # Raising did not reorder them under Wine: the other is claimed from the parker and moved off the screen.
+        behind = dock[dock.index('if (behind != null && openPanels.contains(behind)) {'):]
+        behind = behind[:behind.index('if ("output".equals(panel))')]
+        self.assertIn('if (dockMade.add(panelName(behind))) syncCombinedFlag();', behind)
+        self.assertIn('PluginMenus.ask("tool hide " + panelName(behind));', behind)
+        # Shown again, "park" alone would leave it out there.
+        self.assertRegex(dock, r'if \("tool park "\.equals\(cmd\) && got != null && \(got.optInt\(0\) >= 4100'
+                               r'\s+\|\| \(tabletBand && Math.abs\(got.optInt\(0\) - x\) > 16\)\)\)'
+                               r'\s+got = dockRect\(key, "tool size "')
 
     def test_all_tool_panels_have_slots_within_four_columns(self):
         self.assertEqual(set(fill.PANEL_SLOTS.keys()), set(fill.TOOL_PANELS))
@@ -111,6 +154,23 @@ class StripLayoutTests(unittest.TestCase):
             fill.TOOL_WINDOW.clear()
             fill.TOOL_WINDOW.update(old_tw)
             fill.SCRIPT_CHROME[:] = old_chrome
+
+
+    def test_an_upright_tablets_tool_takes_two_columns_and_moves_what_it_covers_away(self):
+        overlay = (ROOT / 'studio/src/main/java/player/studiodroid/overlay/MobileOverlay.java').read_text()
+        sync = overlay[overlay.index('private static void syncToolWindow('):]
+        sync = sync[:sync.index('\n    private static ', 10)]
+        # One column of the strip (~460 pixels) was drawn twice as large as the same tool held sideways.
+        self.assertIn('boolean tabletUpright = want != null && !wideBars(activity) && Runtime.isTablet(activity)', sync)
+        self.assertIn('Math.min(place / rows, STRIP_COLUMNS - 2)', sync)
+        self.assertIn('final int centerMaxW = tabletUpright ? size[3] * 2 - 8', sync)
+        # Raised, the wide window stayed under what lies in its columns: hidden, and claimed from the parker.
+        self.assertIn('uprightCovered.addAll(covered);', sync)
+        self.assertIn('for (String name : covered) PluginMenus.ask("tool hide " + name);', sync)
+        self.assertIn('names.addAll(uprightCovered);', overlay)
+        self.assertIn('if (!tabletUpright && !uprightCovered.isEmpty()) {', sync)
+        # fill.py's columns: what STRIP_COLUMNS counts.
+        self.assertIn('STRIP_COLUMNS = %d;' % (-(-(fill.SCRIPT_SLOT + 1) // 2)), overlay)
 
 
 if __name__ == '__main__':

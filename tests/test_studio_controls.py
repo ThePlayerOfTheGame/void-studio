@@ -229,6 +229,116 @@ public class StudioControlsTest implements StudioControls.Sink {
                     throw new AssertionError("two fingers in box select must turn and zoom camera");
                 test.expect();
                 break;
+            case "stationary_second_while_rotating":
+                test.layout(false);
+                c.toolMode(false);
+                c.begin(1, 600, 400);
+                c.move(1, 630, 400);
+                if (test.looks != 1) throw new AssertionError("initial look failed");
+                // Second finger lands stationary outside the stick box, with small jitter.
+                c.begin(2, 200, 400);
+                for (int step = 1; step <= 10; step++) {
+                    Handler.advance(16);
+                    c.move(1, 630 + step * 15, 400);
+                    c.move(2, 200 + (step % 2 == 0 ? 3 : -2), 400 + (step % 3 == 0 ? 2 : 0));
+                }
+                if (test.looks != 11 || test.zooms != 0)
+                    throw new AssertionError("stationary 2nd finger hijacked rotation: looks="
+                            + test.looks + " zooms=" + test.zooms);
+                break;
+            case "stationary_second_first_then_rotate":
+                test.layout(false);
+                c.toolMode(false);
+                c.begin(2, 200, 400);
+                Handler.advance(20);
+                c.begin(1, 600, 400);
+                for (int step = 1; step <= 10; step++) {
+                    Handler.advance(16);
+                    c.move(1, 600 + step * 5, 400);
+                    c.move(2, 200, 400);
+                }
+                if (test.looks == 0 || test.zooms != 0)
+                    throw new AssertionError("rotation blocked by stationary 1st finger: looks="
+                            + test.looks + " zooms=" + test.zooms);
+                break;
+            case "slow_drift_second_no_pinch":
+                test.layout(false);
+                c.toolMode(false);
+                c.begin(1, 600, 400);
+                c.move(1, 620, 400);
+                c.begin(2, 200, 400);
+                for (int step = 1; step <= 16; step++) {
+                    Handler.advance(45);
+                    c.move(1, 620 + step * 15, 400);
+                    if (step % 4 == 0) c.move(2, 200 + (step / 4) * 3, 400);
+                }
+                if (test.zooms != 0 || test.looks < 15)
+                    throw new AssertionError("slow thumb drift hijacked rotation: looks="
+                            + test.looks + " zooms=" + test.zooms);
+                break;
+            case "real_pinch_both_moving":
+                test.layout(false);
+                c.toolMode(false);
+                c.begin(1, 400, 400);
+                c.begin(2, 600, 400);
+                for (int step = 1; step <= 8; step++) {
+                    Handler.advance(16);
+                    c.move(1, 400 - step * 3, 400);
+                    c.move(2, 600 + step * 3, 400);
+                }
+                if (test.zooms == 0 || test.looks != 0)
+                    throw new AssertionError("real pinch misrouted: looks="
+                            + test.looks + " zooms=" + test.zooms);
+                break;
+            case "stationary_pinch_unlatch":
+                test.layout(false);
+                c.toolMode(false);
+                c.begin(1, 600, 400);
+                c.move(1, 620, 400);
+                c.begin(2, 200, 400);
+                // Rotate for >300ms while finger 2 stays still.
+                for (int step = 1; step <= 10; step++) {
+                    Handler.advance(35);
+                    c.move(1, 620 + step * 10, 400);
+                }
+                if (test.looks <= 1 || test.zooms != 0)
+                    throw new AssertionError("expected pure look before pinch: looks="
+                            + test.looks + " zooms=" + test.zooms);
+                // Now both fingers genuinely move apart to pinch.
+                for (int step = 1; step <= 6; step++) {
+                    Handler.advance(16);
+                    c.move(1, 720 + step * 5, 400);
+                    c.move(2, 200 - step * 5, 400);
+                }
+                if (test.zooms == 0)
+                    throw new AssertionError("expected transition into pinch zoom");
+                // Now finger 2 stops moving completely (>250ms) while finger 1 keeps rotating.
+                int looksAfterPinch = test.looks;
+                int zoomsAfterPinch = test.zooms;
+                Handler.advance(280);
+                for (int step = 1; step <= 6; step++) {
+                    Handler.advance(16);
+                    c.move(1, 750 + step * 8, 400);
+                }
+                if (test.looks <= looksAfterPinch || test.zooms != zoomsAfterPinch)
+                    throw new AssertionError("expected pinch to unlatch when 2nd finger stops: looks="
+                            + test.looks + " (was " + looksAfterPinch + "), zooms="
+                            + test.zooms + " (was " + zoomsAfterPinch + ")");
+                break;
+            case "stick_wait_with_raw_never_pinches":
+                test.layout(true);
+                c.toolMode(false);
+                c.protectStickBlocks(true);
+                c.begin(1, 710, 30);   // on block -> RAW
+                c.begin(2, 60, 900);   // in stick area -> stickWait
+                c.move(2, 80, 900);    // >4dp while rawId >= 0 -> must become IGNORE, not LOOK
+                c.end(1, 710, 30, false);
+                c.begin(3, 500, 400);
+                c.move(3, 540, 400);
+                if (test.looks == 0 || test.zooms != 0)
+                    throw new AssertionError("stickWait finger leaked into pinch: looks="
+                            + test.looks + " zooms=" + test.zooms);
+                break;
             default: throw new AssertionError(args[0]);
         }
     }
@@ -295,6 +405,33 @@ class StudioControlsTests(unittest.TestCase):
 
     def test_box_select_tool_mode_drags_box_and_two_fingers_move_camera(self):
         self.run_case('box_select')
+
+    def test_stationary_second_finger_does_not_hijack_camera_rotation(self):
+        self.run_case('stationary_second_while_rotating')
+
+    def test_stationary_first_finger_still_allows_second_finger_to_rotate(self):
+        self.run_case('stationary_second_first_then_rotate')
+
+    def test_slow_thumb_drift_does_not_hijack_camera_rotation(self):
+        self.run_case('slow_drift_second_no_pinch')
+
+    def test_real_two_finger_pinch_zooms_without_stray_rotation(self):
+        self.run_case('real_pinch_both_moving')
+
+    def test_stationary_rotates_then_pinches_then_unlatches_when_second_stops(self):
+        self.run_case('stationary_pinch_unlatch')
+
+    def test_stick_wait_drag_while_raw_active_never_leaks_into_pinch(self):
+        self.run_case('stick_wait_with_raw_never_pinches')
+
+    def test_out_of_viewport_pointer_down_ignored_by_camera_controls(self):
+        studio_input = (ROOT / 'studio/src/main/java/player/studiodroid/input/StudioInput.java').read_text()
+        self.assertIn(
+            'if (action != MotionEvent.ACTION_POINTER_DOWN\n'
+            '                        || (p[0] >= 0 && p[0] <= width && p[1] >= 0 && p[1] <= height))\n'
+            '                    controls.begin(id, p[0], p[1]);',
+            studio_input,
+        )
 
 
 if __name__ == '__main__':

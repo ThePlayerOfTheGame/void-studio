@@ -67,6 +67,7 @@ public final class DialogTaps {
     }
 
     static void hide() {
+        UploadTab.clear();
         releaseColor();
         coasting = null;
         active = false;
@@ -119,6 +120,10 @@ public final class DialogTaps {
                 moved |= Math.hypot(event.getX() - downX, event.getY() - downY) > slop;
                 if (!moved || colorRegions != null) break;
                 LorieView view = activity.getLorieView();
+                if (UploadTab.pan(view, downX, downY, event.getY() - lastY)) {
+                    lastY = event.getY();
+                    return true;
+                }
                 Rect viewport = view.getInputViewport();
                 RectF source = view.getInputSourceRect();
                 float dy = (event.getY() - lastY) * source.height() / Math.max(1, viewport.height());
@@ -141,7 +146,7 @@ public final class DialogTaps {
                 break;
             }
             case MotionEvent.ACTION_UP: {
-                if (moved && glides && pixelScroll && colorRegions == null && velocity != null) {
+                if (moved && glides && !UploadTab.active() && pixelScroll && colorRegions == null && velocity != null) {
                     velocity.addMovement(event);
                     coast(activity, event.getY());
                 }
@@ -150,6 +155,7 @@ public final class DialogTaps {
                 float[] p = toX(view, event.getX(), event.getY());
                 if (p == null) break;
                 float x = p[0], y = p[1];
+                MobileOverlay.rememberDialogField(Math.round(y));
                 String click = "dialog click " + Math.round(x) + " " + Math.round(y);
                 android.util.Log.i("StudioDroid", "dialog tap " + Math.round(event.getX()) + "," + Math.round(event.getY())
                         + " -> " + click);
@@ -236,6 +242,7 @@ public final class DialogTaps {
     private static float[] toX(LorieView view, float fx, float fy) {
         Rect viewport = view.getInputViewport();
         int[] regions = colorRegions;
+        if (UploadTab.active()) return UploadTab.map(fx, fy);
         if (regions != null) return ColorTab.map(regions, fx, fy);
         if (!viewport.contains(Math.round(fx), Math.round(fy))) return null;
         RectF source = view.getInputSourceRect();

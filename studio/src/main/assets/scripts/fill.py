@@ -33,7 +33,7 @@ import collections  # noqa: E402
 # The touch plugin's requests posted to /plugin/signal (instead of printed into Studio's Output, where the log reader
 # found them): taken by the main loop with the log's own, in the order they came.
 PLUGIN_SIGNALS = collections.deque(maxlen=256)
-from studiodialogs import LARGE_DIALOG, DialogMirror, dialog_crop, placed  # noqa: E402
+from studiodialogs import LARGE_DIALOG, DialogMirror, dialog_crop, match_profile, placed, profile_room  # noqa: E402
 from webview2 import start_reaper  # noqa: E402
 from appcommands import COMMAND, request, read_command, take_command, write_command, clear_command, plugin_command  # noqa: E402
 from tmpwatch import TmpWatch  # noqa: E402
@@ -583,7 +583,7 @@ def file_dialog_answer(cmd):
 # it was then.
 SETTINGS = {'id': None, 'hwnd': None, 'check': 0.0, 'away': False, 'asked': 0.0, 'ready': 0.0, 'seen': (None, 0.0), 'wanted': False,
             'moved': 0.0, 'at': None, 'shown': None, 'assistant': False, 'kind': None, 'asked_kind': 'studio',
-            'before': frozenset(), 'fit': None, 'fit_seen': (None, 0.0), 'raised': 0.0,
+            'before': frozenset(), 'fit': None, 'fit_seen': (None, 0.0), 'raised': 0.0, 'profile': None,
             'claimed': None, 'dropped': False, 'closing': None, 'lowered': None}
 SETTINGS_AWAY_X = 5600
 # How long the window a File menu item asked for is waited for, the app showing its tab empty meanwhile. Studio builds
@@ -684,7 +684,8 @@ def settings_laid_out(win, info):
         # (Select Color is small and soon painted: a tenth of a second.)
         paint = 0.1 if win.name == 'Select Color' else 0.3
         SETTINGS.update(id=win.id, hwnd=info.get('hwnd'), ready=now + (0 if late else paint), asked=0.0,
-                        assistant=settings_kind(win, info) == 'assistant', kind=settings_kind(win, info))
+                        assistant=settings_kind(win, info) == 'assistant', kind=settings_kind(win, info),
+                        profile=match_profile(info.get('title') or win.name, info.get('qclass')))
     return now >= SETTINGS['ready']
 
 
@@ -710,7 +711,7 @@ def settings_step(tree):
         SETTINGS['claimed'] = None
     if SETTINGS['id'] and not settings_window(tree):
         SETTINGS.update(id=None, hwnd=None, away=False, ready=0.0, seen=(None, 0.0), at=None, shown=None,
-                        assistant=False, kind=None, fit=None, fit_seen=(None, 0.0), lowered=None)
+                        assistant=False, kind=None, fit=None, fit_seen=(None, 0.0), lowered=None, profile=None)
     if SETTINGS['wanted']:
         SETTINGS['wanted'] = False
         settings_front(tree, display().size(), True)
@@ -735,9 +736,16 @@ def tab_fit_step(tree=()):
     (behind another tab the app's bars are different, and it is done on coming back)."""
     if not SETTINGS['id'] or not SETTINGS['hwnd'] or SETTINGS['away'] or SETTINGS['assistant'] or SETTINGS['kind'] == 'Color':
         return
+    main = main_window(tree) if tree else None
+    if main and dialog_window(tree, main) not in (None, settings_window(tree)):
+        return   # a modal prompt (e.g. Discard) sits above this tab: do not raise or resize the tab over it
     room = dialog_room()
     if not room:
         return
+    info = DIALOG.info or {}
+    prof = SETTINGS.get('profile') or (match_profile(info.get('title'), info.get('qclass')) if info else None)
+    if prof:
+        room = profile_room(room, display().size(), prof)
     if room[0] > room[1] and time.monotonic() >= SETTINGS['raised']:
         # On its side the X screen is too narrow for the tab and the panels' strip: the tab stays over them. Raised
         # only when one lies over it: raised regardless, its own drop-down lists went behind it, unseen.
@@ -1032,8 +1040,19 @@ def dialog_settled(tree, main):
 
 
 def dialog_window(tree, main):
-    """The dialog someone has to answer (Auto Recovery, save prompts...): the largest one open."""
+    """The dialog someone has to answer (Auto Recovery, save prompts...): a modal dialog stacked above an active
+    tabbed window (e.g. Discard over Asset Configuration) wins first, else the largest dialog open."""
     found = [w for w in tree if is_dialog(w, main)]
+    if SETTINGS['id'] and not SETTINGS['away']:
+        above = []
+        for w in found:
+            if w.id == SETTINGS['id']:
+                break
+            above.append(w)
+        else:
+            above = []
+        if above:
+            return max(above, key=lambda w: w.w * w.h)
     return max(found, key=lambda w: w.w * w.h, default=None)
 
 
@@ -1334,6 +1353,9 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
             + ('caption %s\n' % PLACE_CAPTION[0] if page == 'place' and PLACE_CAPTION[0] else '')
             + ('settings away %s\n' % (SETTINGS['kind'] or (SETTINGS['id'] and 'studio') or SETTINGS['asked_kind'])
                if SETTINGS['away'] and (SETTINGS['id'] or settings_coming()) else '')
+            + ('settings over %s\n' % (SETTINGS['kind'] or 'studio')
+               if SETTINGS['id'] and not SETTINGS['away'] and crop.endswith('dialog')
+               and not (dialog and dialog.get('settings')) and not str(reading).startswith('settings') else '')
             + ('script 1\n' if SCRIPT and not PLAY and not TESTING else '')
             + ('scriptpending 1\n' if SCRIPT and SCRIPT_WINDOW.get('opening') and not PLAY and not TESTING else '')
             + ('sel %s\n' % PLUGIN_STATE['sel'] if PLUGIN_STATE['sel'] and not PLAY and not TESTING else '')
@@ -1349,6 +1371,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
                                                                     TOOL_WINDOW['row'], STRIP_ROWS))
                if TOOL_WINDOW['size'] and TOOL_WINDOW['x'] > 6 else '')
             + ('aeborder %d\n' % WIDENER.border() if WIDENER.border() > 0 else '')
+            + ('aetip %d %d %d %d\n' % tuple(WIDENER.tip()) if WIDENER.tip() else '')
             + ('dialog ' + json.dumps(dialog, separators=(',', ':'), ensure_ascii=True) + '\n' if dialog else '')
             + ('dialogread %s\n' % (reading if str(reading).startswith('settings') else
                                      'settings ' + SETTINGS['asked_kind'] if settings_coming() else '1')
@@ -1415,6 +1438,8 @@ class MobileFit:
         self.view_seen = self.awaited = (None, 0.0)
         self.timed_out = set()
         self.geometry = None
+        self.turn_started = None
+        self.overflow_since = None
 
     def request_resize(self, size, want, rect, now, page, ui, *, generation, grow=False):
         """Return False if blocked, None if the tree went stale, True if issued."""
@@ -1455,10 +1480,13 @@ class MobileFit:
                 self.pending = self.pending_geometry = self.pending_key = None
             if not self.key or self.key[0] != main.id:
                 self.floor, self.done = (0, 0), {}
+            self.turn_started = now if self.quick and SIDE and not TABLET and not (PLAY or TESTING) else None
+            if self.turn_started is not None:
+                log_timing('refit target=%s screen=%s side=%d' % (target, size, SIDE))
             self.key, self.fitted = key, False
             self.attempts = self.grow_attempts = 0
             self.timed_out.clear()
-            self.geometry = None
+            self.geometry = self.overflow_since = None
             if not self.pending:
                 self.changed = now - (2 if self.quick else 0)
             self.settle = now if self.quick else None
@@ -1522,6 +1550,13 @@ class MobileFit:
                         return
                 else:
                     reading = bool(other) and DIALOG.reading()
+                    # Wine briefly exposes unclassified floating docks while turning.
+                    # Keep the last frame until Qt identifies the window, with a
+                    # bounded fallback for real dialogs that cannot be read.
+                    if reading and other.name == 'RobloxStudio' and self.quick and SIDE:
+                        self.await_dialog(other, True)
+                        if now - self.awaited[1] < 1.5:
+                            return
                     # Qt can place a dialog partly off the X screen (near where the pointer was): its buttons
                     # were cut off. Fully on screen, centred, before the app zooms onto it (wait for the first
                     # qclass check when still reading so a DockWindow is never yanked onto the viewport).
@@ -1626,6 +1661,10 @@ class MobileFit:
             # for here every 30 ms, not once per turn of the main loop (a quarter second and more each), and
             # shown as soon as it has the shape: it still moves a pixel or two after, reported as it does.
             end = self.settle + (0.7 if TABLET else 1.5)
+            # During a phone turn the simulator can take several polls. Do not
+            # block the event loop (including the simulator's own updates) here.
+            if SIDE and not TABLET and now < end and not aspect_matches(*picture_rect(view, main)[2:], *target):
+                return
             while True:
                 rect = picture_rect(view, main)
                 if generation != mode_generation():
@@ -1723,12 +1762,38 @@ class MobileFit:
         frame_w, frame_h = mx + mw > sw + FRAME_SLACK, my + mh > sh + FRAME_SLACK
         grow_w = frame_w or right > sw + CROP_SLACK
         grow_h = frame_h or bottom > sh + CROP_SLACK
+        # A short desktop restored from landscape can fit the simulator while starving
+        # both panel rows. Establish enough height once, before the first fit. Never
+        # resize just for a turn, or exceed the existing desktop memory budget.
+        panel_floor = 1300 if SIDE and not (low_mem_2 or PLAY or TESTING) else 540
+        # An offline tablet may already have fitted its view to the sign-in desktop.
+        # Both panel rows still need their full height even on that quick refit.
+        if (TABLET or (not self.quick and not self.fitted)) and sh < panel_floor and panel_floor > 540:
+            initial_w = max(sw, 960, max(mx + mw, right) + GROW_PAD if grow_w else 0)
+            initial_w = (initial_w + 7) // 8 * 8
+            initial_h = max(panel_floor, max(my + mh, bottom) + GROW_PAD if grow_h else 0)
+            total = initial_w + side_for(initial_h)
+            if total <= 4096 and initial_h <= 4096 and initial_w * initial_h <= budget:
+                if self.request_resize(size, (total, initial_h), rect, now, page, ui,
+                                       generation=generation, grow=True) is not False:
+                    return
         panel_overlap = SIDE and frame_w
+        if not (grow_w or grow_h):
+            self.overflow_since = None
         if (grow_w or grow_h) and (not usable or panel_overlap):
             # During rotation the old frame may briefly overlap the new strip. Confirm it on the next
             # poll before treating it as a minimum, but recover a clipped view immediately.
             if self.quick and first_measurement and in_screen:
                 return
+            # A tablet turned: the simulated device has its new shape a moment before it has its new place. Upright,
+            # 1082 high and still at the wide view's top, 451, it reached past the screen, which was grown for it: a
+            # blink, and a screen that stays (it is not refitted smaller below), higher at every turn (1300, 1440,
+            # 1510, 1545 on the emulator, 2026-12-14). Only the view: Studio's window past the screen is grown for now.
+            if TABLET and self.quick and not (frame_w or frame_h):
+                if self.overflow_since is None:
+                    self.overflow_since = now
+                if now - self.overflow_since < 1.5:
+                    return
             gh = max(my + mh, bottom) + GROW_PAD if grow_h else sh
             side = side_for(gh)
             gw = ((max(mx + mw, right) + GROW_PAD if grow_w else sw) + 7) // 8 * 8 + side
@@ -1749,7 +1814,7 @@ class MobileFit:
             # Studio's minimum width can make the viewport wider than requested. Match its
             # height to that actual width so fitting it on the phone does not create black bars.
             viewport_w = max(1, ww - chrome_w)
-            wh = max(1300 if wide else 540, round(viewport_w * H / max(1, W)) + chrome_h, self.floor[1])
+            wh = max(1300 if wide else panel_floor, round(viewport_w * H / max(1, W)) + chrome_h, self.floor[1])
             side = side_for(wh)
             if ww + side <= 4096 and wh <= 4096 and ww * wh <= budget:
                 want = (ww + side, wh)
@@ -1762,21 +1827,45 @@ class MobileFit:
         # viewport and this view is the device itself. Its aspect is the target's (the plugin
         # resizes the device with the app's area); the letterbox is not chrome, so growing the
         # screen to remove it only chases the bars (the screen grew 107 px per step).
-        if not portrait_on_wide_screen and aspect_matches(vw, vh, W, H) and not (wide and vw < W * 0.75):
+        # An aspect-matching picture much smaller than the target is stretched and blurry; a short X screen
+        # also squeezes Studio's panels (an offline start from the sign-in screen's 1200x600 caught here).
+        fit_short = vw < W * 0.95 or vh < H * 0.95
+        if not portrait_on_wide_screen and aspect_matches(vw, vh, W, H) and not (wide and fit_short):
             fits = True
         layout = (main.id, target, page)
         cached = self.done.get(layout)
-        if cached and not fits and not portrait_on_wide_screen and in_screen and not (wide and vw < W * 0.75):
+        if cached and not fits and not portrait_on_wide_screen and in_screen and not (wide and fit_short):
             (cw, ch), (old_w, old_h) = cached
             if max(abs(cw - sw), abs(ch - sh), abs(old_w - vw), abs(old_h - vh)) <= 4:
                 fits = True
             elif (cw, ch) != (sw, sh) and cw >= max(min_ww, self.floor[0]) \
-                    and ch >= max(1300 if wide else 540, self.floor[1]) \
+                    and ch >= max(1300 if wide else panel_floor, self.floor[1]) \
                     and cw * ch <= budget and ch <= 4096 and not (wide and old_w < W * 0.75) \
                     and aspect_matches(old_w, old_h, W, H):
                 total = cw + side_for(ch)
                 if total <= 4096:
                     want = (total, ch)
+        # While Accessory undocks, the simulator briefly reports its previous aspect.
+        # Resizing X to chase it also moves the panel strip and starts another layout.
+        # Keep publishing the live viewport until the simulator settles. Clipping and
+        # frame overflow are still handled above, and rotation can still resize X.
+        if (not fits and in_screen and W > H and min(vw, vh) >= 200 and not (PLAY or TESTING)
+                and '!accessoryPane' in combined_panels()):
+            usable = True
+        # The simulated device changes aspect independently of X. With a
+        # working desktop, chasing its previous aspect shrinks the
+        # strip and makes Wine grow it back. Only refit for actual clipping
+        # (handled above) or an undersized desktop. (Tablets too: each X screen
+        # size blacked the screen for a moment and Studio took seconds to settle,
+        # a turn going 2848x1300 to 3176x1300 to 2848x803, Pixel Tablet emulator,
+        # 2026-12-14. But a tablet's screen can be far too small for the new shape,
+        # 600 pixels high after an offline start, and upright its view came out
+        # enlarged five times: that is still refitted.)
+        small = aspect_matches(vw, vh, W, H) and (vw < W * 0.95 or vh < H * 0.95)
+        if (self.quick and SIDE and in_screen and not (PLAY or TESTING)
+                and sw >= min_ww and sh >= 540 and min(vw, vh) >= 200
+                and not (small and (wide or TABLET))):
+            usable = True
         if not fits and not usable and want:
             if self.request_resize(size, want, rect, now, page, ui, generation=generation) is not False:
                 return
@@ -1788,6 +1877,11 @@ class MobileFit:
             uncover(tree, view)
             if publish_crop('crop %d %d %d %d' % (cx, cy, cw, ch), ui) is not False:
                 self.fitted = True
+                if self.turn_started is not None and aspect_matches(vw, vh, W, H):
+                    log_timing('refit ready %.0f ms view=%dx%d screen=%s resize=%d grow=%d' %
+                               ((time.monotonic() - self.turn_started) * 1000, vw, vh, size,
+                                self.attempts, self.grow_attempts))
+                    self.turn_started = None
                 if not fits and (size, want) in self.timed_out:
                     return
                 self.done.pop(layout, None)
@@ -3061,7 +3155,7 @@ PANEL_SLOTS = {
     'Assistant': 3, 'Comments': 5 if TABLET else 4,
     'Toolbox': 6 if TABLET else 5, 'Asset Manager': 3 if TABLET else 6,
     'Animation Editor': 4, 'Terrain Editor': 5,
-    'Accessory Fitting Tool': 3 if TABLET else 6,
+    'Accessory Fitting Tool': 5 if TABLET else 6,
     'Plugin Management': 3,   # Plugins > Manage Plugins, a tab sharing the Assistant's slot (MobileOverlay "plugins")
 }
 SCRIPT_SLOT = 7
@@ -3192,6 +3286,10 @@ def panel_window_size(name, size):
     """The window NAME is made at. Explorer (a Luau plugin, drawn at fixed pixel sizes) in a window panel_zoom()
     times smaller: the app shows it the room's size, so that much larger. Properties (Qt, and never shorter than
     TOOL_MIN_H) keeps the window and has its font made larger instead (park_tool_windows)."""
+    if name == 'Toolbox' and TOOL_WINDOW.get('slot'):
+        # Qt clamps this window to ~282 px at 96 DPI. A request below that
+        # looks like a stale restored size to park and re-floats it every 10 s.
+        return min(TOOL_WINDOW['slot'] - 8, max(size[0], round(288 * dpi_scale()))), size[1]
     if name == 'Plugin Management' and TOOL_WINDOW.get('slot'):
         # Its rows (icon, name, toggle, "...") need ~400 pixels: at a panel's width they ran off the left edge and
         # the app showed the list four times larger (POCO, 2026-11-29). Wider within its strip column, so it lays out
@@ -3366,6 +3464,18 @@ def strip_layout(m, height, remember=False):
     cols = -(-(SCRIPT_SLOT + 1) // STRIP_ROWS)
     # Spaced for the phone's other shape too (STRIP_SLOTS): the strip keeps its width when the phone turns.
     shape = 'wide' if target[0] > target[1] else 'tall'
+    # Reuse an established phone strip across turns. A new width changes
+    # Studio's desktop even before a resize request. Scale the parked panels
+    # into their slots instead. Allow initial growth from a portrait-only strip.
+    previous = TOOL_WINDOW.get('slot') if TOOL_WINDOW.get('size') else None
+    if not TABLET and previous and previous >= min_slot and previous >= 400 and not LOW_MEM_2:
+        slot = previous
+        k = max(k, target[0] / (slot - cw - 8))
+        W, H = round(target[0] / k), round(target[1] / k)
+    # Keep the previous landscape slot while the pane narrows the viewport.
+    # Reclaiming this space moves every parked panel, including Accessory itself.
+    elif shape == 'wide' and slot < strip_slots().get(shape, 0) and '!accessoryPane' in combined_panels():
+        slot = min(STRIP_MAX // cols, strip_slots()[shape])
     if remember:
         remember_slot(shape, slot)
     both = max(slot, strip_slots().get('tall' if shape == 'wide' else 'wide', 0))
@@ -3420,9 +3530,13 @@ def update_tool_geometry(m, size):
     # dialog, and the app showed an empty one until the next park, up to 10 s later.) Made again at once.
     TOOL_WINDOW['size'] = want
     revision = panel_geometry()
-    if TOOL_WINDOW.get('revision') != revision:
+    prior = TOOL_WINDOW.get('revision')
+    if prior != revision:
+        same_slots = prior and prior[1:] == revision[1:]
         TOOL_WINDOW['revision'] = revision
-        TOOL_WINDOW['park_at'] = 0.0
+        # A size-only change leaves the hidden windows safely in their
+        # slots. Give the visible pane priority over the background park pass.
+        TOOL_WINDOW['park_at'] = time.monotonic() + 1.5 if same_slots and not TABLET else 0.0
     screen(size)
 
 

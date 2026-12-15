@@ -28,7 +28,9 @@
       "mode": "tab",
       "tab_title": "Upload",
       "fill_room": true,
-      "room_scale": 1.3
+      "min_width": 924,
+      "min_height": 500,
+      "x_per_dp": 0.90
     },
     {
       "id": "publish_place",

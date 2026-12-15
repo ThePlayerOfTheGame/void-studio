@@ -18,7 +18,7 @@ class RotationResizeTests(unittest.TestCase):
     def test_merged_pane_transfers_before_background_parking(self):
         overlay = (ROOT / "studio/src/main/java/player/studiodroid/overlay/MobileOverlay.java").read_text()
         off = overlay[overlay.index("private static void paneOff("):overlay.index("private static int[] paneBox(")]
-        transfer = off.index("combinedMade = paneCombinedMade && combinedShown(activity);")
+        transfer = off.index("combinedMade = paneCombinedMade && (combinedShown(activity) || (pinnedEdit && pairTab(chromeTab)));")
         self.assertLess(transfer, off.index("syncCombinedFlag();"))
         self.assertIn("if (paneCombinedMade && !combinedMade)", off)
         self.assertNotIn("combinedMade = false;", off)
@@ -110,6 +110,161 @@ class MobileRotationTests(unittest.TestCase):
 
     def poll(self, target):
         self.fit.step([self.main, self.view], target, self.size, self.main, generation=self.generation)
+
+    def test_poco_turn_keeps_screen_while_prior_surface_is_visible(self):
+        # Replay the old portrait image seen just after the Android rails switch.
+        self.size = (3160, 889)
+        self.main = window(1016, 889, name=self.main.name, depth=1, id=1)
+        self.view = window(664, 734, x=169, y=50)
+        target = (634, 438)
+        with patch.object(fill, 'SIDE', 2144), patch.object(fill, 'TABLET', False), \
+                patch.object(fill, 'log_timing') as timing:
+            self.poll(target)
+            self.xd.tree.assert_not_called()
+            self.advance(1.6)
+            self.poll(target)
+            self.assertIsNone(self.fit.pending)
+            self.view = window(922, 637, x=14, y=50)
+            self.poll(target)
+            self.assertEqual(self.reports[-1][:2], (self.size, 'crop 14 50 922 637'))
+            self.assertEqual((self.fit.attempts, self.fit.grow_attempts), (0, 0))
+            self.assertIn('refit ready', timing.call_args.args[0])
+
+    def test_tablet_turn_keeps_the_screen_it_has(self):
+        # The Pixel Tablet's turn to sideways: the old upright picture in a view whose aspect the new target does not
+        # have. Refitted, the screen went to 803 pixels high and back, black each time.
+        self.size = (2848, 1300)
+        self.main = window(960, 1300, name=self.main.name, depth=1, id=1)
+        self.view = window(861, 996, x=50, y=60)
+        target = (430, 414)
+        with patch.object(fill, 'SIDE', 1888), patch.object(fill, 'TABLET', True), patch.object(fill, 'log_timing'):
+            self.poll(target)
+            self.advance(3)
+            self.poll(target)
+            self.assertIsNone(self.fit.pending)
+            self.assertEqual((self.fit.attempts, self.fit.grow_attempts), (0, 0))
+            self.assertEqual(self.reports[-1][:2], (self.size, 'crop 50 60 861 996'))
+
+    def test_offline_tablet_grows_both_rows_even_when_view_already_fits(self):
+        self.size = (2536, 600)
+        self.main = window(1032, 600, name=self.main.name, depth=1, id=1)
+        self.view = window(640, 444, x=100, y=60)
+        with patch.object(fill, 'SIDE', 1504), patch.object(fill, 'TABLET', True), \
+                patch.object(fill, 'log_timing'), patch.object(fill, 'side_for', return_value=1888):
+            self.poll((640, 444))
+            self.advance(3)
+            self.poll((640, 444))
+            self.assertEqual(self.fit.pending, (2920, 1300))
+
+    def test_tablet_turn_still_refits_a_screen_far_too_small(self):
+        # Opened offline the screen was 600 pixels high: upright, the view's picture was 366 wide for a 640 wide
+        # device.
+        self.size = (2536, 600)
+        self.main = window(1032, 600, name=self.main.name, depth=1, id=1)
+        self.view = window(366, 444, x=300, y=60)
+        target = (640, 777)
+        with patch.object(fill, 'SIDE', 1504), patch.object(fill, 'TABLET', True), patch.object(fill, 'log_timing'):
+            self.poll(target)
+            self.advance(3)
+            self.poll(target)
+            self.assertIsNotNone(self.fit.pending)
+            self.assertGreater(self.fit.pending[1], 900)
+
+    def tablet_turned_upright(self):
+        """The Pixel Tablet just turned upright: the device already 936 x 1082, still at the wide view's top."""
+        self.size = (2848, 1300)
+        self.main = window(960, 1300, name=self.main.name, depth=1, id=1)
+        self.view = window(936, 1082, x=14, y=451)
+        for p in (patch.object(fill, 'SIDE', 1888), patch.object(fill, 'TABLET', True),
+                  patch.object(fill, 'log_timing')):
+            p.start()
+            self.addCleanup(p.stop)
+        self.poll((640, 740))
+
+    def test_tablet_screen_does_not_grow_for_a_view_on_its_way_to_its_place(self):
+        self.tablet_turned_upright()
+        self.assertIsNone(self.fit.pending)
+        self.advance(0.4)
+        self.view = window(936, 1082, x=14, y=195)
+        self.poll((640, 740))
+        self.assertIsNone(self.fit.pending)
+        self.assertEqual(self.reports[-1][:2], (self.size, 'crop 14 195 936 1082'))
+
+    def test_tablet_screen_still_grows_for_a_view_that_stays_past_it(self):
+        self.tablet_turned_upright()
+        self.advance(1.6)
+        self.poll((640, 740))
+        self.assertEqual(self.fit.pending, (2848, 1545))
+
+    def test_short_landscape_start_makes_room_for_portrait_panels_once(self):
+        self.fit = fill.MobileFit()
+        self.size = (3264, 792)
+        self.main = window(960, 792, name=self.main.name, depth=1, id=1)
+        self.view = window(922, 637, x=14, y=62)
+        target = (634, 438)
+        mode = 'mobile 648 524 1080 874 154 34 154 1670 154'.split()
+        with patch.dict(fill.os.environ, SD_LOW_MEMORY='1', SD_DPI='96'), \
+                patch.object(fill, 'SIDE', 2304), patch.object(fill, 'TABLET', False), \
+                patch.object(fill, 'LOW_MEM_2', False), patch.object(fill, 'log_timing'), \
+                patch.dict(fill.TOOL_WINDOW, size=(236, 386), slot=576, mode=mode), \
+                patch.object(fill, 'strip_slots', return_value={'wide': 576}):
+            self.poll(target)
+            self.advance(2.1)
+            self.poll(target)
+            self.assertEqual(self.fit.pending, (3264, 1300))
+            self.size = self.fit.pending
+            self.main = window(960, 1300, name=self.main.name, depth=1, id=1)
+            self.advance(3.1)
+            self.poll(target)
+            self.assertTrue(self.fit.fitted)
+            self.view = window(788, 637, x=60, y=62)
+            self.poll((648, 524))
+            self.assertIsNone(self.fit.pending)
+            side, slot, row, _, width, height = fill.strip_layout(mode, self.size[1])
+            self.assertEqual((side, slot), (2304, 576))
+            self.assertGreaterEqual(width, 390)
+            self.assertLessEqual(height + fill.tool_chrome()[1], row - 8)
+
+    def test_panel_room_respects_memory_budget_and_toolbox_minimum(self):
+        for tier, width in [('2', 960), ('1', 1600)]:
+            with self.subTest(tier=tier), patch.dict(fill.os.environ, SD_LOW_MEMORY=tier, SD_DPI='96'), \
+                    patch.object(fill, 'SIDE', 2304), patch.object(fill, 'TABLET', False), \
+                    patch.dict(fill.TOOL_WINDOW, slot=576):
+                self.fit = fill.MobileFit()
+                self.size = (width + 2304, 792)
+                self.main = window(width, 792, name=self.main.name, depth=1, id=1)
+                self.view = window(922, 637, x=14, y=62)
+                self.poll((634, 438))
+                self.assertIsNone(self.fit.pending)
+                self.advance(2.1)
+                self.poll((634, 438))
+                self.assertIsNone(self.fit.pending)
+                self.assertEqual(fill.panel_window_size('Toolbox', (236, 386)), (288, 386))
+                self.assertEqual(fill.panel_window_size('Toolbox', (400, 640)), (400, 640))
+
+    def test_phone_strip_does_not_move_when_rail_changes_aspect(self):
+        with patch.dict(fill.TOOL_WINDOW, size=(320, 410), slot=536), \
+                patch.dict(fill.STRIP_SLOTS, {'wide': 536, 'tall': 320}), \
+                patch.object(fill, 'TABLET', False), patch.object(fill, 'LOW_MEM_2', False):
+            for m in ('mobile 648 714 1080 1190', 'mobile 634 438 1056 730', 'mobile 1072 438 1786 730'):
+                side, slot, _, _, width, _ = fill.strip_layout(m.split(), 889)
+                self.assertEqual((side, slot), (2144, 536))
+                self.assertLessEqual(width + fill.tool_chrome()[0] + 8, slot)
+
+    def test_unidentified_dock_does_not_flash_as_a_dialog_on_turn(self):
+        dock = window(345, 368, x=440, y=120, name='RobloxStudio', depth=1, id=8)
+        self.view = window(*self.landscape, y=120)
+        with patch.object(fill, 'SIDE', 2100), patch.object(fill, 'log_timing'), \
+                patch.object(fill, 'dialog_open', return_value=True), \
+                patch.object(fill, 'dialog_settled', return_value=True), \
+                patch.object(fill, 'dialog_window', return_value=dock), \
+                patch.object(fill.DIALOG, 'read', return_value=None), \
+                patch.object(fill.DIALOG, 'reading', return_value=True):
+            self.poll(self.landscape)
+            self.assertFalse(self.reports)
+            self.advance(1.6)
+            self.poll(self.landscape)
+            self.assertIn('dialog', self.reports[-1][1])
 
     def test_timed_out_crop_does_not_prevent_retry_after_rotation(self):
         self.view = window(600, 500, y=120)

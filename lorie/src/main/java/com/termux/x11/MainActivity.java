@@ -102,6 +102,7 @@ public class MainActivity extends AppCompatActivity {
     /** Called (on the UI thread) when the soft keyboard's height changes, 0 when it goes away: Void Studio fits its
      * picture of a Studio panel above it, so a text field being typed in stays in sight. */
     public static java.util.function.IntConsumer imeHeightHook;
+    public static java.util.function.BooleanSupplier keepKeyboardOnTurn;
     /** Told when the activity comes to the front (true) or leaves it (false). */
     public static java.util.function.Consumer<Boolean> foregroundHook;
     /** Told when the activity is destroyed so the host overlay can clear static view/activity references. */
@@ -1166,7 +1167,7 @@ public class MainActivity extends AppCompatActivity {
         if (redirected)
             return;
 
-        if (newConfig.orientation != orientation)
+        if (newConfig.orientation != orientation && (keepKeyboardOnTurn == null || !keepKeyboardOnTurn.getAsBoolean()))
             getLorieView().setKeyboardVisible(false);
 
         if (newConfig.densityDpi != densityDpi)

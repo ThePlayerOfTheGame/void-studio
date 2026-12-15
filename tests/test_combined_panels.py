@@ -37,6 +37,24 @@ class CombineTests(unittest.TestCase):
         self.assertIn('if name in combined_panels():', FILL)
         self.assertIn('COMBINED_FILE = "studio-droid-combined"', OVERLAY)
 
+    def test_landscape_first_explorer_size_registers_its_frame(self):
+        body = MENU.split('} else if (!strcmp(op, "size"))', 1)[1].split('} else if (!strcmp(op, "split"))', 1)[0]
+        self.assertIn('slot < 0 && placed && !strcmp(name, "Explorer")', body)
+        self.assertIn('single_dock(panels, count, panel, top)', body)
+        self.assertIn('frame_off[slot].x = cur.left - x', body)
+        self.assertIn('frame_off[slot].y = cur.top - y', body)
+
+    def test_park_resizes_only_independent_floating_windows_in_place(self):
+        body = MENU.split('} else if (!strcmp(op, "park") && app_shown(panel) && hwnd', 1)[1].split('} else if', 1)[0]
+        self.assertIn('own != main_widget', body)
+        self.assertIn('single_dock(panels, count, panel, own)', body)
+        self.assertIn('qt_window_of(other) == own', MENU)
+        self.assertIn('away ? wnd_away.left - frame_off[slot].x : x', body)
+        self.assertIn('qt_set_geometry(own, rect)', body)
+        self.assertIn('made_size[slot][0] = w', body)
+        self.assertNotIn('qtn_add_window', body)
+        self.assertNotIn('qtn_set_float', body)
+
     def test_dll_docks_with_qtitan_and_splits_back(self):
         self.assertIn('?insertDockPanel@DockPanelManager@Qtitan@@QEAAXPEAVDockWidgetPanel@2@W4DockPanelArea@2@PEAVDockPanelBase@2@@Z', MENU)
         self.assertIn('qtn_insert_panel(manager, lower, 8 /* Qtitan::BottomDockPanelArea */, panel);', MENU)
@@ -195,7 +213,7 @@ class OutputViewportGroupAndTabOutlineTests(unittest.TestCase):
         env = (ROOT / 'studio/src/main/assets/scripts/env.sh').read_text()
         self.assertIn('SD_LVP_SYNC=${SD_LVP_SYNC:-1}', env)
         # Transient tool size failure keeps the last valid outputSrc instead of blanking Output black.
-        sync = OVERLAY[OVERLAY.index('private static void syncOutputDock('):][:10000]
+        sync = OVERLAY.split('private static void syncOutputDock(', 1)[1].split('\n    }', 1)[0]
         self.assertLess(sync.index('if (rect == null)'), sync.index('outputSrc = rect;'))
 
 

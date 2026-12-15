@@ -74,6 +74,66 @@ class DialogProfilesTests(unittest.TestCase):
                                              profile={'mode': 'tab', 'room_scale': 1.2})
         self.assertEqual(capped, 'dialogscale 42 16 672 920 672 920')
 
+    def test_asset_config_keeps_footer_in_landscape_and_caps_height_in_portrait(self):
+        prof = studiodialogs.match_profile('Asset Configuration', 'QDialog')
+        self.assertEqual(prof['id'], 'asset_config')
+        info = {'hwnd': 77, 'qclass': 'QDialog', 'settings': True, 'tab': 'Upload'}
+        with patch.dict('os.environ', {'SD_DENSITY': '440', 'SD_TABLET': '0'}):
+            self.assertNotIn('sidebar_width', prof)
+            # Portrait caps the full window at the available X screen height.
+            port = studiodialogs.scale_command(info, 900, 700, (3776, 1190), room=(714, 1104, 21), profile=prof)
+            self.assertEqual(port, 'dialogscale 77 21 924 1138 924 1138')
+            land = studiodialogs.scale_command(info, 900, 700, (3776, 1190), room=(1786, 884, 29), profile=prof)
+            self.assertEqual(land, 'dialogscale 77 29 924 500 924 500')
+        with patch.dict('os.environ', {'SD_DENSITY': '320', 'SD_TABLET': '1'}):
+            # Tablet landscape (2400x1250 room): keeps full side-by-side preview without sidebar crop.
+            tab = studiodialogs.scale_command(info, 900, 700, (3776, 1600), room=(2400, 1250, 22), profile=prof)
+            self.assertEqual(tab, 'dialogscale 77 22 1080 562 1080 562')
+
+    def test_small_luau_prompt_skips_qt_dialogscale(self):
+        # Discard confirmation over Asset Configuration: small Luau QDialog (no Qt buttons/text),
+        # left unscaled in Qt so MobileOverlay zooms it like the Save prompt card.
+        info = {'hwnd': 590154, 'title': 'Discard', 'qclass': 'QDialog', 'text': [], 'buttons': [], 'checks': []}
+        self.assertIsNone(studiodialogs.scale_command(info, 272, 125, (3776, 1190), room=(714, 1104, 21)))
+
+    def test_teaching_tip_keeps_the_size_studio_painted_its_card_at(self):
+        # The Animation Editor's first-time tips: a larger font moved the text off their painted cards.
+        info = {'hwnd': 65832, 'title': 'RobloxStudio', 'qclass': 'CalloutImpl', 'text': ['Curve Editor'],
+                'buttons': [{'name': 'Got it!'}], 'checks': []}
+        self.assertIsNone(studiodialogs.scale_command(info, 320, 200, (4736, 1300), room=(714, 1104, 21)))
+        # The same card as a plain window would still be enlarged.
+        self.assertIsNotNone(studiodialogs.scale_command(dict(info, qclass='QDialog'), 320, 200, (4736, 1300)))
+
+    def test_teaching_tip_is_cropped_to_its_card(self):
+        # The Curve Editor tip as studiomenu.dll read it: the card is 10 px in (its pointer 23 px from the top).
+        window = [2032, 47, 338, 211]
+        objects = [['QVBoxLayout', 0, 0, 1, 1], ['QLabel', 2062, 90, 278, 22], ['QLabel', 2062, 122, 278, 60],
+                   ['QPushButton', 2218, 192, 122, 34], ['RESTRICTED_RuiHyperlink', 2062, 192, 78, 34]]
+        insets = studiodialogs.card_insets(window, objects)
+        self.assertEqual(insets, [12, 25, 12, 14])
+        self.assertEqual(studiodialogs.apply_crop_insets(window, insets), [2044, 72, 314, 172])
+        self.assertIsNone(studiodialogs.card_insets(window, []))
+        self.assertIsNone(studiodialogs.card_insets(window, objects[:1]))
+
+    def test_teaching_tips_are_drawn_at_the_tabs_text_size_whatever_their_height(self):
+        overlay = (ROOT / 'studio/src/main/java/player/studiodroid/overlay/MobileOverlay.java').read_text()
+        self.assertIn('"CalloutImpl".equals(dialogJson(json).optString("qclass"))', overlay)
+        self.assertIn('if (!tab && teachingTip(dialogInfo)) k = Math.min(k, tabTextPx(activity) / 12f);', overlay)
+
+    def test_modal_prompt_above_settings_tab_wins_dialog_window(self):
+        fill = _load('fill')
+        main = types.SimpleNamespace(id=1, depth=1, viewable=True, cls='steam_app', name='Place - Roblox Studio',
+                                     x=0, y=0, w=960, h=1100, popup=False)
+        upload = types.SimpleNamespace(id=10, depth=1, viewable=True, cls='steam_app', name='Asset Configuration',
+                                       x=79, y=0, w=936, h=1132, popup=False)
+        discard = types.SimpleNamespace(id=20, depth=1, viewable=True, cls='steam_app', name='Discard',
+                                        x=331, y=484, w=272, h=125, popup=False)
+        with patch.dict(fill.SETTINGS, {'id': 10, 'away': False}):
+            # Tree is topmost-first: Discard sits above Asset Configuration and must win.
+            self.assertIs(fill.dialog_window([discard, upload, main], main), discard)
+            # Once Discard closes, Asset Configuration is active again.
+            self.assertIs(fill.dialog_window([upload, main], main), upload)
+
     def test_studiolog_preserves_qaction_arguments(self):
         src = (SCRIPTS / 'studiolog.py').read_text(encoding='utf-8')
         self.assertIn('(?:pluginui|menu|export|tabs|qaction)', src)

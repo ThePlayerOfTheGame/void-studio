@@ -522,9 +522,11 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             int i = event.getActionIndex();
             float[] p = point(view, event.getX(i), event.getY(i));
             int id = event.getPointerId(i);
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
-                controls.begin(id, p[0], p[1]);
-            else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                if (action != MotionEvent.ACTION_POINTER_DOWN
+                        || (p[0] >= 0 && p[0] <= width && p[1] >= 0 && p[1] <= height))
+                    controls.begin(id, p[0], p[1]);
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
                 controls.end(id, p[0], p[1], false);
         }
         if (action == MotionEvent.ACTION_UP) cancel();
@@ -965,6 +967,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                         if (ctrl) handler.postDelayed(() -> view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, false), at + 130);
                         // A panel's tab (Properties, Explorer, Assistant...): the keyboard only when the tap put the
                         // focus on a text field, as Studio reports it (TextFieldKeyboard).
+                        MobileOverlay.rememberField(activity, cy, paneGesture, lastTapLeftPane);
                         TextFieldKeyboard.checkAfterTap(activity, 220);
                     }
                 } else if (scriptGesture == RIGHT_HOLD) {
@@ -974,6 +977,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     boolean activate = !explorerActive && !ExplorerMultiSelect.active()
                             && !player.studiodroid.overlay.MobileOverlay.multiSelected();
                     explorerActive = true;
+                    MobileOverlay.rememberField(activity, p[1], paneGesture, false);
                     rightClick(view, p[0], p[1], activate, true);
                 } else if (scriptGesture == SELECT) {
                     releaseSelect(view, event.getX(), event.getY());

@@ -23,6 +23,7 @@ public final class TextFieldKeyboard {
 
     /** Discard any pending delayed check and clear tracked IME ownership. */
     public static void cancel() {
+        MobileOverlay.forgetField();
         synchronized (lock) {
             generation++;
             shownByUs = false;
@@ -52,7 +53,7 @@ public final class TextFieldKeyboard {
                 LorieView view = activity.getLorieView();
                 InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
                 if (view == null || imm == null) return;
-                MobileOverlay.setImeFocusRect(activity, null);
+                MobileOverlay.forgetField();
                 imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
                 shownByUs = false;
             });
@@ -114,7 +115,7 @@ public final class TextFieldKeyboard {
                     imm.showSoftInput(view, 0);
                     shownByUs = true;
                 } else if (shownByUs) {
-                    MobileOverlay.setImeFocusRect(activity, null);
+                    MobileOverlay.forgetField();
                     imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
                     shownByUs = false;
                 }

@@ -90,6 +90,25 @@ def apply_crop_insets(rect, crop_spec):
     return [x + dl, y + dt, nw, nh]
 
 
+CARD_PAD = 18   # a teaching tip's card around its text and buttons (20 in Studio 0.749, less its border)
+
+
+def card_insets(window, objects):
+    """[left, top, right, bottom] trimming WINDOW ([x, y, w, h], a teaching tip's) to its painted card, found from
+    its widgets (OBJECTS: studiomenu.dll's "widgets"), or None. Around the card are Studio's shadow and pointer, which
+    with no compositor showed as a black rim and pieces of whatever lay behind."""
+    if not window or len(window) != 4:
+        return None
+    x, y, w, h = window
+    found = [o[1:5] for o in objects or () if len(o) == 5 and o[3] > 1 and o[4] > 1]   # (a layout has no size)
+    if not found:
+        return None
+    return [max(0, min(f[0] for f in found) - CARD_PAD - x),
+            max(0, min(f[1] for f in found) - CARD_PAD - y),
+            max(0, x + w - max(f[0] + f[2] for f in found) - CARD_PAD),
+            max(0, y + h - max(f[1] + f[3] for f in found) - CARD_PAD)]
+
+
 def dialog_crop(dlg, size, margin=0, crop_insets=None):
     """The dialog's window, kept on the screen: the app draws it enlarged over the dimmed place. (With the 12 px
     margin it had, a strip of whatever lay around the dialog was drawn enlarged with it.)"""
@@ -109,12 +128,55 @@ LARGE_DIALOG = 450 * 300
 MESSAGE_CLASSES = ('RbxQt::PopupMessageBox', 'QMessageBox')
 
 
+def profile_room(room, screen, profile):
+    """Effective (W, H, PX) for a fill_room/tab dialog under PROFILE, matching the room's aspect ratio."""
+    if not room or not screen:
+        return room
+    sw, sh = screen
+    rw, rh, px = room
+    if profile and (profile.get('min_width') or profile.get('target_width')):
+        # Keep the preview and form together at the smallest safe desktop width.
+        aspect = rh / max(1, rw)
+        min_w = int(profile.get('min_width') or profile.get('target_width'))
+        x_per_dp = float(profile.get('x_per_dp') or 0)
+        if x_per_dp > 0:
+            try:
+                density = float(os.environ.get('SD_DENSITY') or 440)
+            except ValueError:
+                density = 440.0
+            target_w = max(min_w, round(rw / max(1.0, density / 160.0) * x_per_dp))
+        else:
+            target_w = min_w
+        max_w = int(sw * 0.96)
+        max_h = max(200, min(int(sh * 0.96), sh - 52))
+        rw = min(max_w, target_w)
+        # Studio keeps the footer at y=440 even when Qt accepts a shorter window.
+        rh = min(max_h, max(int(profile.get('min_height', 200)), round(rw * aspect)))
+    elif profile and profile.get('room_scale'):
+        # A Luau panel that lays its text out for a wider window (Qt's font does nothing to it): the room's shape,
+        # larger by ROOM_SCALE in Studio's pixels, so the app shows it that much smaller. Upload's "You can add
+        # additional media..." line ran off both sides of its column at the room's own size and still did at 1.2
+        # (POCO, 2026-11-29). The height stops at the X screen's, so a tall room leaves a strip under the window.
+        k = float(profile['room_scale'])
+        rw, rh = min(int(sw * 0.96), round(rw * k)), min(int(sh * 0.92), round(rh * k))
+    if profile and profile.get('font_px'):
+        px = int(profile['font_px'])
+    elif profile and profile.get('scale'):
+        px = max(BASE_FONT_PX, round(px * float(profile['scale'])))
+    return rw, rh, px
+
+
 def scale_command(info, w, h, screen, room=None, profile=None):
     """"dialogscale HWND PX MAXW MAXH [W H]" for a dialog read through Qt, or None. A large one (LARGE_DIALOG)
     is made ROOM's size (W, H, PX: the app's area's shape on the X screen and the font that reads there); a small
     one gets its font made larger by as much as it is narrower than nine tenths of the screen (at most 2.5 times),
-    the dialog kept on it. PROFILE (from dialog_profiles.json) can override mode/fill_room/scale/font_px/width/height/room_scale."""
+    the dialog kept on it. PROFILE (from dialog_profiles.json) can override mode/fill_room/scale/font_px/width/height/room_scale/min_width."""
     if not info or not info.get('hwnd') or not screen or w <= 0:
+        return None
+    if info.get('qclass') == 'CalloutImpl':
+        # A teaching tip ("Curve Editor ... Got it!"): Studio paints its card and pointer itself, at the size it made
+        # them. A larger font only laid the text out again, past a card that stayed the old size and over whatever
+        # was behind it (Pixel Tablet emulator, 2026-12-14). The app zooms the whole card as it is.
         return None
     if info.get('profile') == 'color_picker':
         # Keep Qt's size hint. Enlarging just the gradient shrinks all other controls on screen.
@@ -131,19 +193,13 @@ def scale_command(info, w, h, screen, room=None, profile=None):
         px = int(profile.get('font_px') or round(BASE_FONT_PX * float(profile.get('scale', 1.25))))
         return 'dialogscale %d %d %d %d %d %d' % (info['hwnd'], px, pw, ph, pw, ph)
     if room and not message and (fill_room or (prof_mode != 'dialog' and (w * h >= LARGE_DIALOG or info.get('settings')))):
-        rw, rh, px = room
-        if profile and profile.get('room_scale'):
-            # A Luau panel that lays its text out for a wider window (Qt's font does nothing to it): the room's shape,
-            # larger by ROOM_SCALE in Studio's pixels, so the app shows it that much smaller. Upload's "You can add
-            # additional media..." line ran off both sides of its column at the room's own size and still did at 1.2
-            # (POCO, 2026-11-29). The height stops at the X screen's, so a tall room leaves a strip under the window.
-            k = float(profile['room_scale'])
-            rw, rh = min(int(sw * 0.96), round(rw * k)), min(int(sh * 0.92), round(rh * k))
-        if profile and profile.get('font_px'):
-            px = int(profile['font_px'])
-        elif profile and profile.get('scale'):
-            px = max(BASE_FONT_PX, round(px * float(profile['scale'])))
+        rw, rh, px = profile_room(room, screen, profile)
         return 'dialogscale %d %d %d %d %d %d' % (info['hwnd'], px, rw, rh, rw, rh)
+    if not info.get('settings') and not info.get('buttons') and not info.get('text') \
+            and w <= 420 and h <= 180 and not profile:
+        # Small Luau confirmation prompt (e.g. Discard): Qt's stylesheet/adjustSize does not scale Luau text,
+        # and MobileOverlay already zooms prompt cards directly to match the Save dialog.
+        return None
     if profile and profile.get('font_px'):
         return 'dialogscale %d %d %d %d' % (info['hwnd'], int(profile['font_px']), int(sw * 0.96), int(sh * 0.9))
     k = min(2.5, 0.9 * sw / w)
@@ -203,13 +259,21 @@ class DialogMirror:
                 def ask(prof=None):
                     read = self.menus.ask('dialog %d %d %d' % (w, h, window))
                     if read and read.get('hwnd'):
+                        eff_room = profile_room(room, screen, prof) if (room and prof) else room
+                        room_w = eff_room[0] if eff_room else 0
                         if window in self.tabs:
                             # (room_w: the width every tab is laid out for, so a small window is not zoomed past it)
-                            read.update(settings=True, tab=self.tabs[window], room_w=room[0] if room else 0)
+                            read.update(settings=True, tab=self.tabs[window], room_w=room_w)
                         elif prof and prof.get('mode') == 'tab' and read.get('qclass') not in MESSAGE_CLASSES:
                             tab_name = prof.get('tab_title') or read.get('title') or name or prof.get('id', 'Dialog')
                             self.tabs[window] = tab_name
-                            read.update(settings=True, tab=tab_name, room_w=room[0] if room else 0)
+                            read.update(settings=True, tab=tab_name, room_w=room_w)
+                        if read.get('qclass') == 'CalloutImpl':
+                            parts = self.menus.ask('widgets %d' % read['hwnd']) or {}
+                            insets = card_insets(read.get('rect'), parts.get('objects'))
+                            if insets:
+                                read['crop_insets'] = insets
+                                read['client'] = apply_crop_insets(read.get('client'), insets)
                         if prof:
                             if prof.get('id'):
                                 read['profile'] = prof['id']
@@ -242,9 +306,15 @@ class DialogMirror:
                     done = self.menus.ask(scale)
                     words = scale.split()
                     if done and done.get('seen') and window in self.tabs and len(words) == 7:
-                        # Fitted once already: Studio gives some of its text its own style sheet back each time it shows
-                        # the window again (Beta Features' second opening read at 10 px). Fitted again, the same way.
-                        done = self.menus.ask('tabfit %s %s %s %s' % (words[1], words[2], words[5], words[6]))
+                        client = info.get('client') if isinstance(info, dict) else None
+                        already_sized = (profile and (profile.get('min_width') or profile.get('target_width'))
+                                         and isinstance(client, list) and len(client) == 4
+                                         and abs(client[2] - int(words[5])) <= 4
+                                         and abs(client[3] - int(words[6])) <= 4)
+                        if not already_sized:
+                            # Fitted once already: Studio gives some of its text its own style sheet back each time it shows
+                            # the window again (Beta Features' second opening read at 10 px). Fitted again, the same way.
+                            done = self.menus.ask('tabfit %s %s %s %s' % (words[1], words[2], words[5], words[6]))
                     if done and done.get('ok'):
                         self.scaled = key
                         info = ask(profile) or info

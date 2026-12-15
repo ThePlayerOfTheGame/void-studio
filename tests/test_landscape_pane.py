@@ -20,7 +20,7 @@ class LandscapePaneTests(unittest.TestCase):
         self.assertIn('view.setExtraRightInset(want);', OVERLAY)
 
     def test_pane_window_drawn_as_region_and_touches_mapped_into_it(self):
-        pane_reg = OVERLAY[OVERLAY.index('private static void applyPaneRegion('):][:4500]
+        pane_reg = OVERLAY[OVERLAY.index('private static void applyPaneRegion('):][:6000]
         self.assertIn('view.setRegions(all);', pane_reg)
         self.assertIn('all[pos++] = src[0]; all[pos++] = src[1]; all[pos++] = src[2]; all[pos++] = src[3];', pane_reg)
         self.assertIn('MobileOverlay.paneInput()', INPUT)
@@ -39,7 +39,7 @@ class LandscapePaneTests(unittest.TestCase):
         self.assertIn('inPane(', body)
 
     def test_pane_rechecked_once_not_forever(self):
-        self.assertIn('if (paneRechecked.add(key))', OVERLAY)
+        self.assertIn('if (!isAccessory && paneRechecked.add(key))', OVERLAY)
 
     def test_size_op_floats_a_docked_panel_first(self):
         body = MENU[MENU.index('strcmp(op, "size")'):][:1200]
