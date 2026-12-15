@@ -276,13 +276,41 @@ public final class Runtime {
         return arch().equals("aarch64") && new File("/dev/kgsl-3d0").exists();
     }
 
+    /** Supported resolution scale percentages (0 = Auto). Any percent in the custom range is also accepted. */
+    public static final int[] RESOLUTION_SCALES = {0, 40, 50, 60, 75, 100};
+    public static final int MIN_RESOLUTION_SCALE = 10;
+    public static final int MAX_RESOLUTION_SCALE = 100;
+
+    /** User's chosen resolution scale percent (0 = Auto, else 10..100). */
+    public static int resolutionScale(Context ctx) {
+        int v = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getInt("resolutionScale", 0);
+        return v == 0 || (v >= MIN_RESOLUTION_SCALE && v <= MAX_RESOLUTION_SCALE) ? v : 0;
+    }
+
+    public static void setResolutionScale(Context ctx, int percent) {
+        int save = percent == 0 || (percent >= MIN_RESOLUTION_SCALE && percent <= MAX_RESOLUTION_SCALE)
+                ? percent : 0;
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putInt("resolutionScale", save).apply();
+    }
+
+    /** Automatic resolution scale percent for this device when Resolution scale is set to Auto. */
+    public static int autoResolutionScalePercent(Context ctx) {
+        if (!hasTurnip())
+            return isTablet(ctx) ? 40 : 45;
+        if (isTablet(ctx))
+            return 50;
+        return lowMemoryDevice(ctx) ? 60 : 100;
+    }
+
+    /** Effective linear scale factor (0.10..1.00) applied to mobile viewport pixels. */
+    public static float effectiveResolutionScale(Context ctx) {
+        int chosen = resolutionScale(ctx);
+        return (chosen > 0 ? chosen : autoResolutionScalePercent(ctx)) / 100f;
+    }
+
     /** Internal X11 size for mobile mode; the renderer scales this back to the phone's full view. */
     public static int mobilePixels(Context ctx, int pixels) {
-        if (!hasTurnip())
-            return Math.max(1, Math.round(pixels * (isTablet(ctx) ? 0.40f : 0.45f)));
-        if (isTablet(ctx))
-            return Math.max(1, Math.round(pixels * 0.50f));
-        return lowMemoryDevice(ctx) ? Math.max(1, Math.round(pixels * 0.60f)) : pixels;
+        return Math.max(1, Math.round(pixels * effectiveResolutionScale(ctx)));
     }
 
     /**
@@ -407,6 +435,7 @@ public final class Runtime {
                 "SD_OPT_DXVK_SLABS=" + (optDxvkSlabs(ctx) ? "1" : "0"),
                 "SD_OPT_TRIM_PLUGINS=" + (optTrimPlugins(ctx) ? "1" : "0"),
                 "SD_OPT_SMALL_SHADER_CACHE=" + (optSmallShaderCache(ctx) ? "1" : "0"),
+                "SD_RES_SCALE=" + resolutionScale(ctx),
                 "SD_OFFLINE=" + (offlineMode(ctx) ? "1" : "0"),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,

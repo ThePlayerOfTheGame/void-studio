@@ -179,6 +179,7 @@ if os.environ.get('SD_LOW_MEMORY') == '2':
     flags['DFFlagDebugRenderForceTechnologyVoxel'] = True
     flags['FFlagLightingDefaultTechnologyFuture'] = False
     flags['DFIntDebugFRMQualityLevelOverride'] = 1
+    flags['DFIntDebugDynamicRenderKiloPixels'] = 300
     flags['FIntDebugForceMSAASamples'] = 1
     flags['DFFlagTextureQualityOverrideEnabled'] = True
     flags['DFIntTextureQualityOverride'] = 1
@@ -229,6 +230,7 @@ elif os.environ.get('SD_LVP_SYNC') == '1':
     flags['DFFlagDebugRenderForceTechnologyVoxel'] = True
     flags['FFlagLightingDefaultTechnologyFuture'] = False
     flags['DFIntDebugFRMQualityLevelOverride'] = 1
+    flags['DFIntDebugDynamicRenderKiloPixels'] = 350
     flags['FIntDebugForceMSAASamples'] = 1
     flags['FIntRenderShadowIntensity'] = 0
     flags['FFlagRenderNoLowFrmBloom'] = True
@@ -244,7 +246,7 @@ else:
         'FIntMaxCloudAssetDimension',
         'FFlagDebugGraphicsPreferVulkan', 'FFlagDebugGraphicsDisableDirect3D11',
         'DFFlagDebugRenderForceTechnologyVoxel', 'FFlagLightingDefaultTechnologyFuture',
-        'DFIntDebugFRMQualityLevelOverride', 'FIntDebugForceMSAASamples',
+        'DFIntDebugFRMQualityLevelOverride', 'DFIntDebugDynamicRenderKiloPixels', 'FIntDebugForceMSAASamples',
         'DFFlagTextureQualityOverrideEnabled', 'DFIntTextureQualityOverride',
         'FIntRenderShadowIntensity',
         'FFlagRenderNoLowFrmBloom', 'FFlagDisablePostFx', 'FFlagGlobalWindRendering',
@@ -260,6 +262,22 @@ else:
         'DFFlagBaseNetworkMetrics', 'FIntStudioResendTelemetryIntervalSeconds',
     ):
         flags.pop(_k, None)
+try:
+    _res_scale = int(os.environ.get('SD_RES_SCALE') or '0')
+except ValueError:
+    _res_scale = 0
+_res_kp = None
+if 10 <= _res_scale < 100:
+    try:
+        _dw = int(os.environ.get('SD_DISPLAY_W') or '1080')
+        _dh = int(os.environ.get('SD_DISPLAY_H') or '2200')
+    except ValueError:
+        _dw, _dh = 1080, 2200
+    _base_kp = max(600.0, _dw * _dh * 0.65 / 1000.0)
+    _res_kp = max(16, int(round(_base_kp * (_res_scale / 100.0) ** 2)))
+    flags['DFIntDebugDynamicRenderKiloPixels'] = _res_kp
+elif _res_scale == 100:
+    flags.pop('DFIntDebugDynamicRenderKiloPixels', None)
 # Mobile mode: built-in plugins Studio delivers over the air (OTAPlugins/Deployed) load from the version
 # folder instead, where mobile mode has set them aside (trim_mobile_plugins). Studio deploys them again
 # on every start, so moving the OTA copies is not enough. The Toolbox docked beside the 3D view, which
@@ -387,6 +405,10 @@ for name, value in user.items():
     elif isinstance(value, (bool, int, str)):
         flags[name] = value
         applied_user.append(name)
+# Render resolution (Studio Settings) is the dedicated control: a manual 10-99% choice overrides a
+# saved Fast Flag for the 3D pixel budget. Auto / 100% leave an explicit Fast Flag in place.
+if _res_kp is not None:
+    flags['DFIntDebugDynamicRenderKiloPixels'] = _res_kp
 # Offline mode: route Roblox internal HTTP/HTTPS through the local loopback cache proxy (never
 # external/plugin URLs like 127.0.0.1:8791) and keep Studio's SQLite asset TTLs valid offline.
 # When Studio cannot fetch remote flags offline it reads StudioAppSettings.json instead of

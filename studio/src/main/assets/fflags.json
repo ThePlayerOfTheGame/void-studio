@@ -9,21 +9,54 @@
   ],
   "groups": [
     {"title": "How things look", "flags": [
+      {"name": "DFIntDebugDynamicRenderKiloPixels", "title": "3D render resolution",
+       "about": "Target pixel budget (in thousands of pixels) for rendering the 3D scene while keeping menus and text sharp. Lower values look softer and may reduce graphics work.",
+       "low": 300, "mid": null, "high": null,
+       "options": [
+         {"label": "Very low (200k px)", "value": 200},
+         {"label": "Low (300k px)", "value": 300},
+         {"label": "Medium (600k px)", "value": 600},
+         {"label": "High (900k px)", "value": 900}
+       ]},
       {"name": "FIntDebugForceMSAASamples", "title": "Smooth edges",
        "about": "Smooths the jagged, stair-step edges on objects. 1 turns it off. Higher numbers like 4 look smoother and may require more graphics work.",
-       "low": 1, "mid": null, "high": null},
+       "low": 1, "mid": null, "high": null,
+       "options": [
+         {"label": "Off (1)", "value": 1},
+         {"label": "2×", "value": 2},
+         {"label": "4×", "value": 4}
+       ]},
       {"name": "DFIntDebugFRMQualityLevelOverride", "title": "Graphics quality",
        "about": "How detailed the world looks, from 1 (plainest) to 21 (most detailed). Higher levels may require more graphics work. Left alone, Studio picks for you.",
-       "low": 1, "mid": null, "high": null},
+       "low": 1, "mid": null, "high": null,
+       "options": [
+         {"label": "Lowest (1)", "value": 1},
+         {"label": "Low (5)", "value": 5},
+         {"label": "Medium (10)", "value": 10},
+         {"label": "High (15)", "value": 15},
+         {"label": "Max (21)", "value": 21}
+       ]},
       {"name": "DFFlagTextureQualityOverrideEnabled", "title": "Choose picture sharpness", "unverified": true,
        "about": "Unverified. Meant to turn on the picture sharpness setting below.",
        "low": true, "mid": null, "high": null},
       {"name": "DFIntTextureQualityOverride", "title": "Picture sharpness", "unverified": true,
        "about": "Unverified. Meant to set how crisp surfaces like brick or wood look, from 0 (blurriest) to 3 (sharpest). Lower numbers may use less memory.",
-       "low": 1, "mid": null, "high": null},
+       "low": 1, "mid": null, "high": null,
+       "options": [
+         {"label": "Blurriest (0)", "value": 0},
+         {"label": "Low (1)", "value": 1},
+         {"label": "Medium (2)", "value": 2},
+         {"label": "Sharpest (3)", "value": 3}
+       ]},
       {"name": "FIntMaxCloudAssetDimension", "title": "Biggest downloaded picture",
        "about": "The largest size for pictures downloaded from Roblox. Smaller numbers look blurrier and may use less memory.",
-       "low": 256, "mid": null, "high": null},
+       "low": 256, "mid": null, "high": null,
+       "options": [
+         {"label": "256 px", "value": 256},
+         {"label": "512 px", "value": 512},
+         {"label": "1024 px", "value": 1024},
+         {"label": "2048 px", "value": 2048}
+       ]},
       {"name": "DFFlagDebugRenderForceTechnologyVoxel", "title": "Simple lighting", "unverified": true,
        "about": "Unverified. Meant to use Studio's basic lighting style, where light and shadow look flatter.",
        "low": true, "mid": null, "high": null},
@@ -32,7 +65,12 @@
        "low": false, "mid": null, "high": null},
       {"name": "FIntRenderShadowIntensity", "title": "Shadow darkness", "unverified": true,
        "about": "Unverified. Meant to set how dark shadows look. 0 is intended to hide them.",
-       "low": 0, "mid": null, "high": null},
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "Off (0)", "value": 0},
+         {"label": "Half (50)", "value": 50},
+         {"label": "Full (100)", "value": 100}
+       ]},
       {"name": "FFlagDisablePostFx", "title": "Turn off screen effects", "unverified": true,
        "about": "Unverified. Meant to turn off finishing touches such as glow, blur and color tints added over the picture.",
        "low": true, "mid": null, "high": null},
@@ -44,30 +82,71 @@
        "low": false, "mid": false, "high": null},
       {"name": "FIntFRMMinGrassDistance", "title": "Grass shown up close",
        "about": "The shortest distance grass is drawn out to when Studio lowers detail. 0 allows none.",
-       "low": 0, "mid": null, "high": null},
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "None (0)", "value": 0},
+         {"label": "Near (50)", "value": 50},
+         {"label": "Far (150)", "value": 150}
+       ]},
       {"name": "FIntFRMMaxGrassDistance", "title": "Grass shown far away",
        "about": "The farthest away you can see grass. 0 means no grass.",
-       "low": 0, "mid": null, "high": null},
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "None (0)", "value": 0},
+         {"label": "Near (100)", "value": 100},
+         {"label": "Far (300)", "value": 300}
+       ]},
       {"name": "FIntRenderGrassDetailStrands", "title": "Grass blades", "unverified": true,
        "about": "Unverified. Meant to set how many separate blades grass is drawn with. 0 is intended to hide them.",
-       "low": 0, "mid": null, "high": null},
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "None (0)", "value": 0},
+         {"label": "Sparse (2)", "value": 2},
+         {"label": "Full (8)", "value": 8}
+       ]},
       {"name": "DFIntCSGLevelOfDetailSwitchingDistance", "title": "Joined shapes: when to roughen",
        "about": "Shapes you make by joining or cutting parts get rougher when far away. This sets how far. 0 means right away.",
-       "low": 0, "mid": null, "high": null},
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "Right away (0)", "value": 0},
+         {"label": "Close (100)", "value": 100},
+         {"label": "Far (500)", "value": 500}
+       ]},
       {"name": "DFIntCSGLevelOfDetailSwitchingDistanceL12", "title": "Joined shapes: first step",
        "about": "The distance where a joined shape drops from full detail to medium.",
-       "low": 0, "mid": null, "high": null},
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "Right away (0)", "value": 0},
+         {"label": "Close (100)", "value": 100},
+         {"label": "Far (500)", "value": 500}
+       ]},
       {"name": "DFIntCSGLevelOfDetailSwitchingDistanceL23", "title": "Joined shapes: second step",
        "about": "The distance where a joined shape drops from medium detail to low.",
-       "low": 0, "mid": null, "high": null},
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "Right away (0)", "value": 0},
+         {"label": "Close (100)", "value": 100},
+         {"label": "Far (500)", "value": 500}
+       ]},
       {"name": "DFIntCSGLevelOfDetailSwitchingDistanceL34", "title": "Joined shapes: last step",
        "about": "The distance where a joined shape drops to its roughest look.",
-       "low": 0, "mid": null, "high": null}
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "Right away (0)", "value": 0},
+         {"label": "Close (100)", "value": 100},
+         {"label": "Far (500)", "value": 500}
+       ]}
     ]},
     {"title": "Drawing and memory", "flags": [
       {"name": "DFIntTaskSchedulerTargetFps", "title": "Speed limit",
        "about": "Target limit on how many pictures a second Studio draws. Lower numbers look choppier and may help reduce heat or lag.",
-       "low": 20, "mid": 30, "high": null},
+       "low": 20, "mid": 30, "high": null,
+       "options": [
+         {"label": "20 FPS", "value": 20},
+         {"label": "30 FPS", "value": 30},
+         {"label": "45 FPS", "value": 45},
+         {"label": "60 FPS", "value": 60}
+       ]},
       {"name": "FFlagDebugGraphicsPreferVulkan", "title": "Draw the phone's own way",
        "about": "Asks Studio to draw straight through the phone's graphics system instead of translating from the Windows one. This may use less memory.",
        "low": true, "mid": null, "high": null},
@@ -76,10 +155,20 @@
        "low": true, "mid": null, "high": null},
       {"name": "FIntMininumRequiredMemoryInMB", "title": "Memory needed to open",
        "about": "Studio refuses to open on phones with less memory than this (in megabytes). 0 lets any phone try.",
-       "low": 0, "mid": null, "high": null},
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "No limit (0 MB)", "value": 0},
+         {"label": "1024 MB", "value": 1024},
+         {"label": "2048 MB", "value": 2048}
+       ]},
       {"name": "DFIntMininumRequiredMemoryInMB", "title": "Memory needed to open (spare)",
        "about": "The same limit under Studio's other name for it. The app sets both to be sure.",
-       "low": 0, "mid": null, "high": null}
+       "low": 0, "mid": null, "high": null,
+       "options": [
+         {"label": "No limit (0 MB)", "value": 0},
+         {"label": "1024 MB", "value": 1024},
+         {"label": "2048 MB", "value": 2048}
+       ]}
     ]},
     {"title": "Reports sent to Roblox", "flags": [
       {"name": "FFlagDebugDisableTelemetryEphemeralCounter", "title": "Stop quick tallies", "unverified": true,
@@ -108,13 +197,22 @@
        "low": false, "mid": false, "high": null},
       {"name": "DFIntLightstepHTTPReportCollectorEnablePercent2", "title": "How often timing is sent", "unverified": true,
        "about": "Unverified. Meant to set how many times out of 100 the timing report above is sent. 0 asks not to send this report.",
-       "low": 0, "mid": 0, "high": null},
+       "low": 0, "mid": 0, "high": null,
+       "options": [
+         {"label": "Never (0%)", "value": 0},
+         {"label": "10%", "value": 10},
+         {"label": "Always (100%)", "value": 100}
+       ]},
       {"name": "DFFlagBaseNetworkMetrics", "title": "Internet connection stats",
        "about": "Controls whether Studio collects basic numbers about your internet connection for Roblox. Turning it off does not stop all reports.",
        "low": false, "mid": false, "high": null},
       {"name": "FIntStudioResendTelemetryIntervalSeconds", "title": "Wait before resending reports",
        "about": "How many seconds Studio waits before trying again with a report that didn't send. 86400 is one day.",
-       "low": 86400, "mid": 86400, "high": null}
+       "low": 86400, "mid": 86400, "high": null,
+       "options": [
+         {"label": "1 hour (3600s)", "value": 3600},
+         {"label": "1 day (86400s)", "value": 86400}
+       ]}
     ]}
   ],
   "app": [

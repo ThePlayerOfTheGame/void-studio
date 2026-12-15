@@ -741,16 +741,45 @@ def local_files(text):
 def editable(ids):
     """The universes the signed-in user may edit: canManage, or canCloudEdit for Team Create.
 
-    A group lists every experience it owns, including ones the user's role cannot open in Studio;
-    those would only fail after the picker handed them to Studio. Keep the ones with edit access.
-    If the check itself cannot run (offline, endpoint changed), keep the experience: an empty
-    picker is worse than one extra entry.
+    Uses develop.roblox.com's batch multiget/permissions endpoint (up to 50 IDs per call) so
+    accounts with many group experiences do not trigger HTTP 429 rate-limit storms. Falls back
+    to per-universe checks only for batches or IDs that multiget could not answer, keeping an
+    experience if the check itself cannot run (offline, endpoint changed).
     """
-    def one(universe):
-        p = safe(lambda: get(f'https://develop.roblox.com/v1/universes/{universe}/permissions'), None)
-        return p is None or bool(p.get('canManage') or p.get('canCloudEdit'))
     ids = list(dict.fromkeys(ids))
-    return {u for u, ok in zip(ids, requests_pool().map(one, ids)) if ok}
+    if not ids:
+        return set()
+    allowed = set()
+    retry_single = []
+
+    def check_batch(batch):
+        url = ('https://develop.roblox.com/v1/universes/multiget/permissions?'
+               + '&'.join('ids=%d' % u for u in batch))
+        return batch, safe(lambda: get(url), None)
+
+    for batch, data in requests_pool().map(check_batch, [ids[k:k + 50] for k in range(0, len(ids), 50)]):
+        if not isinstance(data, dict) or not isinstance(data.get('data'), list):
+            retry_single.extend(batch)
+            continue
+        seen = {}
+        for item in data['data']:
+            uid = item.get('universeId')
+            if uid is not None:
+                seen[uid] = bool(item.get('canManage') or item.get('canCloudEdit'))
+        for u in batch:
+            if seen.get(u):
+                allowed.add(u)
+            elif u not in seen:
+                retry_single.append(u)
+
+    if retry_single:
+        def one(universe):
+            p = safe(lambda: get(f'https://develop.roblox.com/v1/universes/{universe}/permissions'), None)
+            return p is None or bool(p.get('canManage') or p.get('canCloudEdit'))
+        for u, ok in zip(retry_single, requests_pool().map(one, retry_single)):
+            if ok:
+                allowed.add(u)
+    return allowed
 
 
 def icons(ids):
@@ -773,14 +802,75 @@ def icons(ids):
     return out
 
 
-def universe_list(url):
+def _universe_fallback(u):
+    """Extract basic card metadata returned directly by develop/search endpoints as a fallback if games() omits u."""
+    if not isinstance(u, dict) or not u.get('id'):
+        return None
+    root_place = u.get('rootPlaceId')
+    if not root_place and isinstance(u.get('rootPlace'), dict):
+        root_place = u['rootPlace'].get('id')
+    creator = u.get('creator') if isinstance(u.get('creator'), dict) else {}
+    privacy_val = u.get('privacyType') or u.get('visibility')
+    if not privacy_val and 'isActive' in u:
+        privacy_val = 'Public' if u.get('isActive') else 'Private'
+    return {
+        'id': u['id'],
+        'name': u.get('name'),
+        'rootPlaceId': root_place,
+        'creator': u.get('creatorName') or creator.get('name'),
+        'creatorType': u.get('creatorType') or creator.get('type'),
+        'creatorId': u.get('creatorTargetId') or creator.get('id'),
+        'updated': u.get('updated'),
+        '_privacy': privacy_val,
+    }
+
+
+def _universe_items(url, cursor_param='cursor', max_pages=4):
+    """Paginate a Roblox universe listing/search endpoint, URL-encoding cursors."""
     out, cursor = [], ''
-    for _ in range(4):
-        data = safe(lambda: get(url + ('&cursor=' + cursor if cursor else '')), {})
-        out += [u['id'] for u in data.get('data', [])]
-        cursor = data.get('nextPageCursor') or ''
+    ok = False
+    for _ in range(max_pages):
+        sep = '&' if '?' in url else '?'
+        page_url = url + (f'{sep}{cursor_param}={urllib.parse.quote(cursor, safe="")}' if cursor else '')
+        data = safe(lambda: get(page_url), None)
+        if not isinstance(data, dict):
+            break
+        ok = True
+        items = data.get('data')
+        if not isinstance(items, list):
+            items = data.get('filteredUniverses')
+        if not isinstance(items, list):
+            break
+        out.extend(items)
+        cursor = data.get('nextPageCursor') or data.get('nextPageToken') or ''
         if not cursor:
             break
+    return out, ok
+
+
+def universe_list(url):
+    items, _ = _universe_items(url)
+    return [u['id'] for u in items if isinstance(u, dict) and u.get('id')]
+
+
+def _parse_groups(data):
+    """Normalize group entries from creator-home-api, develop canmanage*, and groups/roles."""
+    if not isinstance(data, dict):
+        return []
+    raw = data.get('groups') if isinstance(data.get('groups'), list) else data.get('data')
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        g = entry.get('group') if isinstance(entry.get('group'), dict) else entry
+        gid = g.get('id')
+        name = g.get('name') or ''
+        role = entry.get('role') if isinstance(entry.get('role'), dict) else {}
+        rank = role.get('rank') or 0
+        if isinstance(gid, int) and gid > 0:
+            out.append((gid, name, rank))
     return out
 
 
@@ -803,24 +893,122 @@ def listing(offline_mode=None):
         return {'signedIn': False, 'sections': []}
     me = safe(lambda: get('https://users.roblox.com/v1/users/authenticated'), {})
     network_failed = not bool(me)
-    mine = universe_list('https://develop.roblox.com/v1/user/universes?isArchived=false&limit=50&sortOrder=Desc')
-    groups = safe(lambda: get(f'https://groups.roblox.com/v1/users/{USER_ID}/groups/roles'), {}).get('data', [])
+    uid = me.get('id') or USER_ID
+    fallback_meta = {}
+    meta_lock = threading.Lock()
 
-    def group_universes(g):
-        gid = g['group']['id']
-        ids = universe_list(f'https://develop.roblox.com/v1/groups/{gid}/universes?isArchived=false&limit=50&sortOrder=Desc')
+    def record_meta(items):
+        ids = []
+        for u in items:
+            meta = _universe_fallback(u)
+            if meta:
+                with meta_lock:
+                    fallback_meta.setdefault(meta['id'], meta)
+                ids.append(meta['id'])
+        return list(dict.fromkeys(ids))
+
+    # Fetch personal experiences, Studio/manageable groups, full role membership, and Team Create
+    # experiences in parallel instead of slicing groups/roles[:30] (users can belong to 100 groups).
+    team_url = (
+        f'https://apis.roblox.com/universes/v1/search?CreatorType=Team&CreatorTargetId={uid}'
+        '&IsArchived=false&PageSize=50&SortParam=LastUpdated&SortOrder=Desc'
+        if uid else
+        'https://apis.roblox.com/universes/v1/search?CreatorType=Team'
+        '&IsArchived=false&PageSize=50&SortParam=LastUpdated&SortOrder=Desc'
+    )
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        mine_f = pool.submit(_universe_items, 'https://develop.roblox.com/v1/user/universes?isArchived=false&limit=100&sortOrder=Desc')
+        studio_groups_f = pool.submit(lambda: safe(lambda: get('https://apis.roblox.com/creator-home-api/v1/groups?surface=StudioStartPage'), None))
+        can_manage_items_f = pool.submit(lambda: safe(lambda: get('https://develop.roblox.com/v1/user/groups/canmanagegamesoritems'), None))
+        can_manage_f = pool.submit(lambda: safe(lambda: get('https://develop.roblox.com/v1/user/groups/canmanage'), None))
+        roles_f = pool.submit(lambda: safe(lambda: get(f'https://groups.roblox.com/v1/users/{uid}/groups/roles'), {}) if uid else {})
+        team_f = pool.submit(_universe_items, team_url)
+        mine_items, _ = mine_f.result()
+        studio_groups_res = studio_groups_f.result()
+        can_manage_items_res = can_manage_items_f.result()
+        can_manage_res = can_manage_f.result()
+        roles_res = roles_f.result()
+        team_items, team_ok = team_f.result()
+
+    mine = record_meta(mine_items)
+    role_groups = _parse_groups(roles_res)
+    role_names = {gid: name for gid, name, _ in role_groups if name}
+
+    # Build the ordered map of groups to query: Studio Start Page groups + manageable groups +
+    # any group with a Team Create experience shared with this user (including private ones).
+    target_groups = {}      # gid -> name
+    keep_if_empty = set()   # groups explicitly authorized for Studio/experience management
+
+    def add_group(gid, name='', empty_ok=False):
+        if not isinstance(gid, int) or gid <= 0:
+            return
+        resolved = name or target_groups.get(gid) or role_names.get(gid) or f'Group {gid}'
+        target_groups[gid] = resolved
+        if empty_ok:
+            keep_if_empty.add(gid)
+
+    for gid, name, _ in _parse_groups(studio_groups_res):
+        add_group(gid, name, empty_ok=True)
+    for gid, name, _ in _parse_groups(can_manage_res):
+        add_group(gid, name, empty_ok=True)
+    for gid, name, _ in _parse_groups(can_manage_items_res):
+        add_group(gid, name, empty_ok=False)
+
+    team_by_group = {}
+    team_other = []
+    for u in team_items:
+        meta = _universe_fallback(u)
+        if not meta:
+            continue
+        with meta_lock:
+            fallback_meta.setdefault(meta['id'], meta)
+        if (meta.get('creatorType') or '').lower() == 'group' and isinstance(meta.get('creatorId'), int):
+            gid = meta['creatorId']
+            add_group(gid, meta.get('creator') or '', empty_ok=False)
+            team_by_group.setdefault(gid, []).append(meta['id'])
+        else:
+            team_other.append(meta['id'])
+
+    # If the dedicated Studio/manageable-group APIs and Team Create search all failed (or returned
+    # nothing because those endpoints errored), fall back to all membership groups ordered by
+    # highest role rank first instead of truncating at 30.
+    managed_apis_failed = studio_groups_res is None and can_manage_items_res is None and can_manage_res is None
+    if (managed_apis_failed or (studio_groups_res is None and not team_ok)) and not target_groups and role_groups:
+        for gid, name, _ in sorted(role_groups, key=lambda r: -r[2]):
+            add_group(gid, name, empty_ok=False)
+
+    def group_universes(entry):
+        gid, name = entry
+        items, dev_ok = _universe_items(
+            f'https://develop.roblox.com/v1/groups/{gid}/universes?isArchived=false&limit=100&sortOrder=Desc')
+        ids = record_meta(items)
         if not ids:
-            data = safe(lambda: get(f'https://games.roblox.com/v2/groups/{gid}/gamesV2?accessFilter=2&limit=50&sortOrder=Desc'), {})
-            ids = [u['id'] for u in data.get('data', [])]
-        return g['group']['name'], ids
+            # Granular per-experience permissions or Team Create roles can get 403 on develop/v1/groups/*/universes
+            # even for private experiences; Studio's universes/v1/search handles both private and granular access.
+            s_items, _ = _universe_items(
+                f'https://apis.roblox.com/universes/v1/search?CreatorType=Group&CreatorTargetId={gid}'
+                '&IsArchived=false&PageSize=50&SortParam=LastUpdated&SortOrder=Desc')
+            ids = record_meta(s_items)
+        if not ids:
+            g_items, _ = _universe_items(
+                f'https://games.roblox.com/v2/groups/{gid}/gamesV2?accessFilter=2&limit=50&sortOrder=Desc')
+            ids = record_meta(g_items)
+        if gid in team_by_group:
+            ids = list(dict.fromkeys(ids + team_by_group[gid]))
+        return gid, name, ids, dev_ok
 
-    per_group = [(n, ids) for n, ids in requests_pool().map(group_universes, groups[:30]) if ids]
+    queried = list(requests_pool().map(group_universes, list(target_groups.items())))
     # Group sections hold only what this account can edit, not every experience the group owns.
-    allowed = editable([u for _, ids in per_group for u in ids])
-    per_group = [(n, [u for u in ids if u in allowed]) for n, ids in per_group]
-    per_group = [(n, ids) for n, ids in per_group if ids]
+    all_group_ids = [u for _, _, ids, _ in queried for u in ids]
+    allowed = editable(all_group_ids)
+    per_group = []
+    for gid, name, ids, dev_ok in queried:
+        kept = [u for u in ids if u in allowed]
+        if kept or (gid in keep_if_empty and (dev_ok or not ids)):
+            per_group.append((gid, name, kept))
+
     recent = recent_universes(text)
-    every = recent + mine + [u for _, ids in per_group for u in ids]
+    every = recent + mine + [u for _, _, ids in per_group for u in ids] + team_other
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
         info_f, pics_f = pool.submit(games, every), pool.submit(icons, every)
         thumbs_f, privacy_f, templates_f = pool.submit(thumbnails, every), pool.submit(privacy, every), pool.submit(templates)
@@ -831,25 +1019,29 @@ def listing(offline_mode=None):
 
     def card(u):
         g = info.get(u)
+        fb = fallback_meta.get(u)
         if not g:
-            return None
-        return dict(g, icon=pics.get(u), thumbnail=thumbs.get(u), privacy=private.get(u))
+            if not fb or not fb.get('name'):
+                return None
+            g = {k: v for k, v in fb.items() if k != '_privacy'}
+        priv = private.get(u) or (fb.get('_privacy') if fb else None)
+        return dict(g, icon=pics.get(u), thumbnail=thumbs.get(u), privacy=priv)
 
     sections = []
     if recent:
         sections.append({'title': 'Recent', 'kind': 'recent', 'items': [c for c in map(card, recent) if c]})
     sections.append({'title': 'My experiences', 'kind': 'mine', 'items': [c for c in map(card, mine) if c]})
-    for name, ids in per_group:
+    for gid, name, ids in per_group:
         items = [c for c in map(card, ids) if c]
-        if items:
-            sections.append({'title': name, 'kind': 'group', 'items': items})
-    # Other creators: experiences opened before that belong to someone else, one section per creator.
-    known = set(mine) | {u for _, ids in per_group for u in ids}
+        if items or gid in keep_if_empty:
+            sections.append({'title': name, 'kind': 'group', 'groupId': gid, 'items': items})
+    # Other creators: shared experiences or recently opened ones that belong to someone else.
+    known = set(mine) | {u for _, _, ids in per_group for u in ids}
     others = {}
-    for u in recent:
-        g = info.get(u)
-        if g and u not in known:
-            others.setdefault(g['creator'] or 'Other creators', []).append(card(u))
+    for u in list(dict.fromkeys(recent + team_other)):
+        c = card(u)
+        if c and u not in known:
+            others.setdefault(c.get('creator') or 'Other creators', []).append(c)
     for creator, items in sorted(others.items()):
         sections.append({'title': creator, 'kind': 'creator', 'items': items})
     files = local_files(text)

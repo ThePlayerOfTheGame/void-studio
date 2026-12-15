@@ -146,10 +146,12 @@ def screen(size=None):
     return size
 
 
-def write_screen(width, height):
+def write_screen(width, height, picture=None):
     try:
         with open(SCREEN + '.part', 'w') as f:
             f.write('%d %d\n' % (width, height))
+            if picture:
+                f.write(' '.join(map(str, picture)) + '\n')
         os.replace(SCREEN + '.part', SCREEN)
         return True
     except OSError:
@@ -264,12 +266,21 @@ def recover():
     LOWERED.clear()
 
 
+# A 10% landscape view can be smaller than the normal surface noise filter.
+# Keep the previous size recognizable during a rotation until Qt lays it out again.
+RENDER_SIZES = []
+
+
+def view_surface(w):
+    return w.viewable and (w.w * w.h >= 10000 or (w.w, w.h) in RENDER_SIZES)
+
+
 def view_window(tree):
     """Studio's 3D view: the largest viewable Direct3D surface."""
     best = None
     # (Below Studio's ribbon: with the phone turned the 3D view is low and wide, smaller than a panel's surface at
     # the top of the screen, which was taken for it.)
-    found = [w for w in surfaces(tree) if w.viewable and w.w * w.h >= 10000]
+    found = [w for w in surfaces(tree) if view_surface(w)]
     for w in [w for w in found if w.y >= 60] or found:
         if not best or w.w * w.h > best.w * best.h:
             best = w
@@ -286,7 +297,7 @@ def play_view(tree, client_screen=None, client=True, record=True):
     switching sides the other side's stays mapped (even over this one): the client's is the surface that
     was alone before the first switch; else the one shaped like the client's screen (its emulated phone);
     else the largest. The server's is the other one."""
-    found = [w for w in surfaces(tree) if w.viewable and w.w * w.h >= 10000]
+    found = [w for w in surfaces(tree) if view_surface(w)]
     # A floating panel's surface (Wine keeps it at the screen's top, under its window's title bar, while the
     # window itself is parked off screen) is never a game view: those are below Studio's ribbon. Client ->
     # Server -> Client on the emulator, 2026-11-29: a 372x592 panel surface at y=13 was the only one mapped for a
@@ -1234,8 +1245,10 @@ def note_edit_view(text):
     crop = next((l.split() for l in lines if l.startswith('crop ')), None)
     if not crop or len(crop) != 5 or not all(v.isdigit() for v in crop[1:]):
         return   # (no crop, or a dialog's)
-    size = (int(crop[3]), int(crop[4]))
-    if size[0] >= 64 and size[1] >= 64 and size != EDIT_VIEW[0]:
+    # While Qt switches devices it temporarily restores the dock's larger size.
+    # Feeding that size to the simulator would recreate the device in a loop.
+    size = RENDER_SIZES[0] if RENDER_SIZES else (int(crop[3]), int(crop[4]))
+    if (min(size) >= 64 or size in RENDER_SIZES) and size != EDIT_VIEW[0]:
         EDIT_VIEW[0] = size
         mode_changed()
 
@@ -1428,7 +1441,30 @@ class MobileFit:
         elif self.awaited[0] != w.id:
             self.awaited = (w.id, time.monotonic())
 
+    def resize_picture(self, rect, target, now):
+        if not LAST_SCREEN or not SIDE or min(target) < 32 or target not in RENDER_SIZES:
+            return
+        if rect[2:] == target:
+            self.picture_request = None
+            return
+        (width, height), side = LAST_SCREEN
+        width -= side
+        x, y, w, h = rect
+        if x < 0 or y < 0 or x + target[0] > width or y + target[1] > max(height, y + h):
+            return
+        # Qt can replace the child while switching simulated devices. Retry a
+        # stale measurement, but bound retries for an unresponsive surface.
+        request = rect + target
+        if self.picture_request != request:
+            self.picture_request, self.picture_attempts = request, 0
+        if self.picture_attempts >= 3 or now < self.next_picture:
+            return
+        if write_screen(width, height, request):
+            self.picture_attempts += 1
+            self.next_picture = now + 0.5
+
     def reset(self):
+        self.picture_request, self.next_picture = None, 0
         self.key = self.settle = None
         self.pending = self.pending_geometry = self.pending_key = None
         self.attempts = self.grow_attempts = 0
@@ -1637,6 +1673,8 @@ class MobileFit:
                 rect = picture_rect(view, main)
                 if CONTROLS.view == 'Server':
                     server_visible(rect, target)
+                elif PLAY:
+                    self.resize_picture(rect, target, now)
                 publish_crop('crop %d %d %d %d' % rect, ui)
                 return
         view = view_window(tree)
@@ -1688,6 +1726,8 @@ class MobileFit:
         # Let Wine, Qt and DXVK finish the previous resize before measuring again. Reissuing a
         # different size every poll can allocate several generations of swapchains simultaneously.
         rect = picture_rect(view, main)
+        if ui and not (PLAY or TESTING):
+            self.resize_picture(rect, target, now)
         frame = main.geometry()
         geometry = (size, SIDE, frame, rect)
         first_measurement = self.geometry is None
@@ -1865,6 +1905,10 @@ class MobileFit:
         if (self.quick and SIDE and in_screen and not (PLAY or TESTING)
                 and sw >= min_ww and sh >= 540 and min(vw, vh) >= 200
                 and not (small and (wide or TABLET))):
+            usable = True
+        # An intentionally shorter Studio window can hit Qt's minimum. Resizing
+        # the desktop to chase it would repeatedly recreate the swapchain.
+        if SIDE and LAST_SCREEN and LAST_SCREEN[0][1] < size[1] and in_screen:
             usable = True
         if not fits and not usable and want:
             if self.request_resize(size, want, rect, now, page, ui, generation=generation) is not False:
@@ -3506,12 +3550,28 @@ def side_for(height):
     return layout[0] if layout else SIDE
 
 
-def update_tool_geometry(m, size):
+def studio_window_size(m, size, place):
+    """Limit the window FitToWindow draws into, keeping X and the panel strip full size."""
+    try:
+        if place and m[0] == 'mobile' and len(m) >= 5 and 10 <= int(os.getenv('SD_RES_SCALE', '0')) < 100:
+            # The mode already contains scaled pixels. At 96 dpi the POCO has
+            # 166 px of vertical chrome. Leave the width for Studio's ribbon.
+            # Qt enforces its dock minimum. Never feed letterboxing back into this estimate.
+            width, height = int(m[1]), int(m[2])
+            if min(width, height) >= 32:
+                return size[0], min(size[1], max(200, height + round(166 * dpi_scale())))
+    except ValueError:
+        pass
+    return size
+
+
+def update_tool_geometry(m, size, place=False):
     """Reserve the strip before publishing this screen, even while waiting for Studio's main window."""
     global SIDE
     TOOL_WINDOW['mode'] = m
     layout = None if os.path.exists(SIGNIN) else strip_layout(m, size[1], remember=True)
     if not layout:
+        RENDER_SIZES.clear()
         TOOL_WINDOW['size'] = TOOL_WINDOW['revision'] = None
         SIDE = 0
         screen(size)
@@ -3537,7 +3597,14 @@ def update_tool_geometry(m, size):
         # A size-only change leaves the hidden windows safely in their
         # slots. Give the visible pane priority over the background park pass.
         TOOL_WINDOW['park_at'] = time.monotonic() + 1.5 if same_slots and not TABLET else 0.0
-    screen(size)
+    window_size = studio_window_size(m, size, place)
+    if window_size != size:
+        target = tuple(map(int, m[1:3]))
+        if not RENDER_SIZES or RENDER_SIZES[0] != target:
+            RENDER_SIZES[:] = [target] + RENDER_SIZES[:1]
+    else:
+        RENDER_SIZES.clear()
+    screen(window_size)
 
 
 def tool_window_step(m, size):
@@ -4232,7 +4299,7 @@ def main():
             if generation != mode_generation():
                 continue
             if size:
-                update_tool_geometry(m, size)
+                update_tool_geometry(m, size, bool(win and not home_page(win)))
             if win and win.name:
                 caption = re.split(r'[\\/]', win.name.split(' - ')[0])[-1].strip()
                 if caption != PLACE_CAPTION[0]:

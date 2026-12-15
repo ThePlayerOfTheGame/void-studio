@@ -324,6 +324,14 @@ public class StudioSettingsActivity extends Activity {
             memOpts.cat = "Performance";
             memOpts.value = String.valueOf(Runtime.allMemoryOptsEnabled(this));
             got.get("Studio").add(1, memOpts);
+            // Render resolution scale for lower-end devices (Auto, 40%, 50%, 60%, 75%, 100%).
+            Setting resScale = new Setting();
+            resScale.section = "Studio";
+            resScale.name = RESOLUTION_SCALE;
+            resScale.tag = "resscale";
+            resScale.cat = "Performance";
+            resScale.value = String.valueOf(Runtime.resolutionScale(this));
+            got.get("Studio").add(2, resScale);
             // Automatic Roblox cloud plugin loading in mobile mode (Runtime.cloudPlugins).
             Setting cloudPlugins = new Setting();
             cloudPlugins.section = "Studio";
@@ -331,7 +339,7 @@ public class StudioSettingsActivity extends Activity {
             cloudPlugins.tag = "cloudplugins";
             cloudPlugins.cat = "Performance";
             cloudPlugins.value = String.valueOf(Runtime.cloudPlugins(this));
-            got.get("Studio").add(2, cloudPlugins);
+            got.get("Studio").add(3, cloudPlugins);
             // The app's low-battery frame cap (BatteryFrameCap): live, so its switch saves at once.
             Setting cap = new Setting();
             cap.section = "Studio";
@@ -339,7 +347,7 @@ public class StudioSettingsActivity extends Activity {
             cap.tag = "fpscap";
             cap.cat = "Performance";
             cap.value = String.valueOf(player.studiodroid.overlay.BatteryFrameCap.enabled(this));
-            got.get("Studio").add(3, cap);
+            got.get("Studio").add(4, cap);
             // Offline mode (local files only) & offline asset cache controls.
             Setting offline = new Setting();
             offline.section = "Studio";
@@ -347,14 +355,14 @@ public class StudioSettingsActivity extends Activity {
             offline.tag = "offline";
             offline.cat = "Offline";
             offline.value = String.valueOf(Runtime.offlineMode(this));
-            got.get("Studio").add(4, offline);
+            got.get("Studio").add(5, offline);
             Setting offlineCache = new Setting();
             offlineCache.section = "Studio";
             offlineCache.name = OFFLINE_CACHE;
             offlineCache.tag = "offlinecache";
             offlineCache.cat = "Offline";
             offlineCache.value = "";
-            got.get("Studio").add(5, offlineCache);
+            got.get("Studio").add(6, offlineCache);
         }
         JSONObject names = api != null && api.optJSONObject("enums") != null ? api.optJSONObject("enums") : new JSONObject();
         String failed = problem;
@@ -371,6 +379,7 @@ public class StudioSettingsActivity extends Activity {
     }
 
     private static final String MEMORY_OPTS = "Memory optimizations";
+    private static final String RESOLUTION_SCALE = "Render resolution";
     private static final String CLOUD_PLUGINS = "Load cloud plugins";
     private boolean memoryOptsExpanded;
     private static final String FPS_CAP = "Cap at " + player.studiodroid.overlay.BatteryFrameCap.CAP_FPS
@@ -409,7 +418,7 @@ public class StudioSettingsActivity extends Activity {
                 return true;
             case "token":
                 return s.enumName != null;
-            case "theme": case "memory": case "fpscap": case "offline": case "offlinecache":
+            case "theme": case "memory": case "resscale": case "fpscap": case "offline": case "offlinecache":
                 return true;
             default:
                 return false;   // folders (QDir), fonts (QFont) and binary data stay as Studio has them
@@ -968,6 +977,77 @@ public class StudioSettingsActivity extends Activity {
             titleBox.setOnClickListener(toggleDrop);
             return row;
         }
+        if (s.tag.equals("resscale")) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(0, px(8), 0, px(12));
+            int cur = Runtime.resolutionScale(this);
+            int autoPct = Runtime.autoResolutionScalePercent(this);
+            LinearLayout top = new LinearLayout(this);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(text(s.name, 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            TextView badge = text(cur == 0 ? "Auto (" + autoPct + "%)" : cur + "%", 13, cur == 0 ? DIM : TEXT, cur != 0);
+            top.addView(badge);
+            row.addView(top);
+
+            LinearLayout bar = new LinearLayout(this);
+            bar.setPadding(px(3), px(3), px(3), px(3));
+            bar.setBackground(round(FIELD, px(9), LINE));
+            int[] scales = Runtime.RESOLUTION_SCALES;
+            TextView[] tabs = new TextView[scales.length + 1];
+            Runnable paintTabs = () -> {
+                int active = Runtime.resolutionScale(this);
+                boolean chosen = active != 0;
+                boolean preset = false;
+                for (int scale : scales) if (scale == active) preset = true;
+                badge.setText(active == 0 ? "Auto (" + autoPct + "%)" : active + "%");
+                badge.setTextColor(active == 0 ? DIM : TEXT);
+                for (int i = 0; i < scales.length; i++) {
+                    boolean on = scales[i] == active;
+                    tabs[i].setTextColor(on ? (chosen ? Color.WHITE : TEXT) : DIM);
+                    tabs[i].setTypeface(Typeface.create(on ? "sans-serif" : "sans-serif-medium",
+                            on ? Typeface.BOLD : Typeface.NORMAL));
+                    tabs[i].setBackground(on ? round(chosen ? ACCENT : RAISE, px(7), chosen ? 0 : LINE) : pressable());
+                }
+                boolean onCustom = chosen && !preset;
+                tabs[scales.length].setTextColor(onCustom ? Color.WHITE : DIM);
+                tabs[scales.length].setTypeface(Typeface.create(onCustom ? "sans-serif" : "sans-serif-medium",
+                        onCustom ? Typeface.BOLD : Typeface.NORMAL));
+                tabs[scales.length].setBackground(onCustom ? round(ACCENT, px(7), 0) : pressable());
+            };
+            for (int i = 0; i < scales.length; i++) {
+                final int pct = scales[i];
+                TextView btn = text(pct == 0 ? "Auto" : pct + "%", 12.5f, DIM, false);
+                btn.setGravity(Gravity.CENTER);
+                btn.setSingleLine(true);
+                btn.setOnClickListener(x -> {
+                    Runtime.setResolutionScale(this, pct);
+                    paintTabs.run();
+                    Toast.makeText(this, pct == 0
+                            ? "Resolution set to Auto (" + autoPct + "%). Applies on next Studio start."
+                            : "Resolution set to " + pct + "%. Applies on next Studio start.", Toast.LENGTH_SHORT).show();
+                });
+                tabs[i] = btn;
+                bar.addView(btn, new LinearLayout.LayoutParams(0, px(34), pct == 0 ? 1.15f : 1f));
+            }
+            TextView custom = text("Custom", 12f, DIM, false);
+            custom.setGravity(Gravity.CENTER);
+            custom.setSingleLine(true);
+            custom.setOnClickListener(x -> editResolutionScale(paintTabs));
+            tabs[scales.length] = custom;
+            bar.addView(custom, new LinearLayout.LayoutParams(0, px(34), 1.1f));
+            paintTabs.run();
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+            blp.topMargin = px(8);
+            row.addView(bar, blp);
+
+            TextView hint = text("Auto uses " + autoPct + "% on this device. Choose " + Runtime.MIN_RESOLUTION_SCALE
+                    + "–" + Runtime.MAX_RESOLUTION_SCALE + "% or type a custom value. Studio may limit how low "
+                    + "the 3D view can go. Applies the next time Studio starts.", 12, DIM, false);
+            hint.setPadding(0, px(6), 0, 0);
+            row.addView(hint);
+            return row;
+        }
         if (s.tag.equals("cloudplugins")) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.VERTICAL);
@@ -1150,6 +1230,45 @@ public class StudioSettingsActivity extends Activity {
     private static String unit(int c) {
         float v = (c & 0xff) / 255f;
         return v == 0 || v == 1 ? String.valueOf((int) v) : String.valueOf(v);
+    }
+
+    /** Ask for a custom render resolution percent; the value is saved and AFTER refreshes the row. */
+    private void editResolutionScale(Runnable after) {
+        int cur = Runtime.resolutionScale(this);
+        int shown = cur != 0 ? cur : Runtime.autoResolutionScalePercent(this);
+        EditText f = field(String.valueOf(shown), false);
+        f.setInputType(InputType.TYPE_CLASS_NUMBER);
+        f.setHint(Runtime.MIN_RESOLUTION_SCALE + "–" + Runtime.MAX_RESOLUTION_SCALE);
+        f.setSelectAllOnFocus(true);
+        LinearLayout box = new LinearLayout(this);
+        box.setPadding(px(20), px(8), px(20), 0);
+        box.addView(f, new LinearLayout.LayoutParams(-1, px(46)));
+        AlertDialog d = new AlertDialog.Builder(this, builtDark ? android.R.style.Theme_Material_Dialog_Alert
+                : android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle("Custom render resolution")
+                .setView(box)
+                .setPositiveButton("Set", null)
+                .setNegativeButton("Cancel", null)
+                .show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String text = f.getText().toString().trim();
+            int pct;
+            try {
+                pct = Integer.parseInt(text);
+            } catch (NumberFormatException e) {
+                pct = -1;
+            }
+            if (pct < Runtime.MIN_RESOLUTION_SCALE || pct > Runtime.MAX_RESOLUTION_SCALE) {
+                Toast.makeText(this, "Enter a whole number from " + Runtime.MIN_RESOLUTION_SCALE + " to "
+                        + Runtime.MAX_RESOLUTION_SCALE, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Runtime.setResolutionScale(this, pct);
+            d.dismiss();
+            after.run();
+            Toast.makeText(this, "Resolution set to " + pct + "%. Applies on next Studio start.",
+                    Toast.LENGTH_SHORT).show();
+        });
     }
 
     private EditText field(String value, boolean number) {

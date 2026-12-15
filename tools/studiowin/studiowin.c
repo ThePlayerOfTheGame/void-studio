@@ -44,6 +44,24 @@ static void load_touch_compatibility(void)
    started with, so after the app switches between portrait and landscape it must not be asked. */
 static const char *screen_file;
 
+/* Optional one-shot request from fill.py. Match the exact Direct3D picture
+   in screen coordinates, never the larger Qt containers or a floating panel. */
+static struct { int x, y, w, h, width, height; } picture;
+static BOOL resize_picture;
+
+static BOOL CALLBACK fit_picture(HWND hwnd, LPARAM unused)
+{
+    (void)unused;
+    RECT r;
+    if (!IsWindowVisible(hwnd) || !GetWindowRect(hwnd, &r) ||
+        r.left != picture.x || r.top != picture.y ||
+        r.right - r.left != picture.w || r.bottom - r.top != picture.h)
+        return TRUE;
+    SetWindowPos(hwnd, NULL, 0, 0, picture.width, picture.height,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    return FALSE;
+}
+
 /* "W H" written atomically by fill.py; FALSE when it is missing or malformed. Read again only when its write time or
    size changed (the watch asked twice a second; each open a few traced system calls under PRoot). */
 static BOOL screen_rect(RECT *out)
@@ -72,6 +90,10 @@ static BOOL screen_rect(RECT *out)
         return FALSE;
     int w = 0, h = 0;
     int read = fscanf(f, "%d %d", &w, &h);
+    resize_picture = fscanf(f, "%d %d %d %d %d %d", &picture.x, &picture.y,
+                            &picture.w, &picture.h, &picture.width, &picture.height) == 6
+        && picture.width >= 32 && picture.height >= 32
+        && picture.width <= 4096 && picture.height <= 4096;
     fclose(f);
     if (read != 2 || w < 200 || h < 200 || w > 16384 || h > 16384)
         return FALSE;
@@ -257,7 +279,10 @@ int main(int argc, char **argv)
                 /* Do not enlarge splash windows or sign-in prompts before the main UI exists. */
                 if (best && GetWindowRect(best, &r) && r.right - r.left >= 600 && r.bottom - r.top >= 400) {
                     main_ready = TRUE;
+                    resize_picture = FALSE;
                     fill_main();
+                    if (resize_picture)
+                        EnumChildWindows(best, fit_picture, 0);
                 }
             }
             printf("windows");
@@ -284,7 +309,10 @@ int main(int argc, char **argv)
                 if (w == WAIT_OBJECT_0) {
                     FindNextChangeNotification(dir_watch);
                     if (main_ready && IsWindow(best))
-                        fill_main();
+                        resize_picture = FALSE;
+                    fill_main();
+                    if (resize_picture)
+                        EnumChildWindows(best, fit_picture, 0);
                 } else {
                     break;
                 }

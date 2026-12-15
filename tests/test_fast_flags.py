@@ -29,13 +29,16 @@ class SetFlagsTests(unittest.TestCase):
         self.version.mkdir(parents=True)
         self.choices = Path(tmp.name) / "choices.json"
 
-    def run_set_flags(self, low="1", offline="", catalog=""):
+    def run_set_flags(self, low="1", offline="", catalog="", res_scale="0", display_w="1080", display_h="2246"):
         env = dict(
             os.environ,
             SD_LOW_MEMORY=low,
             SD_USER_FLAGS=str(self.choices),
             SD_OFFLINE_PROXY_PORT=offline,
             SD_FFLAGS_CATALOG=catalog,
+            SD_RES_SCALE=res_scale,
+            SD_DISPLAY_W=display_w,
+            SD_DISPLAY_H=display_h,
         )
         script = f"{set_flags_source()}\nset_flags '{self.version}'\n"
         res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
@@ -147,6 +150,39 @@ class SetFlagsTests(unittest.TestCase):
         self.assertNotIn("FFlagExtraAppProtected", flags)
         self.assertIs(flags["FFlagNormalCustom"], True)
 
+    def test_resolution_scale_controls_3d_kilopixels_and_user_flag_overrides(self):
+        # Auto (0) on normal device leaves DFIntDebugDynamicRenderKiloPixels unset.
+        self.assertNotIn("DFIntDebugDynamicRenderKiloPixels", self.run_set_flags(low="1", res_scale="0"))
+        # 50% on 1080x2246 computes a scaled 3D kilopixel budget (~394 KP).
+        scaled50 = self.run_set_flags(low="1", res_scale="50")
+        scaled75 = self.run_set_flags(low="1", res_scale="75")
+        self.assertIn("DFIntDebugDynamicRenderKiloPixels", scaled50)
+        self.assertGreaterEqual(scaled50["DFIntDebugDynamicRenderKiloPixels"], 120)
+        self.assertLess(scaled50["DFIntDebugDynamicRenderKiloPixels"], scaled75["DFIntDebugDynamicRenderKiloPixels"])
+        # Custom percentages in 10..99 scale the same way, including values outside the old 40..60 presets.
+        custom35 = self.run_set_flags(low="1", res_scale="35")
+        self.assertIn("DFIntDebugDynamicRenderKiloPixels", custom35)
+        self.assertGreaterEqual(custom35["DFIntDebugDynamicRenderKiloPixels"], 120)
+        self.assertLess(custom35["DFIntDebugDynamicRenderKiloPixels"], scaled50["DFIntDebugDynamicRenderKiloPixels"])
+        custom90 = self.run_set_flags(low="1", res_scale="90")
+        self.assertLess(scaled75["DFIntDebugDynamicRenderKiloPixels"], custom90["DFIntDebugDynamicRenderKiloPixels"])
+        # 10% is not clamped to the old 120 KP floor: it gets ~16 KP, well below 35%.
+        custom10 = self.run_set_flags(low="1", res_scale="10")
+        self.assertEqual(custom10["DFIntDebugDynamicRenderKiloPixels"], 16)
+        self.assertLess(custom10["DFIntDebugDynamicRenderKiloPixels"], custom35["DFIntDebugDynamicRenderKiloPixels"])
+        # It also overrides the stricter memory-saver pixel budget (300 KP).
+        self.assertEqual(self.run_set_flags(low="2", res_scale="10")["DFIntDebugDynamicRenderKiloPixels"], 16)
+        # 100% clears it even with Memory saver on.
+        self.assertNotIn("DFIntDebugDynamicRenderKiloPixels", self.run_set_flags(low="2", res_scale="100"))
+        # Manual Render resolution overrides a saved Fast Flag for the same setting; Auto/100% let it win.
+        self.choose({"DFIntDebugDynamicRenderKiloPixels": 180})
+        overridden = self.run_set_flags(low="1", res_scale="75")
+        self.assertNotEqual(overridden["DFIntDebugDynamicRenderKiloPixels"], 180)
+        self.assertGreater(overridden["DFIntDebugDynamicRenderKiloPixels"], 180)
+        self.assertEqual(self.run_set_flags(low="1", res_scale="10")["DFIntDebugDynamicRenderKiloPixels"], 16)
+        self.assertEqual(self.run_set_flags(low="1", res_scale="0")["DFIntDebugDynamicRenderKiloPixels"], 180)
+        self.assertEqual(self.run_set_flags(low="1", res_scale="100")["DFIntDebugDynamicRenderKiloPixels"], 180)
+
 
 class CatalogTests(unittest.TestCase):
     def test_every_flag_the_app_touches_is_described(self):
@@ -245,6 +281,37 @@ class WiringTests(unittest.TestCase):
         self.assertNotIn("Yours replaces it.", editor)
         self.assertIn('flag.optBoolean("unverified"', editor)
         self.assertIn('"Unverified"', editor)
+
+    def test_boolean_flags_use_inline_picker_and_numbers_have_deduplicated_options(self):
+        editor = self.read("java/player/studiodroid/settings/FastFlagsActivity.java")
+        self.assertIn("boolPicker(", editor)
+        # Old redundant RAM-preset dropdown rows are gone.
+        self.assertNotIn('p.optString("title") + "  ·  " + show(value)', editor)
+        for flag in LISTED:
+            kind = re.match(r"(?:DF|SF|F)(Flag|Int|String|Log)", flag["name"]).group(1)
+            if kind == "Int":
+                opts = flag.get("options")
+                self.assertTrue(isinstance(opts, list) and len(opts) >= 2, flag["name"])
+                vals = [o["value"] for o in opts]
+                self.assertEqual(len(vals), len(set(vals)), flag["name"])
+
+    def test_render_resolution_setting_wired_through_settings_runtime_and_touch_plugin(self):
+        settings = self.read("java/player/studiodroid/settings/StudioSettingsActivity.java")
+        runtime = self.read("java/player/studiodroid/runtime/Runtime.java")
+        touch = self.read("assets/scripts/StudioDroidTouch.luau")
+        self.assertIn('RESOLUTION_SCALE = "Render resolution"', settings)
+        self.assertIn("Runtime.RESOLUTION_SCALES", settings)
+        self.assertIn("Runtime.setResolutionScale(", settings)
+        self.assertIn("Runtime.MIN_RESOLUTION_SCALE", settings)
+        self.assertIn("Runtime.MAX_RESOLUTION_SCALE", settings)
+        self.assertIn("Custom", settings)
+        self.assertIn("editResolutionScale", settings)
+        self.assertIn("MIN_RESOLUTION_SCALE = 10", runtime)
+        self.assertIn("MAX_RESOLUTION_SCALE = 100", runtime)
+        self.assertIn('"SD_RES_SCALE=" + resolutionScale(ctx)', runtime)
+        self.assertIn("scale *= renderScale(area)", touch)
+        self.assertNotIn("SetResolutionAsync", touch)
+        self.assertIn("if 10 <= _res_scale < 100:", STUDIO_SH.read_text())
 
 
 if __name__ == "__main__":

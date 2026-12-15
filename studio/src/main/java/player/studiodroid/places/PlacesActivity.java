@@ -1165,7 +1165,8 @@ public class PlacesActivity extends Activity {
             drawGrid(filtered(recent == null ? null : recent.optJSONArray("items")), false);
         }
         else if (page.startsWith("group:")) {
-            JSONObject g = sections().optJSONObject(Integer.parseInt(page.substring(6)));
+            JSONObject g = groupSection(page);
+            if (g != null) pageTitle.setText(g.optString("title", "Groups"));
             drawGrid(filtered(g == null ? null : g.optJSONArray("items")), false);
         } else {
             JSONObject mine = section("mine");
@@ -1410,11 +1411,37 @@ public class PlacesActivity extends Activity {
         if (p.equals("others")) return "Other Creators";
         if (p.equals("files")) return "Local Files";
         if (p.equals("templates")) return "Templates";
-        if (p.startsWith("group:") && sections() != null) {
-            JSONObject g = sections().optJSONObject(Integer.parseInt(p.substring(6)));
+        if (p.startsWith("group:")) {
+            JSONObject g = groupSection(p);
             if (g != null) return g.optString("title");
         }
         return "Places";
+    }
+
+    /** Resolves a group page key ("group:id:<groupId>" or legacy "group:<sectionIndex>") safely across refreshes. */
+    private JSONObject groupSection(String p) {
+        JSONArray all = sections();
+        if (all == null || !p.startsWith("group:")) return null;
+        String key = p.substring(6);
+        if (key.startsWith("id:")) {
+            long gid;
+            try {
+                gid = Long.parseLong(key.substring(3));
+            } catch (NumberFormatException e) {
+                return null;
+            }
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject s = all.optJSONObject(i);
+                if (s != null && "group".equals(s.optString("kind")) && s.optLong("groupId") == gid)
+                    return s;
+            }
+            return null;
+        }
+        try {
+            return all.optJSONObject(Integer.parseInt(key));
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     // ---------------------------------------------------------------- side menu
@@ -1487,12 +1514,14 @@ public class PlacesActivity extends Activity {
                     drawerItems.addView(drawerHeading("Groups"));
                     groups = true;
                 }
-                drawerItems.addView(drawerItem(null, "\u25c9", section.optString("title"), "group:" + i));
+                long gid = section.optLong("groupId");
+                String target = gid > 0 ? "group:id:" + gid : "group:" + i;
+                drawerItems.addView(drawerItem(null, "\u25c9", section.optString("title"), target));
             } else if (kind.equals("creator")) {
                 others = true;
             }
         }
-        if (others) drawerItems.addView(drawerItem(null, "\u263a", "Other Creators", "others"));
+        if (others) drawerItems.addView(drawerItem(null, "\u2022", "Other Creators", "others"));
         drawerItems.addView(drawerHeading("This phone"));
         drawerItems.addView(drawerItem(null, "\u2630", "Local Files", "files"));
     }

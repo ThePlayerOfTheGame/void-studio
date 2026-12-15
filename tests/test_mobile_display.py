@@ -24,6 +24,52 @@ def window(w, h, *, x=0, y=0, name=None, depth=2, id=2):
                                  id=id, viewable=True, geometry=lambda: (x, y, w, h))
 
 
+class RenderWindowTests(unittest.TestCase):
+    def test_simulator_does_not_chase_temporary_dock_size(self):
+        with patch.object(fill, 'RENDER_SIZES', [(108, 93)]), patch.object(fill, 'EDIT_VIEW', [None]), \
+                patch.object(fill, 'mode_changed') as changed:
+            for crop in ('410 353', '108 93', '409 353', '108 93'):
+                fill.note_edit_view('crop 276 50 ' + crop + '\npage place\nplay 0\n')
+                self.assertEqual(fill.EDIT_VIEW[0], (108, 93))
+            changed.assert_called_once()
+
+    def test_tiny_landscape_surface_is_recognized_during_rotation(self):
+        picture = window(123, 73, x=188, y=84)
+        noise = window(131, 74, x=10, y=82)
+        with patch.object(fill, 'RENDER_SIZES', [(108, 161), (123, 73)]):
+            self.assertIs(fill.view_window([noise, picture]), picture)
+            self.assertIs(fill.play_view([noise, picture], record=False), picture)
+        self.assertIsNone(fill.view_window([noise, picture]))
+
+    def test_resize_targets_only_the_measured_child_and_stops_when_matched(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(fill, 'SIDE', 2816), \
+                patch.object(fill, 'LAST_SCREEN', ((3792, 239), 2816)), \
+                patch.object(fill, 'SCREEN', str(Path(directory) / 'screen')), \
+                patch.object(fill, 'RENDER_SIZES', [(123, 73)]):
+            fit = fill.MobileFit()
+            fit.resize_picture((184, 50, 594, 353), (123, 73), 1)
+            self.assertEqual(Path(fill.SCREEN).read_text(), '976 239\n184 50 594 353 123 73\n')
+            with patch.object(fill, 'write_screen') as writer:
+                fit.resize_picture((184, 50, 594, 353), (123, 73), 1.2)
+                fit.resize_picture((184, 50, 123, 73), (123, 73), 2)
+                fit.resize_picture((184, 50, 123, 73), (108, 161), 3)
+                writer.assert_not_called()
+
+
+    def test_manual_resolution_bounds_window_only(self):
+        size = (3776, 1560)
+        mode = 'mobile 108 161 1080 1610'.split()
+        with patch.dict(os.environ, SD_RES_SCALE='10', SD_DPI='96'):
+            self.assertEqual(fill.studio_window_size(mode, size, True), (3776, 327))
+            self.assertEqual(fill.studio_window_size(mode, size, False), size)
+            self.assertEqual(fill.studio_window_size(mode[:3], size, True), size)
+            os.environ['SD_RES_SCALE'] = '50'
+            self.assertEqual(fill.studio_window_size('mobile 540 805 1080 1610'.split(), size, True), (3776, 971))
+            for scale in ('0', '100', 'invalid'):
+                os.environ['SD_RES_SCALE'] = scale
+                self.assertEqual(fill.studio_window_size(mode, size, True), size)
+
+
 class MobileDisplayTests(unittest.TestCase):
     def setUp(self):
         self.now = 10.0

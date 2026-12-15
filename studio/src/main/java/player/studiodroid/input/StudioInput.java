@@ -294,7 +294,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 controls.layout(stick, game || !play ? jump : null, blocks,
                         (float) data.optDouble("scale", 1), dynamic);
                 controls.protectStickBlocks(!game);
-                controls.screen(width, height);
+                if (!play && !panels) controls.editorScreen(width, height);
+                else controls.screen(width, height);
                 JSONArray rest = data.optJSONArray("rest");
                 controls.rest(rest != null && rest.length() == 4 ? new float[] {(float) rest.getDouble(0),
                         (float) rest.getDouble(1), (float) rest.getDouble(2), (float) rest.getDouble(3)} : null);

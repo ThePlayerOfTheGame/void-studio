@@ -122,7 +122,18 @@ public final class StudioControls {
     public void rest(float[] r) { rest = r; }
 
     /** The game screen in game units (PlayerModule sizes its sticks from it). */
-    public void screen(float width, float height) { unit = Math.min(width, height) > 500 ? 2 : 1; screenWidth = width; screenHeight = height; }
+    public void screen(float width, float height) {
+        unit = Math.min(width, height) > 500 ? 2 : 1;
+        screenWidth = width;
+        screenHeight = height;
+    }
+
+    /** The editor draws the stick on Android. Use the same fractional units as its
+     * Luau pad for both the ring and travel distance when the view is enlarged. */
+    public void editorScreen(float width, float height) {
+        screen(width, height);
+        unit = Math.min(2f, scale);
+    }
 
     /** Other plugins' 3D handles on screen: a finger starting on one works it as with a transform tool. */
     private Rect[] grips = new Rect[0];

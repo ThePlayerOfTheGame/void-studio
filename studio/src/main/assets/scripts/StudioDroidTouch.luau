@@ -1122,7 +1122,15 @@ function deviceK(area)
 	if not v or not area or area.X < 1 or area.Y < 1 or v.Y < 1 then return 1 end
 	local want = area.X / area.Y
 	if math.abs(v.X / v.Y - want) > want * 0.02 then return 1 end
-	return math.clamp(v.X / area.X, 0.5, 4)
+	return math.clamp(v.X / area.X, 0.5, 32)
+end
+-- The app already scaled area. Match the measured picture with k exactly once,
+-- compensating the device density so the logical phone size stays the same.
+function renderScale(area)
+	if displayArea and displayArea.X > 0 and displayArea.Y > 0 then
+		return math.clamp(math.min(area.X / displayArea.X, area.Y / displayArea.Y), 0.05, 1)
+	end
+	return 1
 end
 local function isTabletDisplay(rawScale)
 	local d = math.max(0.5, rawScale)
@@ -1183,11 +1191,9 @@ function enableEditorTouch()
 			local rawScale = (UI_SCALE or 1) * ((DPI or 96) / 96)
 			local scale = rawScale
 			local form = isTabletDisplay(rawScale) and Enum.DeviceForm.Tablet or Enum.DeviceForm.Phone
-			if displayArea and displayArea.X > 0 and displayArea.Y > 0 and area.X > 0 and area.Y > 0 then
-				-- Cancel Android's reduced framebuffer magnification (0.50x on tablets, 0.60x on low-RAM phones)
-				-- so Roblox's simulated device sees the true Android dp size instead of oversized UI.
-				scale *= math.clamp(math.min(area.X / displayArea.X, area.Y / displayArea.Y), 0.35, 1.0)
-			end
+			-- Cancel the app's reduced framebuffer scale (Render resolution) so Roblox's simulated device
+			-- sees the true Android dp size instead of oversized UI.
+			scale *= renderScale(area)
 			local k = editorK(area)
 			local old = editorDeviceName
 			local name = old == DEVICE and DEVICE .. "2" or DEVICE
@@ -1199,7 +1205,7 @@ function enableEditorTouch()
 				sdEditorSlots[name] = nil
 				pcall(function() sim:RemoveDeviceAsync(name) end)
 				sim:CreateDeviceAsync({ Name = name, Width = math.round(area.X * k), Height = math.round(area.Y * k),
-					PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = form })
+					PixelDensity = math.max(72, math.round(160 * scale * k)), ResolutionScale = scale * k, DeviceForm = form })
 				setDeviceWithRetry(sim, name)
 				sdEditorSlots[name] = { area = area, scale = scale, form = form, k = k }
 			else
@@ -1243,9 +1249,7 @@ function play(area)
 	local rawScale = (UI_SCALE or 1) * ((DPI or 96) / 96)   -- device pixels per point (density / 160)
 	local scale = rawScale
 	local form = isTabletDisplay(rawScale) and Enum.DeviceForm.Tablet or Enum.DeviceForm.Phone
-	if displayArea and displayArea.X > 0 and displayArea.Y > 0 and vs.X > 0 and vs.Y > 0 then
-		scale *= math.clamp(math.min(vs.X / displayArea.X, vs.Y / displayArea.Y), 0.35, 1.0)
-	end
+	scale *= renderScale(vs)
 	local k = deviceK(vs)
 	editorDeviceArea = vs
 	editorDeviceName = DEVICE
@@ -1254,7 +1258,7 @@ function play(area)
 		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
 		pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
 		sim:CreateDeviceAsync({ Name = DEVICE, Width = math.round(vs.X * k), Height = math.round(vs.Y * k),
-			PixelDensity = math.round(160 * scale * k), ResolutionScale = scale * k, DeviceForm = form })
+			PixelDensity = math.max(72, math.round(160 * scale * k)), ResolutionScale = scale * k, DeviceForm = form })
 		setDeviceWithRetry(sim, DEVICE)
 		sdDeviceK = k
 		sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow)

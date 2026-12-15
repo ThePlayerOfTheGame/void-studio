@@ -98,6 +98,17 @@ public class StudioControlsTest implements StudioControls.Sink {
         StudioControlsTest test = new StudioControlsTest();
         StudioControls c = test.controls;
         switch (args[0]) {
+            case "editor_scale":
+                for (float fraction : new float[] {0.1f, 0.22f, 0.5f, 1f}) {
+                    c.layout(new StudioControls.Rect(0, 0, 100, 100), null,
+                            new StudioControls.Rect[0], 2 * fraction, true);
+                    c.editorScreen(1080 * fraction, 1610 * fraction);
+                    if (Math.abs(c.stickRest()[2] / fraction - 148) > 0.01f)
+                        throw new AssertionError("editor ring changed with resolution");
+                }
+                c.screen(242, 353);
+                if (c.unit() != 1) throw new AssertionError("game inherited editor scale");
+                break;
             case "layout_drag":
                 test.startTool();
                 test.layout(true);
@@ -372,6 +383,9 @@ class StudioControlsTests(unittest.TestCase):
         result = subprocess.run([self.java, '-cp', self.directory.name, 'StudioControlsTest', name],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_editor_ring_keeps_display_size(self):
+        self.run_case('editor_scale')
 
     def test_layout_refresh_keeps_tool_drag_until_finger_lifts(self):
         self.run_case('layout_drag')

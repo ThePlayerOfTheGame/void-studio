@@ -282,6 +282,26 @@ public class FastFlagsActivity extends Activity {
         return String.valueOf(value);
     }
 
+    /** Friendly display text for VALUE using the flag's catalog options when one matches. */
+    private static String showOption(JSONObject flag, Object value) {
+        if (value == null || value == JSONObject.NULL) return "Default";
+        if (value instanceof Boolean) return (Boolean) value ? "On" : "Off";
+        JSONArray opts = flag.optJSONArray("options");
+        if (opts != null) {
+            for (int i = 0; i < opts.length(); i++) {
+                JSONObject opt = opts.optJSONObject(i);
+                if (opt != null && same(opt.opt("value"), value))
+                    return opt.optString("label", String.valueOf(value));
+            }
+        }
+        return String.valueOf(value);
+    }
+
+    private static boolean isBoolFlag(String name) {
+        Matcher m = NAME.matcher(name);
+        return m.matches() && "Flag".equals(m.group(1));
+    }
+
     // ---------------------------------------------------------------- the screen
 
     private void draw() {
@@ -355,14 +375,20 @@ public class FastFlagsActivity extends Activity {
     private View flagRow(JSONObject flag) {
         String name = flag.optString("name");
         boolean unverified = flag.optBoolean("unverified", false);
+        boolean boolFlag = isBoolFlag(name);
+        boolean chosen = choices.containsKey(name);
+        Object autoVal = auto(flag);
         LinearLayout row = column();
-        row.setBackground(pressable());
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
         top.addView(text(flag.optString("title"), 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
-        boolean chosen = choices.containsKey(name);
-        TextView value = chip(chosen ? show(choices.get(name)) : "Auto · " + show(auto(flag)), chosen);
-        top.addView(value);
+        TextView valueChip = null;
+        if (!boolFlag) {
+            String label = chosen ? showOption(flag, choices.get(name))
+                    : (autoVal == JSONObject.NULL ? "Auto" : "Auto · " + showOption(flag, autoVal));
+            valueChip = chip(label + "  ▾", chosen);
+            top.addView(valueChip);
+        }
         row.addView(top);
         if (unverified) {
             LinearLayout meta = new LinearLayout(this);
@@ -382,8 +408,51 @@ public class FastFlagsActivity extends Activity {
         if (unverified && desc.startsWith("Unverified. "))
             desc = desc.substring("Unverified. ".length());
         row.addView(about(desc));
-        row.setOnClickListener(v -> pick(flag, value));
+        if (boolFlag) {
+            row.addView(boolPicker(name, autoVal, chosen ? choices.get(name) : null, chosen));
+        } else {
+            final View anchor = valueChip;
+            row.setBackground(pressable());
+            row.setOnClickListener(v -> pick(flag, anchor));
+        }
         return row;
+    }
+
+    /** Direct inline Auto / (Default) / On / Off pill bar for boolean flags—no confusing dropdown needed. */
+    private View boolPicker(String name, Object autoVal, Object current, boolean chosen) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setPadding(px(3), px(3), px(3), px(3));
+        bar.setBackground(round(FIELD, px(9), LINE));
+        boolean autoIsDefault = autoVal == JSONObject.NULL;
+        boolean explicitDefault = chosen && current == JSONObject.NULL;
+        if (autoIsDefault) {
+            bar.addView(boolSegment(explicitDefault ? "Default" : "Auto", !chosen || explicitDefault,
+                    explicitDefault, () -> choose(name, null)), new LinearLayout.LayoutParams(0, px(34), 1));
+        } else {
+            String autoLabel = "Auto (" + show(autoVal) + ")";
+            bar.addView(boolSegment(autoLabel, !chosen, false, () -> choose(name, null)),
+                    new LinearLayout.LayoutParams(0, px(34), 1.35f));
+            bar.addView(boolSegment("Default", explicitDefault, true, () -> choose(name, JSONObject.NULL)),
+                    new LinearLayout.LayoutParams(0, px(34), 1));
+        }
+        bar.addView(boolSegment("On", chosen && Boolean.TRUE.equals(current), true, () -> choose(name, true)),
+                new LinearLayout.LayoutParams(0, px(34), 1));
+        bar.addView(boolSegment("Off", chosen && Boolean.FALSE.equals(current), true, () -> choose(name, false)),
+                new LinearLayout.LayoutParams(0, px(34), 1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = px(8);
+        bar.setLayoutParams(lp);
+        return bar;
+    }
+
+    private TextView boolSegment(String label, boolean active, boolean custom, Runnable onClick) {
+        int color = active ? (custom ? Color.WHITE : TEXT) : DIM;
+        TextView t = text(label, 13, color, active);
+        t.setGravity(Gravity.CENTER);
+        t.setSingleLine(true);
+        t.setBackground(active ? round(custom ? ACCENT : RAISE, px(7), custom ? 0 : LINE) : pressable());
+        t.setOnClickListener(v -> onClick.run());
+        return t;
     }
 
     private View ownRow(String name, Object value) {
@@ -402,26 +471,50 @@ public class FastFlagsActivity extends Activity {
         return row;
     }
 
-    /** What a listed flag can be: the app's way, a preset's value, or a value of your own. (Android's own pick
-     *  list, as Studio Settings uses: it fits the screen wherever the row is.) */
+    /** Clean, deduplicated choices for number flags: Auto, Studio default (only if different), friendly values, Custom. */
     private void pick(JSONObject flag, View anchor) {
         String name = flag.optString("name");
+        boolean chosen = choices.containsKey(name);
+        Object current = chosen ? choices.get(name) : null;
+        Object autoVal = auto(flag);
         PopupMenu menu = new PopupMenu(new ContextThemeWrapper(this, builtDark ? android.R.style.Theme_Material
                 : android.R.style.Theme_Material_Light), anchor);
         List<Runnable> picks = new ArrayList<>();
-        offer(menu, picks, "Auto  ·  " + show(auto(flag)), () -> choose(name, null));
+        String autoText = autoVal == JSONObject.NULL ? "Auto (Studio default)"
+                : "Auto (" + showOption(flag, autoVal) + ")";
+        boolean autoSelected = !chosen || (autoVal == JSONObject.NULL && current == JSONObject.NULL);
+        offer(menu, picks, (autoSelected ? "✓  " : "") + autoText, () -> choose(name, null));
+        if (autoVal != JSONObject.NULL) {
+            boolean isDef = chosen && current == JSONObject.NULL;
+            offer(menu, picks, (isDef ? "✓  " : "") + "Studio default", () -> choose(name, JSONObject.NULL));
+        }
+        List<String> seen = new ArrayList<>();
+        JSONArray opts = flag.optJSONArray("options");
+        if (opts != null) {
+            for (int i = 0; i < opts.length(); i++) {
+                JSONObject opt = opts.optJSONObject(i);
+                if (opt == null) continue;
+                Object val = opt.opt("value");
+                String key = String.valueOf(val);
+                if (seen.contains(key)) continue;
+                seen.add(key);
+                boolean active = chosen && current != JSONObject.NULL && same(current, val);
+                offer(menu, picks, (active ? "✓  " : "") + opt.optString("label", key), () -> choose(name, val));
+            }
+        }
+        // Include any non-null preset value not already covered by options (deduplicated).
         for (JSONObject p : presets()) {
-            Object value = flag.opt(p.optString("id"));
-            offer(menu, picks, p.optString("title") + "  ·  " + show(value), () -> choose(name, value));
+            Object val = flag.opt(p.optString("id"));
+            if (val == null || val == JSONObject.NULL) continue;
+            String key = String.valueOf(val);
+            if (seen.contains(key)) continue;
+            seen.add(key);
+            boolean active = chosen && current != JSONObject.NULL && same(current, val);
+            offer(menu, picks, (active ? "✓  " : "") + showOption(flag, val), () -> choose(name, val));
         }
-        Matcher m = NAME.matcher(name);
-        if (m.matches() && "Flag".equals(m.group(1))) {
-            offer(menu, picks, "On", () -> choose(name, true));
-            offer(menu, picks, "Off", () -> choose(name, false));
-        } else {
-            offer(menu, picks, "Type a number…", () -> type(name, flag.optString("title")));
-        }
-        offer(menu, picks, "Studio default", () -> choose(name, JSONObject.NULL));
+        boolean customVal = chosen && current != JSONObject.NULL && !seen.contains(String.valueOf(current));
+        offer(menu, picks, customVal ? "✓  Custom (" + current + ")…" : "Custom number…",
+                () -> type(name, flag.optString("title")));
         menu.setOnMenuItemClickListener(item -> {
             picks.get(item.getItemId()).run();
             return true;
