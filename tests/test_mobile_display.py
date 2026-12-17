@@ -1385,6 +1385,14 @@ class PlayToEditTransitionTests(unittest.TestCase):
         with patch.object(fill, 'PLUGIN_SIGNALS', fill.collections.deque()):
             ws.read_loop(io.BytesIO(frame))
             self.assertEqual(list(fill.PLUGIN_SIGNALS), [b'play'])
+        # Verify WSClient.read_loop also publishes Play/Edit layout JSON sent as "layout {...}".
+        layout_bytes = b'layout {"mode":"play","camera":true,"screen":[432,618]}'
+        layout_frame = bytes([0x81, len(layout_bytes)]) + layout_bytes + bytes([0x88, 0])
+        published = []
+        ws2 = fill.WSClient(dummy_sock)
+        with patch.object(fill.CONTROLS, 'publish', side_effect=published.append):
+            ws2.read_loop(io.BytesIO(layout_frame))
+        self.assertEqual(published, [{'mode': 'play', 'camera': True, 'screen': [432, 618]}])
 
     def test_file_import_posts_directly_to_fill_http(self):
         picker = (Path(__file__).resolve().parents[1]

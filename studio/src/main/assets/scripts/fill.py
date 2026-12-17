@@ -2316,10 +2316,18 @@ class WSClient:
                 if masked:
                     payload = bytes(payload[i] ^ mask[i & 3] for i in range(length))
                 if opcode == 1 and payload:
-                    what = plugin_signal(payload)
-                    if what is not None:
-                        PLUGIN_SIGNALS.append(what)
-                        MAIN_WAKE.set()
+                    if payload.startswith(b'layout '):
+                        try:
+                            data = json.loads(payload[7:].decode('utf-8'))
+                            if isinstance(data, dict):
+                                CONTROLS.publish(data)
+                        except (ValueError, TypeError, KeyError, UnicodeDecodeError):
+                            pass
+                    else:
+                        what = plugin_signal(payload)
+                        if what is not None:
+                            PLUGIN_SIGNALS.append(what)
+                            MAIN_WAKE.set()
                 elif opcode == 8:   # close
                     self.send_frame(8, b'')
                     break

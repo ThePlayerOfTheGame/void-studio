@@ -65,9 +65,21 @@ function signal(msg)
 		local http = game:GetService("HttpService")
 		while #signalQueue > 0 do
 			local m = table.remove(signalQueue, 1)
-			local ok = os.clock() >= signalPrintUntil and pcall(function()
-				http:PostAsync("http://127.0.0.1:8791/plugin/signal", m, Enum.HttpContentType.TextPlain, false)
-			end)
+			local streamRef = _G.__sdStream
+			if not (streamRef and streamRef.open) then
+				local deadline = os.clock() + 2.0
+				while os.clock() < deadline do
+					streamRef = _G.__sdStream
+					if streamRef and streamRef.open then break end
+					task.wait(0.05)
+				end
+			end
+			local ok = streamRef and streamRef.open and streamRef.send and streamRef.send(m)
+			if not ok and os.clock() >= signalPrintUntil then
+				ok = pcall(function()
+					http:PostAsync("http://127.0.0.1:8791/plugin/signal", m, Enum.HttpContentType.TextPlain, false)
+				end)
+			end
 			if not ok then
 				signalPrintUntil = os.clock() + 10
 				print("[StudioDroid] " .. m)
@@ -332,12 +344,17 @@ if not RunService:IsEdit() then
 		-- Persistent loopback WebSocket for Play Server signals ("play", "keyboardshow", "keyboardhide"):
 		-- faster than per-event HTTP POSTs and keeps Output completely silent; falls back to HTTP/print only if unavailable.
 		local playWs, playWsOpen, playWsQueue = nil, false, {}
-		local function serverSignal(msg)
-			if playWs and playWsOpen and pcall(function() playWs:Send(msg) end) then return end
+		local function sendPlayWs(msg)
+			if playWs and playWsOpen and pcall(function() playWs:Send(msg) end) then return true end
 			if playWs and not playWsOpen then
 				table.insert(playWsQueue, msg)
-				return
+				return true
 			end
+			return false
+		end
+		_G.__sdPlayWsSend = sendPlayWs
+		local function serverSignal(msg)
+			if sendPlayWs(msg) then return end
 			task.spawn(function()
 				local ok = pcall(function()
 					game:GetService("HttpService"):PostAsync("http://127.0.0.1:8791/plugin/signal", msg,
@@ -389,6 +406,12 @@ if not RunService:IsEdit() then
 		bridge.Name, bridge.Archivable = "StudioDroidClientBridge", false
 		bridge.OnServerEvent:Connect(function(_player, kind, payload)
 			if kind == "layout" and type(payload) == "string" then
+				local msg = "layout " .. payload
+				if playWs and playWsOpen and pcall(function() playWs:Send(msg) end) then return end
+				if playWs and not playWsOpen then
+					table.insert(playWsQueue, msg)
+					return
+				end
 				task.spawn(function()
 					pcall(function()
 						game:GetService("HttpService"):PostAsync("http://127.0.0.1:8791/controls/layout", payload,
@@ -3910,6 +3933,11 @@ if not PLAY_DM then task.spawn(function()
 			if ws == client then
 				wsOpen = true
 				stream.open = true
+				stream.send = function(msg)
+					return ws == client and wsOpen and pcall(function() client:Send(msg) end)
+				end
+				sent = nil
+				stale = true
 			end
 		end)
 		client.MessageReceived:Connect(function(msg)
@@ -3931,7 +3959,6 @@ if not PLAY_DM then task.spawn(function()
 				inputReady:Fire()
 				pcall(function() client:Close() end)
 			end
-			warn("[StudioDroid] camera stream: " .. tostring(err))
 		end)
 	end
 	local sent, layout, scannedAt, posting, stale = nil, nil, 0, false, false
@@ -3961,15 +3988,19 @@ if not PLAY_DM then task.spawn(function()
 		if posting then
 			if body ~= sent then stale = true end   -- posted again once the one in flight is through
 		elseif body ~= sent then
-			-- Off the poll's path: posted inline, it held the stick's release up by a round trip. Only a changed
-			-- layout (or after the bridge lost it: layoutLost); the same one was posted again every 2 s.
-			posting = true
-			task.spawn(function()
-				if pcall(function() http:PostAsync("http://127.0.0.1:8791/controls/layout", body,
-					Enum.HttpContentType.ApplicationJson, false) end) then sent = body end
-				posting = false
-				if stale then scan() end
-			end)
+			if ws and wsOpen and pcall(function() ws:Send("layout " .. body) end) then
+				sent = body
+			else
+				-- Off the poll's path: posted inline, it held the stick's release up by a round trip. Only a changed
+				-- layout (or after the bridge lost it: layoutLost); the same one was posted again every 2 s.
+				posting = true
+				task.spawn(function()
+					if pcall(function() http:PostAsync("http://127.0.0.1:8791/controls/layout", body,
+						Enum.HttpContentType.ApplicationJson, false) end) then sent = body end
+					posting = false
+					if stale then scan() end
+				end)
+			end
 		end
 	end
 	notifyHandles = function(delaySec, gripsOnly)
@@ -5029,13 +5060,17 @@ if plugin and PLAY_DM then
 				if posting then
 					if body ~= sent then stale = true end
 				elseif body ~= sent then
-					posting = true
-					task.spawn(function()
-						if pcall(function() http:PostAsync("http://127.0.0.1:8791/controls/layout", body,
-							Enum.HttpContentType.ApplicationJson, false) end) then sent = body end
-						posting = false
-						if stale and polling then serverScan() end
-					end)
+					if _G.__sdPlayWsSend and _G.__sdPlayWsSend("layout " .. body) then
+						sent = body
+					else
+						posting = true
+						task.spawn(function()
+							if pcall(function() http:PostAsync("http://127.0.0.1:8791/controls/layout", body,
+								Enum.HttpContentType.ApplicationJson, false) end) then sent = body end
+							posting = false
+							if stale and polling then serverScan() end
+						end)
+					end
 				end
 			end
 			notifyHandles = function(delaySec, gripsOnly)
@@ -5686,9 +5721,14 @@ elseif plugin then
 		local http = game:GetService("HttpService")
 		local warned = false
 		local modeSeen: string? = nil
+		local modeStart = os.clock()
 		while alive do
 			local ok, result, streamClosed
 			local streamRef = _G.__sdStream
+			if not (streamRef and streamRef.open) and os.clock() - modeStart < 3.0 then
+				task.wait(0.05)
+				continue
+			end
 			if streamRef and streamRef.open then
 				while alive and streamRef.open and not streamRef.modeDirty do task.wait(0.05) end
 				if not alive then break end
@@ -5756,7 +5796,6 @@ elseif plugin then
 				end
 				warned = false
 			elseif not streamClosed and not warned then
-				warn("[StudioDroid] mode unavailable: " .. tostring(result))
 				warned = true
 			end
 			if streamClosed then
