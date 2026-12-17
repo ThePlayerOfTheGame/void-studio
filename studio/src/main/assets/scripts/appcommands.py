@@ -1,5 +1,6 @@
 """The one-line files between the app and the scripts: requests for the app, commands from the app."""
 import os
+import threading
 
 REQUEST = '/tmp/studio-droid-request'   # for the app: "places" (the touch layout asks for the place picker)
 COMMAND = '/tmp/studio-droid-command'    # native mobile chrome: play/pause/stop/client/server, plugin actions
@@ -22,7 +23,9 @@ def read_command():
 def take_command():
     """The command, taken (renamed away, then read): a newer one the app writes meanwhile is a new file, where
     reading then removing the file had removed it unread (a quick tap on another tab was lost)."""
-    taken = COMMAND + '.taken'
+    # A poll and a newly opened WebSocket can both reach this rename. Never
+    # let a second claim replace the file the first reader is still opening.
+    taken = '%s.taken.%d.%d' % (COMMAND, os.getpid(), threading.get_ident())
     try:
         os.replace(COMMAND, taken)
     except OSError:

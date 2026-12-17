@@ -19,7 +19,7 @@ Void Studio runs the Windows version of Roblox Studio on Android phones and tabl
 ## Requirements
 
 > [!NOTE]
-> **Snapdragon / Adreno devices are supported first**, since that is the physical hardware currently available for testing. Mali and PowerVR devices (MediaTek, Exynos, Tensor, etc.) are experimental and still being worked on — if you test on one, sharing a report from [`./debug-void-studio.sh`](#debugging-and-performance-reports) via the terminal helps a lot.
+> **Snapdragon / Adreno devices are supported first**, since that is the physical hardware currently available for testing. Support for Mali and PowerVR devices (MediaTek, Exynos, Tensor, etc.) is experimental. If you test on one, [exporting and sharing a diagnostic report](#debugging-and-performance-reports) helps us track down compatibility issues.
 
 | Component | Requirements |
 |---|---|
@@ -51,37 +51,49 @@ for Mobile mode and its on-screen touch controls.
 **Editing**
 
 - Studio-style ribbon, transform tools and resizable Explorer and Properties panels.
-- Phones lay out for portrait and landscape. Tablets (smallest width 600 dp or more) use three panes in landscape: Toolbox on the left; Explorer, Properties, Terrain Editor and Comments on the right.
-- Luau scripts in tabs beside the place, with Output.
+- Phones support portrait and landscape. Tablets (smallest width of at least 600 dp) use three panes in landscape, with Toolbox on the left, the 3D view in the middle and panels such as Explorer and Properties on the right.
+- Turn on multi-select beside the **Explorer** search box. Tap an object to select it and tap again to deselect it.
+- Edit Luau scripts in tabs beside your place. Pinch to resize the text. Open **Output** to check messages and errors.
+- **Animation Editor** and **Accessory Fitting Tool** dock below the 3D view. Drag the divider to resize the panel.
 - Part colors from the BrickColor palette, RGB or hex values, or an eyedropper on the 3D view.
-- Studio's own dialogs and settings, including Beta Features in a touch-friendly tab, plus a **Fast Flags** editor in the File menu.
+- **Beta Features** and **Assistant Settings** open in tabs sized for your screen.
+- Choose a preset or add your own flags under **File → Fast Flags**.
 
 **Playtesting and plugins**
 
-- Playtest on the device with real multi-touch input.
+- Tap **Play** to test with multi-touch controls and **Stop** to return to editing.
 - Your Roblox cloud plugins load automatically (off by default on 3 GB devices).
-- Mobile adaptations for Moon Animator 2, Eclipse Animator, Studio Build Suite and Rojo ([add-on guide](docs/ADDONS.md)).
+- **File → Community Add-ons** lets you manage [mobile add-ons](docs/ADDONS.md) for Moon Animator 2, Eclipse Animator, Studio Build Suite and Rojo.
+- Use **+ Upload** to import a local `.lua` or `.luau` add-on, or **⋮ → Install from URL** to install one from an HTTPS link.
 
 **Places and accounts**
 
 - Create and open local `.rbxl` / `.rbxlx` files, open your experiences and follow Roblox's *Edit in Studio* links.
+- Choose a group under **Groups** in the side menu to browse its experiences.
 - Long-press a local file to start selecting, then duplicate or delete the selected files, or rename one.
-- Offline mode edits local places without internet, using cached assets. Run **File → Cache assets for offline** while you are still connected.
+- Run **File → Cache assets for offline** while connected. Then turn on **File → Offline mode** to edit local places without internet.
 - Sign in and switch between Roblox accounts.
 
 **Updates and tools**
 
+- Choose **Auto**, **Light** or **Dark** under **File → Theme**.
 - The app can update itself from GitHub Releases: tap the gear on the home screen to check, turn on auto-update or include pre-releases.
 - Studio updates install from the home screen when you choose.
 - A Void Linux **Terminal** and **Repair Void** are there when something breaks.
 
 ## Performance
 
-Chipset, GPU driver and available RAM have a large effect on loading times and frame rate. Observed results on tested hardware:
+Before opening a place, go to **File → Studio Settings** and look under **Performance**.
+
+- Lower **Render resolution** for a smoother 3D view or raise it for a sharper image. The interface stays the same size. Changes take effect the next time Studio starts.
+- Enable the **30 FPS** cap to save power when the battery is below 45% and the device isn’t charging.
+- Turn off **Load cloud plugins** to start Studio without your Roblox cloud plugins.
+
+Chipset, GPU driver and available RAM affect loading times and frame rate. Here’s what we measured on a few devices.
 
 | Device | Hardware | Observed result |
 |---|---|---|
-| POCO F1 | Snapdragon 845, Adreno 630, 6 GB | FEX + Turnip; ~55 fps while rotating the camera |
+| POCO F1 | Snapdragon 845, Adreno 630, 6 GB | FEX + Turnip, [about 51 fps at 40% render resolution and 55 fps at 10%](PERFORMANCE_REPORT.md) while rotating the camera |
 | Galaxy A20 (earlier test) | Exynos 7884, Mali, 3 GB | box64 + lavapipe; ~4 min to open *Happy Home in Robloxia* (practical floor) |
 | Android emulator | `x86_64`, lavapipe, 4–8 GB | Phone and tablet layouts tested cleanly with software rendering |
 
@@ -120,7 +132,7 @@ If Studio gets stuck after you tap **Stop**, wait about 15 seconds for the follo
 
 **Review the file before sharing it.** The report includes device and graphics details, performance data and recent log excerpts. Automatic redaction can miss personal information, script names and error messages.
 
-- **From the built-in Terminal**, run the following command to open the same Save dialog. Add `--print` to display the report in the Terminal too.
+- **From the built-in Terminal**, run the following command to open the same Save dialog, even on builds without **Export logs**. Add `--print` to display the report in the Terminal too.
   ```sh
   ./debug-void-studio.sh
   ```

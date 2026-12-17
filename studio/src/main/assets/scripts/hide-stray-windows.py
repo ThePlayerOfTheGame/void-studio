@@ -105,14 +105,24 @@ def text_prop(display, window, name):
     return value
 
 
-# Each immutable snapshot is replaced by the reader thread in one assignment.
+# Each immutable snapshot is replaced by the reader thread in one assignment. MAIN_SNAPSHOT is Studio's own window as
+# the helper found it (by its title, hidden or shown), kept only with the snapshot it came in: not the largest window
+# on the X screen (a settings dialog laid out for a tablet tab is larger, and was taken for Studio's own).
 visibility_snapshot = (0.0, {})
+main_snapshot = (0.0, None)
 # env.sh picks the helper built for this CPU (an ARM64 one runs without FEX).
 STUDIOWIN = os.environ.get('STUDIOWIN', '/opt/studio-droid/scripts/studiowin.exe')
 
 def read_visibility(process):
-    global visibility_snapshot
+    global visibility_snapshot, main_snapshot
+    main = None
     for line in process.stdout:
+        if line.startswith('main '):
+            try:
+                main = int(line.split()[1], 16) or None
+            except (ValueError, IndexError):
+                main = None
+            continue
         if not line.startswith('windows'):
             continue
         try:
@@ -120,7 +130,9 @@ def read_visibility(process):
                           for item in line.split()[1:])
         except (ValueError, IndexError):
             continue
-        visibility_snapshot = (time.monotonic(), values)
+        at = time.monotonic()
+        visibility_snapshot = (at, values)
+        main_snapshot = (at, main)
 
 WS_CAPTION = 0x00C00000
 WS_MINIMIZE = 0x20000000
@@ -161,6 +173,7 @@ def scan(display, styles=None):
     studio, strays, areas = [], [], {}
     lost = []
     observed, visible = visibility_snapshot
+    main_observed, main = main_snapshot
     fresh = time.monotonic() - observed < 2
     attrs = Attributes()
     screen = (X.XDisplayWidth(display, 0), X.XDisplayHeight(display, 0)) if display else (1 << 30, 1 << 30)
@@ -197,10 +210,11 @@ def scan(display, styles=None):
               and attrs.x + attrs.width > 0 and attrs.y + attrs.height > 0):
             lost.append(window)  # Windows shows it on the screen, X does not (see lost_windows).
     # Wine reports the main window as hidden while it is still resizing/painting during startup.
-    # Withdrawing it leaves the whole Studio session unmapped, so always keep the largest window.
+    # Withdrawing it leaves the whole Studio session unmapped, so always keep Studio's own window: the helper names it
+    # by its title. Without that (an older helper, or no title yet) the largest window, as before.
     if strays and areas:
-        main = max(areas, key=areas.get)
-        strays = [window for window in strays if window != main]
+        keep = main if main_observed == observed and main in areas else max(areas, key=areas.get)
+        strays = [window for window in strays if window != keep]
     lost_windows[:] = lost
     return studio, strays
 

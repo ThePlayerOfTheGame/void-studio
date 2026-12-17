@@ -2,6 +2,7 @@
 import importlib.util
 import pathlib
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -70,6 +71,64 @@ class ClosedAndReopenedTabTests(unittest.TestCase):
         self.assertEqual(self.unmapped({'shown': True}, {7: 'Beta Features'}), [])
         self.assertEqual(self.unmapped(None, {7: 'Beta Features'}), [])   # Studio busy: no answer is not "closed"
         self.assertEqual(self.unmapped({'shown': False}, {}), [])         # not a File menu tab (Studio Settings)
+
+
+class CloseSettingsWindowTests(unittest.TestCase):
+    def close(self, shown, clicks=0):
+        sent = []
+        def ask(command, *args):
+            sent.append(command)
+            if command.startswith('closewin'):
+                return {'ok': True}
+            if command.startswith('shown'):
+                return shown
+            return {}
+        screen = MagicMock()
+        with patch.dict(fill.SETTINGS, {'id': 7, 'hwnd': 100, 'kind': 'assistant', 'closing': None}), \
+                patch.object(fill, 'settings_front', return_value=window(7)), \
+                patch.object(fill, 'clear_command'), patch.object(fill.MENUS, 'ask', side_effect=ask), \
+                patch.object(fill, 'display', return_value=screen), patch.object(fill.time, 'sleep'):
+            fill.settings_command('settings close', [])
+        return sent, screen.unmap.call_args_list
+
+    def test_close_waits_for_the_new_crop_before_restoring_the_editor(self):
+        # The old viewport coordinates still sample the Settings window on the shared X screen.
+        close = OVERLAY[OVERLAY.index('private static void closeSettings('):OVERLAY.index('private static void frontSettings(')]
+        self.assertLess(close.index('CloseBackdrop.holdTab('), close.index('settingsCommand(activity, "settings close")'))
+        self.assertNotIn('settingsShown = settingsWaiting = settingsAway = false', close)
+        self.assertIn('handler.postAtTime(', close)  # a rejected close may produce no new crop
+        gate = OVERLAY[OVERLAY.index('if (settingsClosingUntil != 0) {'):OVERLAY.index('boolean wasFront = settingsFront()')]
+        self.assertIn('settingsOver && dialogCrop != null', gate)  # Discard still takes over
+        self.assertIn('crop != null && !settingsBehind && !waiting', gate)
+        self.assertLess(gate.index('return;'), gate.index('CloseBackdrop.releaseTab(handler)'))
+
+    def test_a_closed_assistant_settings_window_is_unmapped(self):
+        # Wine hides it in Win32 (WM_CLOSE) but leaves its X window mapped: the closed tab showed its empty page.
+        sent, unmapped = self.close({'shown': False})
+        self.assertIn('closewin 100', sent)
+        self.assertEqual([c.args for c in unmapped], [(7,)])
+
+    def test_command_arriving_during_close_is_preserved(self):
+        def ask(cmd, *args):
+            if cmd.startswith('shown '):
+                self.assertEqual(fill.read_command(), '')
+                fill.write_command('stop')
+                return {'shown': False}
+            return {'ok': True}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(fill.read_command.__globals__, COMMAND=tmp + '/cmd'), \
+                patch.dict(fill.SETTINGS, id=7, hwnd=100, kind='assistant'), patch.object(fill, 'display'), \
+                patch.object(fill, 'settings_front', return_value=window(7)), patch.object(fill.DIALOG, 'info', None), \
+                patch.object(fill.MENUS, 'ask', side_effect=ask):
+            fill.write_command('settings close')
+            fill.handle_command([])
+            self.assertEqual(fill.read_command(), 'stop')
+
+    def test_a_window_still_up_is_not_unmapped(self):
+        with patch.object(fill.time, 'monotonic', side_effect=[0.0, 0.0, 2.0]):
+            sent, unmapped = self.close({'shown': True})
+        self.assertIn('closewin 100', sent)
+        self.assertEqual(unmapped, [])
 
     def test_a_reopened_tab_window_is_fitted_again(self):
         def ask(command, *args):

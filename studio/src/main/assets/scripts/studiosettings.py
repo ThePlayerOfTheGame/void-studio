@@ -26,6 +26,59 @@ EDIT_QUALITY_FILES = (
 # SD_PLAY_QUALITY sets the cap (1-10; 0 leaves both alone).
 PLAY_QUALITY_LOW_MEMORY = 3
 
+TEXT_SIZE_SAVED = '.studio-droid-text-size'
+TEXT_SIZE_TOKEN = '<token name="PreferredTextSize">%s</token>'
+
+
+def record_text_size(root, change):
+    """Keep the original and temporary PreferredTextSize tokens outside Studio's plugin cache."""
+    saved = Path(root) / TEXT_SIZE_SAVED
+    if change == 'restored':
+        # Studio writes the XML asynchronously, about a second after the UI changes.
+        # Keep the backup through that window, even if the plugin stops retrying.
+        if saved.exists():
+            before = saved.read_text().split(' ')[0]
+            if TEXT_SIZE_TOKEN % before not in (Path(root) / 'GlobalSettings_13.xml').read_text():
+                return False
+            saved.unlink(missing_ok=True)
+        return True
+    if not re.fullmatch(r'[1-4] [2-4]', change):
+        raise ValueError('invalid text size')
+    # A prompt can replace Assistant Settings while its previous size is
+    # still on disk. Keep every temporary token for this one override cycle.
+    if saved.exists():
+        previous = saved.read_text()
+        if re.fullmatch(r'[1-4](?: [2-4]){1,3}', previous) and previous[0] == change[0]:
+            change = previous if change[-1] in previous.split()[1:] else previous + ' ' + change[-1]
+    part = saved.with_suffix('.part')
+    part.write_text(change)
+    os.replace(part, saved)
+    return True
+
+
+def recover_text_size(root):
+    """Studio may have persisted a dialog's text size before Android stopped the app."""
+    saved = Path(root) / TEXT_SIZE_SAVED
+    path = Path(root) / 'GlobalSettings_13.xml'
+    if not saved.exists():
+        return
+    try:
+        change = saved.read_text()
+        valid = re.fullmatch(r'[1-4](?: [2-4]){1,3}', change)
+        if valid and path.exists():
+            before, *targets = change.split()
+            text = path.read_text(encoding='utf-8')
+            # Leave independently changed preferences alone.
+            for target in targets:
+                if target != before and TEXT_SIZE_TOKEN % target in text:
+                    part = path.with_suffix('.xml.part')
+                    part.write_text(text.replace(TEXT_SIZE_TOKEN % target, TEXT_SIZE_TOKEN % before, 1), encoding='utf-8')
+                    os.replace(part, path)
+                    break
+        saved.unlink(missing_ok=True)
+    except OSError as error:
+        print('[studio-droid] cannot recover text size: %s' % error, file=sys.stderr)
+
 
 def cap_edit_quality(root, level=EDIT_QUALITY):
     """Lowers EditQualityLevel (a RenderSettings property: settings().Rendering) to LEVEL in Studio's settings
@@ -263,6 +316,7 @@ def set_script_font(root, mobile, default_mobile=SCRIPT_FONT_MOBILE):
 
 
 if __name__ == '__main__':
+    recover_text_size(sys.argv[1])
     enable_mcp(sys.argv[1])
     try:
         mobile = open('/tmp/studio-droid-mode').read().startswith('mobile ')

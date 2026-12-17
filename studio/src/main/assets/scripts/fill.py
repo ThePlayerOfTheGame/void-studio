@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xlib  # noqa: E402
 from controlbridge import Controls, MOVE_REFRESH, panel_call  # noqa: E402
 from studiomenu import StudioMenus  # noqa: E402
+from studiosettings import record_text_size  # noqa: E402
 import pluginicons  # noqa: E402
 from studiolog import LOGS, SIGNIN, StudioLog, plugin_signal  # noqa: E402
 import collections  # noqa: E402
@@ -283,10 +284,11 @@ def view_surface(w):
 def view_window(tree):
     """Studio's 3D view: the largest viewable Direct3D surface."""
     best = None
-    # (Below Studio's ribbon: with the phone turned the 3D view is low and wide, smaller than a panel's surface at
-    # the top of the screen, which was taken for it.)
+    # Exclude floating-panel surfaces at the very top (y < 30, e.g. Explorer at y=17) and short wide
+    # bottom-docked Luau strips (e.g. Import Queue 960x151 at y=451) when a real 3D view exists.
     found = [w for w in surfaces(tree) if view_surface(w)]
-    for w in [w for w in found if w.y >= 60] or found:
+    main_views = [w for w in found if w.y >= 30 and not (w.h < 200 and w.w > w.h * 3.5)]
+    for w in main_views or [w for w in found if w.y >= 30] or found:
         if not best or w.w * w.h > best.w * best.h:
             best = w
     return best
@@ -307,13 +309,13 @@ def play_view(tree, client_screen=None, client=True, record=True):
     # window itself is parked off screen) is never a game view: those are below Studio's ribbon. Client ->
     # Server -> Client on the emulator, 2026-11-29: a 372x592 panel surface at y=13 was the only one mapped for a
     # moment, was taken for the Client's, and the app showed that instead of the 646x782 phone.
-    low = [w for w in found if w.y > PANEL_SURFACE_TOP]
+    low = [w for w in found if w.y > PANEL_SURFACE_TOP or w.w >= 600]
     if low:
         found = low
     if not found:
         return None
     if len(found) == 1:
-        if client and record and found[0].y > PANEL_SURFACE_TOP:
+        if client and record and (found[0].y > PANEL_SURFACE_TOP or found[0].w >= 600):
             CLIENT_SURFACE[0] = found[0].id
         return found[0]
     known = [w for w in found if w.id == CLIENT_SURFACE[0]]
@@ -365,17 +367,28 @@ def picture_rect(view, main):
     left of it (here 4 px left, 30 px up). Cropping the reported rectangle showed Studio's bezel and command
     bar under the picture."""
     x, y, w, h = view.geometry()
-    return x + main.x, y + main.y, w, h
+    rx, ry = x + main.x, y + main.y
+    if rx < 0:
+        w = max(1, w + rx)
+        rx = 0
+    if ry < 0:
+        h = max(1, h + ry)
+        ry = 0
+    return rx, ry, w, h
 
 
-def is_dialog(w, main):
+def is_dialog(w, main, *, raw=False):
     """A Studio window other than the main one that someone has to see: dialogs, not Qt's popups (menus, which
     the app shows itself and studiomenu.dll keeps off screen; the script editor's autocomplete, shown where it
     is; tooltips)."""
+    if not raw and JOB_FILE_WAIT[0] is not None and w.id not in JOB_FILE_WAIT[0] and w.id not in JOB_ALLOWED_DIALOGS:
+        return False
+    away_file = raw and w.x >= SETTINGS_AWAY_X - 100 and w.id not in PANEL_IDS and w.id != SETTINGS['id']
     return (w.depth == 1 and w.id != main.id and w.viewable and w.cls.startswith('steam_') and w.name is not None
             and w.w >= 200 and w.h >= 90 and (not w.popup or band_popup(w)) and w.x > -10000
             and not floating_panel(w, main)
-            and not script_window(w) and not strip_window(w, main) and not (SETTINGS['away'] and w.id == SETTINGS['id'])
+            and not script_window(w) and (away_file or not strip_window(w, main))
+            and not (SETTINGS['away'] and w.id == SETTINGS['id'])
             and w.id not in FILE_DIALOGS and w.id not in JOB_DIALOGS and w.id not in AUDIENCE_SEEN
             and not dropped_window(w))
 
@@ -390,8 +403,12 @@ FILE_DIALOGS = {}
 FILE_DIALOGS_SEEN = set()
 # File dialogs the app's own File menu job is typing into (answer_file_dialog): not shown, as Android's picker or save
 # screen already stands for them. Shown, Studio's desktop Save dialog flashed up zoomed for a couple of seconds on
-# every Export (POCO, 2026-11-28).
+# every Export (POCO, 2026-11-28). JOB_FILE_WAIT holds new dialogs from the main loop while answer_file_dialog checks
+# whether they are the Win32 file dialog (so Wine's file explorer never flashes before moveto); non-file dialogs
+# (e.g. glTF Export Configuration) are added to JOB_ALLOWED_DIALOGS immediately.
 JOB_DIALOGS = set()
+JOB_FILE_WAIT = [None]       # None, or set of dialog XIDs that existed before the File menu job
+JOB_ALLOWED_DIALOGS = set()  # non-file dialogs verified by answer_file_dialog while JOB_FILE_WAIT is active
 FILE_DIALOG_HIDE = 600.0
 
 
@@ -552,12 +569,16 @@ def submit_file_dialog(xd, xid, hwnd, path, home=None):
     target = path if path.startswith('C:\\') else windows_path(path)
     ok = (MENUS.ask('filesubmit %d %s' % (hwnd, target), 4) or {}).get('ok')
     if ok:
-        end = time.monotonic() + 4
+        end = time.monotonic() + 12
         while time.monotonic() < end:
-            if not any(w.id == xid and w.viewable for w in xd.tree()):
-                return True
+            if xid:
+                if not any(w.id == xid and w.viewable for w in xd.tree()):
+                    return True
+            else:
+                if not (MENUS.ask('shown %d' % hwnd, 2) or {}).get('shown'):
+                    return True
             time.sleep(0.15)
-    if home:
+    if home and home[0] < SETTINGS_AWAY_X - 100:
         MENUS.ask('moveto %d %d %d' % (hwnd, max(0, home[0]), max(0, home[1])), 2)
         time.sleep(0.3)
     return False
@@ -702,6 +723,10 @@ def settings_laid_out(win, info):
         SETTINGS.update(id=win.id, hwnd=info.get('hwnd'), ready=now + (0 if late else paint), asked=0.0,
                         assistant=settings_kind(win, info) == 'assistant', kind=settings_kind(win, info),
                         profile=match_profile(info.get('title') or win.name, info.get('qclass')))
+        if SETTINGS['profile'] and SETTINGS['profile'].get('id') == 'bulk_import' and win.name != 'RobloxStudio':
+            # Studio 0.750 opens both Import 3D and a bottom-docked Import Queue; close Import Queue so it
+            # never lingers behind Import 3D when Import 3D is closed.
+            threading.Thread(target=lambda: MENUS.ask('tool close Import Queue', 2), daemon=True).start()
     return now >= SETTINGS['ready']
 
 
@@ -717,6 +742,23 @@ def close_hidden_tab(tree):
         MAIN_WAKE.set()
 
 
+def unmap_closed_window(win, hwnd):
+    """WIN taken off the X screen once Windows says it is hidden: Wine can keep a closed dialog's X window mapped,
+    showing its empty page where the place should be after its tab's x (Assistant Settings, 2026-12-15)."""
+    if not win or not hwnd:
+        return False
+    end = time.monotonic() + 1.0
+    while True:
+        shown = (MENUS.ask('shown %d' % hwnd, 2) or {}).get('shown')
+        if shown is False:
+            display().unmap(win.id)
+            MAIN_WAKE.set()
+            return True
+        if shown is None or time.monotonic() >= end:
+            return False
+        time.sleep(0.1)
+
+
 def settings_step(tree):
     """Forgets Studio Settings once its window is gone (closed in Studio, or with the tab's x); brings it in front
     when the File menu asks for it again while it is away."""
@@ -726,6 +768,8 @@ def settings_step(tree):
     if SETTINGS['claimed'] and not any(w.id == SETTINGS['claimed'] and w.viewable for w in tree):
         SETTINGS['claimed'] = None
     if SETTINGS['id'] and not settings_window(tree):
+        if SETTINGS['assistant']:
+            TEXT_ASSISTANT[0] = -10.0   # confirmed closed, no need for the scan grace period
         SETTINGS.update(id=None, hwnd=None, away=False, ready=0.0, seen=(None, 0.0), at=None, shown=None,
                         assistant=False, kind=None, fit=None, fit_seen=(None, 0.0), lowered=None, profile=None)
     if SETTINGS['wanted']:
@@ -897,7 +941,6 @@ def settings_command(cmd, tree):
     """"settings close" (its tab's x: Studio's own Close button, on the screen again first), from the main loop."""
     if settings_coming():   # closed before its window came up: that one is closed as it comes
         SETTINGS['dropped'], SETTINGS['away'] = True, False
-        clear_command()
         return
     win = settings_front(tree, display().size(), True)
     buttons = (DIALOG.info or {}).get('buttons') or []
@@ -905,9 +948,10 @@ def settings_command(cmd, tree):
     if win and close is not None and (DIALOG.info or {}).get('window') == win.id:
         time.sleep(0.4)   # Qt and Wine take the move first: the click is where the button is now (placed)
         DIALOG.answer('dialog press %d' % close)
+        unmap_closed_window(win, SETTINGS['hwnd'])
     elif win and SETTINGS['hwnd']:
         MENUS.ask('closewin %d' % SETTINGS['hwnd'], 3)   # no Close button (Assistant Settings): its title bar's x
-    clear_command()
+        unmap_closed_window(win, SETTINGS['hwnd'])
 
 
 def log_timing(line):
@@ -981,6 +1025,8 @@ def strip_window(w, main):
     if not SIDE:
         return False
     if band_popup(w):
+        return False
+    if (SETTINGS['id'] and w.id == SETTINGS['id']) or w.id in DIALOG.tabs:
         return False
     # Right of Studio's window, whatever its name: a plain Qt dock floated into the strip (Team Create's chat) is
     # named by its caption, not "RobloxStudio" (fill.py centres real dialogs over Studio's window).
@@ -1115,12 +1161,15 @@ def dialog_room():
     return w, h, max(12, min(48, round((10.5 if wide else 13) * density / 160 * w / phone_w)))
 
 
-def assistant_room():
+def assistant_room(size=None):
     """Assistant Settings client size with native-width content and mobile navigation.
 
     Keep Studio's 720-pixel width for MCP permission rows. Android presents its
     fixed 150-pixel sidebar as a drawer, so fit the remaining content to the tab.
-    Keep this width paired with AssistantSettingsNavigation.SIDEBAR_WIDTH.
+    On tablets the tab spans the app's much wider room, so lay the Luau page out at a
+    larger native size and let the app scale it down: its 24 X-pixel text then matches
+    the 17 sp header instead of being blown up ~3.5x. Keep this width paired with
+    AssistantSettingsNavigation.SIDEBAR_WIDTH.
     """
     m = TOOL_WINDOW.get('mode')
     try:
@@ -1129,11 +1178,30 @@ def assistant_room():
         return None
     if not m or m[0] != 'mobile' or phone_w <= 0 or phone_h <= 0:
         return None
-    w = 720
     # Less the app's own header above the page (AssistantSettingsNavigation.HEADER_DP), so the page keeps the
     # shape of the room left under it: it was drawn narrower, with dark bars at its sides.
     density = float(os.environ.get('SD_DENSITY') or 440)
-    phone_h -= round(ASSIST_HEADER_DP * density / 160)
+    header = round(ASSIST_HEADER_DP * density / 160)
+    if TABLET:
+        room_w, room_h = phone_w, max(1, phone_h - header)
+        try:
+            with open(TAB_ROOM) as f:
+                tw, th, view_w = (int(v) for v in f.read().split()[:3])
+            if view_w == phone_w and tw >= phone_w and th > header:
+                room_w, room_h = tw, th - header
+        except (OSError, ValueError):
+            pass
+        k = max(1.0, ASSIST_TITLE_SP * density / 160 / ASSIST_TEXT_PX)
+        # The fixed-size client must fit the X desktop including Wine's frame, or the tab waits
+        # forever for on_screen. Scale only the content: the sidebar stays at its native width.
+        sw, sh = size or display().size()
+        max_w = max(1, int(sw * 0.96) - ASSIST_SIDEBAR)
+        max_h = max(1, int(sh * 0.96) - DIALOG_TITLE)
+        content = min(max_w, max(720 - ASSIST_SIDEBAR, round(room_w / k)))
+        content = min(content, max(720 - ASSIST_SIDEBAR, max_h * room_w // room_h))
+        return ASSIST_SIDEBAR + content, min(max_h, max(1, round(content * room_h / room_w)))
+    w = 720
+    phone_h -= header
     h = round((w - ASSIST_SIDEBAR) * phone_h / phone_w)
     return (w, h)
 
@@ -1142,6 +1210,10 @@ def assistant_room():
 # 40 px rows, the first centred at y 28) and the header the app draws in its place (AssistantSettingsNavigation).
 ASSIST_SIDEBAR = 151
 ASSIST_HEADER_DP = 52
+# Studio's Largest preferred text draws the Assistant Settings page at 24 X pixels; the app's header is 17 sp.
+# Keep these paired with AssistantSettingsNavigation's title size.
+ASSIST_TEXT_PX = 24
+ASSIST_TITLE_SP = 17
 ASSIST_SECTIONS = 5
 ASSIST_PILL = (46, 49, 57)     # the selected row's pill (dark theme)
 ASSIST_PILL_LIGHT = (227, 227, 231)
@@ -1170,11 +1242,11 @@ def assistant_nav(info):
 ASSIST_SENT = [None]
 
 
-def assistant_size_step():
+def assistant_size_step(size):
     """Tell studiomenu.dll the size to give the Assistant's Settings dialog (once per size). The hook is installed on
     the first call with a size; it rewrites only the dialog's own fixed 720 x 480, so it can be set before the dialog
     is opened."""
-    room = assistant_room()
+    room = assistant_room(size)
     if room != ASSIST_SENT[0]:
         answer = MENUS.ask('assistsize %d %d' % room if room else 'assistsize 0 0', 2)
         if answer is not None:   # only once the DLL has it (it loads lazily; a failed ask is retried next round)
@@ -1539,7 +1611,9 @@ class MobileFit:
         key = (main.id, target, page, PLAY)
         if key != self.key:
             same_context = self.key and self.key[0] == main.id and self.key[2:] == key[2:]
-            self.quick = bool(same_context and (self.fitted or self.quick))
+            leaving_play = bool(self.key and self.key[0] == main.id and self.key[2] == page
+                                and self.key[3] and not PLAY)
+            self.quick = bool((same_context and (self.fitted or self.quick)) or leaving_play)
             if not same_context:
                 self.pending = self.pending_geometry = self.pending_key = None
             if not self.key or self.key[0] != main.id:
@@ -1553,7 +1627,7 @@ class MobileFit:
             self.geometry = self.overflow_since = None
             if not self.pending:
                 self.changed = now - (2 if self.quick else 0)
-            self.settle = now if self.quick else None
+            self.settle = now if self.quick and not leaving_play else None
         # (Except a dialog that comes up while a place opens, before Studio's window has the place's name: Team Create's
         # "We could not join the Team Create session" sat behind the app's loading cover, unanswerable, and the place
         # never opened (Pixel Tablet emulator, 2026-12-08). The app shows it and keeps the opening pending.)
@@ -1605,7 +1679,8 @@ class MobileFit:
                 # Read through UI Automation / Qt first so a Qtitan::DockWindow mistaken for a dialog is
                 # rejected before it can be moved into the viewport or treated as a file dialog.
                 info = DIALOG.read(other, main.name) if other else None
-                if isinstance(info, dict) and info.get('qclass') == 'Qtitan::DockWindow':
+                if (isinstance(info, dict) and info.get('qclass') == 'Qtitan::DockWindow'
+                        and not match_profile(info.get('title') or other.name, info.get('qclass'))):
                     PANEL_IDS.add(other.id)
                     info = None
                     other = None
@@ -1991,11 +2066,12 @@ def text_size_now(now):
     """The touch plugin's text level: DIALOG_TEXT_LEVEL for a Lua-drawn dialog a moment ago; 1 (Largest) for as
     long as the Assistant's Settings is open, also while another tab is in front: switched off and on with every
     tab change, Studio laid all its Lua UI out again each time and the page was seen growing back (2026-11-17). Not
-    while Explorer or the Assistant's chat is the tab on screen, though (SMALL_TEXT_TABS)."""
+    while Explorer or the Assistant's chat is the tab on screen, though (SMALL_TEXT_TABS).
+    On tablets Explorer can stay docked beside any tab."""
     if now - TEXT_BIG[0] < 2.0:
         return DIALOG_TEXT_LEVEL
     if SETTINGS['away']:
-        return int(bool(SETTINGS['id'] and SETTINGS['assistant']) and not SMALL_TEXT_TAB[0])
+        return int(bool(SETTINGS['id'] and SETTINGS['assistant']) and not TABLET and not SMALL_TEXT_TAB[0])
     return int(now - TEXT_ASSISTANT[0] < 2.0 or bool(SETTINGS['id'] and SETTINGS['assistant']))
 COMMENT_CURSOR = '/tmp/studio-droid-commentcursor'
 
@@ -2124,21 +2200,16 @@ class WSClient:
                 self.sock.sendall(head + payload)
                 return True
             except OSError:
-                self.closed = True
+                self.close()
                 return False
 
     def send_json(self, value):
         return self.send_frame(1, json.dumps(value, separators=(',', ':')))
 
     def close(self):
-        with self.write_lock:
-            was_closed = self.closed
-            self.closed = True
-        if not was_closed:
-            try:
-                self.sock.sendall(bytes((0x88, 0)))
-            except OSError:
-                pass
+        # shutdown must interrupt a blocked sendall, even when that sender
+        # owns write_lock. The reader answers a normal close frame itself.
+        self.closed = True
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -2244,13 +2315,15 @@ class WSClient:
                     break
                 if masked:
                     payload = bytes(payload[i] ^ mask[i & 3] for i in range(length))
-                if opcode == 8:   # close
-                    try:
-                        self.sock.sendall(bytes((0x88, 0)))
-                    except OSError:
-                        pass
+                if opcode == 1 and payload:
+                    what = plugin_signal(payload)
+                    if what is not None:
+                        PLUGIN_SIGNALS.append(what)
+                        MAIN_WAKE.set()
+                elif opcode == 8:   # close
+                    self.send_frame(8, b'')
                     break
-                if opcode == 9:   # ping
+                elif opcode == 9:   # ping
                     self.send_frame(10, payload)
         except (OSError, ValueError):
             pass
@@ -2274,11 +2347,16 @@ def handle_websocket(handler):
         return True
     try:
         sock.settimeout(None)
+        # A silent reader must not stall the pusher indefinitely. Leave idle
+        # reads blocking so a quiet editor does not reconnect every few seconds.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack('@ll', 5, 0))
     except OSError:
         pass
     handler.close_connection = True
+    play_only = 'play=1' in (handler.path.split('?', 1)[1] if '?' in handler.path else '')
     client = WSClient(sock)
-    client.start()
+    if not play_only:
+        client.start()
     client.read_loop(handler.rfile)
     return True
 
@@ -2368,8 +2446,12 @@ def take_plugin_update():
         taken = take_command()
         if cmd == 'play' or cmd.startswith('play:'):
             play_trace('play-dispatched' if taken == cmd else 'play-command-changed')
-        if taken and taken != cmd:
-            write_command(taken)
+        if taken != cmd:
+            if taken:
+                write_command(taken)
+            # Only the consumer that actually claimed this command may emit
+            # it or update the active panel. An HTTP poll can overlap a push.
+            cmd = ''
         if cmd.startswith('tab:'):
             PANEL_TAB[0] = cmd in PANEL_TABS
             SMALL_TEXT_TAB[0] = cmd in SMALL_TEXT_TABS
@@ -2546,6 +2628,23 @@ class ModeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global CAMERA_ZOOM
+        if self.path == '/plugin/textsize':
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 8:
+                    raise ValueError('invalid length')
+                root = os.path.join(os.environ.get('WINEPREFIX', '/root/prefix'), 'drive_c', 'users',
+                                    os.environ.get('USER', 'user'), 'AppData', 'Local', 'Roblox')
+                saved = record_text_size(root, self.rfile.read(length).decode('ascii'))
+            except (OSError, ValueError):
+                self.send_error(400)
+                return
+            body = b'ok' if saved else b'pending'
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ('/scriptdoc', '/filemenu'):
             # The open script ({} when none) for the app's editor; the File menu's rows for the app's own menu.
             target = SCRIPT_DOC if self.path == '/scriptdoc' else FILE_MENU
@@ -2591,6 +2690,28 @@ class ModeHandler(BaseHTTPRequestHandler):
                     raise ValueError('invalid length')
                 if not file_dialog_answer(self.rfile.read(length).decode('utf-8').strip()):
                     raise ValueError('not an answer')
+            except (OSError, ValueError, UnicodeDecodeError):
+                self.send_error(400)
+                return
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/fileimport':
+            # File > Import / Import Roblox Model from FilePickerActivity: not the command file, which the
+            # app's return to the place could overwrite before the main loop read it.
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 4096:
+                    raise ValueError('invalid length')
+                payload = self.rfile.read(length).decode('utf-8').strip()
+                if '|' not in payload:
+                    raise ValueError('not a fileimport')
+                item, path = payload.split('|', 1)
+                if item not in ('Import', 'Import Roblox Model') or not path.startswith('/root/imports/') or '..' in path:
+                    raise ValueError('invalid fileimport')
+                start_menu_job(item, path)
+                MAIN_WAKE.set()
             except (OSError, ValueError, UnicodeDecodeError):
                 self.send_error(400)
                 return
@@ -2847,39 +2968,62 @@ def click_studio_menu_item(name, menu):
 
 def answer_file_dialog(xd, path, before, timeout=30):
     """Submit PATH to a newly opened Win32 file dialog by its handle."""
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        time.sleep(0.15)   # (soon after it appears: the app zooms onto a new dialog until it is taken off the screen)
-        tree = xd.tree()
-        main = main_window(tree)
-        new = [w for w in tree if main and is_dialog(w, main) and w.id not in before]
-        if new:
-            dlg = new[0]
-            info = MENUS.ask('filedialog %d' % dlg.id, 3)
-            if info is not None and not info.get('file'):
-                # Not the file dialog: the glTF exporter's "Export Configuration" first, which the user answers.
-                # Typed into, the path went into it and its Enter pressed Export; the Save As after it was left up.
-                before = set(before) | {dlg.id}
-                continue
-            info = info or {}
-            if info.get('file') and info.get('hwnd'):
-                # Off the screen and answered through Win32: neither zoomed onto nor drawn over the place.
-                JOB_DIALOGS.add(dlg.id)
-                threading.Timer(15, JOB_DIALOGS.discard, (dlg.id,)).start()   # (shown again should it stay up)
-                MENUS.ask('moveto %d %d %d' % (info['hwnd'], SETTINGS_AWAY_X, dlg.y), 2)
-                if submit_file_dialog(xd, dlg.id, info['hwnd'], path, (dlg.x, dlg.y)):
-                    return True  # keep stale snapshots hidden until the timer expires
-                JOB_DIALOGS.discard(dlg.id)
-                return False
-            # No handle yet: wait for Wine to finish constructing the dialog.
+    JOB_ALLOWED_DIALOGS.clear()
+    JOB_FILE_WAIT[0] = set(before)
+    try:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            time.sleep(0.15)   # (soon after it appears: the app zooms onto a new dialog until it is taken off the screen)
+            tree = xd.tree()
+            main = main_window(tree)
+            new = [w for w in tree if main and is_dialog(w, main, raw=True) and w.id not in before]
+            if new:
+                dlg = new[0]
+                info = MENUS.ask('filedialog %d' % dlg.id, 3)
+                if info is not None and not info.get('file'):
+                    # Not the file dialog: the glTF exporter's "Export Configuration" first, which the user answers.
+                    # Typed into, the path went into it and its Enter pressed Export; the Save As after it was left up.
+                    before = set(before) | {dlg.id}
+                    JOB_ALLOWED_DIALOGS.add(dlg.id)
+                    MAIN_WAKE.set()
+                    continue
+                info = info or {}
+                if info.get('file') and info.get('hwnd'):
+                    # Off the screen and answered through Win32: neither zoomed onto nor drawn over the place.
+                    JOB_DIALOGS.add(dlg.id)
+                    threading.Timer(15, JOB_DIALOGS.discard, (dlg.id,)).start()   # (shown again should it stay up)
+                    MENUS.ask('moveto %d %d %d' % (info['hwnd'], SETTINGS_AWAY_X, dlg.y), 2)
+                    if submit_file_dialog(xd, dlg.id, info['hwnd'], path, (dlg.x, dlg.y)):
+                        return True  # keep stale snapshots hidden until the timer expires
+                    JOB_DIALOGS.discard(dlg.id)
+                    return False
+                # No handle yet: wait for Wine to finish constructing the dialog.
+            else:
+                direct = MENUS.ask('filedialog 0', 3)
+                if direct and direct.get('file') and direct.get('hwnd'):
+                    xid = int(direct.get('xid') or 0)
+                    if not xid or xid not in before:
+                        if xid:
+                            JOB_DIALOGS.add(xid)
+                            threading.Timer(15, JOB_DIALOGS.discard, (xid,)).start()
+                        MENUS.ask('moveto %d %d %d' % (direct['hwnd'], SETTINGS_AWAY_X, 40), 2)
+                        if submit_file_dialog(xd, xid, direct['hwnd'], path):
+                            return True
+                        if xid:
+                            JOB_DIALOGS.discard(xid)
+                        return False
 
-    return False
+        return False
+    finally:
+        JOB_FILE_WAIT[0] = None
+        JOB_ALLOWED_DIALOGS.clear()
+        MAIN_WAKE.set()
 
 
-def dialogs_now(xd):
+def dialogs_now(xd, raw=False):
     tree = xd.tree()
     main = main_window(tree)
-    return {w.id for w in tree if main and is_dialog(w, main)}
+    return {w.id for w in tree if main and is_dialog(w, main, raw=raw)}
 
 
 def local_place_file(xd):
@@ -2912,6 +3056,60 @@ def save_local_copy(xd):
     request('export ' + out)
 
 
+def float_import_panel(xd):
+    """Handle Studio's 3D Importer panels after File > Import: if the full Import 3D preview dialog
+    opens (Studio 0.750 opens both Import 3D and a bottom-docked Import Queue), close the redundant
+    docked Import Queue so it neither squeezes the 3D view nor overlaps Import 3D. Only float
+    Import Queue into the Import tab if no Import 3D dialog appears."""
+    room = dialog_room()
+    sw, sh = xd.size()
+    prof = match_profile('Import Queue')
+    if room and prof:
+        room = profile_room(room, (sw, sh), prof)
+    w, h = (room[0], room[1]) if room else (520, 720)
+    usable_w = max(480, sw - SIDE - 24)
+    w = min(w, usable_w)
+    h = min(h, max(440, sh - 48))
+    x = max(8, (sw - SIDE - w) // 2)
+    y = max(24, (sh - h) // 2)
+    end = time.monotonic() + 35.0
+    queue_seen_at = None
+    floated = False
+    floated_at = None
+    while time.monotonic() < end:
+        tree = xd.tree()
+        main = main_window(tree)
+        has_preview = any(
+            main and is_dialog(win, main) and win.name and win.name != 'RobloxStudio'
+            and match_profile(win.name) and match_profile(win.name).get('id') == 'bulk_import'
+            for win in tree
+        )
+        st = MENUS.ask('tool state Import Queue', 4)
+        queue_shown = bool(st and st.get('ok') and st.get('shown'))
+        queue_docked = bool(queue_shown and st.get('docked'))
+        if has_preview:
+            if queue_shown:
+                MENUS.ask('tool close Import Queue', 4)
+                print('file menu: closed Import Queue while Import 3D is open', flush=True)
+                MAIN_WAKE.set()
+            return True
+        if floated:
+            if time.monotonic() - floated_at >= 6.0:
+                return True
+        elif queue_docked:
+            if queue_seen_at is None:
+                queue_seen_at = time.monotonic()
+            elif time.monotonic() - queue_seen_at >= 7.0:
+                res = MENUS.ask('tool float %d %d %d %d Import Queue' % (x, y, w, h), 4)
+                if res and res.get('ok'):
+                    print('file menu: floated Import Queue at %dx%d' % (w, h), flush=True)
+                    MAIN_WAKE.set()
+                    floated = True
+                    floated_at = time.monotonic()
+        time.sleep(0.3)
+    return floated
+
+
 def menu_job(item, path=None, export_ext=None):
     """File > ITEM; with PATH, answer its file dialog; with EXPORT_EXT, PATH is a file to export and save."""
     import shutil
@@ -2925,7 +3123,11 @@ def menu_job(item, path=None, export_ext=None):
                     os.remove(os.path.join('/tmp', old))
             os.makedirs(EXPORT_DIR, exist_ok=True)
             path = '%s/%s.%s' % (EXPORT_DIR, 'place' if export_ext == 'rbxl' else 'model', export_ext)
-        before = dialogs_now(xd)
+        before = dialogs_now(xd, raw=path is not None)
+        if path is not None:
+            JOB_ALLOWED_DIALOGS.clear()
+            JOB_FILE_WAIT[0] = set(before)
+            MENUS.ask('hidefiledialog 30000', 2)
         if item == 'Download a Copy' and (local_place_file(xd) or not click_studio_menu(item)):
             # Save Copy of a local place: Studio's "Download a Copy" is only in a Roblox place's File menu ("not found
             # or disabled", POCO 2026-11-28), and its "Save to File As" would make the copy the open file. The place
@@ -2950,6 +3152,8 @@ def menu_job(item, path=None, export_ext=None):
             return   # Studio showed something else first (nothing selected...): it is on screen to answer
         print('file menu: answered the file dialog with %s' % path, flush=True)
         if not export_ext:
+            if item == 'Import':
+                float_import_panel(xd)
             return
         # Wait for Studio to finish writing: files present and their sizes steady for two seconds.
         end, last, steady = time.monotonic() + 300, None, 0
@@ -2980,6 +3184,11 @@ def menu_job(item, path=None, export_ext=None):
         print('file menu: exported %s' % out, flush=True)
         request('export ' + out)
     finally:
+        if path is not None:
+            MENUS.ask('hidefiledialog 0', 2)
+            JOB_FILE_WAIT[0] = None
+            JOB_ALLOWED_DIALOGS.clear()
+            MAIN_WAKE.set()
         xd.close()
 
 
@@ -3713,7 +3922,8 @@ def check_floaters():
             # The app's own panel tabs are not floaters: the DLL's list leaves out only some of them, and the
             # Animation Editor floated into the strip by its tab ("tool float") was shown over the 3D view as a
             # plugin's panel, the tab dropped back to the place (2026-11-27).
-            found = [f for f in found if not any(f.startswith(t) for t in TOOL_PANELS)]
+            found = [f for f in found if not any(f.startswith(t) for t in TOOL_PANELS)
+                     and not match_profile(f)]
             FLOATER[0] = found[0] if found and not PLUGIN_UI else ''
     finally:
         FLOATER[2] = False
@@ -3861,7 +4071,7 @@ def tool_window_step(m, size):
 
 
 def schedule_tool_windows(size):
-    assistant_size_step()
+    assistant_size_step(size)
     if not TOOL_WINDOW['size']:
         return
     away = os.path.exists(AWAY)
@@ -4225,7 +4435,12 @@ def handle_command(tree):
         return   # (tab_commands takes it: dialog_click, dialog_nav)
     if cmd.startswith('settings '):
         if cmd == 'settings close':   # (front and away: tab_commands, settings_switch)
-            settings_command(cmd, tree)
+            # Claim the close before waiting for Wine. Another command can arrive during the visibility poll.
+            taken = take_command()
+            if taken == cmd:
+                settings_command(taken, tree)
+            elif taken:
+                write_command(taken)   # replaced before the rename: leave it for its handler
         return
     if cmd.startswith('dialog '):
         DIALOG.answer(cmd)

@@ -172,6 +172,11 @@ static BOOL CALLBACK pick(HWND hwnd, LPARAM unused)
 static unsigned studio_windows;
 static int picking;
 static struct { ULONG_PTR xid; int visible; } seen_windows[256];
+/* Studio's own window even while Windows calls it hidden (a start-up resize): by its title, as studiomenu.c's
+   collect() finds it. A dialog (Assistant Settings) can be larger than Studio's window and must not stand in for it:
+   the stray watcher would then never take the closed dialog off the X screen (2026-12-15). */
+static ULONG_PTR main_xid;
+static int main_named, main_named_area;
 static BOOL CALLBACK visibility(HWND hwnd, LPARAM unused)
 {
     DWORD pid;
@@ -179,6 +184,19 @@ static BOOL CALLBACK visibility(HWND hwnd, LPARAM unused)
     if (!studio_pid(pid)) return TRUE;
     if (picking) pick(hwnd, 0);
     ULONG_PTR xid = (ULONG_PTR)GetPropW(hwnd, L"__wine_x11_whole_window");
+    WCHAR title[260] = L"";
+    RECT r;
+    GetWindowTextW(hwnd, title, 260);
+    int named = wcsstr(title, L" - Roblox Studio") ? 2
+              : !wcscmp(title, L"Roblox Studio") && !GetWindow(hwnd, GW_OWNER) ? 1 : 0;
+    if (xid && GetWindowRect(hwnd, &r)) {
+        LONG area = (r.right - r.left) * (r.bottom - r.top);
+        if (named > main_named || (named == main_named && area > main_named_area)) {
+            main_xid = xid;
+            main_named = named;
+            main_named_area = area;
+        }
+    }
     if (xid && studio_windows < sizeof seen_windows / sizeof *seen_windows) {
         seen_windows[studio_windows].xid = xid;
         seen_windows[studio_windows].visible = !!IsWindowVisible(hwnd);
@@ -272,6 +290,8 @@ int main(int argc, char **argv)
             best = NULL;
             best_area = 0;
             studio_windows = 0;
+            main_xid = 0;
+            main_named = main_named_area = 0;
             EnumWindows(visibility, 0);
             BOOL main_ready = FALSE;
             if (picking) {
@@ -285,6 +305,7 @@ int main(int argc, char **argv)
                         EnumChildWindows(best, fit_picture, 0);
                 }
             }
+            printf("main %llx\n", (unsigned long long)main_xid);
             printf("windows");
             for (unsigned i = 0; i < studio_windows; i++)
                 printf(" %llx:%d", (unsigned long long)seen_windows[i].xid, seen_windows[i].visible);

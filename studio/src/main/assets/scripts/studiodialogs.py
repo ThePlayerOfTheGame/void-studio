@@ -218,7 +218,7 @@ class DialogMirror:
         self.menus, self.display = menus, display   # studiomenu.dll's client; the X connection (a callable)
         self.screen = screen                        # the X screen's size (a callable), for dialogscale
         self.room = room                            # (W, H, PX) a large dialog is made (a callable), or None
-        self.scaled = None
+        self.scaled_fonts = {}   # (X id, HWND) -> applied font, independent of the changing geometry
         self.settings = None   # the X window of a dialog found to be Studio Settings ("settings"), while it is read
         self.tabs = {}         # X window -> File menu item: other windows the File menu opened, each shown as a tab
         self.key, self.info, self.tries, self.next = None, None, 0, 0.0
@@ -302,6 +302,7 @@ class DialogMirror:
                 # laid out again at a bigger font, about as wide as the screen (a large one, the app's area's
                 # shape). Read again for the new rects.
                 scale = scale_command(info, w, h, screen, room, profile)
+                identity = (window, (info or {}).get('hwnd'))
                 if scale and self.key == key:
                     done = self.menus.ask(scale)
                     words = scale.split()
@@ -316,14 +317,19 @@ class DialogMirror:
                             # the window again (Beta Features' second opening read at 10 px). Fitted again, the same way.
                             done = self.menus.ask('tabfit %s %s %s %s' % (words[1], words[2], words[5], words[6]))
                     if done and done.get('ok'):
-                        self.scaled = key
+                        # Qt adjusts the size after applying this font. The next read has a new key,
+                        # and dialogscale replies seen=true without changing the original font.
+                        self.scaled_fonts[identity] = int(words[2])
                         info = ask(profile) or info
+                prompt_fallback = False
                 if info and (info.get('buttons') or info.get('settings')):
                     # (A settings tab drawn by Luau, Assistant Settings, has no Qt buttons: it is kept as read.)
                     info['via'] = 'qt'
                 else:
+                    prompt_fallback = True
                     info = (save_prompt(dlg, main_name) or recovery_prompt(dlg, main_name)) if info is not None else None
                 if not info:
+                    prompt_fallback = False
                     done = self.helper('read', name, w, h)
                     try:
                         info = json.loads(done.stdout.strip().splitlines()[-1]) if done and done.returncode == 0 else None
@@ -331,6 +337,10 @@ class DialogMirror:
                         info = None
                 if info and (info.get('buttons') or info.get('settings')) and self.key == key:
                     info['window'] = window
+                    scaled_px = self.scaled_fonts.get(identity)
+                    if scaled_px and not prompt_fallback:
+                        # The Qt font the dialog was laid out at: the app sizes its card so this text matches its tabs.
+                        info['font_px'] = scaled_px
                     self.info = info
             self.thread = threading.Thread(target=work, name='dialog read', daemon=True)
             self.thread.start()
@@ -340,6 +350,11 @@ class DialogMirror:
         """The dialog read is gone from the X screen (closed): read afresh when its window is shown again. Studio shows
         Studio Settings' window again, the same key, and the reads made as it closed (of a hidden window) were
         kept."""
+        if self.scaled_fonts:
+            live = {w.id for w in tree}
+            for identity in list(self.scaled_fonts):
+                if identity[0] not in live:
+                    self.scaled_fonts.pop(identity, None)
         if self.key and not any(w.id == self.key[0] and w.viewable for w in tree):
             self.key, self.info, self.tries, self.next = None, None, 0, 0.0
 

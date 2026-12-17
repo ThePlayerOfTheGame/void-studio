@@ -92,8 +92,8 @@ class PluginSignalTests(unittest.TestCase):
         self.assertIn('signal("ui")', PLUGIN)
         self.assertIn('signal("tabs " .. text)', PLUGIN)
         self.assertNotIn('print("[StudioDroid] ui")', PLUGIN)
-        # A play client can't make HTTP requests: it still asks through the log.
-        self.assertIn('print("[StudioDroid] keyboardshow")', PLUGIN)
+        # A play client relays keyboard focus through the play server bridge (print only as fallback).
+        self.assertIn('task.spawn(clientSignal, "keyboardshow")', PLUGIN)
 
 
 class StudioWatchTests(unittest.TestCase):

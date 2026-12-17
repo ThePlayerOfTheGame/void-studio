@@ -170,6 +170,15 @@ final class TurnCover {
 
     /** Whether AREA (LorieView pixels) of Studio's screen is drawn, told to DONE (true too where it cannot be read). */
     static void drawn(LorieView lorie, Rect area, Handler main, Consumer<Boolean> done) {
+        drawn(lorie, area, null, main, done);
+    }
+
+    static Bitmap sampleBitmap(Rect at) {
+        return Bitmap.createBitmap(Math.max(1, at.width() / 6), Math.max(1, at.height() / 6),
+                Bitmap.Config.ARGB_8888);
+    }
+
+    static void drawn(LorieView lorie, Rect area, Bitmap previous, Handler main, Consumer<Boolean> done) {
         Rect at = new Rect(area);
         if (lorie == null || !lorie.getHolder().getSurface().isValid()
                 || !at.intersect(0, 0, lorie.getWidth(), lorie.getHeight())) {
@@ -177,13 +186,30 @@ final class TurnCover {
             return;
         }
         try {
-            Bitmap small = Bitmap.createBitmap(Math.max(1, at.width() / 6), Math.max(1, at.height() / 6),
-                    Bitmap.Config.ARGB_8888);
+            Bitmap small = sampleBitmap(at);
             PixelCopy.request(lorie, at, small, result ->
-                    done.accept(result != PixelCopy.SUCCESS || !blank(small)), main);
+                    done.accept(result != PixelCopy.SUCCESS || (!blank(small) && changed(previous, small))), main);
         } catch (IllegalArgumentException | OutOfMemoryError unavailable) {
             done.accept(true);
         }
+    }
+
+    private static boolean changed(Bitmap before, Bitmap after) {
+        int w = after.getWidth(), h = after.getHeight();
+        if (before == null || before.getWidth() != w || before.getHeight() != h) return true;
+        // Ignore a blinking caret and small resampling differences. CloseBackdrop
+        // has a 500 ms deadline for genuinely similar pages.
+        int changed = 0, samples = 0;
+        for (int y = 0; y < h; y += Math.max(1, h / 24)) {
+            for (int x = 0; x < w; x += Math.max(1, w / 32)) {
+                int a = before.getPixel(x, y), b = after.getPixel(x, y);
+                if (Math.abs(((a >> 16) & 255) - ((b >> 16) & 255))
+                        + Math.abs(((a >> 8) & 255) - ((b >> 8) & 255))
+                        + Math.abs((a & 255) - (b & 255)) > 24) changed++;
+                samples++;
+            }
+        }
+        return changed * 50 > samples;
     }
 
     /** Whether P has a band Wine has not drawn: rows or columns black from end to end, which Studio's darkest

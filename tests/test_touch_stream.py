@@ -7,7 +7,13 @@ camera input, mode/theme/view state and plugin commands pushed by fill.py; the H
 stay as fallbacks while connecting/after errors/on older Studio.
 """
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor
+import shutil
+import socket
+import subprocess
 import sys
+import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -24,6 +30,40 @@ with patch.dict(sys.modules, {'xlib': types.ModuleType('xlib')}), patch.object(s
 
 
 class PushLoopTests(unittest.TestCase):
+    def test_overlapping_http_and_websocket_consume_undo_exactly_once(self):
+        barrier = threading.Barrier(2, timeout=3)
+        read = fill.read_command
+
+        def concurrent_read():
+            command = read()
+            barrier.wait()
+            return command
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(read.__globals__, COMMAND=tmp + '/cmd'), \
+                patch.object(fill, 'read_command', concurrent_read), ThreadPoolExecutor(2) as pool:
+            fill.write_command('undo')
+            http = pool.submit(fill.plugin_state_body)
+            ws = pool.submit(fill.take_plugin_update)
+            self.assertCountEqual([http.result().splitlines()[0], ws.result()[0]], ['undo', ''])
+            self.assertEqual(read(), '')
+
+    def test_close_interrupts_a_stalled_sender(self):
+        sender, peer = socket.socketpair()
+        client = fill.WSClient(sender)
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                send = pool.submit(client.send_frame, 1, b'a' * 262144)
+                peer.settimeout(2)
+                self.assertTrue(peer.recv(1))  # inside sendall, with the lock held
+                self.assertFalse(send.done())
+                pool.submit(client.close).result(timeout=2)
+                self.assertFalse(send.result(timeout=2))
+            finally:
+                peer.close()
+                sender.close()
+
     def run_stream(self, updates, held=False, during_send=None):
         controls = fill.Controls(threads=False)
         client = fill.WSClient(None)
@@ -80,6 +120,30 @@ class PushLoopTests(unittest.TestCase):
 
 
 class TouchStreamTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('lua'), 'Lua interpreter required')
+    def test_idle_editor_waits_for_an_event_and_coalesces_active_frames(self):
+        source = (SCRIPTS / 'StudioDroidTouch.luau').read_text()
+        start = source.index('local movingSig = nil', source.index('local function tryStream()'))
+        loop = source[start:source.index('inputReady:Destroy()', start)]
+        script = """
+local alive, wsOpen, same, layout = true, true, 0, {camera=true}
+local RunService = {IsEdit=function() return true end}
+local frames, sleeps, camPending = 0, 0, false
+local function tryStream() end
+local function takeEditor()
+    if camPending then camPending=false; return {} end
+end
+local function waitForInput()
+    sleeps = sleeps + 1
+    camPending = true
+    if sleeps == 2 then alive=false end
+end
+local task = {wait=function() frames=frames+1; assert(frames <= 1) end}
+""" + loop.replace('cameraZoomPending +=', 'cameraZoomPending = cameraZoomPending +') + """
+assert(frames == 1 and sleeps == 2)
+"""
+        subprocess.run(['lua', '-'], input=script, text=True, check=True, timeout=5)
+
     def test_touch_plugin_streams_camera_mode_and_commands_over_websocket(self):
         touch = (SCRIPTS / 'StudioDroidTouch.luau').read_text()
         self.assertIn('CreateWebStreamClient', touch)

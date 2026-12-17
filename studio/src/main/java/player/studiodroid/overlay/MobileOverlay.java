@@ -266,8 +266,7 @@ public final class MobileOverlay {
     /** Its tab or another one just tapped: in front (true) or not, kept over fill.py's reports until it catches up. */
     private static Boolean settingsWant;
     private static long settingsWantUntil;
-    /** Its tab's x tapped: until then it is gone from the strip, whatever fill.py still reports (Wine leaves the closed
-     * dialog's window on the X screen for a moment, and it was shown, unpainted). */
+    /** Hold the current layout during a close until the replacement crop arrives. */
     private static long settingsClosingUntil;
     /** Another tab tapped while Settings is in front: commands sent meanwhile go as "settings away|COMMAND". */
     private static volatile boolean settingsLeaving, settingsLeaveSent;
@@ -349,6 +348,16 @@ public final class MobileOverlay {
             return json != null && "CalloutImpl".equals(dialogJson(json).optString("qclass"));
         } catch (org.json.JSONException e) {
             return false;
+        }
+    }
+
+    /** The font size in Studio pixels a Qt dialog was laid out at ("dialogscale" PX, recorded by fill.py), or 0 for a
+     *  Luau-drawn prompt or another dialog Qt did not rescale. */
+    private static int dialogFontPx(String json) {
+        try {
+            return json == null ? 0 : dialogJson(json).optInt("font_px", 0);
+        } catch (org.json.JSONException e) {
+            return 0;
         }
     }
 
@@ -911,6 +920,7 @@ public final class MobileOverlay {
     /** Release Activity-scoped views, observers and animators when MainActivity is destroyed. */
     private static void detach(MainActivity activity) {
         if (activity != themeActivity) return;
+        settingsClosingUntil = 0;
         CloseBackdrop.clear();
         TurnCover.clear();
         themeActivity = null;
@@ -3253,18 +3263,16 @@ public final class MobileOverlay {
                 dialogInfo = null;
             }
         }
-        if (android.os.SystemClock.uptimeMillis() < settingsClosingUntil) {
-            // Closed with its tab's x: the window Wine leaves on the X screen for a moment is not shown (any dialog then:
-            // a read of it as it hides is not "settings"); one that stays up comes back after.
-            // If closing the tab opened a confirmation prompt (e.g. Discard), show that prompt immediately.
-            if (settingsOver && dialogCrop != null) {
-                settingsClosingUntil = 0;
-            } else {
-                if (!settingsRead && !waiting && !settingsBehind && dialogCrop == null) settingsClosingUntil = 0;
-                settingsRead = waiting = dialog = settingsBehind = false;
-                dialogCrop = null;
-                dialogInfo = null;
-            }
+        if (settingsClosingUntil != 0) {
+            // The last viewport coordinates still contain the dialog until Wine unmaps it. Keep the
+            // tab and its frame together, including across intermediate "crop off" reports. A real
+            // confirmation over the tab (Discard, etc.) must take over immediately.
+            boolean prompt = settingsOver && dialogCrop != null;
+            boolean replaced = crop != null && !settingsBehind && !waiting;
+            if (!prompt && !replaced && !home && !stopped && !signingIn
+                    && android.os.SystemClock.uptimeMillis() < settingsClosingUntil) return;
+            settingsClosingUntil = 0;
+            CloseBackdrop.releaseTab(handler);
         }
         if (!settingsRead && !waiting && !settingsBehind) {
             settingsKind = null;   // (kept while its tab is coming back)
@@ -3684,15 +3692,14 @@ public final class MobileOverlay {
             int[] place = back != null && back[2] > 64 && back[3] > 64 ? fillCrop(back, area.width(), area.height()) : null;
             // Fit the card without changing the editor's zoom. The same destination maps its taps below.
             float k = Math.min((room.width() - 2f * m) / src[2], (room.height() - 2f * m) / src[3]);
-            // The prompt uses ~15 X pixels for its labels. Match the tabs, even in landscape. A teaching tip has Studio's
-            // 12, whatever its height: the Animation Editor's first two came out 3.6 and 1.7 times, one after the other.
+            // Match Studio's floating dialogs to the app's own top tabs, on phones and tablets alike. A Luau-drawn
+            // prompt uses ~15 X pixels for its labels; a teaching tip has Studio's 12, whatever its height (the Animation
+            // Editor's first two came out 3.6 and 1.7 times, one after the other); a Qt dialog rescaled by fill.py is at
+            // the font size it recorded. Fitting the room instead made tablet cards much larger than the surrounding UI.
             if (!tab && teachingTip(dialogInfo)) k = Math.min(k, tabTextPx(activity) / 12f);
-            else if (prompt) k = Math.min(k, tabTextPx(activity) / 15f);
-            // On tablets, cap floating modal dialogs (like Auto Recovery) to a comfortable card size
-            // so small prompts don't blow up to fill the entire 11" screen.
-            if (!tab && Runtime.isTablet(activity)) {
-                float maxW = dp(activity, 540), maxH = dp(activity, 440);
-                k = Math.min(k, Math.min(maxW / src[2], maxH / src[3]));
+            else if (!tab) {
+                int font = dialogFontPx(dialogInfo);
+                k = Math.min(k, tabTextPx(activity) / (font > 0 ? font : 15f));
             }
             // A small window as a tab (About) at the scale of the others, not zoomed until it fills the width.
             boolean color = tab && "Color".equals(settingsKind);
@@ -4021,6 +4028,14 @@ public final class MobileOverlay {
      */
     private static int[] fillCrop(int[] crop, int areaW, int areaH, boolean top) {
         int x = crop[0], y = crop[1], w = crop[2], h = crop[3];
+        if (x < 0) {
+            w += x;
+            x = 0;
+        }
+        if (y < 0) {
+            h += y;
+            y = 0;
+        }
         if (w < 1 || h < 1 || areaW < 1 || areaH < 1)
             return crop;
         // Studio's frame can be a pixel short of its window, which then shows a white edge line (and
@@ -5628,13 +5643,19 @@ public final class MobileOverlay {
     /** Studio Settings closed with its own Close button (fill.py "settings close": back on the screen if it was
      * behind another tab, then its Close clicked). */
     private static void closeSettings(MainActivity activity) {
+        if (settingsClosingUntil != 0) return;
         ColorPicker.dismiss();
-        settingsClosingUntil = android.os.SystemClock.uptimeMillis() + SETTINGS_MASK_MS;
         settingsWant = null;
-        settingsShown = settingsWaiting = settingsAway = false;
-        updateChrome(activity);
-        updateTabStrip(activity);
-        applyCrop(activity);
+        long deadline = android.os.SystemClock.uptimeMillis() + SETTINGS_MASK_MS;
+        settingsClosingUntil = deadline;
+        CloseBackdrop.holdTab(activity.getLorieView(), handler, chromeRoot(activity));
+        handler.postAtTime(() -> {
+            // Studio can reject a close without writing another crop report.
+            if (settingsClosingUntil != deadline || activity != themeActivity) return;
+            settingsClosingUntil = 0;
+            CloseBackdrop.clear();
+            applyCrop(activity);
+        }, deadline);
         settingsCommand(activity, "settings close");
     }
 

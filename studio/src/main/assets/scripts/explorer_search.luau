@@ -135,8 +135,11 @@ task.spawn(function()
         local before = generation
         local body = get(base)
         if body and before == generation and not pending then
-            active = body:match("^on") ~= nil
-            render()
+            local nextActive = body:match("^on") ~= nil
+            if nextActive ~= active then
+                active = nextActive
+                render()
+            end
         end
     end
 end)

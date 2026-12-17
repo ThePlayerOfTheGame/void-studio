@@ -1,6 +1,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from trim_arms import kept_by_default, trim_arm
@@ -13,6 +15,86 @@ spec.loader.exec_module(settings)
 
 
 class StudioSettingsTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('lua'), 'Lua interpreter required')
+    def test_temporary_text_across_prompts_retries_and_plugin_unload(self):
+        touch = SOURCE.with_name('StudioDroidTouch.luau').read_text()
+        start = touch.index('local TEXT_LEVELS =')
+        script = """
+local sizes = {Medium={Value=1}, Large={Value=2}, Larger={Value=3}, Largest={Value=4}}
+local Enum = {PreferredTextSize=sizes, HttpContentType={TextPlain=0}}
+local studio = {PreferredTextSize=sizes.Medium}
+local function settings() return {Studio=studio} end
+local alive, unload, backup, failed = true, nil, nil, false
+local plugin = {GetSetting=function() end, Unloading={Connect=function(_, f) unload=f end}}
+local retry
+local task = {spawn=function(f) f() end, wait=function() end, delay=function(_,f) retry=f end}
+local http = {}
+function http:PostAsync(url, change)
+    if failed then error("storage unavailable") end
+    if change == "restored" then backup=nil else backup=change end
+    return "ok"
+end
+""" + touch[start:touch.index('local tapToken', start)] + """
+requestTextSize(0)
+failed = true
+requestTextSize(1)
+assert(studio.PreferredTextSize == sizes.Medium and not backup)
+failed = false
+retry()  -- no new WebSocket event
+assert(studio.PreferredTextSize == sizes.Largest and backup == "1 4")
+requestTextSize(3)
+assert(studio.PreferredTextSize == sizes.Large and backup == "1 2")
+requestTextSize(1)
+assert(studio.PreferredTextSize == sizes.Largest and backup == "1 4")
+requestTextSize(0)
+assert(studio.PreferredTextSize == sizes.Medium and not backup)
+failed = true
+requestTextSize(1)
+requestTextSize(0)
+failed = false
+retry()  -- the tab closed while a retry was scheduled
+assert(studio.PreferredTextSize == sizes.Medium)
+studio.PreferredTextSize = sizes.Larger
+requestTextSize(1)
+assert(backup == "3 4")
+unload()
+assert(studio.PreferredTextSize == sizes.Larger)
+"""
+        subprocess.run(['lua', '-'], input=script, text=True, check=True)
+
+    def test_crash_between_temporary_sizes_restores_only_values_used(self):
+        for persisted, expected in [(4, 1), (2, 1), (3, 3)]:
+            with self.subTest(persisted=persisted), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'GlobalSettings_13.xml'
+                path.write_text(settings.TEXT_SIZE_TOKEN % persisted)
+                for change in ('1 4', '1 2', '1 2'):
+                    settings.record_text_size(tmp, change)
+                settings.recover_text_size(tmp)
+                self.assertEqual(path.read_text(), settings.TEXT_SIZE_TOKEN % expected)
+
+    def test_recovers_only_an_interrupted_dialog_text_size(self):
+        for initial, change, expected in [
+            (4, '1 4', 1), (4, '2 4', 2), (2, '4 2', 4), (3, '1 4', 3),
+            (4, None, 4), (4, 'restored', 4),
+        ]:
+            with self.subTest(initial=initial, change=change), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / 'GlobalSettings_13.xml'
+                xml = '<token name="Other">4</token><token name="PreferredTextSize">%d</token>'
+                path.write_text(xml % initial)
+                if change == 'restored':
+                    settings.record_text_size(root, '1 4')
+                    self.assertFalse(settings.record_text_size(root, 'restored'))
+                    self.assertTrue((root / settings.TEXT_SIZE_SAVED).exists())
+                    path.write_text(xml % 1)
+                    self.assertTrue(settings.record_text_size(root, 'restored'))
+                    path.write_text(xml % initial)  # user chose the same size later
+                elif change:
+                    settings.record_text_size(root, change)
+                settings.recover_text_size(root)
+                self.assertEqual(path.read_text(), xml % expected)
+                self.assertFalse((root / settings.TEXT_SIZE_SAVED).exists())
+
     def test_enables_default_and_every_known_account_without_losing_preferences(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

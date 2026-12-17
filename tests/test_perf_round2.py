@@ -95,9 +95,13 @@ class PluginLongPollTests(unittest.TestCase):
 
     def setUp(self):
         self.command = ['']
+        def take():
+            command, self.command[0] = self.command[0], ''
+            return command
+
         for p in (mock.patch.object(fill, 'CAMERA_ZOOM', 0.0),
                   mock.patch.object(fill, 'read_command', lambda: self.command[0]),
-                  mock.patch.object(fill, 'clear_command'),
+                  mock.patch.object(fill, 'take_command', take),
                   mock.patch.object(fill, 'comment_cursor', lambda: 0),
                   mock.patch.object(fill, 'text_size_now', lambda now: 0),
                   mock.patch.object(fill.WATCH, 'active', False)):
@@ -121,6 +125,7 @@ class PluginLongPollTests(unittest.TestCase):
         started = time.monotonic()
         with urlopen(url + '/plugincmd?wait=5&have=0,0', timeout=8) as response:
             self.assertTrue(response.read().startswith(b'tool:move\n'))
+        self.assertEqual(self.command[0], '')
         self.assertLess(time.monotonic() - started, 2)
 
     def test_a_camera_zoom_ends_the_wait(self):

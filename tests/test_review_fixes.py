@@ -112,7 +112,7 @@ class ChromeTests(unittest.TestCase):
         self.assertIn('guardScrollCanvas(g, u)', scale_widget[reparent:])
         play_fn = TOUCH[TOUCH.index('function play(area)'):TOUCH.index('local ok, err = pcall(function() (game:GetService("StudioTestService")')]
         self.assertIn('isTabletDisplay(rawScale)', play_fn)
-        self.assertIn('setDeviceWithRetry(sim, DEVICE)', play_fn)
+        self.assertIn('setDeviceWithRetry(sim, name)', play_fn)
         editor_fn = TOUCH[TOUCH.index('function enableEditorTouch()'):TOUCH.index('function play(area)')]
         self.assertIn('isTabletDisplay(rawScale)', editor_fn)
         self.assertIn('setDeviceWithRetry(sim, name)', editor_fn)
@@ -146,10 +146,10 @@ class ChromeTests(unittest.TestCase):
         pre_start = menu_c.index('static LRESULT CALLBACK on_window_pre')
         post_start = menu_c.index('static LRESULT CALLBACK on_window(', pre_start)
         pre_hook = menu_c[pre_start:post_start]
-        self.assertIn('int silent = is_silent_settings(m->hwnd);', pre_hook)
+        self.assertIn('int silent = is_silent_settings(m->hwnd) || is_silent_filedialog(m->hwnd);', pre_hook)
         self.assertIn('int audience = !silent && hide_menus && manage_audience(m->hwnd);', pre_hook)
         post_hook = menu_c[post_start:menu_c.index('static int is_popup(', post_start)]
-        self.assertIn('int silent = is_silent_settings(m->hwnd);', post_hook)
+        self.assertIn('int silent = is_silent_settings(m->hwnd) || is_silent_filedialog(m->hwnd);', post_hook)
         settheme = menu_c[menu_c.index('} else if (!strncmp(cmd, "settheme ", 9)) {'):menu_c.index('emit("{}\\n");', menu_c.index('} else if (!strncmp(cmd, "settheme ", 9)) {'))]
         self.assertIn('int abort_only = !strcmp(want, "abort");', settheme)
         self.assertIn('PluginMenus.ask("settheme abort");', theme_java)

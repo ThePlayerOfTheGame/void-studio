@@ -674,6 +674,54 @@ class DialogMirrorTests(unittest.TestCase):
         self.assertEqual(helper.call_count, 1)
         self.assertEqual(info['window'], 9)
 
+    def test_read_records_the_scaled_qt_font_for_matching_the_app_tabs(self):
+        read = {'hwnd': 42, 'title': 'Roblox Studio', 'qclass': 'RbxQt::PopupMessageBox',
+                'rect': [300, 600, 360, 160], 'text': ['Save changes?'],
+                'buttons': [{'name': 'Save', 'enabled': True, 'rect': [320, 700, 80, 30]}], 'checks': []}
+        calls = []
+
+        class Menus:
+            def ask(self, cmd, *args):
+                calls.append(cmd)
+                if cmd.startswith('dialogscale '):
+                    return {'ok': True}
+                if cmd.startswith('dialog '):
+                    return dict(read)
+                return None
+
+        menus = Menus()
+        mirror = studiodialogs.DialogMirror(menus, screen=lambda: (1424, 1300))
+        dlg = window(360, 160, name='Roblox Studio', depth=1, id=9)
+        with patch.object(mirror, 'helper') as helper:
+            mirror.read(dlg)
+            mirror.thread.join(5)
+            info = mirror.read(dlg)
+        helper.assert_not_called()
+        self.assertTrue(any(c.startswith('dialogscale 42 16 ') for c in calls), calls)
+        self.assertEqual(info['font_px'], 16)
+
+    def test_dialog_font_survives_resize_and_expires_when_window_is_destroyed(self):
+        responses = iter([{'ok': True}, {'ok': False, 'seen': True}])
+
+        def ask(cmd):
+            if cmd.startswith('dialogscale '):
+                return next(responses)
+            return {'hwnd': 42, 'title': 'Test', 'qclass': 'QDialog', 'buttons': [{'name': 'OK'}]}
+
+        menus = MagicMock()
+        menus.ask.side_effect = ask
+        mirror = studiodialogs.DialogMirror(menus, screen=lambda: (2848, 1300))
+        for width in (320, 1200, 2600):  # first scale, already scaled, too wide for a new scale
+            dlg = window(width, 190, name='Test', depth=1, id=9)
+            mirror.forget_gone([dlg])
+            mirror.read(dlg)
+            mirror.thread.join(5)
+            self.assertEqual(mirror.read(dlg)['font_px'], 30)
+        mirror.forget_gone([])
+        mirror.read(dlg)
+        mirror.thread.join(5)
+        self.assertNotIn('font_px', mirror.read(dlg))
+
     def test_assistant_settings_is_kept_as_a_tab_without_buttons_or_rescaling(self):
         # Drawn by Luau: no Qt buttons. Read as a settings tab it is kept as read, never handed to UI Automation
         # (seconds under Wine) or given dialogscale (Qt's resize leaves its content cut off).
@@ -751,6 +799,52 @@ class AssistantSettingsLayoutTests(unittest.TestCase):
                 room_h = phone_h - round(fill.ASSIST_HEADER_DP * density / 160)
                 self.assertLessEqual(abs(h - (w - fill.ASSIST_SIDEBAR) * room_h / phone_w), 0.5)
 
+    def test_tablet_assistant_page_uses_the_full_room_at_the_header_text_size(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fill, 'TAB_ROOM', tmp + '/room'), \
+                patch.object(fill, 'TABLET', True), \
+                patch.dict(fill.TOOL_WINDOW, mode='mobile 726 459 1815 1148 0 34 0 1228 112'.split()), \
+                patch.dict(os.environ, {'SD_DENSITY': '320'}):
+            Path(fill.TAB_ROOM).write_text('2560 1340 1815')
+            w, h = fill.assistant_room((2848, 1300))
+            header = round(fill.ASSIST_HEADER_DP * 2)
+            self.assertGreater(w, 1500)
+            # The page fills the tab room under the native header, and scales its 24px text to the 17sp header.
+            self.assertAlmostEqual((w - fill.ASSIST_SIDEBAR) / h, 2560 / (1340 - header), places=2)
+            k = fill.ASSIST_TITLE_SP * 2 / fill.ASSIST_TEXT_PX
+            self.assertAlmostEqual(2560 / (w - fill.ASSIST_SIDEBAR), k, places=1)
+
+    def test_portrait_assistant_includes_the_frame_in_the_desktop_limit(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fill, 'TAB_ROOM', tmp + '/room'), \
+                patch.object(fill, 'TABLET', True), patch.dict(os.environ, SD_DENSITY='320'), \
+                patch.dict(fill.TOOL_WINDOW, mode='mobile 640 740 1600 1850 0 34 0 2000 112'.split()):
+            Path(fill.TAB_ROOM).write_text('1600 2000 1600')
+            w, h = fill.assistant_room((2848, 1300))
+            self.assertLessEqual(h + fill.DIALOG_TITLE, 1300)
+            self.assertGreaterEqual(w, 720)
+            self.assertAlmostEqual((w - fill.ASSIST_SIDEBAR) / h, 1600 / 1896, places=2)
+            w, h = fill.assistant_room((960, 600))
+            self.assertLessEqual(h + fill.DIALOG_TITLE, 600)
+            self.assertGreaterEqual(w, 720)
+
+    def test_assistant_resends_size_on_rotation_and_desktop_resize(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fill, 'TAB_ROOM', tmp + '/room'), \
+                patch.object(fill, 'TABLET', True), patch.dict(os.environ, SD_DENSITY='320'), \
+                patch.dict(fill.TOOL_WINDOW, mode='mobile 726 414 1815 1036 0 34 112 1228 112'.split()), \
+                patch.object(fill, 'ASSIST_SENT', [None]), patch.object(fill.MENUS, 'ask') as ask:
+            Path(fill.TAB_ROOM).write_text('2560 1228 1815')
+            fill.assistant_size_step((2848, 1300))
+            fill.assistant_size_step((2848, 1300))
+            self.assertEqual(ask.call_count, 1)
+            self.assertEqual(ask.call_args.args[0], 'assistsize 1958 793')
+            fill.TOOL_WINDOW['mode'] = 'mobile 640 740 1600 1850 0 34 112 2188 112'.split()
+            Path(fill.TAB_ROOM).write_text('1600 2188 1600')
+            fill.assistant_size_step((2848, 1300))
+            self.assertEqual(ask.call_count, 2)
+            self.assertEqual(ask.call_args.args[0], 'assistsize 1079 1209')
+            fill.assistant_size_step((2848, 1800))
+            self.assertEqual(ask.call_count, 3)
+            self.assertEqual(ask.call_args.args[0], 'assistsize 1280 1471')
+
     def test_selected_section_is_read_from_the_sidebar_pill(self):
         bg, pill = (25, 26, 31), fill.ASSIST_PILL
         for selected in range(fill.ASSIST_SECTIONS):
@@ -802,9 +896,19 @@ class AssistantSettingsLayoutTests(unittest.TestCase):
         ):
             with self.subTest(opened=opened, away=away, explorer=explorer), \
                     patch.dict(fill.SETTINGS, id=7 if opened else None, assistant=opened, away=away), \
-                    patch.object(fill, 'SMALL_TEXT_TAB', [explorer]), \
+                    patch.object(fill, 'TABLET', False), patch.object(fill, 'SMALL_TEXT_TAB', [explorer]), \
                     patch.object(fill, 'TEXT_ASSISTANT', [-10.0]), patch.object(fill, 'TEXT_BIG', [-10.0]):
                 self.assertEqual(fill.text_size_now(now), expected)
+
+    def test_docked_explorer_restores_as_soon_as_settings_leaves(self):
+        with patch.object(fill, 'TABLET', True), patch.object(fill, 'SMALL_TEXT_TAB', [False]), \
+                patch.dict(fill.SETTINGS, id=7, assistant=True, away=True, wanted=False), \
+                patch.object(fill, 'TEXT_ASSISTANT', [100.0]), patch.object(fill, 'TEXT_BIG', [-10.0]):
+            self.assertEqual(fill.text_size_now(100.1), 0)
+            fill.SETTINGS['away'] = False
+            self.assertEqual(fill.text_size_now(100.2), 1)
+            fill.settings_step([])
+            self.assertEqual(fill.text_size_now(100.3), 0)
 
     def test_chat_under_assistant_settings_is_small_again_when_settings_goes_away(self):
         # Settings opened from the chat's "..." menu: the app's last tab is the chat, and tapping it back sends only
@@ -1190,6 +1294,19 @@ class PlayViewTests(unittest.TestCase):
             fill.CLIENT_SURFACE[0] = None
             self.assertEqual(fill.play_view(all_three, [1080, 1260], client=True, record=True).id, 4)
 
+    def test_server_view_at_y35_is_not_filtered_out_as_floating_panel(self):
+        with patch.object(fill, 'CLIENT_SURFACE', [4]), patch.dict(fill.TOOL_WINDOW, {'size': None}):
+            client = window(432, 618, x=312, y=50, id=4)
+            server = window(1098, 592, x=-1, y=35, id=9)
+            panel = window(372, 592, x=2, y=13, id=7)
+            self.assertEqual(fill.play_view([panel, client, server], client=False).id, 9)
+            self.assertEqual(fill.play_view([panel, client, server], [432, 618], client=True).id, 4)
+
+    def test_picture_rect_clamps_negative_origin_to_visible_screen(self):
+        main = window(1100, 1300, x=-4, y=-30, depth=1, name='Baseplate - Roblox Studio', id=1)
+        server = window(1098, 612, x=3, y=17, id=9)
+        self.assertEqual(fill.picture_rect(server, main), (0, 0, 1097, 599))
+
 
 class CommentCursorTests(unittest.TestCase):
     def test_state_follows_file_and_unchanged_state_does_not_expire(self):
@@ -1220,3 +1337,76 @@ class CommentCursorTests(unittest.TestCase):
                 self.assertEqual(fill.comment_cursor(), 1)
                 with patch('builtins.open', side_effect=AssertionError('read again')):
                     self.assertEqual(fill.comment_cursor(), 1)
+
+
+class PlayToEditTransitionTests(unittest.TestCase):
+    def test_leaving_play_publishes_edit_crop_without_two_second_crop_off(self):
+        fitter = fill.MobileFit()
+        main = window(1100, 1300, depth=1, name='Baseplate - Roblox Studio', id=1)
+        play_surface = window(432, 618, x=312, y=50, id=2)
+        edit_surface = window(432, 501, x=309, y=50, id=3)
+        reports = []
+        with patch.object(fill, 'report_page', side_effect=lambda *a: reports.append(a) or True), \
+                patch.object(fill, 'SIDE', 0), patch.object(fill, 'TABLET', False), \
+                patch.object(fill, 'PLAY', True), patch.object(fill, 'TESTING', True), \
+                patch.object(fill, 'CLIENT_SURFACE', [None]), patch.object(fill, 'EDIT_SURFACE', [None]), \
+                patch.object(fill, 'dialog_open', return_value=False), \
+                patch.object(fill, 'dialog_window', return_value=None), \
+                patch.object(fill, 'plugin_init_dialog', return_value=None):
+            fitter.step([main, play_surface], (432, 618), (1100, 1300), main, page='place', ui=True)
+            self.assertEqual(reports[-1][1], 'crop 312 50 432 618')
+            reports.clear()
+            fill.PLAY = False
+            fill.TESTING = False
+            fitter.step([main, edit_surface], (432, 501), (1100, 1300), main, page='place', ui=True)
+        self.assertTrue(reports)
+        self.assertEqual(reports[-1][1], 'crop 309 50 432 501')
+        self.assertTrue(fitter.quick)
+        self.assertIsNone(fitter.settle)
+
+    def test_mobile_play_keeps_device_simulator_active_on_stop(self):
+        plugin = (Path(__file__).resolve().parents[1] / 'studio/src/main/assets/scripts/StudioDroidTouch.luau').read_text()
+        self.assertIn('if simulated and not appMobile then', plugin)
+        self.assertIn('local returnArea = appMobile and appArea or nil', plugin)
+        self.assertIn('elseif returnArea and appArea == vs then', plugin)
+
+    def test_play_server_signals_use_persistent_websocket(self):
+        plugin = (Path(__file__).resolve().parents[1] / 'studio/src/main/assets/scripts/StudioDroidTouch.luau').read_text()
+        self.assertIn('ws://127.0.0.1:8791/ws?play=1', plugin)
+        self.assertIn('elseif kind == "signal" and type(payload) == "string" then', plugin)
+        self.assertIn('serverSignal("play")', plugin)
+        self.assertIn('b:FireServer("signal", msg)', plugin)
+        self.assertIn('task.spawn(clientSignal, "keyboardshow")', plugin)
+        self.assertIn('task.spawn(clientSignal, "keyboardhide")', plugin)
+        # Verify fill.py's WSClient.read_loop queues valid text frames into PLUGIN_SIGNALS.
+        frame = bytes([0x81, 4]) + b'play' + bytes([0x88, 0])
+        dummy_sock = types.SimpleNamespace(sendall=lambda data: None, shutdown=lambda how: None, close=lambda: None)
+        ws = fill.WSClient(dummy_sock)
+        with patch.object(fill, 'PLUGIN_SIGNALS', fill.collections.deque()):
+            ws.read_loop(io.BytesIO(frame))
+            self.assertEqual(list(fill.PLUGIN_SIGNALS), [b'play'])
+
+    def test_file_import_posts_directly_to_fill_http(self):
+        picker = (Path(__file__).resolve().parents[1]
+                  / 'studio/src/main/java/player/studiodroid/places/FilePickerActivity.java').read_text()
+        self.assertIn('http://127.0.0.1:8791/fileimport', picker)
+        self.assertIn('postFileImport(getApplicationContext(), item, path);', picker)
+        self.assertIn("if self.path == '/fileimport':", SCRIPT.read_text())
+
+    def test_bottom_docked_import_queue_strip_does_not_hijack_3d_view(self):
+        view = window(432, 330, x=241, y=50, name=None, depth=2, id=8)
+        view.cls = ''
+        import_queue = window(960, 151, x=0, y=451, name=None, depth=2, id=9)
+        import_queue.cls = ''
+        self.assertIs(fill.view_window([import_queue, view]), view)
+
+    def test_floated_import_tab_window_is_not_treated_as_strip_window(self):
+        main = window(960, 600, x=0, y=0, name='Baseplate - Roblox Studio', depth=1, id=1)
+        floated = window(864, 1200, x=48, y=56, name='RobloxStudio', depth=1, id=42)
+        with patch.object(fill, 'SIDE', 650), \
+                patch.dict(fill.TOOL_WINDOW, size=(864, 1200), x=970), \
+                patch.dict(fill.SETTINGS, id=42):
+            self.assertFalse(fill.strip_window(floated, main))
+
+
+

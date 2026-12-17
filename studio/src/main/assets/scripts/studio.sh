@@ -293,9 +293,9 @@ except OSError:
     mobile = False
 if mobile:
     # And every plugin trim_mobile_plugins set aside: its OTA copy would load it again (and it is updated over
-    # the air now and then, which brought trimmed ones back). Gen3d and AssetImporter are OTA-delivered React
-    # bundles that are not part of the mobile profile and took 5+ s and significant RAM on 3 GB phones.
-    ota_off = {'Toolbox', 'AssetManager', 'SuperTemplate', 'DeviceSimulatorToolbar', 'Gen3d', 'AssetImporter'}
+    # the air now and then, which brought trimmed ones back). Gen3d is an OTA-delivered React bundle that is not
+    # part of the mobile profile; AssetImporter is kept on 4 GB+ devices and auto-disabled via stash on 3 GB ones.
+    ota_off = {'Toolbox', 'AssetManager', 'SuperTemplate', 'DeviceSimulatorToolbar', 'Gen3d'}
     stash = os.path.join(version_dir, '.studio-droid-mobile-plugins')
     for root, _, files in os.walk(stash):
         ota_off.update(f[:-5] for f in files if f.endswith('.rbxm') and '/OTA' not in root[len(stash):])
@@ -578,7 +578,7 @@ trim_mobile_plugins() {
     [ "${SD_LOW_MEMORY:-0}" = 2 ] && [ "$trim_opt" = 1 ] && ultra_trim=1
     [ -f /tmp/studio-droid-signin ] && signin=1
     local dir="$1" stash="$1/.studio-droid-mobile-plugins" cloud="$1/.studio-droid-mobile-cloud" \
-        marker="$1/.studio-droid-mobile-profile" profile="17-${trim_opt}-${ultra_trim}-${signin}"
+        marker="$1/.studio-droid-mobile-profile" profile="18-${trim_opt}-${ultra_trim}-${signin}"
     local users="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox"
     # A completed profile is left in place between mobile launches. The profile number changes when
     # the kept set changes, so existing installs trim again.
@@ -625,7 +625,7 @@ trim_mobile_plugins() {
                 # when SD_OPT_TRIM_PLUGINS=1 (default ON for <= 3 GB, optional in Settings for 4 GB+).
                 Assistant.rbxm|PlaceAnnotations.rbxm|LayeredClothingEditor.rbxm|AvatarSettings.rbxm|\
                 StudioCameraUI.rbxm|ConvertToPackage.rbxm|PlaceVersionHistory.rbxm|ManageCollaborators.rbxm|\
-                ConnectionIndicator.rbxm|AssetExport.rbxm)
+                ConnectionIndicator.rbxm|AssetExport.rbxm|AssetImporter.rbxm)
                     [ "$trim_opt" = 1 ] || continue ;;
             esac
             if [ "${f%/*}" = "$src" ]; then

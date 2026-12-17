@@ -233,6 +233,30 @@ public class FilePickerActivity extends Activity {
             post.run();
     }
 
+    /** Sends File > Import / Import Roblox Model over HTTP so backToStudio() cannot overwrite the command file. */
+    private static void postFileImport(android.content.Context context, String item, String path) {
+        byte[] body = (item + "|" + path).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:8791/fileimport").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(3000);
+            c.setDoOutput(true);
+            c.setRequestMethod("POST");
+            c.setFixedLengthStreamingMode(body.length);
+            try (java.io.OutputStream out = c.getOutputStream()) {
+                out.write(body);
+            }
+            if (c.getResponseCode() == 204)
+                return;
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "file import over HTTP failed", e);
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        MobileOverlay.sendCommand(context, "fileimport " + item + "|" + path);
+    }
+
     /** Back to the open place: the display is in its own task, so finishing alone shows the place list. */
     private void backToStudio() {
         startActivity(new Intent(this, com.termux.x11.MainActivity.class)
@@ -345,10 +369,10 @@ public class FilePickerActivity extends Activity {
             String item = "import".equals(action) ? "Import" : "Import Roblox Model";
             copier.execute(() -> {
                 String path = importFile(uri);
+                if (path != null)
+                    postFileImport(getApplicationContext(), item, path);
                 runOnUiThread(() -> {
-                    if (path != null)
-                        MobileOverlay.sendCommand(this, "fileimport " + item + "|" + path);
-                    else
+                    if (path == null)
                         android.widget.Toast.makeText(getApplicationContext(), "Couldn't import the file", android.widget.Toast.LENGTH_LONG).show();
                     if (!isDestroyed()) {
                         if (returnOnly) finish();

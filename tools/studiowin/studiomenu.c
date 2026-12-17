@@ -1714,6 +1714,36 @@ static volatile LONG g_assist_calls, g_assist_hits;   /* setFixedSize calls seen
    left alone). Every other size is passed through. */
 typedef void (*QSizeSetter)(void *, const int *);
 static QSizeSetter orig_fixed;
+static HWND assist_dialog;   /* the window Studio keeps hidden and reuses on the next opening */
+
+/* A turn changes the available room even when Studio never calls setFixedSize again. Ask Qt to
+   update both size constraints on the existing dialog. Resolve the widget anew after each turn. */
+static void refit_assistant(void)
+{
+    WCHAR title[64] = {0};
+    if (!assist_dialog || !orig_fixed || !qt_find || g_assist_w <= 0 || g_assist_h <= 0) return;
+    GetWindowTextW(assist_dialog, title, 64);
+    if (wcscmp(title, L"Assistant Settings")) {
+        assist_dialog = NULL;
+        return;
+    }
+    void *widget = qt_find((uintptr_t)assist_dialog);
+    if (!widget || !qt_find_children || !qt_widget_meta || !qt_null_string || !qt_list_null) return;
+    /* The Luau surface has its own fixed size. Resizing just QDialog clipped a 1958-wide
+       QEngineWidget inside a 1079-wide portrait client. Keep the two sizes together. */
+    const void *any = qt_null_string;
+    ListData *children = (ListData *)qt_list_null;
+    qt_find_children(widget, &any, qt_widget_meta, &children, 0 /* Qt::FindDirectChildrenOnly */);
+    for (int i = children->begin; i < children->end; ++i) {
+        void *child = children->array[i];
+        if (!qt_metacast_obj(child, "RBX::Studio::QEngineWidget")) continue;
+        int size[2] = {g_assist_w, g_assist_h};
+        orig_fixed(child, size);
+        orig_fixed(widget, size);
+        break;
+    }
+    list_release(children);
+}
 
 static void studio_set_fixed_qsize(void *widget, const int *sz)
 {
@@ -1824,6 +1854,19 @@ static void CALLBACK popup_tick(HWND unused, UINT msg, UINT_PTR id, DWORD time)
 /* While switching Studio's theme via SettingsDialog, keep RobloxSettingsDialog parked off-screen
    (AUDIENCE_AWAY_X) before it ever paints a frame so fill.py never crops to it and the user never sees it flash. */
 static DWORD silent_settings_until;
+
+/* While File > Import / Export is opening Wine's Win32 file dialog (#32770), park it off-screen
+   (AUDIENCE_AWAY_X) before it ever paints a frame so the user never sees the native Wine file explorer. */
+static DWORD silent_filedialog_until;
+
+static int is_silent_filedialog(HWND hwnd)
+{
+    if (!silent_filedialog_until || (int)(silent_filedialog_until - GetTickCount()) <= 0) return 0;
+    if (!hwnd || hwnd == main_window) return 0;
+    if (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) return 0;
+    wchar_t cls[32] = {0};
+    return GetClassNameW(hwnd, cls, 32) > 0 && !wcscmp(cls, L"#32770");
+}
 
 static int is_silent_settings(HWND hwnd)
 {
@@ -2119,7 +2162,7 @@ static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
     }
     if (code == HC_ACTION && m->message == WM_WINDOWPOSCHANGING) {
         WINDOWPOS *p = (WINDOWPOS *)m->lParam;
-        int silent = is_silent_settings(m->hwnd);
+        int silent = is_silent_settings(m->hwnd) || is_silent_filedialog(m->hwnd);
         int audience = !silent && hide_menus && manage_audience(m->hwnd);
         /* (Every move that would bring it on screen, not only its show: Qt centres it on Studio right after.) */
         if (p && (!(p->flags & SWP_NOMOVE) || (p->flags & SWP_SHOWWINDOW)) && m->hwnd != main_window
@@ -2174,7 +2217,7 @@ static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
     /* (Qt gives the window its title after showing it: caught as the title is set, or as it is shown.) */
     if (code == HC_ACTION && m->hwnd != main_window
             && (m->message == WM_SETTEXT || m->message == WM_WINDOWPOSCHANGED || m->message == WM_SHOWWINDOW)) {
-        int silent = is_silent_settings(m->hwnd);
+        int silent = is_silent_settings(m->hwnd) || is_silent_filedialog(m->hwnd);
         int audience = !silent && hide_menus && manage_audience(m->hwnd);
         if (audience || silent) {
             RECT r;
@@ -3664,6 +3707,9 @@ static void run(const char *cmd)
         } else if (!strcmp(op, "close")) {   /* tool close NAME: closed, as its window's close button does */
             if (qtn_close_panel) qtn_close_panel(manager, panel);
             ok = qtn_close_panel != NULL;
+        } else if (!strcmp(op, "state")) {   /* tool state NAME: whether the Qtitan panel is visible and docked */
+            emit("{\"ok\":true,\"shown\":%s,\"docked\":%s}\n", shown ? "true" : "false", docked ? "true" : "false");
+            return;
         } else if (!strcmp(op, "move")) {
             RECT at;
             ok = hwnd && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &at);
@@ -4343,17 +4389,34 @@ static void run(const char *cmd)
         RECT r;
         GetWindowTextW(best, title, 512);
         GetWindowRect(best, &r);
+        /* Its Qt class: a message (RbxQt::PopupMessageBox, QMessageBox) is not laid out as a window to work in,
+           whatever its size (fill.py/studiodialogs.py scale_command). For a floated Qtitan::DockWindow whose Win32
+           title is just "RobloxStudio", expose its dock panel's caption (e.g. "Import Queue") so dialog profiles can
+           match it cleanly. */
+        void *dw = qt_find ? qt_find((uintptr_t)best) : NULL;
+        const void *dm = dw ? ((const void *(*)(const void *))((*(void ***)dw)[0]))(dw) : NULL;
+        const char *qcls = (dm && qt_class_name) ? qt_class_name(dm) : NULL;
+        if (qcls && !strcmp(qcls, "Qtitan::DockWindow") && (!title[0] || !wcscmp(title, L"RobloxStudio"))
+                && qtn_widget_list && qtn_top_window && qtn_caption) {
+            void *panels[64];
+            int count = panel_list(qtn_widget_list, panels, 64);
+            for (int i = 0; i < count; i++) {
+                if (qtn_top_window(panels[i]) != dw) continue;
+                const void *cap = qtn_caption(panels[i]);
+                const unsigned short *text = cap ? qt_utf16(cap) : NULL;
+                if (text && text[0]) {
+                    size_t k = 0;
+                    for (; k < 511 && text[k]; k++) title[k] = (WCHAR)text[k];
+                    title[k] = 0;
+                    break;
+                }
+            }
+        }
         emit("{\"hwnd\":%llu,\"title\":", (unsigned long long)(uintptr_t)best);
         emit_utf16((const unsigned short *)title);
         emit(",\"rect\":[%ld,%ld,%ld,%ld]", r.left, r.top, r.right - r.left, r.bottom - r.top);
-        /* Its Qt class: a message (RbxQt::PopupMessageBox, QMessageBox) is not laid out as a window to work in,
-           whatever its size (fill.py/studiodialogs.py scale_command). */
-        {
-            void *dw = qt_find ? qt_find((uintptr_t)best) : NULL;
-            const void *dm = dw ? ((const void *(*)(const void *))((*(void ***)dw)[0]))(dw) : NULL;
-            if (dm && qt_class_name) emit(",\"qclass\":\"%s\"", qt_class_name(dm));
-            if (dm && qt_class_name && !strcmp(qt_class_name(dm), "QColorDialog")) emit_color_layout(dw);
-        }
+        if (qcls) emit(",\"qclass\":\"%s\"", qcls);
+        if (qcls && !strcmp(qcls, "QColorDialog")) emit_color_layout(dw);
         RECT c;
         POINT origin = {0, 0};
         if (GetClientRect(best, &c) && ClientToScreen(best, &origin) && c.right > 0 && c.bottom > 0)
@@ -4361,7 +4424,10 @@ static void run(const char *cmd)
         /* Studio Settings, and the Assistant's own settings (its "..." menu, Settings: API keys, MCP servers, skills):
            the app shows each as a tab of its own, not as a dialog over the place. "tab" names which. */
         if (qt_find && settings_parts(qt_find((uintptr_t)best)).tree) emit(",\"settings\":true,\"tab\":\"studio\"");
-        else if (!wcscmp(title, L"Assistant Settings")) emit(",\"settings\":true,\"tab\":\"assistant\"");
+        else if (!wcscmp(title, L"Assistant Settings")) {
+            assist_dialog = best;
+            emit(",\"settings\":true,\"tab\":\"assistant\"");
+        }
         emit(",\"text\":[");
         dialog_items(iface, ROLE_STATICTEXT, 0);
         emit("],\"buttons\":[");
@@ -4370,17 +4436,33 @@ static void run(const char *cmd)
         dialog_items(iface, ROLE_CHECKBOX, 0);
         emit("]}\n");
     } else if (!strncmp(cmd, "filedialog ", 11)) {
-        /* filedialog XID: {"file":true,"hwnd":H,"title":...,"ok":"&Open","types":"Allowed files (*.png *.jpg)"} when
-           that X window is a Win32 file dialog, else {"file":false}. */
+        /* filedialog XID: {"file":true,"hwnd":H,"xid":X,"title":...,"ok":"&Open","types":"Allowed files (*.png *.jpg)"} when
+           that X window is a Win32 file dialog, else {"file":false}. With XID == 0, finds any visible top-level Win32
+           file dialog (including one parked off-screen by hidefiledialog). */
         unsigned long xid = strtoul(cmd + 11, NULL, 10);
         HWND h = NULL;
-        for (int i = 0; i < nwindows && !h; i++)
-            if (xid && (unsigned long)(uintptr_t)GetPropA(windows[i], "__wine_x11_whole_window") == xid) h = windows[i];
         char cls[64] = "";
         int shell = 0;
-        if (h) {
-            GetClassNameA(h, cls, sizeof cls);
-            EnumChildWindows(h, find_shell_view, (LPARAM)&shell);
+        if (xid) {
+            for (int i = 0; i < nwindows && !h; i++)
+                if ((unsigned long)(uintptr_t)GetPropA(windows[i], "__wine_x11_whole_window") == xid) h = windows[i];
+            if (h) {
+                GetClassNameA(h, cls, sizeof cls);
+                EnumChildWindows(h, find_shell_view, (LPARAM)&shell);
+            }
+        } else {
+            for (int i = 0; i < nwindows && !h; i++) {
+                if (GetWindowLongW(windows[i], GWL_STYLE) & WS_CHILD) continue;
+                cls[0] = 0;
+                GetClassNameA(windows[i], cls, sizeof cls);
+                if (strcmp(cls, "#32770")) continue;
+                shell = 0;
+                EnumChildWindows(windows[i], find_shell_view, (LPARAM)&shell);
+                if (shell) {
+                    h = windows[i];
+                    xid = (unsigned long)(uintptr_t)GetPropA(h, "__wine_x11_whole_window");
+                }
+            }
         }
         if (!h || strcmp(cls, "#32770") || !shell) {
             emit("{\"file\":false}\n");
@@ -4391,7 +4473,7 @@ static void run(const char *cmd)
         GetWindowTextW(h, title, 256);
         GetDlgItemTextW(h, IDOK, ok, 64);
         EnumChildWindows(h, find_file_types, (LPARAM)&types);
-        emit("{\"file\":true,\"hwnd\":%llu,\"title\":", (unsigned long long)(uintptr_t)h);
+        emit("{\"file\":true,\"hwnd\":%llu,\"xid\":%lu,\"title\":", (unsigned long long)(uintptr_t)h, xid);
         emit_utf16((const unsigned short *)title);
         emit(",\"ok\":");
         emit_utf16((const unsigned short *)ok);
@@ -4715,7 +4797,10 @@ static void run(const char *cmd)
         sscanf(cmd + 11, "%d %d", &w, &h);
         g_assist_w = w > 0 && h > 0 ? w : 0;
         g_assist_h = w > 0 && h > 0 ? h : 0;
-        if (g_assist_w) install_assist_hook();
+        if (g_assist_w) {
+            install_assist_hook();
+            refit_assistant();
+        }
         /* ok: the setFixedSize import was found and hooked. calls/hits: setFixedSize calls seen and 720 x 480 ones
            rewritten (for checking, after a Studio update, that the hook still fires). */
         emit("{\"ok\":%s,\"calls\":%ld,\"hits\":%ld}\n", g_assist_target ? "true" : "false",
@@ -4892,6 +4977,10 @@ static void run(const char *cmd)
         }
         emit("{\"ok\":%s,\"found\":%s,\"idx\":%d,\"theme\":\"%s\"}\n", ok ? "true" : "false", found ? "true" : "false", combo_idx, want);
         }
+    } else if (!strncmp(cmd, "hidefiledialog ", 15)) {
+        int ms = atoi(cmd + 15);
+        silent_filedialog_until = ms > 0 ? GetTickCount() + (DWORD)ms : 0;
+        emit("{\"ok\":true}\n");
     } else {
         emit("{}\n");
     }

@@ -93,6 +93,49 @@ class HideStrayCacheTests(unittest.TestCase):
             self.assertNotIn(30, hsw._studio_cache)
             self.assertNotIn(20, hsw._caption_cache)
 
+    def test_scan_keeps_studios_own_window_not_a_larger_closed_dialog(self):
+        # An Assistant Settings window laid out for a tablet tab (1966 x 879) is larger than Studio's window
+        # (1248 x 1312). Taking the largest for Studio's own left the closed dialog mapped: the app kept showing its
+        # empty page over the place (2026-12-15).
+        hsw = _load_hsw()
+        hsw._studio_cache.clear()
+        hsw._caption_cache.clear()
+        at = time.monotonic()
+        hsw.visibility_snapshot = (at, {10: True, 20: False})
+        hsw.main_snapshot = (at, 10)
+
+        def fake_prop(display, win, name):
+            return [0x10000000]
+
+        def fake_text_prop(display, win, name):
+            return 'steam_proton\0'
+
+        def fake_get_attrs(display, win, attrs_ptr):
+            attrs = attrs_ptr._obj
+            attrs.map_state = 2
+            attrs.width, attrs.height = (400, 400) if win == 10 else (1966, 879)
+            return 1
+
+        with mock.patch.object(hsw, 'root_children', return_value=[10, 20]), \
+                mock.patch.object(hsw, 'prop', side_effect=fake_prop), \
+                mock.patch.object(hsw, 'text_prop', side_effect=fake_text_prop), \
+                mock.patch.object(hsw.X, 'XGetWindowAttributes', side_effect=fake_get_attrs):
+            studio, strays = hsw.scan(None)
+        self.assertEqual(studio, [10, 20])
+        self.assertEqual(strays, [20])
+
+    def test_read_visibility_keeps_the_helpers_main_window_with_its_snapshot(self):
+        import io
+        hsw = _load_hsw()
+
+        class Snapshot:
+            stdout = io.StringIO('main 1f\nwindows 1f:1 20:0\n')
+
+        hsw.read_visibility(Snapshot())
+        at, values = hsw.visibility_snapshot
+        self.assertEqual(values, {0x1f: True, 0x20: False})
+        self.assertEqual(hsw.main_snapshot, (at, 0x1f))
+
 
 class XlibTreePerfTests(unittest.TestCase):
     def test_tree_uses_parent_origin_and_skips_child_wm_class(self):

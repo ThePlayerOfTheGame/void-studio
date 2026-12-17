@@ -48,10 +48,13 @@
     },
     {
       "id": "bulk_import",
-      "match": ["Import 3D", "Bulk Import", "Asset Importer"],
+      "match": ["Import 3D", "Import Queue", "Bulk Import", "Asset Importer", "Import Preview", "Mesh Importer"],
       "mode": "tab",
       "tab_title": "Import",
-      "fill_room": true
+      "fill_room": true,
+      "min_width": 520,
+      "min_height": 440,
+      "x_per_dp": 0.85
     },
     {
       "id": "game_settings",

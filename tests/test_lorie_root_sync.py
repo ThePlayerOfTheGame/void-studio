@@ -14,9 +14,10 @@ LORIE_CPP = ROOT / 'lorie/src/main/cpp/lorie'
 
 
 class RootBufferCacheFlushTests(unittest.TestCase):
-    def test_init_output_defaults_to_cache_flush_and_falls_back_to_relock(self):
+    def test_only_validated_device_defaults_to_cache_flush_and_falls_back_to_relock(self):
         src = (LORIE_CPP / 'InitOutput.c').read_text()
-        self.assertIn('int mode = relock && *relock ? atoi(relock) : 2;', src)
+        self.assertIn('__system_property_get("ro.product.device", device)', src)
+        self.assertIn('relock && *relock ? atoi(relock) : (strcmp(device, "beryllium") == 0 ? 2 : 1)', src)
         self.assertIn('RegionPtr damaged = DamageRegion(pvfb->damage);', src)
         self.assertIn('LorieBuffer_flushCpuCacheRect(priv->buffer, rects[r].x1, rects[r].y1,', src)
         # Non-AHB, unsupported CPUs, mode 1 and the relock fallback still unlock/lock; mode 0 stays off.

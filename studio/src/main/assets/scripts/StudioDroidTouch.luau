@@ -329,6 +329,55 @@ if not RunService:IsEdit() then
 	if editorGui then editorGui:Destroy() end
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	if RunService:IsServer() then
+		-- Persistent loopback WebSocket for Play Server signals ("play", "keyboardshow", "keyboardhide"):
+		-- faster than per-event HTTP POSTs and keeps Output completely silent; falls back to HTTP/print only if unavailable.
+		local playWs, playWsOpen, playWsQueue = nil, false, {}
+		local function serverSignal(msg)
+			if playWs and playWsOpen and pcall(function() playWs:Send(msg) end) then return end
+			if playWs and not playWsOpen then
+				table.insert(playWsQueue, msg)
+				return
+			end
+			task.spawn(function()
+				local ok = pcall(function()
+					game:GetService("HttpService"):PostAsync("http://127.0.0.1:8791/plugin/signal", msg,
+						Enum.HttpContentType.TextPlain, false)
+				end)
+				if not ok then print("[StudioDroid] " .. msg) end
+			end)
+		end
+		do
+			local ok, client = pcall(function()
+				return game:GetService("HttpService"):CreateWebStreamClient(Enum.WebStreamClientType.WebSocket,
+					{ Url = "ws://127.0.0.1:8791/ws?play=1" })
+			end)
+			if ok and client then
+				playWs = client
+				client.Opened:Connect(function()
+					playWsOpen = true
+					while #playWsQueue > 0 do
+						local queued = table.remove(playWsQueue, 1)
+						if not pcall(function() client:Send(queued) end) then
+							playWs, playWsOpen = nil, false
+							serverSignal(queued)
+							break
+						end
+					end
+				end)
+				local function dropPlayWs()
+					local pending = playWsQueue
+					playWs, playWsOpen, playWsQueue = nil, false, {}
+					for _, queued in pending do serverSignal(queued) end
+				end
+				client.Closed:Connect(dropPlayWs)
+				client.Error:Connect(dropPlayWs)
+				if plugin then
+					plugin.Unloading:Connect(function()
+						if playWs then pcall(function() playWs:Close() end); playWs, playWsOpen = nil, false end
+					end)
+				end
+			end
+		end
 		local stop = Instance.new("RemoteEvent")
 		stop.Name, stop.Archivable = "StudioDroidStop", false
 		stop.OnServerEvent:Connect(function()
@@ -346,10 +395,28 @@ if not RunService:IsEdit() then
 							Enum.HttpContentType.ApplicationJson, false)
 					end)
 				end)
+			elseif kind == "signal" and type(payload) == "string" then
+				serverSignal(payload)
 			end
 		end)
 		bridge.Parent = ReplicatedStorage
 		sdClientBridge = bridge
+		-- The app keeps its loading cover until "play" arrives. Detect character spawn directly on the Play
+		-- Server (no client WaitForChild race) and send it over the persistent WebSocket.
+		task.spawn(function()
+			local Players = game:GetService("Players")
+			local deadline = os.clock() + 20
+			while os.clock() < deadline do
+				local ready = false
+				for _, p in Players:GetPlayers() do
+					if p.Character then ready = true; break end
+				end
+				if ready then break end
+				task.wait(0.25)
+			end
+			task.wait(1)
+			serverSignal("play")
+		end)
 		-- The server datamodel builds the layout too (~0.2 s per Play): the Server view is Studio's editor
 		-- camera on the server, and the app's transform tools, tabs and selection strip there reach this
 		-- instance (_G.__sdPlay). Returning here (as builds before 2026-11-12 did) left them with nothing
@@ -377,25 +444,23 @@ if not RunService:IsEdit() then
 		UIS.TouchEnded:Connect(function(input)
 			fingers[input] = nil
 		end)
-		-- The game's text boxes (the chat bar): the app shows the phone's keyboard while one has focus. A play
-		-- client cannot make HTTP requests, so it asks through Studio's log, which fill.py follows.
-		UIS.TextBoxFocused:Connect(function() print("[StudioDroid] keyboardshow") end)
-		UIS.TextBoxFocusReleased:Connect(function() print("[StudioDroid] keyboardhide") end)
-		-- The app's top bar holds Stop (Shift+F5 in Studio), Pause and Client/Server: no floating controls.
-		-- The app keeps its loading cover until this arrives. Wait for the game data and the local
-		-- character, not just the plugin load, so Play does not uncover a half-loaded client.
-		task.spawn(function()
-			if not game:IsLoaded() then game.Loaded:Wait() end
-			local Players = game:GetService("Players")
-			local deadline = os.clock() + 20
-			while os.clock() < deadline do
-				local lp = Players.LocalPlayer
-				if lp and lp.Character then break end
-				task.wait(0.25)
+		-- A play client cannot make HTTP/WebSocket requests directly, so relay keyboard focus through the
+		-- play server's StudioDroidClientBridge (which forwards over its persistent WebSocket); fall back
+		-- to printing only if the bridge is unavailable.
+		local clientBridge = nil
+		local function clientSignal(msg)
+			local b = clientBridge
+			if not (b and b.Parent) then
+				b = ReplicatedStorage:FindFirstChild("StudioDroidClientBridge")
+					or ReplicatedStorage:WaitForChild("StudioDroidClientBridge", 15)
+				if b and b:IsA("RemoteEvent") then clientBridge = b else b = nil end
 			end
-			task.wait(1)
-			print("[StudioDroid] play")
-		end)
+			if b and pcall(function() b:FireServer("signal", msg) end) then return end
+			print("[StudioDroid] " .. msg)
+		end
+		-- The game's text boxes (the chat bar): the app shows the phone's keyboard while one has focus.
+		UIS.TextBoxFocused:Connect(function() task.spawn(clientSignal, "keyboardshow") end)
+		UIS.TextBoxFocusReleased:Connect(function() task.spawn(clientSignal, "keyboardhide") end)
 	end
 end
 
@@ -1244,6 +1309,7 @@ function play(area)
 	-- The test runs the game full-screen: the editor's camera controls must not sit on top of it.
 	if hideCameraControls then hideCameraControls() end
 	local sim = game:GetService("StudioDeviceSimulatorService")
+	local returnArea = appMobile and appArea or nil
 	-- The game area the app shows (its mode report): the phone's picture the game fills, so its aspect is the phone's.
 	local vs = area or appArea or (workspace.CurrentCamera.ViewportSize * ((DPI or 96) / 96))
 	local rawScale = (UI_SCALE or 1) * ((DPI or 96) / 96)   -- device pixels per point (density / 160)
@@ -1251,24 +1317,36 @@ function play(area)
 	local form = isTabletDisplay(rawScale) and Enum.DeviceForm.Tablet or Enum.DeviceForm.Phone
 	scale *= renderScale(vs)
 	local k = deviceK(vs)
+	local old = appMobile and editorDeviceName or nil
+	local name = old == DEVICE and DEVICE .. "2" or DEVICE
 	editorDeviceArea = vs
-	editorDeviceName = DEVICE
-	sdEditorSlots = {}
+	editorDeviceName = name
+	if not appMobile then sdEditorSlots = {} end
 	local simulated = pcall(function()
-		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
-		pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
-		sim:CreateDeviceAsync({ Name = DEVICE, Width = math.round(vs.X * k), Height = math.round(vs.Y * k),
+		if not appMobile then
+			pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
+			pcall(function() sim:RemoveDeviceAsync(DEVICE .. "2") end)
+		else
+			sdEditorSlots[name] = nil
+			pcall(function() sim:RemoveDeviceAsync(name) end)
+		end
+		sim:CreateDeviceAsync({ Name = name, Width = math.round(vs.X * k), Height = math.round(vs.Y * k),
 			PixelDensity = math.max(72, math.round(160 * scale * k)), ResolutionScale = scale * k, DeviceForm = form })
-		setDeviceWithRetry(sim, DEVICE)
+		setDeviceWithRetry(sim, name)
 		sdDeviceK = k
-		sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow)
+		if appMobile then
+			sdEditorSlots[name] = { area = vs, scale = scale, form = form, k = k }
+		end
+		if not old then
+			sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow)
+		end
 	end)
 	configuringEditorTouch = false
 	task.defer(enableEditorTouch)
 	local ok, err = pcall(function() (game:GetService("StudioTestService") :: any):ExecutePlayModeAsync({}) end)
 	-- Record the return separately: simulator teardown can stall before playend.
 	signal(ok and "playreturned" or "playfailed")
-	if simulated then
+	if simulated and not appMobile then
 		local stopped = pcall(function() sim:StopSimulationAsync() end)
 		if not stopped then signal("playsimstopfailed") end
 		pcall(function() sim:RemoveDeviceAsync(DEVICE) end)
@@ -1277,8 +1355,12 @@ function play(area)
 	testing = false
 	signal("playend")
 	drawPlay()
-	sdEditorSlots = {}
-	editorTouchAttempted, editorDeviceName = false, nil
+	if not appMobile then
+		sdEditorSlots = {}
+		editorTouchAttempted, editorDeviceName = false, nil
+	elseif returnArea and appArea == vs then
+		appArea = returnArea
+	end
 	enableEditorTouch()
 	rescale()
 	signal(RunService:IsEdit() and "playeditready" or "playeditmissing")
@@ -3744,10 +3826,23 @@ if not PLAY_DM then task.spawn(function()
 	local ws, wsOpen, wsSupported, wsRetryAt = nil, false, true, 0
 	local camMove, camDx, camDy, camZoom, camRedraw, camPending = nil, 0, 0, 0, false, false
 	local stream = { open = false, modeText = nil, modeDirty = false, pluginQueue = {} }
+	local inputReady = Instance.new("BindableEvent")
+	local function waitForInput()
+		-- Wake on the first delta. The timer is only for layout and handle
+		-- maintenance while the stream is quiet.
+		local expired = false
+		local timer = task.delay(handlesUp and 0.1 or 0.25, function()
+			expired = true
+			inputReady:Fire()
+		end)
+		inputReady.Event:Wait()
+		if not expired then task.cancel(timer) end
+	end
 	_G.__sdStream = stream
 	local function wsClose()
 		wsOpen = false
 		stream.open = false
+		inputReady:Fire()
 		if _G.__sdStream == stream then _G.__sdStream = nil end
 		if ws then
 			local client = ws
@@ -3790,6 +3885,7 @@ if not PLAY_DM then task.spawn(function()
 			camRedraw = true
 			camPending = true
 		end
+		if camPending then inputReady:Fire() end
 	end
 	local function takeEditor()
 		if not camPending then return nil end
@@ -3824,6 +3920,7 @@ if not PLAY_DM then task.spawn(function()
 				ws, wsOpen = nil, false
 				stream.open = false
 				wsRetryAt = os.clock() + 1
+				inputReady:Fire()
 			end
 		end)
 		client.Error:Connect(function(_, err)
@@ -3831,6 +3928,7 @@ if not PLAY_DM then task.spawn(function()
 				ws, wsOpen = nil, false
 				stream.open = false
 				wsRetryAt = os.clock() + 2
+				inputReady:Fire()
 				pcall(function() client:Close() end)
 			end
 			warn("[StudioDroid] camera stream: " .. tostring(err))
@@ -3989,10 +4087,10 @@ if not PLAY_DM then task.spawn(function()
 				releaseStick()   -- no answer: never keep flying on the last one
 			end
 			if not ok and layoutLost then layoutLost() end
-			-- With the stream, yield once per frame so pushes are applied as they arrive; the HTTP
-			-- fallback long poll waits at the bridge (a fixed 1/30 s here only delayed its answer).
+			-- Coalesce motion to one update per frame while moving. Sleep
+			-- between bursts instead of checking an empty buffer every frame.
 			if wsOpen then
-				task.wait(0)
+				if result or camPending then task.wait(0) else waitForInput() end
 			else
 				task.wait(ok and 0 or 0.1)
 			end
@@ -4001,6 +4099,7 @@ if not PLAY_DM then task.spawn(function()
 			task.wait(0.5)
 		end
 	end
+	inputReady:Destroy()
 end) end
 
 local setTab -- forward
@@ -5689,20 +5788,77 @@ elseif plugin then
 			[2] = Enum.PreferredTextSize.Larger,
 			[3] = Enum.PreferredTextSize.Large,
 		}
+		-- The preference is global. Keep one baseline across prompt -> Settings transitions.
+		-- A local plugin's GetSetting may lose its last write when Studio is killed.
+		local originalSize, applied, requested, cleanupPending
+		local legacy = plugin:GetSetting("textSizeBefore")
+		if legacy then
+			pcall(function() originalSize = Enum.PreferredTextSize[legacy] end)
+		end
+		local function recordSize(change)
+			return http:PostAsync("http://127.0.0.1:8791/plugin/textsize", change, Enum.HttpContentType.TextPlain, false)
+		end
 		local function setTextSize(mode)
-			local okRead, now = pcall(function() return settings().Studio.PreferredTextSize end)
-			if not okRead then return end
-			local before = plugin:GetSetting("textSizeBefore")
+			local studio = settings().Studio
 			local target = TEXT_LEVELS[mode]
 			if target then
-				if not before then plugin:SetSetting("textSizeBefore", now.Name) end
-				pcall(function() settings().Studio.PreferredTextSize = target end)
-			elseif before then
-				local restored = pcall(function() settings().Studio.PreferredTextSize = Enum.PreferredTextSize[before] end)
-				if restored then plugin:SetSetting("textSizeBefore", nil) end
+				originalSize = originalSize or studio.PreferredTextSize
+				-- Only apply the override once its backup is on disk.
+				if recordSize(originalSize.Value .. " " .. target.Value) ~= "ok" then return false end
+				if not alive or requested ~= mode then return false end
+				studio.PreferredTextSize = target
+				return studio.PreferredTextSize == target
+			elseif originalSize then
+				studio.PreferredTextSize = originalSize
+				if studio.PreferredTextSize ~= originalSize then return false end
+				if legacy then
+					plugin:SetSetting("textSizeBefore", nil)
+					legacy = nil
+				end
+				originalSize, cleanupPending = nil, true
 			end
+			if not target and cleanupPending then
+				-- Retry the backup cleanup without rewriting a preference the user
+				-- may have changed while Studio was flushing its settings file.
+				if recordSize("restored") ~= "ok" then return false end
+				cleanupPending = false
+			end
+			return true
 		end
-		local textSizeMode = nil
+		plugin.Unloading:Connect(function()
+			if originalSize then settings().Studio.PreferredTextSize = originalSize end
+		end)
+		-- Serialize writes without blocking camera or tap events. A stream sends only changes,
+		-- so a failed restore must retry even if there is no further input.
+		local busy = false
+		local function requestTextSize(mode)
+			requested = mode
+			if busy or applied == mode then return end
+			busy = true
+			task.spawn(function()
+				local tries = 0
+				while alive and requested ~= applied do
+					local nextMode = requested
+					applied = nil
+					local ok, done = pcall(setTextSize, nextMode)
+					if ok and done then
+						applied, tries = nextMode, 0
+					elseif nextMode == requested then
+						tries = tries + 1
+						if tries >= 3 then
+							-- No further pushes are guaranteed. Retry at low frequency
+							-- without holding up a new request or reviving a closed tab.
+							task.delay(2, function()
+								if alive and requested == nextMode then requestTextSize(nextMode) end
+							end)
+							break
+						end
+						task.wait(0.2)
+					end
+				end
+				busy = false
+			end)
+		end
 		local tapToken = 0
 		-- What a tap at X, Y picks: the part, or the top-level Model it is in, as Studio picks; nil for nothing,
 		-- a locked part (the Baseplate) or terrain.
@@ -5831,13 +5987,7 @@ elseif plugin then
 				end
 			end
 			local textMode = ok and tonumber(body:match("\ntextsize (%d)")) or nil
-			if textMode then
-				local mode = appMobile and textMode or 0
-				if mode ~= textSizeMode then
-					textSizeMode = mode
-					setTextSize(mode)
-				end
-			end
+			if textMode then requestTextSize(appMobile and textMode or 0) end
 			-- One failing command must not stop this loop: an undo outside the change history, or a
 			-- play rejected mid-transition, used to end the task and leave every later tap ignored
 			-- (play stopped responding until the place was reloaded).

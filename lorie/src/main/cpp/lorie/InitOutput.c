@@ -13,6 +13,7 @@
 #endif
 
 #include <sys/eventfd.h>
+#include <sys/system_properties.h>
 #include <sys/errno.h>
 #include <libxcvt/libxcvt.h>
 #include <X11/X.h>
@@ -634,7 +635,11 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
         if (frameRelock < 0) {
             const char *relock = getenv("LORIE_FRAME_AHB_RELOCK");
             int ahb = LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER;
-            int mode = relock && *relock ? atoi(relock) : 2;
+            // Only the POCO F1 has been validated under sustained camera motion.
+            // Elsewhere retain gralloc's synchronization unless explicitly opted in.
+            char device[PROP_VALUE_MAX] = {0};
+            __system_property_get("ro.product.device", device);
+            int mode = relock && *relock ? atoi(relock) : (strcmp(device, "beryllium") == 0 ? 2 : 1);
             // 1: unlock/lock the AHardwareBuffer (gralloc cache maintenance + sync).
             // 2: keep the lock and clean the CPU cache over the damage rectangles (no gralloc round trip).
             // 0: neither (kept for experiments; can show stale bands on non-coherent mappings).

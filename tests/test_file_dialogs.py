@@ -300,7 +300,7 @@ class OnlineChecksTests(unittest.TestCase):
 
     def test_settings_plugins_are_kept_on_phones(self):
         script = (SCRIPTS / 'studio.sh').read_text()
-        for plugin in ('GameSettings.rbxm', 'AvatarSettings.rbxm', 'CreatorConfig.rbxm', 'AssetExport.rbxm'):
+        for plugin in ('GameSettings.rbxm', 'AvatarSettings.rbxm', 'CreatorConfig.rbxm', 'AssetExport.rbxm', 'AssetImporter.rbxm'):
             self.assertTrue(kept_by_default(trim_arm(script, plugin)), plugin)
         self.assertIn('GameSettings AvatarSettings CreatorConfig', script)
 

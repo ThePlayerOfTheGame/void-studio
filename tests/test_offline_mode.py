@@ -3,10 +3,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -340,6 +342,111 @@ class OfflineProxyDispatchTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertEqual(body, b'mobile')
                 fwd.assert_called_once()
+
+    def test_origin_form_loopback_uses_the_host_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proxy = self._make_proxy(tmp)
+            client, server = socket.socketpair()
+            self.addCleanup(client.close)
+            client.settimeout(5)
+            thread = threading.Thread(target=proxy._handle_client, args=(server,), daemon=True)
+            with mock.patch.object(offline.OfflineProxy, '_forward_loopback', return_value=(200, 'OK', [], b'mobile')) as fwd:
+                thread.start()
+                client.sendall(b'GET /mode HTTP/1.1\r\nHost: 127.0.0.1:8791\r\nConnection: close\r\n\r\n')
+                data = b''
+                while True:
+                    chunk = client.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                thread.join(5)
+                client.close()
+            self.assertTrue(data.startswith(b'HTTP/1.1 200'), data)
+            self.assertIn(b'mobile', data)
+            fwd.assert_called_once()
+            self.assertEqual(fwd.call_args[0][1], 8791)
+
+    def test_only_known_local_websocket_services_are_tunneled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proxy = self._make_proxy(tmp)
+            for port, path, allowed in [(8791, '/ws', True), (8791, '/other', False),
+                                        (13469, '/', True), (12345, '/ws', False)]:
+                with self.subTest(port=port, path=path), mock.patch.object(proxy, '_relay_websocket') as relay:
+                    client, server = socket.socketpair()
+                    with client, server:
+                        client.sendall(('GET %s HTTP/1.1\r\nHost: localhost:%d\r\n'
+                                        'Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n' % (path, port)).encode())
+                        proxy._handle_client(server)
+                        self.assertEqual(relay.called, allowed)
+                        if not allowed:
+                            self.assertIn(b'403 Forbidden', client.recv(256))
+
+    def test_loopback_websocket_upgrade_is_tunneled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proxy = self._make_proxy(tmp)
+            upstream = socket.socket()
+            upstream.bind(('127.0.0.1', 0))
+            upstream.listen(1)
+            upstream.settimeout(5)
+            self.addCleanup(upstream.close)
+            port = upstream.getsockname()[1]
+            proxy.WEBSOCKET_PORTS = {port}
+            seen = {}
+
+            def serve():
+                conn, _ = upstream.accept()
+                try:
+                    conn.settimeout(5)
+                    buf = b''
+                    while b'\r\n\r\n' not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    seen['req'] = buf
+                    conn.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                                 b'Connection: Upgrade\r\n\r\n')
+                    data = buf.split(b'\r\n\r\n', 1)[1]
+                    while len(data) < 4:
+                        chunk = conn.recv(4 - len(data))
+                        if not chunk:
+                            return
+                        data += chunk
+                    seen['data'] = data
+                    conn.sendall(b'echo:' + data)
+                finally:
+                    conn.close()
+                    upstream.close()
+
+            upstream_thread = threading.Thread(target=serve, daemon=True)
+            upstream_thread.start()
+            client, server = socket.socketpair()
+            self.addCleanup(client.close)
+            client.settimeout(5)
+            proxy_thread = threading.Thread(target=proxy._handle_client, args=(server,), daemon=True)
+            proxy_thread.start()
+            client.sendall(
+                b'GET /ws HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n'
+                b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\npi' % port)
+            response = b''
+            while b'\r\n\r\n' not in response:
+                chunk = client.recv(4096)
+                self.assertTrue(chunk, 'EOF before WebSocket handshake completed')
+                response += chunk
+            self.assertTrue(response.startswith(b'HTTP/1.1 101'), response)
+            client.sendall(b'ng')
+            echo = b''
+            while len(echo) < 9:
+                chunk = client.recv(4096)
+                self.assertTrue(chunk, 'EOF before WebSocket echo completed')
+                echo += chunk
+            self.assertEqual(echo, b'echo:ping')
+            client.close()
+            proxy_thread.join(5)
+            upstream_thread.join(5)
+            self.assertIn(b'GET /ws HTTP/1.1', seen['req'])
+            self.assertIn(b'Upgrade: websocket', seen['req'])
+            self.assertEqual(seen['data'], b'ping')
 
 
 class PlacesOfflineIntegrationTests(unittest.TestCase):

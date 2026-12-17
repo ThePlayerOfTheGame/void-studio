@@ -26,6 +26,7 @@ import http.client
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -986,6 +987,9 @@ def _strip_rbxh(raw):
 class OfflineProxy:
     """Loopback-only HTTPS MITM proxy serving cached assets and offline auth/config responses."""
 
+    # The touch bridge and Studio's local service are the only offline upgrades.
+    WEBSOCKET_PORTS = frozenset((8791, 13469))
+
     def __init__(self, cache_dir=None, log_path=None):
         self.cache_dir = cache_dir or CACHE_DIR
         self.log_path = log_path
@@ -1141,6 +1145,38 @@ class OfflineProxy:
             return 502, 'Bad Gateway', [], b''
         finally:
             conn.close()
+
+    def _relay_websocket(self, client, method, path, headers, body, port):
+        """Bridge a loopback WebSocket upgrade (StudioDroidTouch -> fill.py /ws, Studio -> localhost:13469) as a
+        raw TCP tunnel. The HTTP-only forwarder cannot stream the 101 handshake and frames."""
+        try:
+            upstream = socket.create_connection(('127.0.0.1', int(port or 80)), timeout=10)
+        except OSError:
+            self._send_http(client, 502, 'Bad Gateway', [], b'', close=True)
+            return
+        # select handles idle connections. Bound writes to a stalled peer.
+        upstream.settimeout(10)
+        try:
+            lines = [f'{method} {path} HTTP/1.1'.encode('latin1')]
+            has_host = False
+            for k, v in headers or ():
+                if k.lower() == 'proxy-connection':
+                    continue
+                if k.lower() == 'host':
+                    has_host = True
+                lines.append(f'{k}: {v}'.encode('latin1'))
+            if not has_host:
+                lines.append(f'Host: 127.0.0.1:{int(port or 80)}'.encode('latin1'))
+            upstream.sendall(b'\r\n'.join(lines) + b'\r\n\r\n' + (body or b''))
+            while True:
+                readable, _, _ = select.select([client, upstream], [], [])
+                for sock in readable:
+                    data = sock.recv(65536)
+                    if not data:
+                        return
+                    (upstream if sock is client else client).sendall(data)
+        finally:
+            upstream.close()
 
     def _serve_cached_asset(self, aid):
         if not is_asset_cached(aid):
@@ -1302,7 +1338,7 @@ class OfflineProxy:
         return self._json_resp({'errors': [{'code': 0, 'message': 'Offline mode'}]}, status=503, reason='Offline')
 
     @staticmethod
-    def _read_http(sock):
+    def _read_http(sock, allow_upgrade=False):
         buf = b''
         while b'\r\n\r\n' not in buf:
             chunk = sock.recv(65536)
@@ -1333,6 +1369,10 @@ class OfflineProxy:
                     clen = 0
             elif ks.lower() == 'transfer-encoding' and 'chunked' in vs.lower():
                 chunked = True
+        if allow_upgrade and any(k.lower() == 'upgrade' and v.lower() == 'websocket' for k, v in headers):
+            # recv can also return the beginning of the upgraded stream. Relay
+            # these bytes verbatim, even when there is no HTTP Content-Length.
+            return method, target, headers, rest
         if chunked:
             chunks = [rest]
             tail = rest[-16:]
@@ -1384,7 +1424,7 @@ class OfflineProxy:
     def _handle_client(self, client):
         try:
             client.settimeout(30)
-            req = self._read_http(client)
+            req = self._read_http(client, allow_upgrade=True)
             if not req:
                 return
             method, target, headers, body = req
@@ -1406,8 +1446,27 @@ class OfflineProxy:
             else:
                 parsed = urllib.parse.urlsplit(target)
                 host = parsed.hostname or ''
-                port = parsed.port or 80
+                port = parsed.port
+                if not host:
+                    # Origin-form requests (Studio's WebStream client and local Studio helpers): the target is
+                    # only "/path"; the host and port are in the Host header.
+                    host_hdr = next((v for k, v in headers if k.lower() == 'host'), '')
+                    hp = urllib.parse.urlsplit('//' + host_hdr)
+                    host = hp.hostname or ''
+                    if port is None:
+                        port = hp.port
+                if port is None:
+                    port = 80
                 path = (parsed.path or '/') + (('?' + parsed.query) if parsed.query else '')
+                upgrade = next((v for k, v in headers if k.lower() == 'upgrade'), '').lower()
+                if upgrade == 'websocket':
+                    if (method != 'GET' or host.lower() not in ('127.0.0.1', 'localhost')
+                            or port not in self.WEBSOCKET_PORTS or (port == 8791 and parsed.path != '/ws')):
+                        self._send_http(client, 403, 'Forbidden', [], b'', close=True)
+                        return
+                    self._log(f'{method} ws://{host}:{port}{path[:120]} -> tunnel')
+                    self._relay_websocket(client, method, path, headers, body, port)
+                    return
                 st, reas, rh, rb = self.dispatch(method, host, path, headers, body, port=port)
                 self._log(f'{method} http://{host}:{port}{path[:120]} -> {st} ({len(rb)}B)')
                 self._send_http(client, st, reas, rh, rb, close=True)

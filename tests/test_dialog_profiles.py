@@ -120,6 +120,13 @@ class DialogProfilesTests(unittest.TestCase):
         self.assertIn('"CalloutImpl".equals(dialogJson(json).optString("qclass"))', overlay)
         self.assertIn('if (!tab && teachingTip(dialogInfo)) k = Math.min(k, tabTextPx(activity) / 12f);', overlay)
 
+    def test_floating_dialogs_match_the_app_tabs_instead_of_a_fixed_tablet_size(self):
+        overlay = (ROOT / 'studio/src/main/java/player/studiodroid/overlay/MobileOverlay.java').read_text()
+        self.assertIn('private static int dialogFontPx(String json)', overlay)
+        self.assertIn('k = Math.min(k, tabTextPx(activity) / (font > 0 ? font : 15f));', overlay)
+        # The old fixed 540 x 440 dp tablet cap blew the card up much larger than the surrounding tab labels.
+        self.assertNotIn('float maxW = dp(activity, 540), maxH = dp(activity, 440);', overlay)
+
     def test_modal_prompt_above_settings_tab_wins_dialog_window(self):
         fill = _load('fill')
         main = types.SimpleNamespace(id=1, depth=1, viewable=True, cls='steam_app', name='Place - Roblox Studio',

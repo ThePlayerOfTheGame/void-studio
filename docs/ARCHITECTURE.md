@@ -56,8 +56,9 @@ image-based popover shadows. Studio 0.746's native UIShadow path produced broad,
 stepped bands below the Assistant menu at mobile scale; the image path was checked
 on the emulator. This does not disable 3D shadows or apply a full-screen filter.
 
-Assistant Settings keeps its native 720-pixel client width so MCP permission labels
-are not squeezed between fixed-width controls. `AssistantSettingsNavigation` hides
+On phones, Assistant Settings keeps its native 720-pixel client width so MCP permission
+labels fit between fixed-width controls. Tablets use the available tab area.
+`AssistantSettingsNavigation` hides
 the native sidebar (150 px and its 1 px rule) from the crop and draws, above the
 page, a header in the Assistant's own look (hamburger + the open section's name,
 like its "New chat" header) whose button slides in a drawer drawn as Foundation's
@@ -66,10 +67,22 @@ Studio rows (x 40, first centre y 28, spacing 40), so the pages stay native;
 `fill.py` reads the selected row back off the X screen (the pill's colour) and
 reports `assistnav N` for the header title. The mapping was verified against
 Studio 0.746 and must follow upstream sidebar layout changes. `fill.py` sizes the
-remaining content for the room under the 52 dp header. While Settings is visible,
-the touch plugin temporarily selects `PreferredTextSize.Largest`; leaving restores
-the saved preference. Drawer entries scroll on short screens and Android Back
-closes the drawer.
+remaining content for the room under the 52 dp header. Drawer entries scroll on
+short screens and Android Back closes the drawer.
+
+Assistant Settings temporarily uses `PreferredTextSize.Largest`. This setting is
+global, so the touch plugin restores it when Settings closes or the user returns
+to Explorer. On tablets Explorer can stay docked alongside any other tab.
+Before changing the preference, the plugin saves the original and temporary values
+through `/plugin/textsize`. The plugin retries failed writes even when the stream
+is idle. The backup keeps every temporary size used during a sequence of dialogs
+until Studio writes the original value back to `GlobalSettings_13.xml`. After an
+interruption, `studiosettings.py` restores the original only if the file still
+contains one of those temporary sizes.
+
+When Settings closes, `CloseBackdrop` holds the previous tab until the new crop
+has visible content that differs from the old tab. The cover expires after
+500 ms once the new crop arrives, even if the scenes look identical.
 
 ### Windows helpers (sources in `tools/`, binaries in `assets/scripts/`)
 
@@ -110,6 +123,7 @@ Everything is loopback TCP or small files under the rootfs' `/tmp` (the app's `f
 
 | Channel | Between | Carries |
 |---|---|---|
+| `127.0.0.1:8791/ws` (WebSocket) | `fill.py` → touch plugin | Camera motion, display state and editor commands |
 | `127.0.0.1:8791` (HTTP, `fill.py`) | plugin ⇄ scripts, app → scripts | `/mode`, `/controls/*`, `/scriptdoc`, `/scriptedit`, `/plugincmd`, `/redraw`, `/camera/zoom`, `/theme/*`, `/keyboard/*` |
 | `127.0.0.1:8792` (binary, `studiomultitouch.dll`) | app → Studio | Touch contact snapshots in Play, authenticated per session |
 | `127.0.0.1:8793` (text, `studiomenu.dll`) | app, `fill.py` → Studio | Menu reading and clicks, panel float/dock, popups |
@@ -124,6 +138,15 @@ Everything is loopback TCP or small files under the rootfs' `/tmp` (the app's `f
 | `/tmp/studio-droid-native-touch.*` | `nativetouch.py` ⇄ DLL | Session token and status |
 | Studio's own log | Studio → `fill.py` | `[StudioDroid]` lines the plugin prints, sign-in and place events |
 | `/root/.studio-droid-*` | developer → `env.sh` | Opt-in experiment switches (frame cap, Turnip flags, …) |
+
+The touch plugin falls back to HTTP while the WebSocket reconnects. Only the
+reader that claims the command file may deliver its contents. The offline proxy
+allows local WebSocket upgrades for the touch bridge and Studio on port 13469.
+
+Lorie defaults to gralloc synchronization for the root hardware buffer. The
+POCO F1 (`beryllium`) uses the tested ARM64 cache flush over damaged rectangles.
+`LORIE_FRAME_AHB_RELOCK=1` forces gralloc and `2` requests the optimized path
+with a fallback to gralloc when unsupported.
 
 ## Where to make a change
 
