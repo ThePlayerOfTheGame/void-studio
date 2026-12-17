@@ -67,7 +67,7 @@ dependencies {
     implementation project(':lorie')
     implementation 'org.tukaani:xz:1.10'
     // Lorie's display activity is an AppCompatActivity; same version lorie already brings in.
-    implementation 'androidx.appcompat:appcompat:1.1.0'
+    implementation 'androidx.appcompat:appcompat:1.8.0'
 }
 
 // The Credits screen (home/CreditsActivity) reads third_party/credits.json and the licence texts from the
