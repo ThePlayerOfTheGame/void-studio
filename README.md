@@ -1,11 +1,14 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/images/banner-light.svg">
-    <img src="docs/images/banner-dark.svg" width="100%" alt="Void Studio — Roblox Studio on Android">
+    <img src="docs/images/banner-dark.svg" width="100%" alt="Void Studio — unofficial app for running Roblox Studio on Android">
   </picture>
 </p>
 
-Void Studio runs the Windows version of Roblox Studio on Android phones and tablets, on the device itself: no root and no separate computer. Mobile mode lays Studio out for touch, and desktop mode gives you the full window for a mouse and keyboard.
+Void Studio is an **unofficial, community-made** app that runs the Windows version of Roblox Studio on Android phones and tablets, on the device itself: no root and no separate computer. Mobile mode lays Studio out for touch, and desktop mode gives you the full window for a mouse and keyboard.
+
+> [!IMPORTANT]
+> **Void Studio is not an official Roblox app.** It is not made, endorsed or supported by Roblox Corporation, and has no affiliation with it. Please don't contact Roblox support about Void Studio. Report problems [here on GitHub](https://github.com/ThePlayerOfTheGame/void-studio/issues) or on Discord.
 
 [Join the Void Studio Discord](https://discord.gg/dPcaER842Q)
 
@@ -14,7 +17,7 @@ Void Studio runs the Windows version of Roblox Studio on Android phones and tabl
 </p>
 
 > [!WARNING]
-> This is an unofficial, experimental project. Roblox Studio updates can break compatibility. Back up local places before uninstalling the app, since Android removes its private storage.
+> Void Studio is experimental. Roblox Studio updates can break compatibility. Back up local places before uninstalling the app, since Android removes its private storage.
 
 ## Requirements
 
@@ -150,4 +153,4 @@ If Studio gets stuck after you tap **Stop**, wait about 15 seconds for the follo
 
 Void Studio is a fork of [Termux:X11](https://github.com/termux/termux-x11) under the [GNU GPL v3.0](LICENSE). See [credits](CREDITS.md) and [third-party licenses](third_party/licenses/).
 
-Roblox and Roblox Studio are trademarks of Roblox Corporation. Void Studio is independent of Roblox, Microsoft, Void Linux, Termux and the other projects listed in the credits. Roblox Studio is downloaded separately and is subject to [Roblox's Terms of Use](https://en.help.roblox.com/hc/en-us/articles/115004647846). Void Studio changes some Studio settings and loads helper DLLs for menus and multi-touch input.
+Roblox and Roblox Studio are trademarks of Roblox Corporation. Void Studio is an unofficial project, not affiliated with, endorsed by or sponsored by Roblox Corporation. It is also independent of Microsoft, Void Linux, Termux and the other projects listed in the credits. Roblox Studio is downloaded separately and is subject to [Roblox's Terms of Use](https://en.help.roblox.com/hc/en-us/articles/115004647846). Void Studio changes some Studio settings and loads helper DLLs for menus and multi-touch input.
