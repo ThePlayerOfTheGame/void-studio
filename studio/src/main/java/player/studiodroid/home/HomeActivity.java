@@ -252,6 +252,15 @@ public class HomeActivity extends Activity {
         detailsToggle.setPadding(dp(12), dp(10), dp(12), dp(6));
         detailsToggle.setOnClickListener(v -> toggleDetails());
         footerLinks.addView(detailsToggle);
+        TextView dot2 = text("·", 12.5f, DIM, false);
+        dot2.setAlpha(0.55f);
+        dot2.setPadding(0, dp(10), 0, dp(6));
+        footerLinks.addView(dot2);
+        TextView aiLink = text("AI Assistants", 12.5f, DIM, false);
+        aiLink.setAlpha(0.85f);
+        aiLink.setPadding(dp(12), dp(10), dp(12), dp(6));
+        aiLink.setOnClickListener(v -> openAiAssistants());
+        footerLinks.addView(aiLink);
         TextView dot = text("·", 12.5f, DIM, false);
         dot.setAlpha(0.55f);
         dot.setPadding(0, dp(10), 0, dp(6));
@@ -264,6 +273,10 @@ public class HomeActivity extends Activity {
         LinearLayout.LayoutParams linksLp = new LinearLayout.LayoutParams(-1, -2);
         linksLp.topMargin = dp(4);
         box.addView(footerLinks, linksLp);
+        if (player.studiodroid.BuildConfig.DEBUG && getIntent() != null
+                && getIntent().getBooleanExtra("openAiAssistants", false)) {
+            handler.post(this::openAiAssistants);
+        }
 
         log = text("", 11, LOG, false);
         log.setTypeface(Typeface.MONOSPACE);
@@ -423,6 +436,10 @@ public class HomeActivity extends Activity {
     private void openTerminal() {
         startActivity(new Intent(this, TerminalActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+    }
+
+    private void openAiAssistants() {
+        startActivity(new Intent(this, player.studiodroid.settings.AiAssistantsActivity.class));
     }
 
     private void toggleDetails() {
@@ -1041,6 +1058,7 @@ public class HomeActivity extends Activity {
             String report = null;
             try {
                 RuntimeService.installAssets(getApplicationContext(), Runtime.rootfs(this));
+                player.studiodroid.runtime.AppExits.write(this);
                 Process process = Runtime.script(this, false, "debug-void-studio.sh").start();
                 try (java.io.BufferedReader reader = new java.io.BufferedReader(
                         new java.io.InputStreamReader(process.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {

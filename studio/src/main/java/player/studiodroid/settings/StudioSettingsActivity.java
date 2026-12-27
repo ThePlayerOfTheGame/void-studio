@@ -363,6 +363,15 @@ public class StudioSettingsActivity extends Activity {
             offlineCache.cat = "Offline";
             offlineCache.value = "";
             got.get("Studio").add(6, offlineCache);
+            if (Runtime.hasMaliNode()) {
+                Setting gpu = new Setting();
+                gpu.section = "Studio";
+                gpu.name = "Mali GPU acceleration (experimental)";
+                gpu.tag = "panvk";
+                gpu.cat = "Performance";
+                gpu.value = String.valueOf(Runtime.panVkEnabled(this));
+                got.get("Studio").add(5, gpu);
+            }
         }
         JSONObject names = api != null && api.optJSONObject("enums") != null ? api.optJSONObject("enums") : new JSONObject();
         String failed = problem;
@@ -418,7 +427,7 @@ public class StudioSettingsActivity extends Activity {
                 return true;
             case "token":
                 return s.enumName != null;
-            case "theme": case "memory": case "resscale": case "fpscap": case "offline": case "offlinecache":
+            case "theme": case "memory": case "resscale": case "panvk": case "fpscap": case "offline": case "offlinecache":
                 return true;
             default:
                 return false;   // folders (QDir), fonts (QFont) and binary data stay as Studio has them
@@ -819,8 +828,8 @@ public class StudioSettingsActivity extends Activity {
             row.addView(btns);
             return row;
         }
-        if (s.tag.equals("fpscap")) {
-            // Applied at once (BatteryFrameCap switches Studio live): not an edit waiting for Save.
+        if (s.tag.equals("fpscap") || s.tag.equals("panvk")) {
+            boolean gpu = s.tag.equals("panvk");
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.VERTICAL);
             row.setPadding(0, px(8), 0, px(10));
@@ -828,11 +837,16 @@ public class StudioSettingsActivity extends Activity {
             top.setGravity(Gravity.CENTER_VERTICAL);
             top.addView(text(s.name, 15, TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
             Switch sw = new Switch(this);
-            sw.setChecked(player.studiodroid.overlay.BatteryFrameCap.enabled(this));
-            sw.setOnCheckedChangeListener((b, on) -> player.studiodroid.overlay.BatteryFrameCap.setEnabled(this, on));
+            sw.setChecked(gpu ? Runtime.panVkEnabled(this) : player.studiodroid.overlay.BatteryFrameCap.enabled(this));
+            sw.setOnCheckedChangeListener((b, on) -> {
+                if (gpu) Runtime.setPanVkEnabled(this, on);
+                else player.studiodroid.overlay.BatteryFrameCap.setEnabled(this, on);
+            });
             top.addView(sw);
             row.addView(top);
-            TextView hint = text("Saves battery and CPU while not charging. Takes effect right away.", 12, DIM, false);
+            TextView hint = text(gpu
+                    ? "Automatic on compatible MediaTek phones with Mali-G52, G57, G68 or G76 graphics. Turn off and restart Studio to use software rendering."
+                    : "Saves battery and CPU while not charging. Takes effect right away.", 12, DIM, false);
             hint.setPadding(0, px(5), 0, 0);
             row.addView(hint);
             row.setOnClickListener(x -> sw.toggle());

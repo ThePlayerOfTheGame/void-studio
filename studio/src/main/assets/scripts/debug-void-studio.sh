@@ -242,7 +242,12 @@ PY
 
 collect_gpu_and_platform_rootfs() {
     python3 -I - <<'PY'
-import ctypes, glob, json, os, subprocess
+import ctypes, glob, json, os, re, subprocess
+
+for key in ("SD_SOC_MODEL", "SD_BOARD_PLATFORM"):
+    value = os.environ.get(key, "")
+    if re.fullmatch(r"[a-zA-Z0-9_. +()-]{1,64}", value):
+        print("%s: %s" % (key[3:].lower(), value))
 
 # 1. GPU device nodes (Mali, PowerVR, DRM/Xclipse, Adreno) — metadata only, never open/ioctl.
 nodes = []
@@ -306,9 +311,248 @@ elif os.path.isfile(lvp_icd):
 else:
     expected = "no_matching_bundled_icd"
     expected_icd = ""
+# The export runs in its own process. Report the Studio launch decision separately.
+try:
+    with open("/root/.studio-droid-panvk-last") as f:
+        result = f.read(32).strip()
+except OSError:
+    result = "unknown"
+if result not in ("selected", "disabled", "unsupported", "recovery", "signin-software") and not (
+        result.startswith("failed-") and result[7:].isascii() and result[7:].isdigit() and len(result) <= 10):
+    result = "unknown"
+print("panvk_last_launch: %s" % result)
+try:
+    with open("/root/.studio-droid-panvk-history", "rb") as f:
+        launches = f.read(2048).decode("ascii", "replace").splitlines()[-5:]
+except OSError:
+    launches = []
+for launch in launches:
+    match = re.fullmatch(r"([0-9]{1,10}) (selected|disabled|unsupported|recovery|signin-software|failed-[0-9]{1,3}) "
+                         r"(normal|serial|software) (running|clean|requested-stop|normal-shutdown|lost|exit-[0-9]{1,3}) "
+                         r"([0-9]{1,10}) ([0-9]{1,10}) ([0-9]{1,10}) ([0-9]{1,10})", launch)
+    if match:
+        print("launch_history: start=%s gpu=%s mode=%s end=%s frames=%s jobs=%s faults=%s fault_num=%s" % match.groups())
+# The first failed job: what it was, and what kind of memory it touched.
+# The driver never records the address itself.
+fault_fields = """fault_num fault_ms fault_job_state fault_job_type fault_job_status
+    fault_job_task fault_job_position fault_jobs_done fault_jobs_total fault_addr_where
+    fault_addr_buffer fault_addr_page fault_addr_buffer_pages fault_heap_pages
+    fault_heap_max_pages fault_free_ram_mb fault_draw_mode fault_draw_vertices
+    fault_draw_instances fault_draw_index_type fault_draw_varying_bytes fault_draw_flags0
+    fault_draw_flags1 fault_draw_blends fault_draw_width fault_draw_height""".split()
+values = {}
+if result in ("selected", "recovery"):
+    try:
+        with open("/root/.studio-droid-panvk-session", "rb") as f:
+            session = f.read(64).strip()
+    except OSError:
+        session = b"unknown"
+    if re.fullmatch(rb"preparing|running|clean|requested-stop|normal-shutdown|exit-[0-9]{1,3}", session):
+        if result == "recovery" and session == b"running":
+            session = b"no-exit-record"
+        print("panvk_%ssession: %s" % ("previous_" if result == "recovery" else "", session.decode("ascii")))
+    try:
+        with open("/root/.studio-droid-panvk-mode", "rb") as f:
+            mode = f.read(32).strip()
+        if mode in (b"normal", b"serial"):
+            print("panvk_%smode: %s" % ("previous_" if result == "recovery" else "", mode.decode("ascii")))
+    except OSError:
+        pass
+    try:
+        with open("/root/.studio-droid-panvk-strikes", "rb") as f:
+            match = re.match(rb"([0-9]) ([0-9]) ", f.read(80))
+        if match:
+            print("panvk_unexplained_ends: normal=%d serial=%d" % (int(match[1]), int(match[2])))
+    except OSError:
+        pass
+    # Revalidate Wine's compact record independently of the local collector.
+    seh_label = "panvk_previous_seh" if result == "recovery" else "panvk_seh"
+    try:
+        with open("/root/.studio-droid-panvk-seh", "rb") as f:
+            seh = f.read(513)
+    except OSError:
+        seh = b""
+    if len(seh) <= 512 and seh.startswith(b"schema=1\n") and seh.endswith(b"\n"):
+        for field in seh.splitlines()[1:]:
+            if re.fullmatch(rb"exception_seen=[01]|(?:exception|module)_count=[0-4]|"
+                            rb"exception_code_[1-4]=[0-9a-f]{8}|module_id_[1-4]="
+                            rb"(?:robloxstudiobeta|libvulkan_panfrost|libvulkan|libarm64ecfex|"
+                            rb"libwow64fex|ntdll|kernelbase|kernel32|winex11|win32u|winevulkan|"
+                            rb"ucrtbase|msvcrt|dxgi|d3d11|wined3d)", field):
+                print("%s: %s" % (seh_label, field.decode("ascii")))
+    # Keep ordered events separate from the probe and the last complete
+    # snapshot. Reject unknown fields and incomplete writes after a kill.
+    init_label = "panvk_previous_init" if result == "recovery" else "panvk_init"
+    init_fields = set("""selected wine_launch wine_exit early_bind wine_native icd_loaded icd_bound bind_error open_begin open
+        version_begin version_errno reserved_errno major minor flags_begin flags_errno
+        tracking_begin tracking_errno exec_va_begin exec_va_pages exec_va_errno
+        properties_begin properties_errno product revision cores coherency jm_begin jm_errno
+        initialized physdev_stage serial first_submit first_completion_fault
+        first_fragment snapshot_errno x11_present_ok x11_present_fail
+        x11_present_fail_result x11_present_fail_stage x11_swapchain_error""".split())
+    try:
+        with open("/root/.studio-droid-panvk-init", "rb") as f:
+            trace = f.read(4096)
+    except OSError:
+        trace = b""
+    found = False
+    for event in trace.split(b"\n")[:-1]:
+        match = re.fullmatch(rb"([a-z0-9_]{1,32})=([0-9]{1,10})", event)
+        if match and match[1].decode("ascii") in init_fields:
+            print("%s: %s=%d" % (init_label, match[1].decode("ascii"), int(match[2])))
+            found = True
+    if not found:
+        print("%s: unavailable" % init_label)
+    # The driver updates this snapshot on milestones, errors and shutdown.
+    # Counts can lag live rendering. Never copy raw device output into an export.
+    fields = """schema stage kbase_major kbase_minor gpu_prod exec_va_pages
+        bo_allocs bo_frees bo_alloc_live_pages bo_alloc_peak_pages same_va_mmaps
+        bo_alloc_exec_ok bo_alloc_fails bo_alloc_errno
+        bo_alloc_fail_va_pages bo_alloc_fail_commit_pages bo_alloc_fail_pan_flags
+        bo_alloc_fail_kbase_flags bo_alloc_fail_retry same_va_mmap_fails same_va_mmap_errno
+        bo_mmap_fails bo_mmap_errno dmabuf_source dmabuf_open_errno umm_imports
+        umm_import_fails umm_import_errno user_buf_imports user_buf_import_fails
+        user_buf_import_errno sticky_ok sticky_fails sticky_errno bo_exports
+        bo_export_fails mem_sync_clean_ok mem_sync_inv_ok mem_sync_fails mem_sync_errno
+        jm_layout jm_submits jm_submit_fails
+        jm_submit_errno jm_completes jm_faults jm_last_fault jm_event_eof
+        jm_first_hw_fault jm_first_hw_fragment jm_first_hw_seqno jm_frag_ok
+        indirect_draws indirect_dispatches draws_total draws_indexed draws_instanced
+        draws_varying_max draws_prim_mask rp_total rp_color_load rp_color_clear rp_layered
+        last_err_op last_err_code
+        presents last_present_ms last_complete_ms snapshot_ms""".split()
+    fields += fault_fields
+    try:
+        with open("/root/.studio-droid-panvk-runtime", "rb") as f:
+            snapshot = f.read(4096)
+    except OSError:
+        snapshot = b""
+    values = {key.decode("ascii"): int(value) for key, value in
+              re.findall(rb"^([a-z0-9_]+)=([0-9]{1,20})$", snapshot, re.M)}
+    label = "panvk_previous_runtime" if result == "recovery" else "panvk_runtime"
+    if values.get("schema") == 1:
+        for key in fields:
+            if key in values:
+                # The export filter drops any line with "code=".
+                print("%s: %s=%d" % (label, key.replace("err_code", "err_num"), values[key]))
+    else:
+        print("%s: unavailable" % label)
+# The last session that was force closed or ended without a record, however many ran since.
+try:
+    with open("/root/.studio-droid-panvk-lost", "rb") as f:
+        lost = dict(re.findall(rb"^([a-z0-9_]+)=([0-9]{1,20})$", f.read(4096), re.M))
+except OSError:
+    lost = {}
+for key in """force_closed jm_submits jm_completes jm_faults jm_last_fault jm_first_hw_fault
+        jm_first_hw_fragment jm_first_hw_seqno jm_frag_ok mem_sync_clean_ok mem_sync_inv_ok
+        draws_total draws_indexed rp_total rp_color_load rp_color_clear rp_layered
+        last_err_op last_err_code bo_alloc_live_pages
+        bo_alloc_peak_pages presents last_present_ms last_complete_ms snapshot_ms""".split() + fault_fields:
+    if lost.get(b"schema") == b"1" and key.encode() in lost:
+        print("panvk_lost_session: %s=%d" % (key.replace("err_code", "err_num"), int(lost[key.encode()])))
+if result in ("selected", "recovery") or result.startswith("failed-"):
+    # Recovery skips the probe. Its file belongs to the interrupted GPU launch.
+    label = "panvk_previous_probe" if result == "recovery" else "panvk_probe"
+    try:
+        with open("/root/.studio-droid-panvk-probe", "rb") as f:
+            events = f.read(2048).splitlines()
+    except OSError:
+        events = []
+    pattern = (rb"(open|version_errno|reserved_errno|major|minor|flags_errno|tracking_errno|"
+               rb"exec_va_pages|exec_va_errno|properties_errno|product|jm_errno|initialized|"
+               rb"physdev_stage|enumerate|count|cores|revision|coherency) (-?[0-9]{1,10})")
+    for event in events:
+        match = re.fullmatch(pattern, event)
+        if match:
+            print("%s: %s=%d" % (label, match[1].decode("ascii"), int(match[2])))
+
+# Keep isolated diagnostic results separate from the Studio launch and its files.
+# Never submit work on an unknown GPU, an opt-out, or after a recorded GPU fault.
+def compatibility_check():
+    if os.environ.get("SD_PANVK_REQUESTED") != "1":
+        return
+    if os.sysconf("SC_PAGE_SIZE") != 4096 or not os.access("/dev/mali0", os.R_OK | os.W_OK):
+        print("panvk_check: unavailable")
+        return
+    # On first export the probe itself enforces the supported device list.
+    mode = "--selftest" if result in ("unknown", "signin-software") else "--identify"
+    if result == "selected" and values.get("schema") != 1:
+        mode = "--selftest"
+    if result in ("selected", "recovery") and values.get("schema") == 1:
+        # A rejected first ioctl never queued work. Test the updated driver
+        # even if the recovery snapshot came from the previous APK.
+        rejected = (values.get("jm_submit_errno") == 22 and not values.get("jm_submits"))
+        safe = not values.get("jm_faults") and not values.get("jm_event_eof")
+        if safe and (rejected or (not values.get("jm_submit_fails") and (
+                result == "selected" or (values.get("bo_alloc_fails") and not values.get("jm_submits"))))):
+            mode = "--selftest"
+    print("panvk_check: " + mode[2:])
+    root = "/opt/studio-droid/scripts/"
+    env = dict(PATH="/usr/bin:/bin", HOME="/root", SD_PANVK_PROBE="1",
+               PAN_KMOD_RESTRICT_TO_BACKENDS="void_kbase", PANVK_DEBUG="wsi_no_afbc,noafbc",
+               MESA_SHADER_CACHE_DISABLE="true", VK_DRIVER_FILES=root+"panfrost_icd.aarch64.json",
+               VK_ICD_FILENAMES=root+"panfrost_icd.aarch64.json")
+    try:
+        proc = subprocess.run(["/bin/sh", "-c",
+            'exec /lib/ld-linux-aarch64.so.1 "$1" "$2" 3>&1 >/dev/null',
+            "check", root+"panvk-probe-aarch64", mode], env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=8)
+        status, data = proc.returncode, proc.stdout
+    except subprocess.TimeoutExpired as exc:
+        status, data = 124, exc.stdout or b""
+    except OSError:
+        status, data = 126, b""
+    for line in data[:8192].splitlines():
+        match = re.fullmatch(rb"(open|major|minor|product|revision|cores|coherency|exec_va_pages|"
+            rb"version_errno|reserved_errno|flags_errno|tracking_errno|exec_va_errno|"
+            rb"properties_errno|jm_errno|physdev_stage|initialized|enumerate|count|"
+            rb"memory_types|memory_flags|buffers|mapped|compiled|submitted|completed|"
+            rb"matching_pixels|vk_result|"
+            rb"gfx_clear_ok|gfx_flat_ok|gfx_flat_xy|gfx_flat_got|gfx_flat_exp|"
+            rb"gfx_vb_ok|gfx_vb_xy|gfx_vb_got|gfx_vb_exp|"
+            rb"gfx_tex_lin_ok|gfx_tex_lin_xy|gfx_tex_lin_got|gfx_tex_lin_exp|"
+            rb"gfx_tex_opt_ok|gfx_tex_opt_xy|gfx_tex_opt_got|gfx_tex_opt_exp|"
+            rb"gfx_load_bg_ok|gfx_load_fg_ok|gfx_load_xy|gfx_load_got|gfx_load_exp|"
+            rb"gfx_ubo_depth_ok|gfx_ubo_xy|gfx_ubo_got|gfx_ubo_exp|"
+            rb"gfx_vk_stage|gfx_vk_result) (-?[0-9]{1,10})", line)
+        if match:
+            print("panvk_check: %s=%d" % (match[1].decode("ascii"), int(match[2])))
+    print("panvk_check: exit=%d" % status)
+
+# Record the exact bundled driver/probe fingerprint and configured PANVK_DEBUG tokens.
+import hashlib
+for _name, _path in (("panvk_driver_sha256", "/opt/studio-droid/scripts/libvulkan_panfrost.so"),
+                     ("panvk_probe_sha256", "/opt/studio-droid/scripts/panvk-probe-aarch64")):
+    try:
+        with open(_path, "rb") as _f:
+            _h = hashlib.sha256()
+            while True:
+                _chunk = _f.read(65536)
+                if not _chunk:
+                    break
+                _h.update(_chunk)
+            print("%s: %s" % (_name, _h.hexdigest()[:16]))
+    except OSError:
+        pass
+_dbg = os.environ.get("PANVK_DEBUG", "")
+if not _dbg:
+    try:
+        with open("/opt/studio-droid/scripts/env.sh", "r", encoding="utf-8", errors="ignore") as _f:
+            _m = re.search(r"PANVK_DEBUG=([a-z0-9_,]+)", _f.read())
+            if _m:
+                _dbg = _m.group(1)
+    except OSError:
+        pass
+if re.fullmatch(r"[a-z0-9_,]{1,64}", _dbg):
+    print("panvk_debug_flags: %s" % _dbg)
+
+compatibility_check()
+if result == "selected":
+    expected = "panvk"
+    expected_icd = "/opt/studio-droid/scripts/panfrost_icd.aarch64.json"
 print("expected_backend: %s" % expected)
 
-configured_icd = os.environ.get("VK_ICD_FILENAMES", "") or expected_icd
+configured_icd = expected_icd if expected == "panvk" else os.environ.get("VK_ICD_FILENAMES", "") or expected_icd
 if configured_icd and os.path.isfile(configured_icd):
     try:
         j = json.load(open(configured_icd, "r", encoding="utf-8"))
@@ -325,7 +569,9 @@ else:
 
 # 5. Library loadability check (libvulkan, lavapipe/turnip, lvpsync, FEX).
 libs_to_check = [("libvulkan", "libvulkan.so.1")]
-if expected == "turnip":
+if expected == "panvk":
+    libs_to_check.append(("panvk_icd", "/opt/studio-droid/scripts/libvulkan_panfrost.so"))
+elif expected == "turnip":
     libs_to_check.append(("turnip_icd", "/opt/turnip/lib/libvulkan_freedreno.so"))
 else:
     libs_to_check.append(("lavapipe_icd", "/usr/lib/libvulkan_lvp.so"))
@@ -450,6 +696,7 @@ run_in_rootfs() {
     if [ "$PERF_ONLY" = 1 ]; then
         local gpu_label="lavapipe"
         [ -e /dev/kgsl-3d0 ] && gpu_label="turnip"
+        grep -qx selected /root/.studio-droid-panvk-last 2>/dev/null && gpu_label="panvk"
         emit_perf() {
             echo "Void Studio Performance Snapshot (rootfs)"
             echo "Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || date 2>/dev/null || echo unknown)"
@@ -516,7 +763,7 @@ run_in_rootfs() {
 
         section "VOID STUDIO ENVIRONMENT"
         for v in SD_ARCH SD_ENGINE SD_LOW_MEMORY SD_DPI SD_DISPLAY_W SD_DISPLAY_H SD_DENSITY SD_TABLET \
-                 SD_KERNEL SD_OFFLINE SD_EDIT_QUALITY SD_LVP_LAYER SD_LVP_SYNC SD_LVP_SPOOF_GPU \
+                 SD_KERNEL SD_OFFLINE SD_RES_SCALE SD_EDIT_QUALITY SD_LVP_LAYER SD_LVP_SYNC SD_LVP_SPOOF_GPU \
                  SD_OPT_DXVK_SLABS SD_OPT_SMALL_SHADER_CACHE SD_TEARFREE \
                  LP_NUM_THREADS GALLIVM_PERF LP_PERF \
                  MESA_DISK_CACHE_SINGLE_FILE MESA_SHADER_CACHE_MAX_SIZE MESA_VK_WSI_PRESENT_MODE MESA_VK_WSI_DEBUG \
@@ -584,6 +831,14 @@ run_in_rootfs() {
             echo "(no /tmp/studio-droid-lvpsync.log)"
         fi
 
+        section "ANDROID PROCESS EXITS (Unix milliseconds)"
+        # Written by the app: numbers and fixed words only.
+        grep -E '^(app_started|exit) [0-9]{13}( reason=[A-Z_]{1,32} status=-?[0-9]{1,6} importance=[0-9]{1,4} pss_mb=[0-9]{1,6} rss_mb=[0-9]{1,6})?$' \
+            /tmp/studio-droid-app-exits 2>/dev/null | head -n 9 || true
+
+        section "AI ASSISTANT PROBLEMS (Unix milliseconds)"
+        tail -c 6000 /root/.cache/void-studio/assistants.log 2>/dev/null || true
+
         section "PLAY / STOP TIMELINE (Unix milliseconds)"
         # Keep the most recent events from each side even when the helper log is noisy.
         {
@@ -599,6 +854,9 @@ run_in_rootfs() {
             done
         } 2>/dev/null | sort -sn | tail -n 180
         section "LATEST VIEWPORT (last published, may be stale)"
+        awk 'NR == 1 && $1 == "mobile" && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+            print "mobile_target: " $2 "x" $3
+        }' /tmp/studio-droid-mode
         grep -E '^(screen|crop|behind|ui|play|testing|loading|script|reopening) ([0-9 -]+( dialog)?|off|dialog)$' /tmp/studio-droid-crop || true
 
         section "WINDOW HELPER LOG (fill.py)"
@@ -609,17 +867,324 @@ run_in_rootfs() {
         fi
 
         section "STUDIO GRAPHICS / HANG / TOUCH LOG EXCERPT"
-        newest=$(ls -t "$prefix"/drive_c/users/user/AppData/Local/Roblox/logs/*_Studio_*_last.log 2>/dev/null | head -n 1)
-        if [ -n "$newest" ] && [ -f "$newest" ]; then
-            echo "log file: $(basename "$newest") ($(wc -c < "$newest" 2>/dev/null || echo '?') bytes)"
-            grep -iE 'FLog::Graphics|Vulkan|D3D|llvmpipe|Mesa|swapchain|Hang|Crash|StudioDroidTouch|Minimum|compatible' "$newest" 2>/dev/null | tail -n 60
-            section "PLAY TEST / SCRIPT ERRORS"
-            grep -iE 'StudioTestService|PlaySolo|PlayMode|simulationReset|is not a valid member|Stack (Begin|End)|Script .*Line [0-9]+|Assistant plugin version changed|\[StudioDroid\] play' "$newest" | tail -n 60
-            section "STUDIO LOG TAIL (LAST 40 LINES)"
-            tail -n 40 "$newest" 2>/dev/null
-        else
-            echo "(no Studio log found)"
-        fi
+        python3 -I - "$prefix" <<'PY'
+import os
+import re
+import stat
+import sys
+
+logs_dir = os.path.join(sys.argv[1], "drive_c/users/user/AppData/Local/Roblox/logs")
+last_path = "/root/.studio-droid-panvk-last"
+session_path = "/root/.studio-droid-panvk-session"
+start_path = "/root/.studio-droid-panvk-start"
+MAX_SCAN = 262144
+MAX_COUNTER = 999999
+
+def regular_stat(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return st
+
+def read_small(path, limit):
+    st = regular_stat(path)
+    if st is None:
+        return None, None
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None, None
+            return f.read(limit), st
+    except OSError:
+        return None, None
+
+def read_tail(path, limit):
+    st = regular_stat(path)
+    if st is None:
+        return None, None
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            fst = os.fstat(f.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                return None, None
+            size = fst.st_size
+            start = max(0, size - limit)
+            if start:
+                f.seek(start)
+            return f.read(limit), size
+    except OSError:
+        return None, None
+
+def list_studio_logs():
+    logs = []
+    try:
+        with os.scandir(logs_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not (name.endswith("_last.log") and "_Studio_" in name):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                logs.append((entry.path, st.st_mtime_ns))
+    except OSError:
+        return []
+    return logs
+
+last_data, last_st = read_small(last_path, 32)
+result = last_data.decode("ascii", "ignore").strip() if last_data is not None else "unknown"
+if result not in ("selected", "disabled", "unsupported", "recovery", "signin-software") and not (
+        result.startswith("failed-") and result[7:].isascii() and result[7:].isdigit() and len(result) <= 10):
+    result = "unknown"
+
+source = "unavailable"
+reason = "no-log"
+selected = None
+logs = list_studio_logs()
+
+if result == "recovery":
+    # A recovery launch hides the failed hardware Studio's log behind the
+    # newer software-session log. Select only one log inside the bounded
+    # interval between hardware launch and recovery start; otherwise fail
+    # closed and emit no fields from either session.
+    reason = "missing-anchor"
+    session_data, session_st = read_small(session_path, 64)
+    session = session_data.strip() if session_data is not None else None
+    session_valid = bool(session and re.fullmatch(
+        rb"preparing|running|clean|requested-stop|normal-shutdown|exit-[0-9]{1,3}", session))
+    is_exit = bool(session and (
+        session in (b"clean", b"normal-shutdown", b"requested-stop") or
+        re.fullmatch(rb"exit-[0-9]{1,3}", session)))
+    is_running = session == b"running"
+    if last_st is None:
+        reason = "missing-anchor"
+    elif session_st is None or not session_valid:
+        reason = "invalid-anchor"
+    elif session_st.st_mtime_ns > last_st.st_mtime_ns:
+        reason = "stale"
+    elif session == b"preparing":
+        reason = "no-launch"
+    else:
+        recovery_ns = last_st.st_mtime_ns
+        session_ns = session_st.st_mtime_ns
+        start_st = regular_stat(start_path)
+        lower = None
+        if start_st is not None:
+            start_ns = start_st.st_mtime_ns
+            if start_ns > recovery_ns or (is_exit and start_ns > session_ns):
+                reason = "stale"
+            else:
+                lower = max(start_ns, session_ns) if is_running else start_ns
+        elif os.path.lexists(start_path):
+            reason = "invalid-anchor"
+        elif is_running:
+            # No durable start marker: a running session file was written
+            # just before Wine, so its mtime is the launch floor.
+            lower = session_ns
+        else:
+            # With an exit record the session mtime is the exit, not launch.
+            # Without a launch marker there is no safe lower bound.
+            reason = "missing-anchor"
+
+        if lower is not None:
+            candidates = []
+            for path, mtime_ns in logs:
+                if mtime_ns < lower or mtime_ns >= recovery_ns:
+                    continue
+                if is_exit and mtime_ns > session_ns:
+                    continue
+                candidates.append((path, mtime_ns))
+            if len(candidates) == 1:
+                selected = candidates[0][0]
+                source = "previous-hardware"
+                reason = "selected"
+            elif len(candidates) > 1:
+                reason = "ambiguous"
+            elif logs:
+                reason = "stale"
+            else:
+                reason = "no-log"
+else:
+    if logs:
+        selected = max(logs, key=lambda item: (item[1], item[0]))[0]
+        source = "current"
+        reason = "selected"
+
+if source == "unavailable":
+    print("studio_log_source: unavailable")
+    print("studio_log_reason: %s" % reason)
+    raise SystemExit(0)
+
+data, file_size = read_tail(selected, MAX_SCAN)
+if data is None:
+    print("studio_log_source: unavailable")
+    print("studio_log_reason: unreadable")
+    raise SystemExit(0)
+
+lines = data.splitlines()
+print("studio_log_source: %s" % source)
+print("studio_log_reason: selected")
+print("studio_log_bytes: %d" % min(file_size, 999999999))
+print("studio_log_scan_bytes: %d" % len(data))
+
+def bounded_count(pattern, flags=0):
+    rx = re.compile(pattern, flags)
+    return min(sum(1 for line in lines if rx.search(line)), MAX_COUNTER)
+
+hang_detected = bounded_count(rb"\[FLog::StudioHangMonitor\]\s+Hang Detected")
+hang_progress = bounded_count(rb"\[FLog::StudioHangMonitor\]\s+Hang In Progress")
+hang_cleared = bounded_count(rb"\[FLog::StudioHangMonitor\]\s+Hang (?:Ended|Resolved|Recovered|Cleared)")
+normal_exit = bounded_count(rb"About to normally exit the main event loop\.")
+warning_lines = bounded_count(rb"(?i)\bWarning\b")
+error_term = re.compile(
+    rb"(?i)\b(?:error|failed|failure|invalid|unsupported|device[_ ]lost|"
+    rb"out of (?:host |device )?memory|crash(?:ed)?|fatal)\b")
+graphics_terms = (b"flog::graphics", b"creategraphicsengine", b"vulkan", b"swapchain", b"direct3d")
+graphics_errors = min(sum(1 for line in lines
+                          if any(term in line.lower() for term in graphics_terms) and error_term.search(line)),
+                      MAX_COUNTER)
+vulkan_errors = min(sum(1 for line in lines
+                        if b"vulkan" in line.lower() and error_term.search(line)), MAX_COUNTER)
+swapchain_errors = min(sum(1 for line in lines
+                           if b"swapchain" in line.lower() and error_term.search(line)), MAX_COUNTER)
+crash_markers = bounded_count(
+    rb"Unhandled exception|Access violation|STATUS_ACCESS_VIOLATION|"
+    rb"Fatal error|Crash detected", re.IGNORECASE)
+minimum_requirements = bounded_count(
+    rb"(?i)minimum requirements|does not meet the minimum|incompatible gpu|unsupported gpu")
+script_errors = bounded_count(rb"(?i)is not a valid member|Stack Begin|Script Error")
+touch_lines = bounded_count(rb"StudioDroidTouch")
+
+graphics_mode = None
+render_target = None
+target_resizes = 0
+for line in lines:
+    line = line.rstrip(b"\r")
+    match = re.fullmatch(
+        rb".*\[FLog::CreateGraphicsEngine\] Using graphics mode [0-9]+-(Vulkan|Direct3D11|OpenGL)\s*",
+        line)
+    if match:
+        graphics_mode = match.group(1).decode("ascii")
+        render_target = None
+    match = re.fullmatch(
+        rb".*\[FLog::Graphics\] SceneManager: resizing main targets to ([0-9]{1,5})x([0-9]{1,5})\s*",
+        line)
+    if match:
+        width = int(match.group(1))
+        height = int(match.group(2))
+        if 0 < width <= 65535 and 0 < height <= 65535:
+            render_target = "%dx%d" % (width, height)
+            target_resizes = min(target_resizes + 1, MAX_COUNTER)
+
+# Only parsed counters and known enum values leave the device; raw Studio log
+# text (including FLog payloads that can contain private data) is never printed.
+# Add future SEH/WSI fields here as bounded numeric or fixed-enum allowlists.
+print("studio_hangs: detected=%d in_progress=%d" % (hang_detected, hang_progress))
+print("studio_hang_cleared: %d" % hang_cleared)
+print("studio_normal_exit: %s" % ("yes" if normal_exit else "no"))
+if graphics_mode is not None:
+    print("studio_graphics: %s" % graphics_mode)
+if render_target is not None:
+    print("studio_render_target: %s" % render_target)
+print("studio_target_resizes: %d" % target_resizes)
+print("studio_graphics_errors: %d" % graphics_errors)
+print("studio_vulkan_errors: %d" % vulkan_errors)
+print("studio_swapchain_errors: %d" % swapchain_errors)
+# Which error, without the log's own words: Vulkan's names, or its codes.
+VK_RESULTS = {
+    -1: "OUT_OF_HOST_MEMORY", -2: "OUT_OF_DEVICE_MEMORY", -3: "INITIALIZATION_FAILED",
+    -4: "DEVICE_LOST", -5: "MEMORY_MAP_FAILED", -7: "EXTENSION_NOT_PRESENT",
+    -8: "FEATURE_NOT_PRESENT", -11: "FORMAT_NOT_SUPPORTED", -13: "UNKNOWN",
+    -1000000000: "SURFACE_LOST_KHR", -1000000001: "NATIVE_WINDOW_IN_USE_KHR",
+    -1000001004: "OUT_OF_DATE_KHR", 1000001003: "SUBOPTIMAL_KHR", 2: "TIMEOUT", 1: "NOT_READY"}
+names = {("VK_" if code > 0 else "VK_ERROR_") + name: name for code, name in VK_RESULTS.items()}
+kinds = {}
+for line in lines:
+    if b"swapchain" not in line.lower() or not error_term.search(line):
+        continue
+    found = [names[word] for word in re.findall(r"VK_[A-Z_]+", line.decode("ascii", "ignore")) if word in names]
+    found = found or [VK_RESULTS[int(code)] for code in re.findall(rb"(?<![\w.-])-?[0-9]{1,10}(?![\w.])", line)
+                      if int(code) in VK_RESULTS and (int(code) < 0 or int(code) > 1000)]
+    kind = found[0] if found else "unrecognized"
+    kinds[kind] = min(kinds.get(kind, 0) + 1, MAX_COUNTER)
+for kind in sorted(kinds):
+    print("studio_swapchain_error: %s=%d" % (kind, kinds[kind]))
+print("studio_crash_markers: %d" % crash_markers)
+print("studio_minimum_requirements: %d" % minimum_requirements)
+print("studio_script_errors: %d" % script_errors)
+print("studio_touch_log_lines: %d" % touch_lines)
+print("studio_warning_lines: %d" % warning_lines)
+PY
+        echo ""
+        echo "=== INPUT & CAMERA DIAGNOSTICS ==="
+        python3 - <<'PY' 2>/dev/null || true
+import json, os, stat, time
+
+def read_json_regular(path, limit=65536):
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > limit:
+            return None, None
+        with open(path, "rb") as f:
+            data = json.loads(f.read(limit).decode("utf-8"))
+        return (data if isinstance(data, dict) else None), st.st_mtime
+    except Exception:
+        return None, None
+
+inp, inp_mtime = read_json_regular("/tmp/studio-droid-input")
+if inp is not None:
+    mode = inp.get("mode") if inp.get("mode") in ("edit", "play") else "unknown"
+    view = inp.get("view") if inp.get("view") in ("Client", "Server") else "unknown"
+    blocks = len(inp["blocks"]) if isinstance(inp.get("blocks"), list) else 0
+    grips = len(inp["grips"]) if isinstance(inp.get("grips"), list) else 0
+    age = max(0, min(999999, int(time.time() - inp_mtime))) if inp_mtime else 0
+    print("input_profile: mode=%s view=%s ready=%d camera=%d menu=%d terrain=%d blocks=%d grips=%d age_s=%d" % (
+        mode, view,
+        1 if inp.get("ready") is True else 0,
+        1 if inp.get("camera") is True else 0,
+        1 if inp.get("menu") is True else 0,
+        1 if inp.get("terrain") is True else 0,
+        min(blocks, 9999), min(grips, 9999), age))
+
+diag, diag_mtime = read_json_regular("/tmp/studio-droid-control-diag.json")
+if diag is not None:
+    BRIDGE_KEYS = (
+        "submit_ok", "submit_409", "look_in", "move_in", "editor_out",
+        "editor_look_out", "expiries", "redraws", "ws_open", "ws_close",
+        "ws_send_fail", "layout_pub")
+    PLUGIN_KEYS = (
+        "dev_switches", "dev_restores", "cam_jumps", "cam_sky_jumps",
+        "cam_swaps", "cam_last_jump_pitch", "cam_last_jump_cfg",
+        "look_applied", "stick_applied", "ws_msgs", "http_polls",
+        "redraws", "hb_ticks")
+    b = diag.get("bridge") if isinstance(diag.get("bridge"), dict) else {}
+    p = diag.get("plugin") if isinstance(diag.get("plugin"), dict) else {}
+    b_parts = ["%s=%d" % (k, max(-1000, min(999999999, int(b[k]))))
+               for k in BRIDGE_KEYS if isinstance(b.get(k), int) and not isinstance(b.get(k), bool)]
+    p_parts = ["%s=%d" % (k, max(-1000, min(999999999, int(p[k]))))
+               for k in PLUGIN_KEYS if isinstance(p.get(k), int) and not isinstance(p.get(k), bool)]
+    age = max(0, min(999999, int(time.time() - diag_mtime))) if diag_mtime else 0
+    if b_parts:
+        print("input_bridge: %s age_s=%d" % (" ".join(b_parts), age))
+    if p_parts:
+        print("input_plugin: %s" % " ".join(p_parts))
+PY
     } 2>/dev/null | save_report || fail
 
     export_dir=/tmp/void-studio-export

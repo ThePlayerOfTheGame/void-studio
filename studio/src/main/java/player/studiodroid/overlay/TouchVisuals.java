@@ -93,6 +93,7 @@ public final class TouchVisuals extends View {
     private final float[] middleX = new float[NUM_MIDDLE_IMAGES], middleY = new float[NUM_MIDDLE_IMAGES],
             middleSize = new float[NUM_MIDDLE_IMAGES];
     private boolean classicActive;
+    private boolean lastJumpDown;
     private final Runnable idleFadeTask = this::onIdleFadeTimeout;
 
     private void onIdleFadeTimeout() {
@@ -153,8 +154,8 @@ public final class TouchVisuals extends View {
                 if (sheet != null) break;
             }
         }
-        // longShowBackground(): shown once when the thumbstick is created in a loaded game.
-        fadeFrame(2.5f, 0.05f);
+        // (Not DynamicThumbstick's longShowBackground(), its dark area shown for 5 s as it is created: over the editor's
+        // view, just as the loading cover lifted, it was a grey box that meant nothing. The first touch still shows it.)
     }
 
     private void sprite(Canvas c, int[] r, float cx, float cy, float diameter, int alpha) {
@@ -276,6 +277,16 @@ public final class TouchVisuals extends View {
         return false;
     }
 
+    /** Invalidates only when thumbstick or jump-button visuals could actually change. */
+    public void invalidateIfChanged() {
+        if (controls.stickTouch() != null || isTouchActive || classicActive
+                || controls.stickTouches() != lastTouch
+                || controls.jumpDown() != lastJumpDown
+                || animating()) {
+            invalidate();
+        }
+    }
+
     /** The unit startSize and endSize were last sized for. */
     private float sizedUnit = -1;
 
@@ -389,10 +400,12 @@ public final class TouchVisuals extends View {
                 sprite(c, KNOB, end[0], end[1], knobSize, touch != null ? 255 : idle);
                 if (idleFade.running) postInvalidateOnAnimation();
             }
+            boolean jumpDown = controls.jumpDown();
+            lastJumpDown = jumpDown;
             if (jump != null && jump.w > 0) {
                 float size = length(jump.x, jump.y, jump.w);
                 mapper.toView(jump.x + jump.w / 2, jump.y + jump.h / 2, start);
-                sprite(c, controls.jumpDown() ? JUMP_DOWN : JUMP, start[0], start[1], size, 255);
+                sprite(c, jumpDown ? JUMP_DOWN : JUMP, start[0], start[1], size, 255);
             }
         } finally {
             if (save != 0) c.restoreToCount(save);

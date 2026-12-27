@@ -96,6 +96,35 @@ Unpacks the Void Linux image during setup.
 - **Asks of distributors:** Nothing.
 - **How Void Studio does that:** Credited here anyway.
 
+### [Termux terminal-view and terminal-emulator 0.118.3](https://github.com/termux/termux-app)
+
+The terminal the AI assistants run on.
+
+- **License:** Apache-2.0
+- **Reaches users:** compiled into the app
+- **License text:** [`apache-2.0.txt`](third_party/licenses/apache-2.0.txt)
+- **Asks of distributors:** Include the Apache License and any NOTICE text with copies; state changes made to their files (none are made).
+- **How Void Studio does that:** The Apache License ships inside the app. Used unmodified, from JitPack.
+
+### [Markwon 4.6.2](https://github.com/noties/Markwon)
+
+Formatting in the AI assistants' chat (with commonmark-java, BSD-2-Clause, which reads the Markdown).
+
+- **License:** Apache-2.0
+- **Reaches users:** compiled into the app
+- **License text:** [`apache-2.0.txt`](third_party/licenses/apache-2.0.txt), [`commonmark-java.txt`](third_party/licenses/commonmark-java.txt)
+- **Asks of distributors:** Include the Apache License and any NOTICE text with copies, and commonmark-java's copyright notice.
+- **How Void Studio does that:** Both licenses ship inside the app. Used unmodified, from Maven Central.
+
+### [Simple Icons](https://simpleicons.org)
+
+The Claude, OpenAI and OpenCode logos on the AI Assistants screen. The logos are their owners' trademarks, as are GitHub Copilot's and Kimi's, from the Agent Client Protocol registry, and Pi's and Oh My Pi's, taken from those projects. They only say which assistant is meant: none of their owners is behind this app or endorses it.
+
+- **License:** CC0-1.0
+- **Reaches users:** compiled into the app
+- **Asks of distributors:** Nothing.
+- **How Void Studio does that:** Credited here anyway.
+
 ### [AndroidX (AppCompat, Preference, Lifecycle) and the Kotlin standard library](https://developer.android.com/jetpack/androidx)
 
 Android support libraries used by Termux:X11 and the app.
@@ -157,6 +186,16 @@ ARM64EC and WOW64 x86 translation for Wine on ARMv8.1+ phones (libarm64ecfex, li
 - **License text:** [`fex.txt`](third_party/licenses/fex.txt)
 - **Asks of distributors:** Keep FEX's notice and those of the libraries built into it (vixl, SoftFloat, xxHash, Zydis, fmt, range-v3, cephes, tiny-json, unordered_dense, rpmalloc).
 - **How Void Studio does that:** Built with FEX's own Wine recipe (docs/BUILDING.md); all of those notices are in one file shipped inside the app.
+
+### [Mesa 26.3.2 (PanVK Vulkan driver)](https://mesa3d.org)
+
+Experimental hardware rendering on Mali-G52, Mali-G57, Mali-G68 and Mali-G76.
+
+- **License:** MIT
+- **Reaches users:** shipped in the app as a prebuilt file
+- **License text:** [`mesa.txt`](third_party/licenses/mesa.txt)
+- **Asks of distributors:** Keep the copyright and permission notice.
+- **How Void Studio does that:** Built from Mesa with Void Studio's Mali changes in tools/mali. The app includes the Mesa notice.
 
 ### [Mesa 26.2.5 (Turnip Vulkan driver)](https://mesa3d.org)
 

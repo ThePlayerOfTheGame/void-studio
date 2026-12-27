@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Our own drawing: the maker of Qwen does not let others use its logo. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8.700 5.500l1.500 1.500l-5 5l5 5l-1.500 1.500l-6.500 -6.500z M15.300 5.500l-1.500 1.500l5 5l-5 5l1.500 1.500l6.500 -6.500z M12 9.800a2.200 2.200 0 1 0 0 4.400a2.200 2.200 0 0 0 0 -4.400z" />
+</vector>

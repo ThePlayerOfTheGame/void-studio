@@ -337,8 +337,10 @@ _G.VoidStudioAddons = {
 if not RunService:IsEdit() then
 	-- CoreGui can carry the edit layout into a test. Its transparent camera surface
 	-- must not consume the game's touch controls, even though this plugin returns early.
-	local editorGui = CoreGui:FindFirstChild(NAME)
-	if editorGui then editorGui:Destroy() end
+	for _, name in { NAME, NAME .. "Camera" } do   -- (the second has the assistants' avatars in it)
+		local editorGui = CoreGui:FindFirstChild(name)
+		if editorGui then editorGui:Destroy() end
+	end
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	if RunService:IsServer() then
 		-- Persistent loopback WebSocket for Play Server signals ("play", "keyboardshow", "keyboardhide"):
@@ -395,6 +397,9 @@ if not RunService:IsEdit() then
 				end
 			end
 		end
+		-- At once: a test an assistant (or Studio itself) started has had no "playstarting" from the editor's plugin,
+		-- and the app stayed on the edit screen until the character was there.
+		serverSignal("playopened")
 		local stop = Instance.new("RemoteEvent")
 		stop.Name, stop.Archivable = "StudioDroidStop", false
 		stop.OnServerEvent:Connect(function()
@@ -432,7 +437,7 @@ if not RunService:IsEdit() then
 			while os.clock() < deadline do
 				local ready = false
 				for _, p in Players:GetPlayers() do
-					if p.Character then ready = true; break end
+					if p.Character or not Players.CharacterAutoLoads then ready = true; break end
 				end
 				if ready then break end
 				task.wait(0.25)
@@ -866,7 +871,7 @@ do
 		while sent ~= want do
 			local state = want
 			pcall(function()
-				game:GetService("HttpService"):GetAsync("http://127.0.0.1:8791/key/ctrl/" .. (state and "down" or "up"), true)
+				_G.__sdHelper("/key/ctrl/" .. (state and "down" or "up"))
 			end)
 			sent = state
 		end
@@ -1270,6 +1275,7 @@ function enableEditorTouch()
 	end
 	editorDeviceArea = area
 	configuringEditorTouch = true
+	if sdDiag then sdDiag.dev_switches = sdDiag.dev_switches + 1 end
 	task.spawn(function()
 		-- Switching devices in Edit resets Studio's camera: keep the view where the user left it.
 		local cam = not forPlay and workspace.CurrentCamera or nil
@@ -1304,6 +1310,7 @@ function enableEditorTouch()
 			if not old then sim:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow) end
 		end)
 		if cam and view and focus then
+			if sdDiag then sdDiag.dev_restores = sdDiag.dev_restores + 1 end
 			for _ = 1, 3 do -- the reset can land a frame or two after the switch
 				task.wait()
 				local c = workspace.CurrentCamera
@@ -1331,6 +1338,7 @@ function play(area)
 	drawPlay()
 	-- The test runs the game full-screen: the editor's camera controls must not sit on top of it.
 	if hideCameraControls then hideCameraControls() end
+	if sdAvatars then sdAvatars("") end   -- gone before the test copies anything
 	local sim = game:GetService("StudioDeviceSimulatorService")
 	local returnArea = appMobile and appArea or nil
 	-- The game area the app shows (its mode report): the phone's picture the game fills, so its aspect is the phone's.
@@ -1757,7 +1765,7 @@ function themeRow()
 		THEME_CHOICE, THEME_TAPPED = choice, os.clock()
 		mark()
 		task.spawn(function()
-			pcall(function() game:GetService("HttpService"):GetAsync("http://127.0.0.1:8791/theme/" .. choice, true) end)
+			pcall(function() _G.__sdHelper("/theme/" .. choice) end)
 		end)
 	end
 	mark()
@@ -1778,7 +1786,7 @@ function fileMenuItems()
 	fileSeparator("Import and export")
 	-- Importing and exporting work on local files too, not only on places saved to Roblox.
 	fileItem("Import", "import")
-	fileItem("Import Roblox Model", "importmodel")
+	fileItem("Import Model or Script", "importmodel")
 	-- Studio's own commands through its menu (fill.py STUDIO_EXPORTS / STUDIO_MENU): an export is written
 	-- to the runtime's /tmp and then saved where the user picks on the phone.
 	for _, item in { "Export as .obj", "Export as glTF" } do
@@ -1844,8 +1852,7 @@ fileMenuItems()
 if not PLAY_DM then task.spawn(function()
 	local body = game:GetService("HttpService"):JSONEncode(FILE_LIST)
 	for _ = 1, 30 do   -- (the helper may still be starting)
-		if pcall(function() game:GetService("HttpService"):PostAsync("http://127.0.0.1:8791/filemenu", body,
-			Enum.HttpContentType.ApplicationJson, false) end) then break end
+		if pcall(function() _G.__sdHelper("/filemenu", body) end) then break end
 		task.wait(1)
 	end
 end) end
@@ -3228,6 +3235,12 @@ on(UIS.InputEnded, function(input)
 	if cameraDrag and (input == cameraDrag.input or
 		(not cameraDrag.input and input.UserInputType == Enum.UserInputType.MouseButton1)) then cameraDrag = nil end
 end)
+on(cameraSurface:GetPropertyChangedSignal("Visible"), function()
+	if not cameraSurface.Visible then cameraDrag = nil end
+end)
+on(UIS.WindowFocusReleased, function()
+	cameraDrag = nil
+end)
 
 -- The editor's camera stick: forward/back follows the camera's look direction, left/right strafes. The app
 -- draws it (TouchVisuals) and routes the touches by this rectangle, so the pad itself shows nothing.
@@ -3862,6 +3875,33 @@ if not PLAY_DM then task.spawn(function()
 		if not expired then task.cancel(timer) end
 	end
 	_G.__sdStream = stream
+	-- Studio refuses HttpService requests to this device's own address ("private/reserved IP addresses"), so the
+	-- small ones go over the stream too: sent as "http <id> <path>\n<body>", answered as { t = "http" }.
+	local calls, callId = {}, 0
+	_G.__sdHelper = function(path, body)
+		local deadline = os.clock() + 5
+		while not stream.open and wsSupported and os.clock() < deadline do task.wait(0.1) end
+		if stream.open then
+			callId += 1
+			local id, thread, done = callId, coroutine.running(), false
+			calls[id] = function(status, text)
+				if done then return end
+				done, calls[id] = true, nil
+				task.spawn(thread, status, text)
+			end
+			if stream.send("http " .. id .. " " .. path .. "\n" .. (body or "")) then
+				task.delay(5, function() if calls[id] then calls[id](0, "no answer") end end)
+				local status, text = coroutine.yield()
+				if status < 200 or status > 299 then error("helper: " .. tostring(status), 0) end
+				return text
+			end
+			done, calls[id] = true, nil
+		end
+		if body then
+			return http:PostAsync("http://127.0.0.1:8791" .. path, body, Enum.HttpContentType.TextPlain, false)
+		end
+		return http:GetAsync("http://127.0.0.1:8791" .. path, true)
+	end
 	local function wsClose()
 		wsOpen = false
 		stream.open = false
@@ -3881,14 +3921,31 @@ if not PLAY_DM then task.spawn(function()
 			stream.modeText = tostring(data.text or "")
 			stream.modeDirty = true
 			return
+		elseif data.t == "http" then
+			local answer = calls[data.id]
+			if answer then answer(tonumber(data.status) or 0, tostring(data.body or "")) end
+			return
 		elseif data.t == "plugin" then
 			-- More than one tap can arrive before the consumer resumes.
 			table.insert(stream.pluginQueue, tostring(data.body or ""))
+			return
+		elseif data.t == "avatars" then
+			if sdAvatars then sdAvatars(tostring(data.text or "")) end
+			return
+		elseif data.t == "view" then
+			task.spawn(function()
+				local done, text = pcall(sdUserView)
+				if ws then pcall(function() ws:Send("view " .. tostring(data.id) .. " " .. (done and text or "")) end) end
+			end)
 			return
 		end
 		if type(data.move) == "table" then
 			camMove = data.move
 			camPending = true
+		end
+		-- Sent while Studio stood still (controlbridge.py STALE_INPUT): played back now, the camera would turn by itself.
+		if tonumber(data.at) and DateTime.now().UnixTimestampMillis - data.at > 1000 then
+			data.look, data.zoom = nil, nil
 		end
 		local look = data.look
 		if type(look) == "table" then
@@ -3908,7 +3965,10 @@ if not PLAY_DM then task.spawn(function()
 			camRedraw = true
 			camPending = true
 		end
-		if camPending then inputReady:Fire() end
+		if camPending then
+			if sdDiag then sdDiag.ws_msgs = sdDiag.ws_msgs + 1 end
+			inputReady:Fire()
+		end
 	end
 	local function takeEditor()
 		if not camPending then return nil end
@@ -3917,6 +3977,57 @@ if not PLAY_DM then task.spawn(function()
 		camPending, camDx, camDy, camZoom, camRedraw = false, 0, 0, 0, false
 		return result
 	end
+	local sent, layout, scannedAt, posting, stale = nil, nil, 0, false, false
+	sdDiag = sdDiag or {
+		dev_switches = 0, dev_restores = 0, cam_jumps = 0, cam_sky_jumps = 0,
+		cam_swaps = 0, cam_last_jump_pitch = 0, cam_last_jump_cfg = 0,
+		look_applied = 0, stick_applied = 0, ws_msgs = 0, http_polls = 0,
+		redraws = 0, hb_ticks = 0,
+	}
+	local diagSent, diagAt, diagPosting = nil, 0, false
+	local lastCam, lastLook = nil, nil
+	on(RunService.Heartbeat, function()
+		sdDiag.hb_ticks = sdDiag.hb_ticks + 1
+		local c = workspace.CurrentCamera
+		if c ~= lastCam then
+			if lastCam ~= nil then sdDiag.cam_swaps = sdDiag.cam_swaps + 1 end
+			lastCam = c
+			lastLook = c and c.CFrame.LookVector or nil
+		elseif c then
+			local curLook = c.CFrame.LookVector
+			if lastLook and lastLook:Dot(curLook) < 0.866 then
+				sdDiag.cam_jumps = sdDiag.cam_jumps + 1
+				local pitchDeg = math.round(math.deg(math.asin(math.clamp(curLook.Y, -1, 1))))
+				if pitchDeg >= 30 then sdDiag.cam_sky_jumps = sdDiag.cam_sky_jumps + 1 end
+				sdDiag.cam_last_jump_pitch = pitchDeg
+				sdDiag.cam_last_jump_cfg = configuringEditorTouch and 1 or 0
+			end
+			lastLook = curLook
+		end
+		local now = os.clock()
+		if now - diagAt >= 2.0 and not diagPosting then
+			diagAt = now
+			local key = table.concat({
+				sdDiag.dev_switches, sdDiag.dev_restores, sdDiag.cam_jumps, sdDiag.cam_sky_jumps,
+				sdDiag.cam_swaps, sdDiag.cam_last_jump_pitch, sdDiag.cam_last_jump_cfg,
+				sdDiag.look_applied, sdDiag.stick_applied, sdDiag.ws_msgs, sdDiag.http_polls,
+				sdDiag.redraws,
+			}, ",")
+			if key ~= diagSent then
+				local body = http:JSONEncode(sdDiag)
+				if ws and wsOpen and pcall(function() ws:Send("diag " .. body) end) then
+					diagSent = key
+				else
+					diagPosting = true
+					task.spawn(function()
+						if pcall(function() http:PostAsync("http://127.0.0.1:8791/controls/diag", body,
+							Enum.HttpContentType.ApplicationJson, false) end) then diagSent = key end
+						diagPosting = false
+					end)
+				end
+			end
+		end
+	end)
 	local function tryStream()
 		if ws or not wsSupported or os.clock() < wsRetryAt then return end
 		wsRetryAt = os.clock() + 2
@@ -3961,7 +4072,6 @@ if not PLAY_DM then task.spawn(function()
 			end
 		end)
 	end
-	local sent, layout, scannedAt, posting, stale = nil, nil, 0, false, false
 	-- Scans in a row that found the same layout: a still screen is scanned every 2 s, not every second (each
 	-- scan walks all of the layout's descendants). Anything added or removed scans again at the next turn.
 	-- uiAt: when the layout's own UI last changed (a grips-only scan keeps the blocks only when none did since).
@@ -4074,6 +4184,7 @@ if not PLAY_DM then task.spawn(function()
 			if wsOpen then
 				ok, result = true, takeEditor()
 			else
+				if sdDiag then sdDiag.http_polls = sdDiag.http_polls + 1 end
 				ok, result = pcall(function()
 					-- Fallback long poll: answered at once when the app has input or the stick changes,
 					-- every 0.25 s while it is held, else after half a second (2 s when idle on
@@ -4091,6 +4202,7 @@ if not PLAY_DM then task.spawn(function()
 					appStick.at = os.clock()
 					if a ~= appStick.axis then
 						movedCam = true
+						if sdDiag then sdDiag.stick_applied = sdDiag.stick_applied + 1 end
 						appStick.axis = a
 						stickKnob.Position = UDim2.fromScale(0.5 + a.X * 0.35, 0.5 + a.Y * 0.35)
 						appStick.centered = a == Vector2.zero
@@ -4106,6 +4218,7 @@ if not PLAY_DM then task.spawn(function()
 						c.CFrame = CFrame.new(c.CFrame.Position) * CFrame.fromOrientation(pitch, yaw, 0)
 						c.Focus = c.CFrame * CFrame.new(0, 0, -20)
 						movedCam = true
+						if sdDiag then sdDiag.look_applied = sdDiag.look_applied + 1 end
 					end
 				end
 				if z and z == z and math.abs(z) <= 4 then
@@ -4113,7 +4226,10 @@ if not PLAY_DM then task.spawn(function()
 					if z ~= 0 then movedCam = true end
 				end
 				if movedCam and handlesUp then gripsAfterSettle() end
-				if result.redraw then redrawView() end
+				if result.redraw then
+					if sdDiag then sdDiag.redraws = sdDiag.redraws + 1 end
+					redrawView()
+				end
 			elseif not ok and not stickHeld and appStick.axis.Magnitude > 0 then
 				releaseStick()   -- no answer: never keep flying on the last one
 			end
@@ -4345,9 +4461,9 @@ function reportState()
 	reportedState = key
 	task.spawn(pcall, function()
 		local http = game:GetService("HttpService")
-		http:GetAsync("http://127.0.0.1:8791/state?sel=" .. http:UrlEncode(sel) .. "&selscript=" .. selScript
+		_G.__sdHelper("/state?sel=" .. http:UrlEncode(sel) .. "&selscript=" .. selScript
 			.. "&snap=" .. http:UrlEncode(snap)
-			.. "&people=" .. http:UrlEncode(who) .. "&published=" .. published, true)
+			.. "&people=" .. http:UrlEncode(who) .. "&published=" .. published)
 	end)
 end
 -- Collaborators joining or leaving Team Create: the app's people list follows.
@@ -4424,7 +4540,7 @@ do
 	local http = game:GetService("HttpService")
 	local function keyboard(show)
 		task.spawn(pcall, function()
-			http:GetAsync("http://127.0.0.1:8791/keyboard/" .. (show and "show" or "hide"), true)
+			_G.__sdHelper("/keyboard/" .. (show and "show" or "hide"))
 		end)
 	end
 	-- Studio's Comments (the PlaceAnnotations plugin, the app's Comments tab): a comment or reply typed into its
@@ -4518,6 +4634,1063 @@ if not PLAY_DM then
 end
 on(Selection.SelectionChanged, drawSelection)
 on(gui:GetPropertyChangedSignal("AbsoluteSize"), rescale)
+
+---------------------------------------------------------------- what the user is looking at, for the AI assistants
+-- "Move this forward 2 studs" only means something from where the user stands: what is selected, where the camera looks
+-- and which way "forward" is. Asked for by fill.py (/userview) as a message is sent; nothing runs in between.
+if not PLAY_DM then (function()
+	local AXES = { Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis }
+	local function num(n)
+		local s = string.format("%.2f", n):gsub("%.?0+$", "")
+		return s == "-0" and "0" or s
+	end
+	local function vec(v) return "(" .. num(v.X) .. ", " .. num(v.Y) .. ", " .. num(v.Z) .. ")" end
+	-- (Names come from the place: on one line, and never something that looks like the end of this block.)
+	local function clean(s, most) return (string.sub(string.gsub(tostring(s), "[%c<>]", " "), 1, most)) end
+	local function named(o) return clean(o:GetFullName(), 160) .. " [" .. o.ClassName .. "]" end
+	local function flat(v)
+		v = Vector3.new(v.X, 0, v.Z)
+		return v.Magnitude > 0.05 and v.Unit or nil
+	end
+
+	function sdUserView()
+		local out, c = {}, workspace.CurrentCamera
+		local function line(s) table.insert(out, s) end
+		local vs = c.ViewportSize
+		-- The part of the 3D view that is not under the app's own bars, in the view's pixels.
+		local x0, y0, x1, y1 = 0, 0, vs.X, vs.Y
+		pcall(function()
+			local scale, whole, origin = cameraScaler.Scale, cameraGui.AbsoluteSize, cameraRoot.Position
+			local p, size = cameraSurface.Position, cameraSurface.Size
+			local top = p.Y.Offset + (appMobile and topCover() or 0)
+			local ax, ay = (p.X.Offset * scale + origin.X.Offset) / whole.X * vs.X, (top * scale + origin.Y.Offset) / whole.Y * vs.Y
+			local bx = ((p.X.Offset + size.X.Offset) * scale + origin.X.Offset) / whole.X * vs.X
+			local by = ((p.Y.Offset + size.Y.Offset) * scale + origin.Y.Offset) / whole.Y * vs.Y
+			if bx - ax > 40 and by - ay > 40 then x0, y0, x1, y1 = math.max(0, ax), math.max(0, ay), math.min(vs.X, bx), math.min(vs.Y, by) end
+		end)
+		local function zone(x, y)
+			local fx, fy = (x - x0) / math.max(1, x1 - x0), (y - y0) / math.max(1, y1 - y0)
+			local h = fx < 0.36 and "left" or fx > 0.64 and "right" or "middle"
+			local v = fy < 0.33 and "top" or fy > 0.67 and "bottom" or "middle"
+			return h == v and "the middle" or v == "middle" and "the " .. h or h == "middle" and "the " .. v or "the " .. v .. " " .. h
+		end
+		local function where(at)
+			local p = c:WorldToViewportPoint(at)
+			if p.Z <= 0 or p.X < x0 or p.X > x1 or p.Y < y0 or p.Y > y1 then return "out of view" end
+			return "seen at " .. zone(p.X, p.Y)
+		end
+		local function described(o)
+			local s = named(o)
+			pcall(function()
+				local cf, size
+				if o:IsA("BasePart") then cf, size = o.CFrame, o.Size
+				elseif o:IsA("Model") then cf, size = o:GetBoundingBox() end
+				if not cf then return end
+				s ..= " centre " .. vec(cf.Position) .. ", size " .. vec(size)
+				local rx, ry, rz = cf:ToOrientation()
+				local turned = Vector3.new(math.deg(rx), math.deg(ry), math.deg(rz))
+				if turned.Magnitude > 0.5 then s ..= ", rotation " .. vec(turned) .. " degrees" end
+				s ..= ", " .. where(cf.Position)
+			end)
+			return s
+		end
+
+		line("Place: " .. clean(game.Name, 80))
+		local picked = game:GetService("Selection"):Get()
+		if #picked == 0 then
+			line("Selected: nothing")
+		else
+			line("Selected (" .. #picked .. "):")
+			for i, o in picked do
+				if i > 12 then line("- and " .. (#picked - 12) .. " more (Selection:Get() has them all)"); break end
+				line("- " .. described(o))
+			end
+		end
+		pcall(function()
+			local s = game:GetService("StudioService").ActiveScript
+			if not s then return end
+			local at = ""
+			pcall(function()
+				local doc = game:GetService("ScriptEditorService"):FindScriptDocument(s)
+				local a, _, b = doc:GetSelection()
+				at = a == b and ", cursor on line " .. a or ", lines " .. math.min(a, b) .. " to " .. math.max(a, b) .. " selected"
+			end)
+			line("Script open in front: " .. named(s) .. at)
+		end)
+
+		local cf = c.CFrame
+		local ahead = flat(cf.LookVector) or flat(cf.UpVector) or -Vector3.zAxis   -- (straight down: the top of the screen)
+		local near = AXES[1]
+		for _, a in AXES do if a:Dot(ahead) > near:Dot(ahead) then near = a end end
+		local right = near:Cross(Vector3.yAxis)
+		local off = math.deg(math.acos(math.clamp(near:Dot(ahead), -1, 1)))
+		line("Camera: at " .. vec(cf.Position) .. ", looking along " .. vec(cf.LookVector))
+		line("Directions as the user sees them, along the nearest world axis: forward (away from them, into the screen) = " .. vec(near)
+			.. ", back (towards them) = " .. vec(-near) .. ", right = " .. vec(right) .. ", left = " .. vec(-right) .. ", up = (0, 1, 0)")
+		if off > 20 then
+			line("They look " .. math.round(off) .. " degrees off that axis; exactly forward along the ground is " .. vec(ahead) .. ".")
+		end
+
+		local params = RaycastParams.new()
+		params.IgnoreWater = false
+		local function hit(x, y)
+			local ray = c:ViewportPointToRay(x, y)
+			return workspace:Raycast(ray.Origin, ray.Direction * 5000, params)
+		end
+		pcall(function()
+			local r = hit((x0 + x1) / 2, (y0 + y1) / 2)
+			line(r and "In the middle of the view: " .. named(r.Instance) .. ", the point " .. vec(r.Position) .. ", facing " .. vec(r.Normal)
+				.. ", " .. num(r.Distance) .. " studs away" or "In the middle of the view: nothing (sky)")
+		end)
+		-- What can be seen: a grid of rays, so only what is not hidden, the largest first.
+		pcall(function()
+			local seen, list = {}, {}
+			for gx = 1, 11 do
+				for gy = 1, 9 do
+					local x, y = x0 + (x1 - x0) * (gx - 0.5) / 11, y0 + (y1 - y0) * (gy - 0.5) / 9
+					local r = hit(x, y)
+					local o = r and (r.Instance:FindFirstAncestorOfClass("Model") or r.Instance)
+					if o == workspace then o = r.Instance end
+					if o then
+						local e = seen[o]
+						if not e then
+							e = { o = o, n = 0, x = 0, y = 0 }
+							seen[o] = e
+							table.insert(list, e)
+						end
+						e.n += 1; e.x += x; e.y += y
+					end
+				end
+			end
+			table.sort(list, function(a, b) return a.n > b.n end)
+			if #list > 0 then line("In view, the largest first:") end
+			for i = 1, math.min(#list, 10) do
+				local e = list[i]
+				line("- " .. named(e.o) .. " at " .. zone(e.x / e.n, e.y / e.n))
+			end
+		end)
+		pcall(function() line("Move snapping: " .. num(game:GetService("StudioService").GridSize) .. " studs") end)
+		return table.concat(out, "\n")
+	end
+end)() end
+
+---------------------------------------------------------------- the AI assistants' avatars
+-- A small figure for each assistant at work (the app sends who, how it looks and what it does: AiAvatars.java), which
+-- goes to what changes in the Workspace while one of its tools runs. Only GUI in the camera's layer in CoreGui: nothing
+-- in the place, so nothing to save, undo or copy into a play test, and it is all destroyed when one starts.
+-- (A function of its own: the top level is at Luau's local limit.)
+if not PLAY_DM then (function()
+	local http = game:GetService("HttpService")
+	local SIZE, STEP, WAITING = 46, 0.4, 5   -- in GUI units; seconds at each place; places kept for later
+	local layer, bots, order, links = nil, {}, {}, {}
+	local party, nextFun, funs, parties = nil, 0, 0, 0   -- party: since when all the work is done
+	local BESIDE = Vector2.new(26, -34)   -- from what it works on
+	local SMALL, HOME = 0.66, 5   -- a helper's size; seconds one that is done waits for its assistant's hands
+	local DULL = { part = true, model = true, folder = true, meshpart = true, wedgepart = true, unionoperation = true }
+	local scenes, made, props = {}, setmetatable({}, { __mode = "k" }), {}   -- made: who changed what, and when
+
+	local function clear()
+		for _, l in links do l:Disconnect() end
+		table.clear(links)
+		table.clear(bots)
+		table.clear(order)
+		table.clear(scenes)
+		party, nextFun = nil, 0
+		table.clear(props)
+		table.clear(made)
+		if layer then layer:Destroy() end
+		layer = nil
+	end
+
+	-- Where something is: itself, or the part or model it belongs to.
+	local function place(o)
+		while o and o ~= workspace and o ~= game do
+			if o:IsA("Terrain") or o:IsA("Camera") then return nil end
+			if o:IsA("BasePart") then return o.Position end
+			if o:IsA("Model") then return o:GetPivot().Position end
+			if o:IsA("Attachment") then return o.WorldPosition end
+			o = o.Parent
+		end
+		return nil
+	end
+
+	-- Whose change it is: the one whose tool began last. Without a tool running it is the user's own. Of subagents that
+	-- don't say what they do, the one whose job is called that, else the only one that was told of it (each may be told
+	-- what the others make), else the one that began on its model, else whoever has waited longest.
+	local owners = {}
+	local function letters(text) return (text:lower():gsub("[^%w]", "")) end   -- "Happy Home" is also HappyHome
+	local function worker(o)
+		local best = nil
+		for _, b in bots do
+			if b.tool and not b.leaving and (not best or b.toolAt > best.toolAt) then best = b end
+		end
+		if best then return best end
+		local top, most, shared, idle = o, 0, false, nil
+		while top.Parent and top.Parent ~= workspace do top = top.Parent end
+		for _, b in bots do
+			if b.job and not b.leaving then
+				local x, n = o, 0
+				while x and x ~= workspace do
+					local name = letters(x.Name)
+					if #name > 2 and not DULL[name] then
+						if string.find(b.title, name, 1, true) then n = math.max(n, 1000 + #name)
+						elseif string.find(b.job, name, 1, true) then n = math.max(n, #name) end
+					end
+					x = x.Parent
+				end
+				if n > most then best, most, shared = b, n, false elseif n > 0 and n == most then shared = true end
+				if not idle or (b.busy or 0) < (idle.busy or 0) then idle = b end
+			end
+		end
+		if not best or shared then
+			best = owners[top]
+			if not best or best.leaving or bots[best.id] ~= best then best = idle end
+		end
+		if best then owners[top] = best end
+		return best
+	end
+	local function visit(b, o)
+		if b.at == o or b.queue[#b.queue] == o then return end
+		if #b.queue >= WAITING then b.queue[WAITING] = o else table.insert(b.queue, o) end
+	end
+	local function touched(o)
+		if not (o:IsA("BasePart") or o:IsA("Model") or o:IsA("Attachment") or o:IsA("LuaSourceContainer")) then return end
+		local b = worker(o)
+		if not b then return end
+		local now = os.clock()
+		if now - (b.busy or -9) > 3 then b.busyFrom = now end
+		b.busy = now
+		made[o] = { b, now }
+		visit(b, o)
+	end
+
+	-- "House.Door" in the Workspace, or as much of it as there is.
+	local function find(path)
+		local o = workspace
+		for name in string.gmatch(path, "[^%.]+") do
+			local child = o:FindFirstChild(name)
+			if not child then break end
+			o = child
+		end
+		return o ~= workspace and o or nil
+	end
+
+	------------------------------------------------ how they move while they work
+	-- Each gives, for T seconds since it began: x, y (up is less), r (degrees), s (size), where the eyes look (ex, ey) and
+	-- how far each is open (l, rr), and small dots: { x, y, radius, behind }. Units are GUI ones from its middle.
+	local sin, cos, pi = math.sin, math.cos, math.pi
+	local function ease(x) x = math.clamp(x, 0, 1); return x * x * (3 - 2 * x) end
+	local function hump(t, a, b) return t > a and t < b and sin(pi * (t - a) / (b - a)) or 0 end
+	local MOVES = {}
+	function MOVES.sway(t)
+		local a = sin(pi * t)
+		return { r = 13 * a, x = 3 * a, y = 1.5 * math.abs(a), l = 0.2, rr = 0.2, ey = 0.3 }
+	end
+	function MOVES.hop(t)
+		local n, u = math.floor(t) % 4 + 1, t % 1
+		local h, way, from = 4 * u * (1 - u), ({ -1, 1, 1, -1 })[n], ({ 0, -1, 0, 1 })[n]
+		return { y = 3 - 12 * h, x = 6 * (from + way * u), r = 5 * way * h, s = 0.94 + 0.06 * math.min(1, h * 3), ex = 0.8 * way, ey = -0.3 }
+	end
+	local LOOKS = { { 0, 0, 0 }, { 0.5, -1, 0 }, { 1.6, 1, -0.2 }, { 2.7, 0.2, -1.1 }, { 3.8, 0, 0 } }
+	function MOVES.look(t)
+		t %= 4
+		local x, y = 0, 0
+		for i = 2, #LOOKS do
+			local u = ease((t - LOOKS[i][1] + 0.22) / 0.22)
+			x += (LOOKS[i][2] - x) * u
+			y += (LOOKS[i][3] - y) * u
+		end
+		return { ex = 1.5 * x, ey = 1.2 * y, r = 5 * x, x = 2 * x, y = sin(pi * t) }
+	end
+	function MOVES.orbit(t)
+		local a, around = pi * t, {}
+		for i = 0, 1 do
+			local k = a + pi * i
+			around[i + 1] = { 32 * cos(k), 9 * sin(k) - 2 * cos(k), 3 + sin(k), sin(k) <= 0 }
+		end
+		return { dots = around, ex = 1.2 * cos(a), ey = 0.7 * sin(a), y = sin(a) }
+	end
+	function MOVES.dots(t)
+		local up = {}
+		for i = 0, 2 do
+			local u = t % 2 - i * 0.28
+			up[i + 1] = { -9.5 + 9.5 * i, -33 - 3 * hump(u, 0, 0.4), 3.2 * ease(u / 0.2) * (1 - ease((u - 1.35) / 0.25)) }
+		end
+		return { dots = up, ey = -1.2, ex = 0.5 * sin(pi * t / 2), y = 3, r = 3 * sin(pi * t / 2) }
+	end
+	function MOVES.eight(t)
+		local a = pi * t / 2
+		return { x = 14 * sin(a), y = 6 * sin(2 * a), r = 15 * cos(a), ex = 1.4 * cos(a), ey = 0.8 * cos(2 * a) }
+	end
+	function MOVES.typing(t)
+		local on = t % 2 < 1.5
+		local at = on and ({ -1, -0.3, 0.4, 1 })[math.floor(t % 2 / 0.375) + 1] or -1
+		local hands = {}
+		for i = 0, 1 do hands[i + 1] = { -10.5 + 21 * i, 23.5 - (on and 5 * math.max(0, sin(2 * pi * (t * 4 + i / 2))) or 0), 4.3 } end
+		return { hands = hands, ex = 0.8 * at, ey = 0.8, r = 2 * at, y = -2 + (on and 0.6 * sin(8 * pi * t) or 0) }
+	end
+	function MOVES.doze(t)
+		local a = (1 - cos(pi * t / 2)) / 2
+		local open = math.max(0.14, 0.5 - 0.36 * a) + 0.5 * hump(t % 4, 3.5, 3.8)
+		return { s = 0.95 + 0.09 * a, y = 3 - 3 * a, r = -7 * (1 - a), l = open, rr = open, ey = 0.8 - 0.5 * a }
+	end
+	function MOVES.wiggle(t)
+		local e = hump(t % 2, 0.7, 1.5)
+		local open = e > 0.25 and 0.3 or 1
+		return { r = 13 * e * sin(12 * pi * t), s = 1 + 0.07 * e, y = sin(pi * t), ey = -0.2, l = open, rr = open }
+	end
+	-- The two short extras.
+	function MOVES.flip(t)
+		local u = t / 2
+		local down = ease(u / 0.18) * (1 - ease((u - 0.18) / 0.1))
+		local open = u > 0.2 and u < 0.6 and 0.2 or 1
+		return { r = 360 * ease((u - 0.22) / 0.36) - 12 * down, y = 4 * down - 12 * hump(u, 0.22, 0.58) + 2.5 * hump(u, 0.58, 0.72),
+			l = open, rr = open, ey = -0.3 }
+	end
+	function MOVES.wink(t)
+		local e, k = ease((t - 0.3) / 0.2) * (1 - ease((t - 1.4) / 0.25)), (t - 0.45) / 0.6
+		return { r = 12 * e, s = 1 + 0.06 * hump(t, 0.3, 0.8), rr = 1 - 0.86 * e, ex = 0.4 * e, ey = -0.2,
+			dots = k > 0 and k < 1 and { { 23.5 + 7.5 * k, -22 - 8.5 * k, 2.6 * (1 - k) } } or nil }
+	end
+	local THINKING, BLIND = { "sway", "look", "dots", "orbit", "eight", "hop" }, { "sway", "dots", "orbit", "eight", "hop" }
+	local EACH, SHORT = 8, 2
+
+	-- Which one: typing while a tool runs, dozing (with a wiggle now and then) while it waits for the user, and else one
+	-- of THINKING for a while, never the one another is doing, sometimes after a flip or a wink.
+	local function move(b, i, now)
+		if b.waits then
+			local t = (now - b.since) % 10
+			if t < 8 then return "doze", t end
+			return "wiggle", t - 8
+		end
+		if b.juggles then return "juggle", now - b.juggles end
+		if b.tool then return "typing", now - b.toolAt end
+		if b.job and now - (b.busy or -9) < 3 then return "typing", now - b.busyFrom end
+		if not b.idle or now - b.idleAt >= EACH then
+			local all, used = b.eyes and THINKING or BLIND, {}
+			for _, o in order do if o ~= b and o.idle then used[o.idle] = true end end
+			b.turn = (b.turn or math.random(0, 5)) + 1
+			local pick = b.idle and not used[b.idle] and b.idle or all[b.turn % #all + 1]
+			for k = 0, #all - 1 do
+				local name = all[(b.turn + k) % #all + 1]
+				if not used[name] and name ~= b.idle then pick = name; b.turn += k; break end
+			end
+			b.idle, b.idleAt = pick, now
+			b.extra = b.turn % 3 == 0 and "flip" or b.turn % 3 == 1 and b.eyes and "wink" or nil
+		end
+		local t = now - b.idleAt
+		if b.extra then
+			if t < SHORT then return b.extra, t end
+			t -= SHORT
+		end
+		return b.idle, t
+	end
+
+	-- Two of them together (or one, with what another made). For T seconds since it began: how each moves (as in MOVES;
+	-- `feet`: with hands and feet) and what else is there: { x, y, width, height, degrees, colour, corner, transparency,
+	-- edge, z }, from the middle of it. LEN: how long it takes, OFF: where they stand.
+	local YELLOW, GREY, WHITE = Color3.fromRGB(255, 212, 94), Color3.fromRGB(127, 138, 160), Color3.new(1, 1, 1)
+	local DUO, LEN, OFF = {}, {}, {}
+	local function spark(props, x, y, u, far)
+		if u <= 0 or u >= 1 then return end
+		for k = 0, 6 do
+			local a, d, q = 2 * pi * k / 7 - pi / 2, far * (0.4 + 0.8 * u), 5.5 * (1 - u)
+			table.insert(props, { x + d * cos(a), y + d * sin(a), q, q, 0, YELLOW, 3 })
+		end
+	end
+	-- Both work on the same thing.
+	LEN.tug, OFF.tug = 3.8, { Vector2.new(-54, 0), Vector2.new(54, 0) }
+	function DUO.tug(t)
+		local snap = ease((t - 2.8) / 0.15) * (1 - ease((t - 3.4) / 0.35))
+		local w = (9 * sin(pi * t) + 3 * sin(5 * pi * t)) * (1 - snap) * ease(t / 0.4)
+		local two = {}
+		for n = 1, 2 do
+			local way = n * 2 - 3
+			local x = way * 14 * snap + w
+			two[n] = { x = x, y = -8 * hump(t, 2.8, 3.2), r = way * (12 + 16 * snap), ex = -way, l = snap < 0.5 and 0.35 or 1, rr = snap < 0.5 and 0.35 or 1,
+				feet = true, hands = { { x - way * 33, 2, 4.3 }, { x - way * 25, 6, 4.3 } } }
+		end
+		return two[1], two[2], { { w, 3 - 22 * hump(t, 2.8, 3.5), 40, 16, 360 * ease((t - 2.8) / 0.6), YELLOW, 4 } }
+	end
+	-- One looks closely at what another has just made: good.
+	LEN.check, OFF.check = 3.4, { Vector2.new(-52, -14) }
+	function DUO.check(t)
+		local good = ease((t - 2.2) / 0.25) * (1 - ease((t - 3.1) / 0.3))
+		local x, y = -20 + 40 * ease((t - 0.2) / 1.7), 4 * sin(4 * pi * t)
+		local props = {}
+		if t < 2.15 then
+			props[1] = { x - 13, y + 13, 16, 4.5, -45, YELLOW, 2 }
+			props[2] = { x, y, 24, 24, 0, WHITE, 12, 0.75, YELLOW }
+		else
+			props[1] = { 0, -30, 32 * good, 32 * good, 0, Color3.fromRGB(47, 182, 115), 16 }
+			props[2] = { -4.5 * good, -27.5 * good - 1, 10 * good, 4 * good, 45, WHITE, 2 }
+			props[3] = { 3 * good, -29.5 * good - 1, 17 * good, 4 * good, -50, WHITE, 2 }
+		end
+		return { ex = 1.2, ey = 0.4, l = t < 2.15 and 0.5 or 1, r = 6 - 10 * good, y = -5 * hump(t, 2.2, 2.7), feet = true,
+			hands = { { -24, 5, 4.3 }, t < 2.15 and { 52 + x - 19, 14 + y + 19, 4.3 } or { 25, 5 - 22 * good, 4.3 } } }, nil, props
+	end
+	-- What the first tried went wrong; the second cheers it up.
+	LEN.cheer, OFF.cheer = 3.8, { Vector2.new(0, 0), Vector2.new(-58, -4) }
+	function DUO.cheer(t, alone)
+		local sad = ease(t / 0.3) * (1 - ease((t - 2.3) / 0.4))
+		local pat = t > 0.8 and t < 2.4 and math.abs(sin(2.5 * pi * t)) or 0
+		local props = {}
+		if t < 2.4 then
+			local grown = ease(t / 0.3)
+			for _, c in { { 0, -36, 36, 14 }, { -6, -42, 19, 15 }, { 6, -40, 14, 12 } } do
+				table.insert(props, { c[1], c[2], c[3] * grown, c[4] * grown, 0, GREY, 7 })
+			end
+			for k = 0, 2 do
+				local u = (t * 1.4 + k / 3) % 1
+				table.insert(props, { 11 * k - 11, -26 + 14 * u, 2, 5, 0, Color3.fromRGB(127, 181, 255), 1, u })
+			end
+		elseif not alone then
+			spark(props, 0, -34, (t - 2.4) / 0.9, 18)
+		end
+		local open = 1 - 0.6 * sad
+		return { ey = 0.9 * sad - 0.3, ex = alone and 0 or -0.7 * (1 - sad), r = 8 * sad, l = open, rr = open, y = 5 * sad - 9 * hump(t, 2.4, 2.9), feet = true },
+			{ ex = 1, r = 4, feet = true, hands = { { -25, 5, 4.3 }, t < 2.7 and { 40, -16 + 5 * pat, 4.3 } or { 25, 5, 4.3 } } }, props
+	end
+	-- A helper has finished and comes down into the first one's hands.
+	LEN.catch, OFF.catch = 1.7, { Vector2.new(0, 0), Vector2.new(0, -86) }
+	function DUO.catch(t)
+		local held = t >= 0.6
+		local dip = 7 * hump(t, 0.6, 1)
+		local props = {}
+		spark(props, 0, -44, (t - 0.62) / 0.7, 24)
+		return { y = dip, ey = -1.1, feet = true, hands = { { -15, -24 + dip, 4.3 }, { 15, -24 + dip, 4.3 } } },
+			{ y = held and 46 + dip or 46 * (t / 0.6) ^ 2, r = held and 0 or -300 * (1 - t / 0.6), ey = held and 0 or 0.9, feet = true,
+				hands = not held and { { -24, -14, 4.3 }, { 24, -14, 4.3 } } or nil }, props
+	end
+	-- For fun, when both have nothing to do: the first seeks, the second hides.
+	LEN.hide, OFF.hide = 4.2, { Vector2.new(-52, 0), Vector2.new(34, 0) }
+	function DUO.hide(t)
+		local right, left = hump(t, 0.4, 1.5), hump(t, 1.8, 2.9)
+		local found = ease((t - 3) / 0.25)
+		local box = 1 - ease((t - 3) / 0.3)
+		return { x = 5 * sin(pi * t / 2), y = -9 * hump(t, 3.1, 3.7), ex = (left > 0.3 or found > 0.5) and 1.2 or -0.6, ey = right > 0.3 and 0.9 or -0.2, feet = true,
+				dots = t < 2.6 and { { 14, -32 - 2 * sin(2 * pi * t), 2.5 }, { 21, -38 - 2 * sin(2 * pi * t), 3.5 } } or nil },
+			{ x = 27 * right - 27 * left, r = 12 * right - 12 * left, y = 2 - 9 * hump(t, 3.3, 3.9), ex = -1.2, feet = true },
+			{ { 34, 2, 52 * box, 54 * box, 0, GREY, 7, 0, nil, 5 }, { 34, 2, 40 * box, 42 * box, 0, Color3.fromRGB(150, 160, 180), 5, 0, nil, 5 } }
+	end
+	LEN.seesaw, OFF.seesaw = 5, { Vector2.new(-48, 0), Vector2.new(48, 0) }
+	function DUO.seesaw(t)
+		local on = ease(t / 0.4) * (1 - ease((t - 4.6) / 0.4))
+		local c = cos(pi * t)
+		local tilt = 11 * math.clamp(1.7 * c, -1, 1) * on
+		local two = {}
+		for n = 1, 2 do
+			local way = n * 2 - 3
+			local up = math.max(0, -way * c) ^ 2 * on
+			two[n] = { y = way * 48 * sin(math.rad(tilt)) - 20 * up, r = way * 6 * up, ey = up > 0.3 and 0.8 or -0.3, ex = -way * 0.6, l = up > 0.8 and 0.4 or 1, rr = up > 0.8 and 0.4 or 1, feet = true }
+		end
+		return two[1], two[2], { { 0, 38, 15 * on, 15 * on, 45, GREY, 2 }, { 0, 30, 146 * on, 7, tilt, Color3.fromRGB(163, 173, 191), 3 } }
+	end
+	-- They throw a paper plane to and fro.
+	LEN.plane, OFF.plane = 4.2, { Vector2.new(-56, 0), Vector2.new(56, 0) }
+	function DUO.plane(t)
+		local props, two = {}, {}
+		for n = 1, 2 do
+			local way, from = n * 2 - 3, (n - 1) * 2
+			local throw, catch = hump(t, from + 0.05, from + 0.6), hump(t, 3.4 - from, 4 - from)
+			two[n] = { ex = -way, ey = -0.8, r = way * 8 * throw, feet = true,
+				hands = { { way * 25, 5, 4.3 }, { -way * (25 + 5 * throw), 4 - 20 * math.max(throw, catch), 4.3 } } }
+			local u = (t - from - 0.35) / 1.4
+			if u > 0 and u < 1 then
+				local x, y = way * (30 - 60 * u), -18 - 36 * sin(pi * u)
+				local angle = math.deg(math.atan2(-36 * pi * cos(pi * u), -way * 60))
+				for side = -1, 1, 2 do
+					local a = math.rad(angle + side * 16)
+					table.insert(props, { x - 7 * cos(a), y - 7 * sin(a), 17, 5, angle + side * 16, side < 0 and WHITE or Color3.fromRGB(205, 211, 222), 1 })
+				end
+			end
+		end
+		return two[1], two[2], props
+	end
+	-- When all the work is done, with a third if there is one.
+	LEN.dance, OFF.dance = 4, { Vector2.new(0, 0), Vector2.new(-60, 6), Vector2.new(60, 6) }
+	function DUO.dance(t)
+		local on = ease(t / 0.3) * (1 - ease((t - 3.7) / 0.3))
+		local beat, arm = sin(2 * pi * t) * on, math.floor(t * 2) % 4
+		local all, props = {}, {}
+		for n = 1, 3 do
+			local way = n == 1 and -beat or beat
+			local x, y = 8 * way, -9 * math.abs(beat)
+			local shut = arm == 2 and 0.3 or 1
+			local function up(which) return y + 5 - 27 * on * math.abs(sin(2 * pi * t)) * (which and 1 or 0) end
+			all[n] = { x = x, y = y, r = 11 * way, ex = 0.8 * way, l = shut, rr = shut, feet = true,
+				hands = { { x - 25, up(arm == 0 or arm == 2), 4.3 }, { x + 25, up(arm == 1 or arm == 2), 4.3 } } }
+		end
+		for k = 0, 11 do
+			local u = (t * 0.6 + k * 0.37) % 1
+			table.insert(props, { -78 + 14 * k + 5 * sin(7 * u + k), -58 + 88 * u, 5, 6, 360 * u + 40 * k,
+				({ YELLOW, Color3.fromRGB(240, 50, 110), Color3.fromRGB(31, 155, 209), Color3.fromRGB(47, 182, 115) })[k % 4 + 1], 1, math.max(1 - on, u * u) })
+		end
+		return all[1], all[2], props, all[3]
+	end
+	-- (Its flash is soft, and only around them.)
+	LEN.photo, OFF.photo = 3.8, { Vector2.new(0, 8), Vector2.new(-46, 0), Vector2.new(46, 0) }
+	function DUO.photo(t)
+		local pose = ease((t - 0.8) / 0.3) * (1 - ease((t - 3.3) / 0.4))
+		local all, props = {}, {}
+		for n = 1, 3 do
+			local way = n == 1 and 0 or n * 2 - 5
+			local y = -5 * math.abs(sin(3 * pi * t)) * (1 - pose)
+			all[n] = { y = y, r = -8 * way * pose, rr = n == 1 and 1 - 0.85 * pose or 1, ey = -0.1, feet = true,
+				hands = { { -25, y + 5 - (way <= 0 and 24 or 0) * pose, 4.3 }, { 25, y + 5 - (way >= 0 and 24 or 0) * pose, 4.3 } } }
+		end
+		for k = 1, 3 do
+			if t > 0.8 and t < 0.8 + 0.4 * k then table.insert(props, { 28 - 14 * k, -46, 7, 7, 0, YELLOW, 4 }) end
+		end
+		local u = (t - 2) / 0.7
+		if u > 0 and u < 1 then table.insert(props, { 0, -4, 170, 96, 0, WHITE, 24, 1 - 0.4 * sin(pi * u) }) end
+		return all[1], all[2], props, all[3]
+	end
+	-- Several helpers with nothing to go to yet: where number N of ALL is.
+	local function juggled(t, n, all)
+		local u = (t * 0.4 + n / all) % 1
+		local f = u * 2 % 1
+		return Vector2.new((u < 0.5 and 1 or -1) * (68 * f - 34), -30 - 220 * f * (1 - f)), 360 * f
+	end
+	function MOVES.juggle(t)
+		local a = sin(2 * pi * t * 0.8)
+		return { ey = -1.2, ex = 0.8 * a, r = 4 * a, feet = true,
+			hands = { { -34, -6 - 6 * math.max(0, a), 4.3 }, { 34, -6 - 6 * math.max(0, -a), 4.3 } } }
+	end
+
+	-- Where something shows that is X, Y (down) and DEPTH from the camera, with FOCUS units to a depth of 1: AWAY from the
+	-- middle of the view, and whether that is out of the box (LOW, HIGH: also from there). It goes out of view with the
+	-- thing, up to three boxes away in the direction to turn to: also for what is behind the camera.
+	local function edge(x, y, depth, focus, awayX, awayY, lowX, lowY, highX, highY)
+		local far = math.max(math.abs(x), math.abs(y), 0.001)
+		local k = depth > far * 0.02 and focus / depth or focus * 50 / far
+		local px, py = x * k + awayX, y * k + awayY
+		local over = math.max(px > 0 and px / highX or px / lowX, py > 0 and py / highY or py / lowY, 1)
+		local back = math.max(over / 3, 1)
+		return px / back, py / back, over > 1
+	end
+
+	local KEYS = { x = 0, y = 0, r = 0, s = 1, ex = 0, ey = 0, l = 1, rr = 1 }
+	-- That, going over from what it did before instead of jumping.
+	local function pose(b, i, now)
+		local s = b.scene and b.scene.began and b.scene or nil
+		local name, t
+		if s then name, t = s.kind .. table.find(s, b), now - s.began else name, t = move(b, i, now) end
+		-- (Also when it begins the same one again.)
+		if name ~= b.move or t < (b.moveT or 0) and name ~= "doze" and name ~= "wiggle" then
+			b.move, b.moveAt, b.from = name, now, b.pose
+		end
+		b.moveT = t
+		local p = s and s.poses[table.find(s, b)] or MOVES[name](t)
+		local u = b.from and ease((now - b.moveAt) / 0.35) or 1
+		for k, rest in KEYS do
+			local v = p[k] or rest
+			if u < 1 then
+				local was = b.from[k]
+				if k == "r" then was = v + (was - v + 180) % 360 - 180 end
+				v = was + (v - was) * u
+			end
+			p[k] = v
+		end
+		b.pose = p
+		return p
+	end
+
+	-- A dot with a white edge, by its number: made once and kept.
+	local function dot(b, n, d, front)
+		local f = b.dots[n]
+		if not f then
+			f = make("Frame", { Name = "Dot", AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, Parent = b.holder },
+				{ make("UICorner", { CornerRadius = UDim.new(0.5, 0) }), make("UIStroke", { Color = Color3.new(1, 1, 1), Thickness = 1.6 }) })
+			b.dots[n] = f
+		end
+		f.Visible = d ~= nil and d[3] > 0.3
+		if not f.Visible then return end
+		f.BackgroundColor3 = b.color
+		f.ZIndex = (d[4] or not front) and 0 or 4
+		f.Position = UDim2.new(0.5, d[1], 0.5, d[2])
+		f.Size = UDim2.fromOffset(2 * d[3], 2 * d[3])
+	end
+	-- Dots 1 to 3 are what a move brings along, 4 and 5 the hands, 6 and 7 the feet.
+	local function limbs(b, p, now)
+		local all = b.limbs or p.feet and b.figure
+		for n = 1, 3 do dot(b, n, p.dots and p.dots[n], true) end
+		local swing = 2 * sin(now * 4)
+		for side = 0, 1 do
+			local way = side * 2 - 1
+			local hand = p.hands and p.hands[side + 1]
+				or all and { p.x + way * 25, p.y + 4 + way * swing + way * p.r * 0.4, 4 } or nil
+			dot(b, 4 + side, hand, true)
+			dot(b, 6 + side, all and { p.x * 0.6 + way * 8, 23 + math.min(0, p.y) - math.max(0, way * swing), 4 } or nil, false)
+		end
+	end
+
+	local function build(b)
+		b.dots = {}
+		local holder = make("Frame", { Name = b.id, BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(SIZE, SIZE), Parent = layer })
+		b.scale = make("UIScale", { Scale = 0, Parent = holder })
+		b.body = make("Frame", { Name = "Body", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = holder })
+		b.holder = holder
+		-- (In a frame of its own size: a label that fits its text moves one frame late.)
+		b.tag = make("Frame", { Name = "Tag", BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 0), Parent = layer })
+		b.label = make("TextLabel", { Name = "Doing", AutomaticSize = Enum.AutomaticSize.X, AnchorPoint = Vector2.new(0.5, 0),
+			Size = UDim2.fromOffset(0, 20), ZIndex = 6, BackgroundColor3 = Color3.fromRGB(24, 25, 28),
+			BackgroundTransparency = 0.12, TextColor3 = Color3.new(1, 1, 1), TextSize = 12, FontFace = Font.new(FONT, W.Medium),
+			Parent = b.tag }, { corner(7), padding(0, 8, 0, 8) })
+		b.labelScale = make("UIScale", { Scale = 0.001, Parent = b.tag })
+	end
+	-- FACE: its logo gets eyes, hands and feet.
+	local function dress(b, shape, color, icon, face)
+		b.body:ClearAllChildren()
+		b.color, b.eyes, b.limbs, b.idle, b.figure = color, nil, face, nil, not icon   -- (logos have no scenes)
+		local k = SIZE / 100
+		if icon then   -- (its logo, as it is)
+			make("ImageLabel", { Name = "Logo", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Image = icon,
+				ScaleType = Enum.ScaleType.Fit, Parent = b.body })
+			if not face then return end
+		end
+		-- White behind it all, so that it stands out on any colour.
+		for pass = 1, icon and 0 or 2 do
+			local grow = pass == 1 and 5 or 0
+			for _, s in shape do
+				make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, ZIndex = pass, Rotation = s[6],
+					Position = UDim2.fromScale(s[1] / 100, s[2] / 100), Size = UDim2.fromOffset((s[3] + 2 * grow) * k, (s[4] + 2 * grow) * k),
+					BackgroundColor3 = pass == 1 and Color3.new(1, 1, 1) or color, Parent = b.body },
+					{ make("UICorner", { CornerRadius = UDim.new(0, (s[5] + grow) * k) }) })
+			end
+		end
+		b.eyes = make("Frame", { Name = "Eyes", BackgroundTransparency = 1, ZIndex = 3, AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.52), Size = UDim2.fromOffset(32 * k, 25 * k), Parent = b.body })
+		for side = 0, 1 do
+			local eye = make("Frame", { Name = side == 0 and "Left" or "Right", AnchorPoint = Vector2.new(side, 0.5), Position = UDim2.fromScale(side, 0.5), BorderSizePixel = 0,
+				ZIndex = 3, Size = UDim2.new(0, 10 * k, 1, 0), BackgroundColor3 = Color3.new(1, 1, 1), Parent = b.eyes },
+				{ make("UICorner", { CornerRadius = UDim.new(0.5, 0) }) })
+			-- (A logo can be white itself.)
+			if icon then make("UIStroke", { Color = Color3.fromRGB(24, 25, 28), Thickness = 1.8, Parent = eye }) end
+		end
+	end
+	-- A ring where it has just changed something.
+	local function pulse(b, at)
+		local ring = make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(at.X, at.Y),
+			Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1, ZIndex = 0, Parent = layer },
+			{ make("UICorner", { CornerRadius = UDim.new(0.5, 0) }) })
+		local line = make("UIStroke", { Color = b.color, Thickness = 2.5, Parent = ring })
+		local how = TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		local tween = game:GetService("TweenService")
+		tween:Create(ring, how, { Size = UDim2.fromOffset(64, 64) }):Play()
+		tween:Create(line, how, { Transparency = 1 }):Play()
+		task.delay(0.6, function() ring:Destroy() end)
+	end
+
+	------------------------------------------------ what they do together
+	local AGAIN, last = 25, {}   -- seconds before the same two do the same again
+	local function free(b) return b and not b.scene and not b.leaving and b.figure and b.grown > 0.8 end
+	local FUN = { "hide", "seesaw", "plane" }
+	local function isFun(kind) return table.find(FUN, kind) ~= nil end
+	-- Nothing to do for a while.
+	local function quiet(b, now)
+		local still = free(b) and not (b.tool or b.waits or b.home or b.done or b.juggles or b.checks or b.job and b.at) and #b.queue == 0
+		b.still = still and (b.still or now) or nil
+		return still and now - b.still > 5
+	end
+	-- KIND for A and B (nil: alone), at the thing O or else where A is.
+	local function meet(kind, now, a, b, o, third)
+		local s = { a, b, third, kind = kind, o = o, asked = now }
+		a.scene = s
+		if b then b.scene = s end
+		if third then third.scene = s end
+		table.insert(scenes, s)
+		return s
+	end
+	local function rarely(kind, now, a, b)
+		local key = kind .. (a.id < b.id and a.id .. " " .. b.id or b.id .. " " .. a.id)
+		if last[key] and now - last[key] < AGAIN then return false end
+		last[key] = now
+		return true
+	end
+	local function plan(now, spot)
+		for i, b in order do
+			local home = b.parent and bots[b.parent] or nil
+			if b.home and (not home or home.leaving or not b.figure or now - b.home > HOME) and not b.scene then
+				b.home, b.leaving = nil, true
+			elseif b.home and b.lost and free(b) then
+				meet("cheer", now, b, free(home) and home or nil)
+			elseif b.home and free(b) and free(home) then
+				meet("catch", now, home, b)
+			elseif b.failed and free(b) then
+				b.failed = nil
+				local other = free(home) and home or nil
+				for _, o in order do if not other and o ~= b and free(o) and not o.home then other = o end end
+				if not other or rarely("cheer", now, b, other) then meet("cheer", now, b, other) end
+			elseif b.checks and free(b) then
+				local by = made[b.checks]
+				local o = b.checks
+				b.checks = nil
+				local _, out, there = spot(o, Vector2.zero)
+				if by and by[1] ~= b and there and not out and rarely("check", now, b, by[1]) then meet("check", now, b, nil, o) end
+			elseif b.at and b.arrived and (b.tool or b.job) and free(b) and not b.home then
+				for k = i + 1, #order do
+					local o = order[k]
+					if o.at == b.at and o.arrived and (o.tool or o.job) and free(o) and not o.home and rarely("tug", now, b, o) then
+						meet("tug", now, b, o, b.at)
+						break
+					end
+				end
+			end
+		end
+	end
+	-- Everything is finished: those who worked, and helpers who had left already, celebrate.
+	local function celebrate(now)
+		local all, ready = {}, true
+		for _, b in order do
+			if b.done and not b.leaving then
+				table.insert(all, b)
+				ready = ready and free(b) and not b.checks
+			end
+		end
+		if #all == 0 then party = nil; return end
+		if not ready and now - party < 7 then return end
+		party = nil
+		local first = all[1]
+		for _, e in ready and first.crew or {} do
+			if #all < 3 then
+				local b = { id = e.id .. "/done", parent = first.id, fails = 0, queue = {}, nextAt = 0, toolAt = 0, grown = 0, color = Color3.new(1, 1, 1), done = true }
+				if bots[b.id] then continue end
+				bots[b.id] = b
+				table.insert(order, b)
+				build(b)
+				b.look = first.look
+				dress(b, e.shape, Color3.fromHex(e.color))
+				b.label.Text = e.name
+				table.insert(all, b)
+			end
+		end
+		if not ready or #all < 2 then
+			for _, b in all do b.leaving = true end
+			return
+		end
+		for n = 4, #all do all[n].leaving = true end
+		parties += 1
+		meet(parties % 2 == 1 and "dance" or "photo", now, first, all[2], nil, all[3]).top = true
+	end
+	local function play4fun(now)
+		local a = nil
+		for _, b in order do
+			if quiet(b, now) and now > nextFun then
+				if a then
+					nextFun = now + math.random(20, 40)
+					funs += 1
+					meet(FUN[funs % #FUN + 1], now, a, b)
+					return
+				end
+				a = b
+			end
+		end
+	end
+	-- Something of a scene, by its number: made once and kept.
+	local function prop(n, d, middle)
+		local f = props[n]
+		if not f and not d then return end
+		if not f then
+			f = make("Frame", { Name = "Prop", AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, ZIndex = 3, Parent = layer },
+				{ make("UICorner", { Name = "Corner" }), make("UIStroke", { Name = "Edge", Thickness = 3.5 }) })
+			props[n] = f
+		end
+		f.Visible = d ~= nil and d[3] > 0.5
+		if not f.Visible then return end
+		f.Position = UDim2.fromOffset(middle.X + d[1], middle.Y + d[2])
+		f.Size = UDim2.fromOffset(d[3], d[4])
+		f.Rotation, f.BackgroundColor3, f.BackgroundTransparency = d[5], d[6], d[8] or 0
+		f.Corner.CornerRadius = UDim.new(0, d[7])
+		f.Edge.Enabled = d[9] ~= nil
+		f.ZIndex = d[10] or 3
+		if d[9] then f.Edge.Color = d[9] end
+	end
+	-- SPOT: where something is in the layer, or nil.
+	local function play(now, spot, left, top, right, bottom)
+		local used = 0
+		for i = #scenes, 1, -1 do
+			local s = scenes[i]
+			local a, b, third = s[1], s[2], s[3]
+			local stop = isFun(s.kind) and (a.tool or b.tool or a.waits or b.waits or a.done or b.done or #a.queue + #b.queue > 0)
+			if stop or a.leaving or b and b.leaving or third and third.leaving or s.began and now - s.began >= LEN[s.kind] then
+				a.scene = nil
+				if b then b.scene = nil end
+				table.remove(scenes, i)
+				if third then third.scene = nil end
+				if s.top then for _, o in { a, b, third } do o.leaving = o.done end end
+				if s.kind == "catch" and b then b.leaving = true end
+				if s.kind == "cheer" and a.home then a.leaving = true end
+			else
+				-- (It stays where they work, also out of view.)
+				local on, m, gone = s.o or not s.top and (a.at or b and b.at) or nil, nil, nil
+				if on then m, gone = spot(on, s.o and Vector2.zero or BESIDE) end
+				s.gone = gone
+				m = m or s.top and Vector2.new((left + right) / 2, top + 100) or s.middle or a.pos
+				local up = s.kind == "catch" and 126 or (s.kind == "seesaw" or s.kind == "plane") and 84 or s.kind == "cheer" and 64 or 50
+				if not gone then
+					s.shift = Vector2.new(math.clamp(m.X, left + (b and 90 or 80), right - 90), math.clamp(m.Y - (s.o and s.kind == "tug" and 34 or 0), top + up, bottom - 62)) - m
+				end
+				s.middle = m + (s.shift or Vector2.zero)
+				if not s.began then
+					local near = (a.pos - s.middle - OFF[s.kind][1]).Magnitude < 14 and (not b or (b.pos - s.middle - OFF[s.kind][2]).Magnitude < 14)
+					if near or now - s.asked > 1.6 then s.began = now end
+				end
+				if s.began then
+					local pa, pb, more, pc = DUO[s.kind](now - s.began, b == nil)
+					s.poses = { pa, pb, pc }
+					for _, d in more do
+						used += 1
+						prop(used, d, s.middle)
+					end
+				end
+			end
+		end
+		for n = used + 1, #props do prop(n, nil, nil) end
+	end
+
+	local function step(dt)
+		if not alive or testing then clear(); return end
+		local now, c = os.clock(), workspace.CurrentCamera
+		if not c or not layer then return end
+		local vs, scale = c.ViewportSize, math.max(0.01, cameraScaler.Scale)
+		local left, top = cameraSurface.Position.X.Offset, cameraSurface.Position.Y.Offset
+		local right, bottom = left + cameraSurface.Size.X.Offset, top + cameraSurface.Size.Y.Offset
+		if appMobile then top += topCover() end   -- (under the app's document tabs)
+		if vs.X < 1 or right - left < 150 or bottom - top < 150 then return end
+		local whole, origin = cameraGui.AbsoluteSize, cameraRoot.Position
+		local middle = Vector2.new(whole.X / 2 - origin.X.Offset, whole.Y / 2 - origin.Y.Offset) / scale
+		local focus = whole.Y / scale / 2 / math.tan(math.rad(c.FieldOfView) / 2)
+		local low, high = Vector2.new(left + 40, top + 40) - middle, Vector2.new(right - 40, bottom - 62) - middle
+		-- Where a figure AWAY from it goes, whether that is out of view, and where the thing itself is.
+		local function spotOf(o, away)
+			local at = o:IsDescendantOf(workspace) and place(o) or nil
+			if not at then return nil end
+			local d = c.CFrame:PointToObjectSpace(at)
+			local x, y, out = edge(d.X, -d.Y, -d.Z, focus, away.X, away.Y, low.X, low.Y, high.X, high.Y)
+			return middle + Vector2.new(x, y), out, at
+		end
+		plan(now, spotOf)
+		if party then celebrate(now) end
+		play4fun(now)
+		play(now, spotOf, left, top, right, bottom)
+		-- Helpers that have nothing to go to yet are with their assistant: in its hands when there are more.
+		local waiting, rest = {}, 0
+		for _, b in order do
+			b.rest = b.parent and 0 or rest
+			if not b.parent then rest += 1 end
+			local home = b.parent and bots[b.parent] or nil
+			if home and home.figure and not b.at and not b.scene and not b.home and not b.leaving and #b.queue == 0 then
+				waiting[home] = waiting[home] or {}
+				table.insert(waiting[home], b)
+			end
+		end
+		for _, b in order do
+			local juggles = waiting[b] and #waiting[b] > 1 and not b.scene and not b.tool and not b.waits
+			b.juggles = juggles and (b.juggles or now) or nil
+		end
+		local labels, taken = {}, {}
+		for i = #order, 1, -1 do
+			local b = order[i]
+			if not b.leaving and not b.scene and now >= b.nextAt and #b.queue > 0 then
+				b.at, b.nextAt, b.arrived = table.remove(b.queue, 1), now + STEP, false
+			end
+			-- It rests in the corner until there is something to go to.
+			local home = b.parent and bots[b.parent] or nil
+			local goal, turn = Vector2.new(right - 48 - b.rest * 70, top + 40), 0
+			local spot, out, at
+			if b.at then spot, out, at = spotOf(b.at, BESIDE) end
+			local why: any = "rest"   -- what it follows: another one is somewhere new to go to
+			local quick = 7
+			if b.scene then
+				local s = b.scene
+				why, out = s, s.gone
+				if s.middle then goal = s.middle + OFF[s.kind][table.find(s, b)] end
+				if s.kind == "seesaw" and b.parent then goal += Vector2.new(0, SIZE / 2 * (1 - SMALL)) end
+			elseif b.juggles and not spot then
+				why = "juggles"
+				goal = Vector2.new(math.min(goal.X, right - 90), top + 125)
+			elseif spot and not b.home then
+				goal, why = spot, at
+			elseif home and home.pos then
+				out = home.out
+				local n = home.juggles and table.find(waiting[home] or {}, b)
+				if n then
+					local off
+					off, turn = juggled(now, n, #waiting[home])
+					why = "juggled"
+					goal, quick = home.pos + off, 16
+				else
+					goal = home.pos + Vector2.new(-58, 12)
+				end
+			end
+			-- Next to another, not over it.
+			local alone = goal
+			if not b.scene and quick == 7 then
+				local way = goal.X > (left + right) / 2 and -1 or 1
+				for _ = 1, #taken do
+					for _, g in taken do
+						if math.abs(goal.X - g.X) < 44 and math.abs(goal.Y - g.Y) < 40 then goal = Vector2.new(g.X + way * 50, goal.Y) end
+					end
+				end
+				if goal ~= alone and not out then goal = Vector2.new(math.clamp(goal.X, left + 40, right - 40), goal.Y) end
+			end
+			table.insert(taken, goal)
+			b.aside = (b.aside or Vector2.zero):Lerp(goal - alone, 1 - math.exp(-7 * dt))
+			goal = alone + b.aside
+			-- (A helper comes out of its assistant.)
+			-- With the camera it moves at once; to somewhere new it takes its time: BEHIND is how far it still has to go.
+			-- (Behind the camera it can change to the other side: at once, not across the view.)
+			local was = b.pos or home and home.pos or goal + Vector2.new(0, -40)
+			if why ~= b.why or not b.behind or b.goal and (goal - b.goal).Magnitude > (right - left) * 0.45 then
+				b.why, b.behind = why, out and b.out and Vector2.zero or was - goal
+			end
+			b.out = out
+			local before = b.behind
+			b.behind *= math.exp(-quick * dt)
+			b.goal, b.pos = goal, goal + b.behind
+			local v = (b.behind - before) / math.max(dt, 0.001)
+			if spot and not b.scene and not b.arrived and b.behind.Magnitude < 14 then
+				b.arrived = true
+				if (b.tool or b.job) and not out then pulse(b, goal - BESIDE) end
+			end
+			b.grown += ((b.leaving and 0 or 1) - b.grown) * (1 - math.exp(-11 * dt))
+			local p = pose(b, i, now)
+			b.scale.Scale = math.max(0.001, b.grown * p.s * (b.parent and SMALL or 1))
+			b.holder.Position = UDim2.fromOffset(b.pos.X, b.pos.Y)
+			-- (How far it is out at a side: its label leaves with it.)
+			local past = b.pos.X - math.clamp(b.pos.X, left, right)
+			b.body.Position = UDim2.fromOffset(p.x, p.y)
+			limbs(b, p, now)
+			-- What it does stays readable at the sides, below another's when both are in one place, and as large for a helper.
+			local wide, x = b.label.AbsoluteSize.X / scale, b.pos.X
+			local half = wide / 2 + 6
+			x = math.clamp(x, left + half, math.max(left + half, right - half)) + past
+			local y = b.pos.Y + SIZE / 2 * (b.parent and SMALL or 1) + 6 + (b.scene and b.scene.kind == "seesaw" and 26 or 0)
+			b.label.Visible = not (home and home.juggles and not spot) and not b.home
+			if b.label.Visible then
+				for _ = 1, #labels do
+					for _, l in labels do
+						if math.abs(x - l[1]) < (wide + l[3]) / 2 + 4 and math.abs(y - l[2]) < 22 then y = l[2] + 22 end
+					end
+				end
+				if y > bottom - 22 then   -- (no room below: above it)
+					y = b.pos.Y - SIZE / 2 - 24
+					for _ = 1, #labels do
+						for _, l in labels do
+							if math.abs(x - l[1]) < (wide + l[3]) / 2 + 4 and math.abs(y - l[2]) < 22 then y = l[2] - 22 end
+						end
+					end
+				end
+				table.insert(labels, { x, y, wide })
+				b.labelY = (b.labelY or y - b.pos.Y) + (y - b.pos.Y - (b.labelY or y - b.pos.Y)) * (1 - math.exp(-14 * dt))
+				b.tag.Position = UDim2.fromOffset(x, b.pos.Y + b.labelY)
+				b.labelScale.Scale = math.max(0.001, b.grown)
+			end
+			b.body.Rotation = (turn == 0 and math.clamp(v.X * 0.03, -16, 16) or turn) + p.r
+			-- Eyes on where it goes or what it does, else where its move has them. They blink.
+			if b.eyes then
+				local look = not b.scene and (b.tool or b.job) and spot and (out and spot - middle or -BESIDE) or Vector2.zero
+				look = look.Magnitude > 1 and look.Unit * 3 or Vector2.new(0, p.ey * 3)
+				b.eyes.Position = UDim2.new(0.5, look.X + p.ex * 3, 0.52, look.Y)
+				local open = (now + i * 1.3) % 3.4 < 0.12 and 0.16 or 1
+				b.eyes.Left.Size = UDim2.new(0, 10 * SIZE / 100, math.clamp(p.l * open, 0.16, 1), 0)
+				b.eyes.Right.Size = UDim2.new(0, 10 * SIZE / 100, math.clamp(p.rr * open, 0.16, 1), 0)
+			end
+			if b.leaving and b.grown < 0.03 then
+				b.holder:Destroy()
+				b.tag:Destroy()
+				table.remove(order, i)
+				if bots[b.id] == b then bots[b.id] = nil end
+			end
+		end
+		if #order == 0 then clear() end
+	end
+
+	local function begin()
+		layer = make("Frame", { Name = "Avatars", BackgroundTransparency = 1, Active = false, Archivable = false, ZIndex = 5,
+			Size = UDim2.fromScale(1, 1), Parent = cameraRoot })
+		-- (Deferred: after what turns the camera in this same step, or they would be a frame behind it.)
+		table.insert(links, RunService.RenderStepped:Connect(function(dt) task.defer(step, dt) end))
+		table.insert(links, workspace.DescendantAdded:Connect(touched))
+		-- (Every property that changes anywhere, these figures' own too: the cheap questions first.)
+		pcall(function()
+			table.insert(links, (game :: any).ItemChanged:Connect(function(o)
+				if typeof(o) == "Instance" and (o:IsA("BasePart") or o:IsA("Model")) and o:IsDescendantOf(workspace) then touched(o) end
+			end))
+		end)
+	end
+
+	function sdAvatars(text)
+		if text == "play" then clear(); return end   -- a play test, whoever started it
+		local ok, list = pcall(function() return http:JSONDecode(text) end)
+		if not alive or testing or text == "" or not ok or type(list) ~= "table" then
+			-- A test or an error: at once. Done with the work: they leave by themselves.
+			if not alive or testing or not layer then clear(); return end
+			list = {}
+		end
+		if #list > 0 and not layer then begin() end
+		local here, lost = {}, {}
+		local finished = text == "done"
+		for _, e in list do
+			here[e.id] = true
+			for _, id in e.lost or {} do lost[id] = true end
+			local b = bots[e.id]
+			if not b or b.leaving then
+				if b then   -- (back before it was gone)
+					b.leaving, b.home = false, nil
+				else
+					b = { id = e.id, parent = e.parent, fails = e.fails or 0, queue = {}, nextAt = 0, toolAt = 0, grown = 0, color = Color3.new(1, 1, 1) }
+					bots[e.id] = b
+					table.insert(order, b)
+					build(b)
+				end
+			end
+			local look = e.color .. (e.icon or http:JSONEncode(e.shape)) .. (e.face and " face" or "")
+			if look ~= b.look then
+				b.look = look
+				dress(b, e.shape, Color3.fromHex(e.color), e.icon, e.face)
+			end
+			if (e.waits or false) ~= (b.waits or false) then b.waits, b.since = e.waits, os.clock() end
+			b.home, b.done = nil, nil
+			local boss = e.parent and not e.icon and bots[e.parent]
+			if boss then
+				boss.crew = boss.crew or {}
+				if #boss.crew < 2 and not b.counted then table.insert(boss.crew, e); b.counted = true end
+			end
+			b.job, b.title = e.job and letters(e.job) or nil, letters(e.name or "")
+			if (e.fails or 0) > b.fails then b.failed = true end
+			b.fails = e.fails or 0
+			if e.tool ~= b.tool then
+				b.tool, b.toolAt = e.tool, os.clock()
+			end
+			-- What its code names, as far as it exists: also when it only reads it.
+			local key = e.at and table.concat(e.at, " ") or ""
+			if key ~= b.key then
+				b.key = key
+				for _, path in e.at or {} do
+					local o = find(path)
+					if o then
+						visit(b, o)
+						if made[o] and made[o][1] ~= b and os.clock() - made[o][2] < 300 then b.checks = o end
+					end
+				end
+			end
+			b.label.Text = e.doing == "" and e.name or e.name .. " · " .. e.doing
+		end
+		for id, b in bots do
+			if not here[id] and finished and not b.home and not b.leaving and b.figure and not b.parent then
+				b.label.Text = (string.match(b.label.Text, "^(.-) · ") or b.label.Text) .. " · Done"
+				b.tool, b.waits, b.done, party = nil, nil, true, party or os.clock()
+			elseif not here[id] and not b.done then
+				b.tool, b.job = nil, nil
+				-- A helper that is done goes back to its assistant first.
+				if b.parent and here[b.parent] then b.home, b.lost = b.home or os.clock(), lost[id] else b.leaving = true end
+			end
+		end
+	end
+end)() end
 
 ---------------------------------------------------------------- mount / unmount
 function unmount()
@@ -5189,7 +6362,10 @@ if plugin and PLAY_DM then
 							-- If Play is paused and Heartbeat/RenderStepped aren't firing, step zoom/fly directly.
 							if os.clock() - lastStepAt > 0.08 then stepServerCam() end
 							if movedCam and handlesUp then gripsAfterSettle() end
-							if result.redraw then redrawView() end
+							if result.redraw then
+					if sdDiag then sdDiag.redraws = sdDiag.redraws + 1 end
+					redrawView()
+				end
 						elseif not ok then
 							srvAxis, sent = Vector2.zero, nil
 						end
@@ -5835,7 +7011,7 @@ elseif plugin then
 			pcall(function() originalSize = Enum.PreferredTextSize[legacy] end)
 		end
 		local function recordSize(change)
-			return http:PostAsync("http://127.0.0.1:8791/plugin/textsize", change, Enum.HttpContentType.TextPlain, false)
+			return _G.__sdHelper("/plugin/textsize", change)
 		end
 		local function setTextSize(mode)
 			local studio = settings().Studio
@@ -6280,7 +7456,7 @@ elseif plugin then
 				retheme(nextTheme)
 				task.spawn(function()
 					pcall(function()
-						http:GetAsync("http://127.0.0.1:8791/studiotheme/" .. nextTheme, true)
+						_G.__sdHelper("/studiotheme/" .. nextTheme)
 					end)
 				end)
 			end)

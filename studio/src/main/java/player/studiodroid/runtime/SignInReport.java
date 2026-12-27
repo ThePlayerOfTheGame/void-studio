@@ -31,6 +31,8 @@ public final class SignInReport {
         ((ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE)).getMemoryInfo(memory);
         boolean turnip = new File("/dev/kgsl-3d0").exists()
                 && new File(Runtime.rootfs(ctx), "opt/turnip/share/vulkan/icd.d/freedreno_icd.aarch64.json").exists();
+        File lastGpu = new File(Runtime.rootfs(ctx), "root/.studio-droid-panvk-last");
+        boolean panVk = !turnip && lastGpu.isFile() && "selected".equals(tail(lastGpu, 32).trim());
         File exit = new File(XServerService.tmpDir(ctx), "studio-droid-exit");
         File studio = newestLog(new File(Runtime.rootfs(ctx), "root/prefix/drive_c/users/user/AppData/Local/Roblox/logs"));
         String studioLog = studio == null ? "" : tail(studio, 1 << 20);
@@ -48,7 +50,7 @@ public final class SignInReport {
         out.append(String.format(Locale.US, "%nRAM: %.1f GB, %.1f GB free%n",
                 memory.totalMem / 1073741824.0, memory.availMem / 1073741824.0));
         out.append("Translator: ").append(Runtime.engine(ctx))
-                .append(", drawing: ").append(turnip ? "Adreno (Turnip)" : "software (lavapipe)").append('\n');
+                .append(", drawing: ").append(turnip ? "Adreno (Turnip)" : panVk ? "Mali (PanVK)" : "software (lavapipe)").append('\n');
         out.append("Screen: ").append(ctx.getResources().getDisplayMetrics().densityDpi).append(" dpi, Studio at ")
                 .append(Runtime.studioDpi(ctx)).append(" DPI on ").append(screen).append('\n');
         out.append("Waited: ").append(waitedMs / 60_000).append(" min ").append(waitedMs / 1000 % 60)
@@ -65,7 +67,7 @@ public final class SignInReport {
                 excerpt(withoutRepeats(studioLog, '['), 12000));
         section(out, "Window helper",
                 redact(tail(new File(XServerService.tmpDir(ctx), "studio-droid-fill.log"), 3000)));
-        section(out, "Lavapipe lock", turnip ? "not used with Turnip" : redact(lock(ctx)));
+        section(out, "Lavapipe lock", turnip || panVk ? "not used with hardware rendering" : redact(lock(ctx)));
         boolean legacy = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getBoolean("legacyDrawing", false);
         section(out, "Display server", "Compatibility display: " + (legacy ? "on" : "off") + '\n'
                 + excerpt(withoutAudit(tail(new File(ctx.getFilesDir(), "xserver.log"), 1 << 20)), 2000));

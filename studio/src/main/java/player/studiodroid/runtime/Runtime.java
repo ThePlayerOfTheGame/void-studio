@@ -117,6 +117,18 @@ public final class Runtime {
                 || (info.totalMem > 0 && info.totalMem <= 8L * 1024L * 1024L * 1024L);
     }
 
+    /** 0: enough memory for MORE_MB on top; 1: Android would soon end apps, large ones like this first; 2: it is doing so. */
+    public static int memoryShort(Context ctx, int moreMb) {
+        ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) return 0;
+        // (To try it on a computer's emulator: a file with the number.)
+        File pretend = new File(ctx.getFilesDir(), "memory-short");
+        if (player.studiodroid.BuildConfig.DEBUG && pretend.exists()) return (int) pretend.length();
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(info);
+        return info.lowMemory ? 2 : info.availMem - moreMb * 1024L * 1024L < 2 * info.threshold ? 1 : 0;
+    }
+
     /**
      * Phones with less RAM than a 6 GB POCO F1, the smallest phone Studio was tuned on (Android
      * reports a 6 GB phone as about 5.5 GB). On a 3 GB Galaxy A20 Studio filled RAM and 2 GB of
@@ -276,6 +288,30 @@ public final class Runtime {
         return arch().equals("aarch64") && new File("/dev/kgsl-3d0").exists();
     }
 
+    public static boolean hasMaliNode() {
+        return arch().equals("aarch64") && !hasTurnip() && new File("/dev/mali0").exists();
+    }
+
+    // Some phones report only an MT chipset ID, particularly before Android 12.
+    // env.sh still checks the actual GPU, page size and Vulkan device before use.
+    static boolean mediaTek(String manufacturer, String model, String hardware) {
+        return manufacturer.regionMatches(true, 0, "MediaTek", 0, 8)
+                || model.matches("(?i)mt[0-9]{4}.*") || hardware.matches("(?i)mt[0-9]{4}.*");
+    }
+
+    public static boolean panVkEnabled(Context ctx) {
+        if (!hasMaliNode()) return false;
+        boolean auto = Build.VERSION.SDK_INT >= 31
+                ? mediaTek(Build.SOC_MANUFACTURER, Build.SOC_MODEL, Build.HARDWARE)
+                : mediaTek("", "", Build.HARDWARE);
+        // A user who explicitly switched back to software stays on software after an update.
+        return ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getBoolean("panVkG57", auto);
+    }
+
+    public static void setPanVkEnabled(Context ctx, boolean enabled) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("panVkG57", enabled).apply();
+    }
+
     /** Supported resolution scale percentages (0 = Auto). Any percent in the custom range is also accepted. */
     public static final int[] RESOLUTION_SCALES = {0, 40, 50, 60, 75, 100};
     public static final int MIN_RESOLUTION_SCALE = 10;
@@ -429,6 +465,9 @@ public final class Runtime {
         if (new File("/apex").isDirectory())
             cmd.addAll(Arrays.asList("-b", "/apex"));
         cmd.addAll(Arrays.asList("/usr/bin/env", "-i",
+                "SD_PANVK_REQUESTED=" + (panVkEnabled(ctx) ? "1" : "0"),
+                "SD_SOC_MODEL=" + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : Build.HARDWARE),
+                "SD_BOARD_PLATFORM=" + Build.HARDWARE,
                 "SD_ARCH=" + arch(), "SD_ENGINE=" + engine(ctx),
                 "SD_LOW_MEMORY=" + (memorySaver(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
                 "SD_CLOUD_PLUGINS=" + (cloudPlugins(ctx) ? "1" : "0"),
@@ -437,6 +476,7 @@ public final class Runtime {
                 "SD_OPT_SMALL_SHADER_CACHE=" + (optSmallShaderCache(ctx) ? "1" : "0"),
                 "SD_RES_SCALE=" + resolutionScale(ctx),
                 "SD_OFFLINE=" + (offlineMode(ctx) ? "1" : "0"),
+                "SD_TZ=" + java.util.TimeZone.getDefault().getID(),
                 "SD_DPI=" + studioDpi(ctx),
                 "SD_DENSITY=" + ctx.getResources().getDisplayMetrics().densityDpi,
                 "SD_TABLET=" + (isTablet(ctx) ? "1" : "0"),

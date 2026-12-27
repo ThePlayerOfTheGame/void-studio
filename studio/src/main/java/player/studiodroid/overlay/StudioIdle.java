@@ -67,6 +67,11 @@ final class StudioIdle {
     /** Whether Studio was last told the monitor is off too (it then draws nothing): only while the app is away. */
     private static boolean sentDark;
     private static boolean sending;
+    /** The last request got no answer. studiomenu.dll takes requests one at a time and still carries out one whose
+     *  asker gave up: a late "idle 2" landed after the user had come back, Studio stopped drawing, and with SENT still
+     *  "awake" nothing woke it (reproduced with the container frozen for 7 s, as on a phone out of memory). What Studio
+     *  should be doing is sent again until it answers; it answers in order, so its answer covers the late ones. */
+    private static boolean unsure;
     /** The pacing thread while Studio rests, else null. */
     private static volatile Thread pacer;
     /** The pacer holds the container longer per cycle (the app is off the screen). */
@@ -110,7 +115,7 @@ final class StudioIdle {
         unpace();
         woken();
         start();
-        if (Boolean.TRUE.equals(sent)) update();   // awake at once: the first finger already sees a live view
+        if (unsure || Boolean.TRUE.equals(sent)) update();   // awake at once: the first finger already sees a live view
     }
 
     /** The first finger down (true) or the last one up (false). UI thread. */
@@ -148,12 +153,13 @@ final class StudioIdle {
     static void wakeNow() {
         lastTouch = SystemClock.uptimeMillis();
         unpace();
-        if (Boolean.FALSE.equals(sent)) return;
+        if (Boolean.FALSE.equals(sent) && !unsure) return;
         org.json.JSONObject answer = PluginMenus.ask("idle 0");
         if (answer != null && answer.optBoolean("ok"))
             handler.post(() -> {
                 sent = false;
                 sentDark = false;
+                unsure = false;
                 Log.i(TAG, "Studio awake (for a click)");
             });
     }
@@ -193,6 +199,7 @@ final class StudioIdle {
             if (!sending) {
                 sent = null;
                 sentDark = false;
+                unsure = false;
             }
             return;
         }
@@ -207,12 +214,12 @@ final class StudioIdle {
         boolean idle = SystemClock.uptimeMillis() >= awakeUntil
                 && (!front || (edit && still > IDLE_MS && !(fingerDown && still < 600_000)));
         // Only an editing session is ever put to rest; anything else is woken if it was.
-        if (!edit && front && !Boolean.TRUE.equals(sent)) return;
+        if (!edit && front && !unsure && !Boolean.TRUE.equals(sent)) return;
         if (!idle) unpace();
         // Off the screen Studio stops drawing altogether ("idle 2": the monitor reported off). On the screen it only
         // throttles ("idle 1"): the user asked that the view never freeze while the app is open.
         boolean dark = idle && !front;
-        if (sending || (sent != null && sent == idle && sentDark == dark)) {
+        if (sending || (!unsure && sent != null && sent == idle && sentDark == dark)) {
             if (idle && Boolean.TRUE.equals(sent)) pace(sentDark);
             return;
         }
@@ -221,6 +228,7 @@ final class StudioIdle {
             org.json.JSONObject answer = PluginMenus.ask(dark ? "idle 2" : idle ? "idle 1" : "idle 0");
             handler.post(() -> {
                 sending = false;
+                unsure = answer == null || !answer.optBoolean("ok");
                 if (answer != null && answer.optBoolean("ok")) {
                     sent = idle;
                     sentDark = dark;

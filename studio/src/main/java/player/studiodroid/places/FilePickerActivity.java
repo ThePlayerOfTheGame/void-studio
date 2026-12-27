@@ -464,14 +464,17 @@ public class FilePickerActivity extends Activity {
             if (!root.mkdirs() && !root.isDirectory())
                 throw new IllegalStateException("cannot create imports directory");
             pruneImports(root);
-            File target = new File(root, System.currentTimeMillis() + "-" + name);
+            // (In a folder of its own: Studio names a script after its file.)
+            File folder = new File(root, String.valueOf(System.currentTimeMillis()));
+            if (!folder.mkdir())
+                throw new IllegalStateException("cannot create the import's folder");
             try (InputStream in = getContentResolver().openInputStream(uri);
-                 FileOutputStream out = new FileOutputStream(target)) {
+                 FileOutputStream out = new FileOutputStream(new File(folder, name))) {
                 if (in == null)
                     throw new IllegalStateException("the selected file could not be opened");
                 copy(in, out);
             }
-            return "/root/imports/" + target.getName();
+            return "/root/imports/" + folder.getName() + "/" + name;
         } catch (Exception e) {
             Log.e(TAG, "cannot import selected file", e);
             return null;
@@ -514,6 +517,13 @@ public class FilePickerActivity extends Activity {
         long cutoff = System.currentTimeMillis() - IMPORT_KEEP_MS;
         for (File f : files) {
             String n = f.getName().toLowerCase(Locale.ROOT);
+            if (f.isDirectory() && n.matches("\\d{13}") && f.lastModified() < cutoff) {   // (importFile's)
+                File[] in = f.listFiles();
+                for (File old : in == null ? new File[0] : in)
+                    if (!old.delete()) Log.w(TAG, "cannot remove old import " + old.getName());
+                if (!f.delete()) Log.w(TAG, "cannot remove old import " + n);
+                continue;
+            }
             if (!f.isFile() || n.endsWith(".rbxl") || n.endsWith(".rbxlx") || n.contains(".rbxl.") || n.contains(".rbxlx."))
                 continue;
             if (f.lastModified() < cutoff && !f.delete())

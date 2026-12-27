@@ -93,6 +93,14 @@ public final class MobileOverlay {
     private static boolean openingLeft;
     private static long openingReadySince;
     private static final long OPENING_SETTLE = 2500;
+    /** The settle also lasts until the view's rectangle has kept still for OPENING_STILL: Studio places its panels and
+     * its phone view takes its shape for some seconds more, and the picture jumped, with dark strips beside it, right
+     * after the cover lifted (emulator, 2026-12-26). At most OPENING_STILL_MAX after the view was first ready. And
+     * until it has the shape of the app's area (the phone view comes up inside a wide desktop view about 2.5 s after
+     * that view), at most OPENING_SHAPE_MAX: a layout without a phone view never has it. */
+    private static int[] openingCrop;
+    private static long openingCropSince;
+    private static final long OPENING_STILL = 1400, OPENING_STILL_MAX = 9000, OPENING_SHAPE_MAX = 5000;
     /** After the settle, the cover also stays while Studio is still loading plugins (fill.py "loading 1"): each runs on
      * its main thread, and an account's installed plugins froze the new view again and again as it appeared (POCO,
      * 2026-11-21: 26 plugins, 4.4 s, 1.4 s at once). At most PLUGINS_WAIT after the settle. */
@@ -579,6 +587,9 @@ public final class MobileOverlay {
     private static View chromePluginsRibbon, chromeZoom;
     /** In-Studio native "Add-ons" panel tab (1:1 in placement & look with Studio's "Plugins" tab). */
     private static player.studiodroid.settings.AddonsPanelView addonsPanelView;
+    /** The AI assistants' tab: all of them in one view, made when first shown. */
+    private static View agentView, robloxView, voiceView;
+    private static final String AGENTS = "agents";
     /** Explorer, Properties and Output as tabs of the top strip, in the order opened: their buttons open one (and
      * select it), and close it again when it is the one shown; so do the tabs' close buttons. */
     private static final java.util.LinkedHashSet<String> openPanels = new java.util.LinkedHashSet<>();
@@ -903,6 +914,7 @@ public final class MobileOverlay {
 
     /** Release cached bitmaps and transient UI state when Android reports memory pressure. */
     private static void onTrimMemory(int level) {
+        handler.post(player.studiodroid.settings.AiAssistantViews::memoryLow);
         PlacesActivity.clearIconCache();
         player.studiodroid.ui.StudioLook.clearCache();
         PluginMenus.clearCache();
@@ -995,6 +1007,7 @@ public final class MobileOverlay {
         if (syncAutoStudioTheme && StudioTheme.AUTO.equals(StudioTheme.choice(activity)))
             StudioTheme.syncStudioTheme(activity);
         if (addonsPanelView != null) addonsPanelView.retheme();
+        dropAgentView();   // (made again in the new colours)
         StudioTheme.systemBars(activity, C_TITLEBAR);
         boolean dark = Boolean.TRUE.equals(themeDark);
         if (outputHandle != null) outputHandle.setDark(dark);
@@ -1083,6 +1096,9 @@ public final class MobileOverlay {
             closePluginPanel(activity);
             return true;
         }
+        // In the AI tab: its list of models or chats first, then its terminal.
+        if (player.studiodroid.settings.AiAssistantViews.back(agentView)
+                || player.studiodroid.settings.AiAssistantViews.back(robloxView)) return true;
         if (!"view".equals(chromeTab)) {   // over a panel (Edit or Play): back to the 3D view
             selectTab(activity, "view");
             return true;
@@ -1738,7 +1754,10 @@ public final class MobileOverlay {
         int[] size = toolSize;
         // Native Android panel tabs (e.g. Community Add-ons) render directly over panelRoom without a Win32 dock window.
         syncAddonsPanel(activity);
-        if ("addons".equals(chromeTab)) {
+        syncAgentPanel(activity);
+        syncRobloxBar(activity);
+        syncVoiceButton(activity);
+        if (nativePanel(chromeTab)) {
             if (toolWanted != null || toolCrop != null) {
                 toolWanted = null;
                 toolCrop = null;
@@ -1902,7 +1921,9 @@ public final class MobileOverlay {
             reqW = Math.max(size[0], Math.min(maxPairW, Math.min(targetW, byHeight)));
         } else if ((phoneCenter || phoneChat || phoneCatalog) && room != null && roomShape > 0.2f) {
             float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
-            int targetW = Math.round((room[2] - room[0]) * CENTER_X_PER_DP / density);
+            // (The Assistant's text is smaller than the other panels': made narrower, so it is drawn larger.)
+            float perDp = "assistant".equals(chromeTab) ? ASSISTANT_X_PER_DP : CENTER_X_PER_DP;
+            int targetW = Math.round((room[2] - room[0]) * perDp / density);
             int byHeight = Math.round((maxSlotH - 24) / roomShape);
             reqW = Math.max(phoneCatalog ? Math.min(288, maxSlotW) : 260, Math.min(centerMaxW, Math.min(targetW, byHeight)));
         } else if ((tabletCenter || tabletUpright) && room != null && roomShape > 0.2f) {
@@ -3461,7 +3482,7 @@ public final class MobileOverlay {
         int[] panelWindow = isPanelTab(chromeTab) ? toolCrop : null;   // a panel's tab over whatever Studio shows
         // A panel's tab whose panel Studio is still making: Studio's loading mark in its place, not the place or black.
         showPanelLoading(activity, view, ((isPanelTab(chromeTab) && toolCrop == null && pluginPanel == null
-                && !"addons".equals(chromeTab))
+                && !nativePanel(chromeTab))
                 || (scriptOpen && editorCrop == null && !isPanelTab(chromeTab) && !playReady
                         && (editorPending || editorWaitUntil != 0)))
                 && dialogCrop == null && !settingsWaiting && enabled && !signingIn);
@@ -3544,7 +3565,7 @@ public final class MobileOverlay {
             // Right under the tab strip where it really is: worked out from the area's top, the picture sat 26 px
             // too high with the ribbon open (POCO F1, 2026-11-21: the Toolbox's top row under the strip and a black
             // bar between the panel and the bottom bar).
-            int under = belowStrip(view, area.top + strip);
+            int under = belowStrip(view, area.top + strip) + robloxBar(activity);
             strip = Math.max(0, under - area.top);
             float k = area.width() / (float) panelWindow[2];
             float fit = (area.height() - strip) / (float) Math.max(1, panelWindow[3]);
@@ -3905,6 +3926,7 @@ public final class MobileOverlay {
             lastOpening = opening;
             openingLeft = false;
             openingReadySince = 0;
+            openingCrop = null;
             pluginsWaitSince = 0;
             if (opening != null) StudioIdle.touched();   // wake Studio immediately while loading a place
         }
@@ -3916,7 +3938,14 @@ public final class MobileOverlay {
             long now = System.currentTimeMillis();
             if (openingReadySince == 0)
                 openingReadySince = now;
-            long left = OPENING_SETTLE - (now - openingReadySince);
+            if (crop != null && !java.util.Arrays.equals(crop, openingCrop)) {
+                openingCrop = crop.clone();
+                openingCropSince = now;
+            }
+            long left = Math.max(OPENING_SETTLE - (now - openingReadySince),
+                    Math.min(OPENING_STILL - (now - openingCropSince), OPENING_STILL_MAX - (now - openingReadySince)));
+            if (crop != null && !hasAreaShape(activity, crop))
+                left = Math.max(left, OPENING_SHAPE_MAX - (now - openingReadySince));
             if (left > 0) {
                 viewportReady = false;
                 handler.postDelayed(() -> applyCrop(activity), left + 50);
@@ -3986,6 +4015,17 @@ public final class MobileOverlay {
                 }
             }, 5200);
         }
+    }
+
+    /** The view's rectangle has the shape of the area the app shows it in (within a tenth). */
+    private static boolean hasAreaShape(MainActivity activity, int[] crop) {
+        LorieView view = activity.getLorieView();
+        Rect area = view == null ? null : view.getAvailableRect();
+        if (area == null || area.width() <= 0 || area.height() <= 0) return true;
+        int h = outputDockedView(activity)
+                ? Math.max(dp(activity, 80), area.height() - outputDockHeight(activity, area)) : area.height();
+        float ratio = (float) crop[2] * h / ((float) crop[3] * area.width());
+        return ratio > 0.9f && ratio < 1.1f;
     }
 
     /** The largest part of rectangle A (x, y, w, h) beside B (left, right, above or below it), or null when that is
@@ -4170,7 +4210,7 @@ public final class MobileOverlay {
                 return "recentplaces";
             case "Import":
                 return "import";
-            case "Import Roblox Model":
+            case "Import Model or Script":
                 return "importmodel";
             case "Open Auto Saves":
                 return "autosaves";
@@ -4760,13 +4800,18 @@ public final class MobileOverlay {
         return "explorer".equals(tab) || "properties".equals(tab) || "output".equals(tab)
                 || "assistant".equals(tab) || "comments".equals(tab) || "toolbox".equals(tab) || "assets".equals(tab)
                 || "animation".equals(tab) || "accessory".equals(tab) || "terrain".equals(tab) || "plugins".equals(tab)
-                || "addons".equals(tab);
+                || nativePanel(tab);
+    }
+
+    /** Drawn by the app itself, no Studio window behind them. */
+    private static boolean nativePanel(String tab) {
+        return "addons".equals(tab) || AGENTS.equals(tab);
     }
 
     /** Panels whose built-in Studio plugin blanks or unmounts its UI while a Play/Server test is running. */
     private static boolean disabledInPlay(String tab) {
         return "toolbox".equals(tab) || "terrain".equals(tab) || "animation".equals(tab)
-                || "accessory".equals(tab) || "comments".equals(tab) || "addons".equals(tab);
+                || "accessory".equals(tab) || "comments".equals(tab) || nativePanel(tab);
     }
 
     /** A panel's caption in Studio and its place in the panel strip (fill.py TOOL_PANELS). */
@@ -4785,6 +4830,7 @@ public final class MobileOverlay {
         // place for the home screen (POCO, 2026-11-29): a tab like the Toolbox's instead.
         if ("plugins".equals(tab)) return "Plugin Management";
         if ("addons".equals(tab)) return "Community Add-ons";
+        if (AGENTS.equals(tab)) return "AI";
         return "Output";
     }
 
@@ -4792,6 +4838,7 @@ public final class MobileOverlay {
     private static String panelTitle(String tab) {
         if ("plugins".equals(tab)) return "Plugins";
         if ("addons".equals(tab)) return "Add-ons";
+        if ("assistant".equals(tab)) return "AI";   // (Roblox's and the others' take turns in one tab)
         return panelName(tab);
     }
 
@@ -4823,23 +4870,152 @@ public final class MobileOverlay {
                     }, true);
             addonsPanelView.setElevation(dp(activity, 5));
         }
+        placeNativePanel(activity, frame, addonsPanelView);
+    }
+
+    /** VIEW over the room Studio's panels get. */
+    private static void placeNativePanel(MainActivity activity, FrameLayout frame, View view) {
+        placeNativePanel(activity, frame, view, panelRoom(activity));
+    }
+
+    private static void placeNativePanel(MainActivity activity, FrameLayout frame, View view, float[] room) {
+        if (room == null) return;
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(Math.max(100, Math.round(room[2] - room[0])),
+                Math.max(100, Math.round(room[3] - room[1])));
+        lp.leftMargin = Math.round(room[0]);
+        lp.topMargin = Math.round(room[1]);
+        if (view.getParent() != frame) {
+            if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
+            frame.addView(view, lp);
+        } else {
+            FrameLayout.LayoutParams old = (FrameLayout.LayoutParams) view.getLayoutParams();
+            if (old.width != lp.width || old.height != lp.height || old.leftMargin != lp.leftMargin || old.topMargin != lp.topMargin)
+                view.setLayoutParams(lp);
+        }
+        if (view.getVisibility() != View.VISIBLE) view.setVisibility(View.VISIBLE);
+    }
+
+    /** Roblox's Assistant in front, with the assistants' bar over it (syncRobloxBar): its height. */
+    private static int robloxBar(MainActivity activity) {
+        return "assistant".equals(chromeTab) && !settingsFront() && edit() && !playStarting && !playReady && pluginPanel == null
+                ? dp(activity, player.studiodroid.settings.AiAssistantViews.BAR_DP) : 0;
+    }
+
+    private static void syncRobloxBar(MainActivity activity) {
+        FrameLayout frame = chromeRoot(activity);
+        int bar = robloxBar(activity);
+        if (bar == 0 || frame == null) {
+            if (robloxView != null && robloxView.getParent() instanceof ViewGroup)
+                ((ViewGroup) robloxView.getParent()).removeView(robloxView);
+            robloxView = null;
+            return;
+        }
+        if (robloxView == null) {
+            robloxView = player.studiodroid.settings.AiAssistantViews.robloxBar(activity, aiStudio(activity));
+            robloxView.setElevation(dp(activity, 5));
+        }
         float[] room = panelRoom(activity);
         if (room == null) return;
-        int left = Math.round(room[0]);
-        int top = Math.round(room[1]);
-        int w = Math.max(100, Math.round(room[2] - room[0]));
-        int h = Math.max(100, Math.round(room[3] - room[1]));
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
-        lp.leftMargin = left;
-        lp.topMargin = top;
-        if (addonsPanelView.getParent() != frame) {
-            if (addonsPanelView.getParent() instanceof ViewGroup)
-                ((ViewGroup) addonsPanelView.getParent()).removeView(addonsPanelView);
-            frame.addView(addonsPanelView, lp);
-        } else {
-            addonsPanelView.setLayoutParams(lp);
+        room[1] -= bar;
+        placeNativePanel(activity, frame, robloxView, room);
+    }
+
+    private static player.studiodroid.settings.AiAssistantViews.Studio aiStudio(MainActivity activity) {
+        return new player.studiodroid.settings.AiAssistantViews.Studio() {
+            @Override public Bitmap icon() { return studioIcon(activity, "assistant"); }
+
+            @Override public void openRoblox() {
+                player.studiodroid.settings.AiAssistantViews.robloxUsed(activity);
+                openPanels.remove(AGENTS);
+                dropAgentView();
+                if (openPanels.contains("assistant")) selectTab(activity, "assistant");
+                else onPanelButton(activity, "assistant");
+            }
+
+            @Override public void openChat(boolean list) {
+                if (openPanels.contains("assistant")) closePanelTab(activity, "assistant");
+                if (openPanels.contains(AGENTS)) selectTab(activity, AGENTS);
+                else onPanelButton(activity, AGENTS);
+                syncAgentPanel(activity);
+                if (list && agentView != null) player.studiodroid.settings.AiAssistantViews.showList(agentView);
+            }
+
+            @Override public void voiceChanged() {
+                if (voiceView != null && voiceView.getParent() instanceof ViewGroup)
+                    ((ViewGroup) voiceView.getParent()).removeView(voiceView);
+                voiceView = null;
+                syncVoiceButton(activity);
+            }
+
+            @Override public void focusStudio() {
+                if (activity.getLorieView() != null) activity.getLorieView().requestFocus();
+            }
+        };
+    }
+
+    /** The assistants' floating voice button (AiVoiceButton), over everything but their own chat. */
+    private static void syncVoiceButton(MainActivity activity) {
+        FrameLayout frame = chromeRoot(activity);
+        boolean chat = AGENTS.equals(chromeTab);
+        if (frame == null || chat && !player.studiodroid.settings.AiAssistantViews.talking(voiceView) || playStarting && !playReady
+                || !player.studiodroid.settings.AiAssistantViews.voiceOn(activity)) {
+            if (voiceView != null) voiceView.setVisibility(View.GONE);
+            return;
         }
-        addonsPanelView.setVisibility(View.VISIBLE);
+        if (voiceView == null || voiceView.getParent() != frame) {
+            if (voiceView != null && voiceView.getParent() instanceof ViewGroup)
+                ((ViewGroup) voiceView.getParent()).removeView(voiceView);
+            voiceView = player.studiodroid.settings.AiAssistantViews.voiceButton(activity, aiStudio(activity));
+            voiceView.setElevation(dp(activity, 6));
+        }
+        float[] room = panelRoom(activity);
+        player.studiodroid.settings.AiAssistantViews.chatBeside(voiceView, chat);
+        if (room != null) placeNativePanel(activity, frame, voiceView, room);
+    }
+
+    private static void syncAgentPanel(MainActivity activity) {
+        FrameLayout frame = chromeRoot(activity);
+        boolean show = AGENTS.equals(chromeTab) && !settingsFront() && edit() && !playStarting && !playReady
+                && pluginPanel == null && frame != null;
+        if (!show) {
+            if (agentView == null || agentView.getVisibility() == View.GONE) return;
+            boolean typing = agentView.hasFocus();
+            agentView.setVisibility(View.GONE);
+            if (typing) {   // the keys back to Studio
+                hideAgentKeyboard(activity, agentView);
+                if (activity.getLorieView() != null) activity.getLorieView().requestFocus();
+            }
+            return;
+        }
+        if (agentView == null) {
+            agentView = player.studiodroid.settings.AiAssistantViews.hub(activity, aiStudio(activity));
+            agentView.setElevation(dp(activity, 5));
+        }
+        placeNativePanel(activity, frame, agentView);
+    }
+
+    private static void hideAgentKeyboard(MainActivity activity, View v) {
+        android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager)
+                activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+    }
+
+    /** The view gone for good; the assistants run on (AiChat, AiAssistantSessions). */
+    private static void dropAgentView() {
+        if (robloxView != null && robloxView.getParent() instanceof ViewGroup)
+            ((ViewGroup) robloxView.getParent()).removeView(robloxView);
+        robloxView = null;
+        if (voiceView != null && voiceView.getParent() instanceof ViewGroup)
+            ((ViewGroup) voiceView.getParent()).removeView(voiceView);
+        voiceView = null;
+        View v = agentView;
+        agentView = null;
+        if (v == null) return;
+        if (v.hasFocus() && themeActivity != null) {
+            hideAgentKeyboard(themeActivity, v);
+            if (themeActivity.getLorieView() != null) themeActivity.getLorieView().requestFocus();
+        }
+        if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
     }
 
     /** Explorer and Properties combined (the user dropped one tab on the other's panel): Properties docked under
@@ -5017,7 +5193,7 @@ public final class MobileOverlay {
         // Measure the final room even before the first crop. The bottom tools row is
         // already hidden while loading, so excluding its height forces a second resize.
         area.bottom += toolsInBottom(activity) && isPanelTab(chromeTab) ? dp(activity, TOOLS_DP) : toolsBand(activity);
-        int top = belowStrip(view, area.top + (tabStrip != null ? dp(activity, STRIP_DP) : 0));
+        int top = belowStrip(view, area.top + (tabStrip != null ? dp(activity, STRIP_DP) : 0)) + robloxBar(activity);
         int[] viewAt = new int[2], base = new int[2];
         view.getLocationInWindow(viewAt);
         frame.getLocationInWindow(base);
@@ -5590,6 +5766,7 @@ public final class MobileOverlay {
             });
         }
         openPanels.remove(tab);
+        if (AGENTS.equals(tab)) dropAgentView();
         if (railPlaced.remove(tab)) syncCombinedFlag();
         String peerOf = "explorer".equals(tab) ? "properties" : "explorer";
         if (pairTab(tab) && tab.equals(railRight) && railsShown(activity) && paneMerged(activity) && openPanels.contains(peerOf)) {
@@ -8227,7 +8404,7 @@ public final class MobileOverlay {
     /** The top tabs' label size (documentTab), and Explorer's own text size in Studio's (X) pixels. */
     private static final float TAB_TEXT_SP = 12.5f, EXPLORER_TEXT_X = 18f;
     /** Phones: the middle's panels' X pixels per dp of their room (the Assistant, Manage Plugins). */
-    private static final float CENTER_X_PER_DP = 1.45f;
+    private static final float CENTER_X_PER_DP = 1.45f, ASSISTANT_X_PER_DP = 1.08f;
 
     // Explorer uses a fixed font. A narrower Studio window enlarges it without
     // taking more room from the viewport or changing the user's pane width.
@@ -9529,6 +9706,7 @@ public final class MobileOverlay {
                 ((ViewGroup) addonsPanelView.getParent()).removeView(addonsPanelView);
             addonsPanelView = null;
         }
+        dropAgentView();
         chromeTop = chromeBottom = null;
         chromePluginsRibbon = chromeZoom = null;
         tabStrip = null;
@@ -10284,7 +10462,7 @@ public final class MobileOverlay {
             Rect area = new Rect(view.getAvailableRect());
             area.bottom += toolsInBottom(activity) && (contentNotView() || isPanelTab(chromeTab))
                     ? dp(activity, TOOLS_DP) : toolsBand(activity);
-            int top = belowStrip(view, area.top + (tabStrip != null ? dp(activity, STRIP_DP) : 0));
+            int top = belowStrip(view, area.top + (tabStrip != null ? dp(activity, STRIP_DP) : 0)) + robloxBar(activity);
             int[] at = new int[2], base = new int[2];
             view.getLocationInWindow(at);
             frame.getLocationInWindow(base);
@@ -10825,6 +11003,16 @@ public final class MobileOverlay {
         });
     }
 
+    /** The ribbon's AI button: the AI tab, with Roblox's assistant or the chat, whichever was used last. */
+    private static void onAiButton(MainActivity activity) {
+        onPanelButton(activity, aiTab(activity));
+    }
+
+    private static String aiTab(Context ctx) {
+        return openPanels.contains("assistant") || (!openPanels.contains(AGENTS)
+                && player.studiodroid.settings.AiAssistantViews.robloxNext(ctx)) ? "assistant" : AGENTS;
+    }
+
     /** Studio's AI Assistant opened, unless it is open: its panel only exists once Studio's own action
      * (toggleAssistantDockAction, View > AI Assistant on a desktop) has made it. Queued on TOOL_WINDOWS ahead of the
      * tab's "tool show", which retries while Studio builds the panel. */
@@ -10986,7 +11174,7 @@ public final class MobileOverlay {
             ribbonCell(activity, row, "explorer", "Explorer", "panel:explorer", v -> onPanelButton(activity, "explorer"));
             ribbonCell(activity, row, "properties", "Properties", "panel:properties", v -> onPanelButton(activity, "properties"));
             ribbonLine(activity, row);
-            ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onPanelButton(activity, "assistant"));
+            ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onAiButton(activity));
         } else if ("model".equals(tab)) {
             addTransformAndSnap(activity, row);
             ribbonLine(activity, row);
@@ -11035,7 +11223,7 @@ public final class MobileOverlay {
             ribbonCell(activity, row, "viewselector", "View Cube", "viewselector", v -> toggleViewSelector(activity));
             readViewSelector(activity);
             ribbonLine(activity, row);
-            ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onPanelButton(activity, "assistant"));
+            ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onAiButton(activity));
         }
         chromeRibbon.removeAllViews();
         chromeRibbon.addView(row, new FrameLayout.LayoutParams(-2, -1));
@@ -11191,6 +11379,7 @@ public final class MobileOverlay {
         refreshChrome(activity);
         TOOL_WINDOWS.execute(() -> {
             PluginMenus.ask("qaction viewSelectorAction");
+            android.os.SystemClock.sleep(500);   // (its plugin sets the tick a moment after the press)
             org.json.JSONObject r = PluginMenus.ask("qchecked viewSelectorAction");
             if (r == null || !r.optBoolean("found")) return;
             viewSelectorOn = r.optBoolean("checked");
@@ -11333,6 +11522,7 @@ public final class MobileOverlay {
         if ("addons".equals(name)) {
             return player.studiodroid.ui.AddonIcon.bitmap(ctx, dp(ctx, 20), !Boolean.FALSE.equals(themeDark));
         }
+        if (AGENTS.equals(name)) name = "assistant";
         if (studioIcons.containsKey(name))
             return studioIcons.get(name);
         Bitmap icon = null;
@@ -11526,6 +11716,7 @@ public final class MobileOverlay {
                 cell.setAlpha(toolsOff ? C_DISABLED : 1f);
             } else if (key.startsWith("panel:")) {
                 String panel = key.substring(6);
+                if ("assistant".equals(panel)) panel = aiTab(activity);
                 boolean off = test && disabledInPlay(panel);
                 boolean panelShown = !settingsFront() && (panel.equals(chromeTab)
                         || (dockPanelNow(activity, panel) && panel.equals(dockShown(activity)) && "view".equals(chromeTab))

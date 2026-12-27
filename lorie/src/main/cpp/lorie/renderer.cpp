@@ -1398,7 +1398,13 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
 
     state->cursor.moved = FALSE;
     drawCursor(sourceWidth, sourceHeight, sourceLeft, sourceTop, cursorX, cursorY);
-    glFlush();
+
+    // Queue the frame to SurfaceFlinger before waiting on the root-read fence: Android attaches
+    // the GL acquire fence to the BufferQueue entry so SurfaceFlinger can latch on time instead
+    // of missing its vsync phase behind GPU execution. state->lock stays held until waitForFence
+    // completes so the X server still cannot overwrite the root buffer while the GPU reads it.
+    if (eglSwapBuffers(egl_display, sfc) != EGL_TRUE)
+        printEglError("Failed to swap buffers", __LINE__);
 
     // Wait until root window drawing is finished before giving control back to X server
     waitForFence(egl_display, fence, 0);
@@ -1408,9 +1414,6 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     }
     state->waitForNextFrame = true;
     lorie_mutex_unlock(&state->lock, &state->lockingPid);
-
-    if (eglSwapBuffers(egl_display, sfc) != EGL_TRUE)
-        printEglError("Failed to swap buffers", __LINE__);
 
     // The 1x1 scissor clear + fence + wait used to follow the swap. It costs 0.5-1.5 ms, but it
     // also makes the next buffer ready, so removing it can cost presented frames on this driver.

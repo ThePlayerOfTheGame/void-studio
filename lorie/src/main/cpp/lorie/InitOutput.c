@@ -66,6 +66,7 @@ static ExaDriverRec lorieExa;
 typedef struct {
     DamagePtr damage;
     OsTimerPtr fpsTimer;
+    OsTimerPtr vblankTimer;
 
     SetWindowPixmapProcPtr SetWindowPixmap;
     CloseScreenProcPtr CloseScreen;
@@ -92,6 +93,8 @@ typedef struct {
     uint64_t rootGpuCopyPending;
 
     Bool requestLockHeld;
+    Bool pendingRedraw;
+    Bool vblankDoneThisTick;
 } lorieScreenInfo;
 
 ScreenPtr pScreenPtr;
@@ -602,78 +605,129 @@ static void lorieDamaged(__unused DamagePtr damage, __unused RegionPtr region, _
     lorieChoreographerWake();
 }
 
-static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
-    int status, nonEmpty;
-    LoriePixmapPriv* priv;
-    PixmapPtr root = pScreenPtr && pScreenPtr->root ? pScreenPtr->GetWindowPixmap(pScreenPtr->root) : NULL;
+static int lorieRootSyncMode(LoriePixmapPriv *priv) {
+    // Some gralloc implementations need a fresh lock to see the X server's writes; a per-frame
+    // unlock/lock costs 0.3-2 ms. Always on unless LORIE_FRAME_AHB_RELOCK=0. It used to be off where
+    // rendererTestCapabilities saw the GPU read CPU writes to a locked AHardwareBuffer (frameCoherent),
+    // but that probe is a race that can pass by luck: on a POCO F1 (Adreno 630) it said "coherent" on
+    // two launches of three, and fast camera turns then showed short horizontal runs of the previous
+    // frame in about 5% of frames (1% without Memory Saver), against ~0.5% with the relock and no
+    // measurable frame-rate cost (20-24 FPS either way; 2026-12-11).
+    static int frameRelock = -1;
+    if (frameRelock < 0) {
+        const char *relock = getenv("LORIE_FRAME_AHB_RELOCK");
+        int ahb = LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER;
+        // Only the POCO F1 has been validated under sustained camera motion.
+        // Elsewhere retain gralloc's synchronization unless explicitly opted in.
+        char device[PROP_VALUE_MAX] = {0};
+        __system_property_get("ro.product.device", device);
+        int mode = relock && *relock ? atoi(relock) : (strcmp(device, "beryllium") == 0 ? 2 : 1);
+        // 1: unlock/lock the AHardwareBuffer (gralloc cache maintenance + sync).
+        // 2: keep the lock and clean the CPU cache over the damage rectangles (no gralloc round trip).
+        // 0: neither (kept for experiments; can show stale bands on non-coherent mappings).
+        frameRelock = mode < 0 ? 1 : (mode > 2 ? 2 : mode);
+        log(INFO, "Xlorie: per-frame root buffer sync %s (%s; probe: %s)",
+            frameRelock == 2 ? "cache-flush" : frameRelock ? "relock" : "off",
+            relock && *relock ? "LORIE_FRAME_AHB_RELOCK" : "default",
+            pvfb->frameCoherent && ahb ? "coherent" : "not coherent");
+    }
+    return frameRelock;
+}
+
+static void lorieFlushRootDamage(LoriePixmapPriv *priv) {
+    int status;
+    int frameRelock = lorieRootSyncMode(priv);
+    bool flushed = false;
+    if (frameRelock == 2 && priv->locked &&
+        LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER) {
+        RegionPtr damaged = DamageRegion(pvfb->damage);
+        int nrects = RegionNumRects(damaged);
+        BoxPtr rects = RegionRects(damaged);
+        flushed = nrects >= 0;
+        for (int r = 0; r < nrects && flushed; r++)
+            flushed = LorieBuffer_flushCpuCacheRect(priv->buffer, rects[r].x1, rects[r].y1,
+                                                    rects[r].x2 - rects[r].x1, rects[r].y2 - rects[r].y1);
+    }
+    if (frameRelock != 0 && priv->locked && !flushed) {
+        // gralloc unlock/lock (mode 1, mode 2 fallback for non-AHB/unsupported CPUs):
+        // needed where the CPU mapping is not cache-managed by our dc civac + dsb.
+        LorieBuffer_unlock(priv->buffer);
+        status = LorieBuffer_lock(priv->buffer, &priv->locked);
+        if (status)
+            FatalError("Failed to lock the surface: %d\n", status);
+    }
+    DamageEmpty(pvfb->damage);
+}
+
+// Mid-frame vblank & cache-flush step: advances MSC, executes queued CPU Present copies, and cleans
+// root damage cache lines while LorieRendererThread is idle between Choreographer ticks. That moves
+// multi-millisecond CPU Present copies and cache maintenance off the Choreographer -> SurfaceFlinger
+// latch window so lorieRedraw() can signal the renderer immediately on the next tick.
+static CARD32 lorieVblankAdvance(unused OsTimerPtr timer, unused CARD32 time, unused void *arg) {
+    if (!pScreenPtr || !pvfb->state || !lorieConnectionAlive() || !pvfb->state->surfaceAvailable || choreoSlow)
+        return 0;
 
     lorieRequestLockRelease();
     pvfb->current_msc++;
     loriePerformVblanks();
+    pvfb->vblankDoneThisTick = TRUE;
+
+    PixmapPtr root = pScreenPtr->root ? pScreenPtr->GetWindowPixmap(pScreenPtr->root) : NULL;
+    LoriePixmapPriv *priv = root ? exaGetPixmapDriverPrivate(root) : NULL;
+    if (priv && priv->buffer && RegionNotEmpty(DamageRegion(pvfb->damage)) && lorieRootSyncMode(priv) == 2) {
+        lorieFlushRootDamage(priv);
+        pvfb->pendingRedraw = TRUE;
+    }
+    lorieRequestLockRelease();
+    return 0;
+}
+
+static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
+    int nonEmpty;
+    LoriePixmapPriv* priv;
+    PixmapPtr root = pScreenPtr && pScreenPtr->root ? pScreenPtr->GetWindowPixmap(pScreenPtr->root) : NULL;
+
+    if (pvfb->vblankTimer)
+        TimerCancel(pvfb->vblankTimer);
+
+    if (!pvfb->vblankDoneThisTick) {
+        lorieRequestLockRelease();
+        pvfb->current_msc++;
+        loriePerformVblanks();
+    } else {
+        pvfb->vblankDoneThisTick = FALSE;
+    }
 
     pvfb->state->waitForNextFrame = false;
 
-    if (!lorieConnectionAlive() || !pvfb->state->surfaceAvailable)
+    if (!lorieConnectionAlive() || !pvfb->state->surfaceAvailable) {
+        lorieRequestLockRelease();
         return TRUE;
+    }
 
     nonEmpty = RegionNotEmpty(DamageRegion(pvfb->damage));
     priv = root ? exaGetPixmapDriverPrivate(root) : NULL;
 
-    if (!priv)
+    if (!priv) {
         // Impossible situation, but let's skip this step
+        lorieRequestLockRelease();
         return TRUE;
+    }
 
     if (nonEmpty && priv->buffer) {
-        // Some gralloc implementations need a fresh lock to see the X server's writes; a per-frame
-        // unlock/lock costs 0.3-2 ms. Always on unless LORIE_FRAME_AHB_RELOCK=0. It used to be off where
-        // rendererTestCapabilities saw the GPU read CPU writes to a locked AHardwareBuffer (frameCoherent),
-        // but that probe is a race that can pass by luck: on a POCO F1 (Adreno 630) it said "coherent" on
-        // two launches of three, and fast camera turns then showed short horizontal runs of the previous
-        // frame in about 5% of frames (1% without Memory Saver), against ~0.5% with the relock and no
-        // measurable frame-rate cost (20-24 FPS either way; 2026-12-11).
-        static int frameRelock = -1;
-        if (frameRelock < 0) {
-            const char *relock = getenv("LORIE_FRAME_AHB_RELOCK");
-            int ahb = LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER;
-            // Only the POCO F1 has been validated under sustained camera motion.
-            // Elsewhere retain gralloc's synchronization unless explicitly opted in.
-            char device[PROP_VALUE_MAX] = {0};
-            __system_property_get("ro.product.device", device);
-            int mode = relock && *relock ? atoi(relock) : (strcmp(device, "beryllium") == 0 ? 2 : 1);
-            // 1: unlock/lock the AHardwareBuffer (gralloc cache maintenance + sync).
-            // 2: keep the lock and clean the CPU cache over the damage rectangles (no gralloc round trip).
-            // 0: neither (kept for experiments; can show stale bands on non-coherent mappings).
-            frameRelock = mode < 0 ? 1 : (mode > 2 ? 2 : mode);
-            log(INFO, "Xlorie: per-frame root buffer sync %s (%s; probe: %s)",
-                frameRelock == 2 ? "cache-flush" : frameRelock ? "relock" : "off",
-                relock && *relock ? "LORIE_FRAME_AHB_RELOCK" : "default",
-                pvfb->frameCoherent && ahb ? "coherent" : "not coherent");
-        }
-        bool flushed = false;
-        if (frameRelock == 2 && priv->locked &&
-            LorieBuffer_description(priv->buffer)->type == LORIEBUFFER_AHARDWAREBUFFER) {
-            RegionPtr damaged = DamageRegion(pvfb->damage);
-            int nrects = RegionNumRects(damaged);
-            BoxPtr rects = RegionRects(damaged);
-            flushed = nrects >= 0;
-            for (int r = 0; r < nrects && flushed; r++)
-                flushed = LorieBuffer_flushCpuCacheRect(priv->buffer, rects[r].x1, rects[r].y1,
-                                                        rects[r].x2 - rects[r].x1, rects[r].y2 - rects[r].y1);
-        }
-        if (frameRelock != 0 && priv->locked && !flushed) {
-            // gralloc unlock/lock (mode 1, mode 2 fallback for non-AHB/unsupported CPUs):
-            // needed where the CPU mapping is not cache-managed by our dc civac + dsb.
-            LorieBuffer_unlock(priv->buffer);
-            status = LorieBuffer_lock(priv->buffer, &priv->locked);
-            if (status)
-                FatalError("Failed to lock the surface: %d\n", status);
-        }
-
-        DamageEmpty(pvfb->damage);
+        lorieFlushRootDamage(priv);
+        pvfb->state->drawRequested = TRUE;
+    }
+    if (pvfb->pendingRedraw) {
+        pvfb->pendingRedraw = FALSE;
         pvfb->state->drawRequested = TRUE;
     }
 
-    if (nonEmpty || pvfb->state->drawRequested || pvfb->state->cursor.moved || pvfb->state->cursor.updated
+    // Release state->lock after any Present copy / flush before waking the renderer so it never
+    // stalls behind our own lock when starting its frame.
+    lorieRequestLockRelease();
+
+    if (nonEmpty || pvfb->pendingRedraw || pvfb->state->drawRequested || pvfb->state->cursor.moved || pvfb->state->cursor.updated
             || !xorg_list_is_empty(&pvfb->vblank_queue))
         quietTicks = 0;
     else if (quietTicks < QUIET_TICKS * 100)
@@ -687,6 +741,18 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
         // for all drawing operations to be finished.
         // Renderer thread will check the `drawRequested` flag right before going to sleep.
         pthread_cond_signal(rendererCond);
+    }
+
+    static int pretickVblank = -1;
+    if (pretickVblank < 0) {
+        const char *v = getenv("LORIE_PRETICK_VBLANK");
+        pretickVblank = v && *v ? atoi(v) != 0 : 1;
+    }
+    if (pretickVblank && !choreoSlow && pvfb->vblank_interval >= 8000) {
+        CARD32 periodMs = (CARD32) (pvfb->vblank_interval / 1000);
+        CARD32 delayMs = periodMs > 12 ? periodMs - 7 : periodMs / 2;
+        if (delayMs > 0)
+            pvfb->vblankTimer = TimerSet(pvfb->vblankTimer, 0, delayMs, lorieVblankAdvance, NULL);
     }
 
     return TRUE;
@@ -730,6 +796,12 @@ static Bool lorieCreateScreenResources(ScreenPtr pScreen) {
 }
 
 static Bool lorieCloseScreen(ScreenPtr pScreen) {
+    if (pvfb->vblankTimer) {
+        TimerFree(pvfb->vblankTimer);
+        pvfb->vblankTimer = NULL;
+    }
+    pvfb->pendingRedraw = FALSE;
+    pvfb->vblankDoneThisTick = FALSE;
     pScreenPtr = NULL;
     pScreen->DestroyPixmap(pScreen->devPrivate);
     pScreen->devPrivate = NULL;
@@ -777,6 +849,10 @@ static Bool lorieRRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height,
     BoxRec box = { 0, 0, width, height };
 
     // Drain all pending vblanks.
+    if (pvfb->vblankTimer)
+        TimerCancel(pvfb->vblankTimer);
+    pvfb->pendingRedraw = FALSE;
+    pvfb->vblankDoneThisTick = FALSE;
     loriePerformVblanks();
 
     // Restore root window pixmap.
@@ -1074,7 +1150,7 @@ static Bool loriePresentQueueVblank(__unused RRCrtcPtr crtc, uint64_t event_id, 
         return BadAlloc;
 
     *vblank = (struct vblank) { .id = event_id, .msc = msc };
-    xorg_list_add(&vblank->link, &pvfb->vblank_queue);
+    xorg_list_append(&vblank->link, &pvfb->vblank_queue);
     lorieChoreographerWake();
 
     return Success;

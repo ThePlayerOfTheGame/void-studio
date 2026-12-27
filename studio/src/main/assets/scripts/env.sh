@@ -165,7 +165,203 @@ fi
 # enable fast llvmpipe texture filtering + single-file Mesa shader cache (avoids thousands of PRoot syscalls),
 # and spoof CPU Vulkan device as integrated GPU so Studio's native Vulkan renderer works without DXVK.
 # SD_LVP_SYNC=1 tells lvpsync / studiomenu.dll to serialize lavapipe's non-thread-safe queue/query-pool calls.
-if [ "$turnip" = 0 ]; then
+# Only the main launcher may probe the GPU or update the last launch record.
+panvk_progress() {
+    awk -F= '
+        $1=="schema" && $2=="1" { valid=1 }
+        $1=="jm_frag_ok" && $2 ~ /^[1-9][0-9]*$/ { rendered=1 }
+        $1=="jm_faults" && $2=="0" { healthy=1 }
+        $1=="last_err_op" && $2=="0" { clean=1 }
+        $1 ~ /(_fails|_fault|_eof)$/ && $2!=0 { failed=1 }
+        END { exit !(valid && rendered && healthy && clean && !failed) }
+    ' "$snapshot" 2>/dev/null
+}
+panvk_previous_hang() {
+    local logdir="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs" latest
+    latest=$(ls -t "$logdir"/*_Studio_*_last.log 2>/dev/null | head -n 1)
+    [ -n "$latest" ] && [ "$latest" -nt /root/.studio-droid-panvk-last ] || return 1
+    # Only count an unresolved hang in this launch, never an older log.
+    tail -c 262144 "$latest" | awk '
+        /\[FLog::StudioHangMonitor\][[:space:]]+Hang (Detected|In Progress)/ { stuck=1 }
+        /\[FLog::StudioHangMonitor\][[:space:]]+Hang (Ended|Resolved|Recovered|Cleared)/ ||
+        /About to normally exit the main event loop\./ { stuck=0 }
+        END { exit !stuck }'
+}
+# Unexplained ends since the last clean one, as "NORMAL SERIAL BUILD". Android
+# may kill the app at any time, so one lost session says little about the GPU.
+# An app update starts the count again: its driver may behave differently.
+panvk_read_strikes() {
+    local build=
+    panvk_build=$(head -c 64 /opt/studio-droid/.extra-version 2>/dev/null | tr -cd '0-9a-zA-Z._-')
+    panvk_build=${panvk_build:-unknown}
+    normal_strikes=0 serial_strikes=0 panvk_new_build=0
+    read -r normal_strikes serial_strikes build 2>/dev/null < /root/.studio-droid-panvk-strikes || true
+    if [ "$build" != "$panvk_build" ] || ! [[ "$normal_strikes$serial_strikes" =~ ^[0-9]{2}$ ]]; then
+        [ -z "$build" ] || [ "$build" = "$panvk_build" ] || panvk_new_build=1
+        normal_strikes=0 serial_strikes=0
+    fi
+}
+# The last five launches for the debug report, one line each:
+# START_SECONDS RENDERER MODE END FRAMES JOBS FAULTS FAULT_NUMBER
+# Fills in how the newest one ended, unless that is already known.
+panvk_history_end() {
+    local file=/root/.studio-droid-panvk-history start gpu mode end rest counters='0 0 0 0'
+    [ -f "$file" ] || return 0
+    read -r start gpu mode end rest < <(tail -n 1 "$file") || true
+    [ "$end" = running ] || return 0
+    if [ "$gpu" = selected ] && [ -f /root/.studio-droid-panvk-runtime ]; then
+        counters=$(awk -F= '$2 ~ /^[0-9]+$/ { v[$1]=$2 }
+            END {
+                fault = v["jm_first_hw_fault"] ? v["jm_first_hw_fault"] : v["jm_last_fault"]
+                printf "%d %d %d %d", v["presents"], v["jm_completes"], v["jm_faults"], fault
+            }' /root/.studio-droid-panvk-runtime 2>/dev/null) || counters='0 0 0 0'
+    fi
+    { sed '$d' "$file"; echo "$start $gpu $mode $1 $counters"; } > "$file.new" &&
+        mv -f "$file.new" "$file" || true
+}
+panvk=0
+if [ "${SD_STUDIO_RUN:-0}" = 1 ] && [ "$turnip" = 0 ] && [ "${SD_ARCH:-}" = aarch64 ]; then
+    gpu_status=disabled
+    panvk_mode=serial
+    previous=/root/.studio-droid-panvk-last
+    snapshot=/root/.studio-droid-panvk-runtime
+    mode_file=/root/.studio-droid-panvk-mode
+    interrupted=0
+    # Before the next launch replaces the counters.
+    panvk_history_end lost
+    if [ -f /root/.studio-droid-panvk-running ]; then
+        rm -f /root/.studio-droid-panvk-running
+        interrupted=1
+    fi
+    # The next hardware launch replaces this snapshot. Keep a lost session's
+    # one for the debug report: it dates the last frame.
+    # A force-closed one too: it may have been stuck or drawing nothing.
+    if [ -f "$snapshot" ]; then
+        if [ "$interrupted" = 1 ]; then
+            cp -f "$snapshot" /root/.studio-droid-panvk-lost 2>/dev/null || true
+        elif grep -qx requested-stop /root/.studio-droid-panvk-session 2>/dev/null; then
+            { cat "$snapshot"; printf 'force_closed=1\n'; } > /root/.studio-droid-panvk-lost 2>/dev/null || true
+        fi
+    fi
+    # A lost launcher can leave a running marker even after valid GPU work.
+    # Retry with one job in flight, and once more if that session had shown
+    # frames. Never retry a reported GPU fault, incomplete diagnostics or a
+    # recorded failure exit. A clean serial session returns to normal speed,
+    # unless normal mode has already been lost twice.
+    if [ "${SD_PANVK_REQUESTED:-0}" = 1 ]; then
+        panvk_read_strikes
+        session=$(head -c 32 /root/.studio-droid-panvk-session 2>/dev/null || true)
+        if [ "$panvk_new_build" = 1 ]; then
+            # An app update starts fresh in serial mode; do not penalize the new
+            # build for a previous build's PACKAGE_UPDATED kill. Still honor one
+            # software recovery launch if the previous run hit a GPU fault.
+            panvk_mode=serial
+            if grep -qx selected "$previous" 2>/dev/null &&
+               grep -Eq '^(jm_first_hw_fault|jm_faults|jm_event_eof|jm_submit_fails)=[1-9][0-9]*$|^last_err_op=1[67]$' "$snapshot" 2>/dev/null; then
+                gpu_status=recovery
+            fi
+        else
+            # Default to serial mode (proven on Mali-G57 without unbounded in-flight
+            # job queuing). Keep recovery/strike handling for faults and repeated losses.
+            grep -qx normal "$mode_file" 2>/dev/null && panvk_mode=normal
+            if grep -qx selected "$previous" 2>/dev/null; then
+                if grep -Eq '^(jm_first_hw_fault|jm_faults|jm_event_eof|jm_submit_fails)=[1-9][0-9]*$|^last_err_op=1[67]$' "$snapshot" 2>/dev/null; then
+                    gpu_status=recovery
+                elif [ "$interrupted" = 1 ] || panvk_previous_hang; then
+                    gpu_status=recovery
+                    if [[ "$session" != exit-* ]] && panvk_progress; then
+                        if [ "$panvk_mode" = normal ]; then
+                            gpu_status=disabled
+                            panvk_mode=serial
+                            [ "$normal_strikes" -ge 9 ] || normal_strikes=$((normal_strikes + 1))
+                        elif [ "$serial_strikes" = 0 ] &&
+                             grep -Eqx 'x11_present_ok=(256|512|1024|2048)' /root/.studio-droid-panvk-init 2>/dev/null; then
+                            gpu_status=disabled
+                            serial_strikes=1
+                        fi
+                    fi
+                elif [ "$session" = clean ] || [ "$session" = normal-shutdown ]; then
+                    serial_strikes=0
+                    if [ "$panvk_mode" = normal ]; then
+                        normal_strikes=0
+                    fi
+                fi
+            elif [ "$interrupted" = 1 ]; then
+                gpu_status=recovery
+            elif grep -qx recovery "$previous" 2>/dev/null && panvk_progress; then
+                # Upgrade from a build which already consumed the recovery launch.
+                panvk_mode=serial
+            fi
+        fi
+        # The software launch ends the run of losses. If same-build normal mode
+        # caused recovery (fault or early loss), the next hardware launch uses serial.
+        if [ "$gpu_status" = recovery ]; then
+            serial_strikes=0
+            if [ "$panvk_new_build" = 0 ] && [ "$panvk_mode" = normal ] &&
+               grep -qx selected "$previous" 2>/dev/null; then
+                panvk_mode=serial
+                [ "$normal_strikes" -ge 9 ] || normal_strikes=$((normal_strikes + 1))
+            fi
+        fi
+        # Save the mode now: the probe below may fail, or be killed.
+        printf '%s\n' "$panvk_mode" > "$mode_file" || true
+        printf '%s %s %s\n' "$normal_strikes" "$serial_strikes" "$panvk_build" \
+            > /root/.studio-droid-panvk-strikes || true
+    fi
+    if [ "$gpu_status" = recovery ]; then
+        : # Skip probing for this one software session.
+    elif [ "${SD_PANVK_REQUESTED:-0}" = 1 ] && [ -f /tmp/studio-droid-signin ]; then
+        # Studio composites the WebView2 card even when Edge uses CPU rendering.
+        # Use lavapipe for this temporary process. The editor probes Mali afresh.
+        gpu_status=signin-software
+        printf '%s\n' "$panvk_mode" > "$mode_file" || true
+    elif [ "${SD_PANVK_REQUESTED:-0}" = 1 ]; then
+        gpu_status=unsupported
+        scripts_dir=/opt/studio-droid/scripts
+        panvk_icd=$scripts_dir/panfrost_icd.aarch64.json
+        model=
+        if [ -r /sys/kernel/gpu/gpu_model ]; then
+            read -r model < /sys/kernel/gpu/gpu_model || true
+        fi
+        # Some kernels hide the model or use a vendor-specific format. Skip known
+        # mismatches, but let the isolated Vulkan probe verify the actual GPU ID.
+        if [[ "$model" =~ ^Mali-G([0-9]+)([[:space:]]|$) ]] &&
+           [[ ! "${BASH_REMATCH[1]}" =~ ^(52|57|68|76)$ ]]; then
+            gpu_status=unsupported
+        elif [ -r /dev/mali0 ] && [ -w /dev/mali0 ] &&
+           [ "$(getconf PAGESIZE)" = 4096 ] && [ -f "$panvk_icd" ]; then
+            # /dev/mali0 is a kbase node. Don't run the DRM backend probes on it.
+            if VK_DRIVER_FILES="$panvk_icd" VK_ICD_FILENAMES="$panvk_icd" PANVK_DEBUG=wsi_no_afbc,noafbc SD_PANVK_PROBE=1 \
+                PAN_KMOD_RESTRICT_TO_BACKENDS=void_kbase \
+                timeout -k 1 8 /lib/ld-linux-aarch64.so.1 "$scripts_dir/panvk-probe-aarch64" \
+                3> /root/.studio-droid-panvk-probe; then
+                panvk=1
+                gpu_status=selected
+                # Start a new trace only after the isolated probe succeeds.
+                # Recovery and debug exports must leave the failed launch intact.
+                init_trace=/root/.studio-droid-panvk-init
+                rm -f "$init_trace" /root/.studio-droid-panvk-runtime \
+                    /root/.studio-droid-panvk-start /root/.studio-droid-panvk-seh
+                (umask 077; set -C; printf 'selected=1\n' > "$init_trace") || true
+                printf 'preparing\n' > /root/.studio-droid-panvk-session || true
+                printf '%s\n' "$panvk_mode" > "$mode_file" || true
+                if [ "$panvk_mode" = serial ]; then
+                    export VOID_MALI_SERIAL=1
+                fi
+            else
+                gpu_status=failed-$?
+            fi
+        fi
+        echo "PanVK startup check: $gpu_status" >&2
+    fi
+    printf '%s\n' "$gpu_status" > /root/.studio-droid-panvk-last || true
+    [ "$gpu_status" = selected ] || panvk_mode=software
+    history=/root/.studio-droid-panvk-history
+    { tail -n 4 "$history" 2>/dev/null
+      echo "$(date +%s) $gpu_status $panvk_mode running 0 0 0 0"; } > "$history.new" &&
+        mv -f "$history.new" "$history" || true
+fi
+if [ "$turnip" = 0 ] && [ "$panvk" = 0 ]; then
     export LP_NUM_THREADS=${LP_NUM_THREADS:-4} SD_LVP_SYNC=${SD_LVP_SYNC:-1}
     export SD_LVP_SPOOF_GPU=${SD_LVP_SPOOF_GPU:-1}
     export SD_EDIT_QUALITY=${SD_EDIT_QUALITY:-3}
@@ -317,6 +513,12 @@ if [ "$turnip" = 1 ]; then
     # whole frames from three presents back, the picture jumping back and forth (POCO F1, 2026-12-11: about
     # one frame in five while turning; with this, none, at the same frame rate).
     export MESA_VK_WSI_PRESENT_MODE=${MESA_VK_WSI_PRESENT_MODE:-mailbox}
+elif [ "$panvk" = 1 ]; then
+    export PAN_KMOD_RESTRICT_TO_BACKENDS=void_kbase
+    # The modern loader gives VK_DRIVER_FILES precedence over VK_ICD_FILENAMES.
+    # The real Wine launch and the isolated probe must select the same file.
+    export VK_DRIVER_FILES="$panvk_icd" VK_ICD_FILENAMES="$panvk_icd" SD_PANVK_ACTIVE=1 PANVK_DEBUG=wsi_no_afbc,noafbc
+    export MESA_VK_WSI_PRESENT_MODE=mailbox SD_EDIT_QUALITY=${SD_EDIT_QUALITY:-3}
 else
     # No Adreno/kgsl (Mali, PowerVR, or an x86_64 device): Turnip cannot drive the GPU. Use Mesa's
     # software Vulkan, which setup installs for these devices, so DXVK can start at all.

@@ -30,6 +30,9 @@ IDLE_WAIT = 5.0
 # The app re-sends a held stick every 0.2 s, so a stick that goes quiet for MOVE_EXPIRY was let go
 # (a lost release) and stops. While it is held, the editor poll re-answers every MOVE_REFRESH so the
 # plugin can tell a held stick from a stale one.
+# A finger's movement older than this (s) is dropped: made while Studio or the whole container stood still, it would
+# all be played back at once afterwards, the camera turning by itself.
+STALE_INPUT = 1.0
 MOVE_EXPIRY = 0.5
 MOVE_REFRESH = 0.25
 
@@ -384,6 +387,7 @@ class Controls:
         self.threads = threads
         self.cv = threading.Condition(threading.RLock())
         self.mode = 'edit'
+        self.probe_after = self.client_layout_at = 0.0
         self.layout = {}
         self.server_layout = {}
         self.session = 'edit-0'
@@ -422,6 +426,57 @@ class Controls:
         self.panel_queue = deque()  # (session, command) for the plugin in that side's DM
         self.paused = False
         self.touch = NativeTouchBridge(state_dir=self.path.parent, on_change=self._touch_changed)
+        self._diag_path = self.path.parent / 'studio-droid-control-diag.json'
+        self._diag_at = 0.0
+        self._diag = {
+            'submit_ok': 0, 'submit_409': 0, 'look_in': 0, 'move_in': 0,
+            'editor_out': 0, 'editor_look_out': 0, 'expiries': 0, 'redraws': 0,
+            'ws_open': 0, 'ws_close': 0, 'ws_send_fail': 0, 'layout_pub': 0,
+        }
+        self._plugin_diag = {}
+
+    _PLUGIN_DIAG_KEYS = (
+        'dev_switches', 'dev_restores', 'cam_jumps', 'cam_sky_jumps',
+        'cam_swaps', 'cam_last_jump_pitch', 'cam_last_jump_cfg',
+        'look_applied', 'stick_applied', 'ws_msgs', 'http_polls',
+        'redraws', 'hb_ticks',
+    )
+
+    def _write_diag_locked(self, force=False):
+        now = time.monotonic()
+        if not force and now - self._diag_at < 1.0:
+            return
+        self._diag_at = now
+        payload = {'bridge': dict(self._diag), 'plugin': dict(self._plugin_diag), 'ts': int(time.time())}
+        try:
+            self._diag_path.parent.mkdir(parents=True, exist_ok=True)
+            part = self._diag_path.with_suffix('.part')
+            part.write_text(json.dumps(payload))
+            os.replace(part, self._diag_path)
+        except OSError:
+            pass
+
+    def note_ws_event(self, kind):
+        key = {'open': 'ws_open', 'close': 'ws_close', 'send_fail': 'ws_send_fail'}.get(kind)
+        if not key:
+            return
+        with self.cv:
+            self._diag[key] += 1
+            self._write_diag_locked(force=(kind != 'open'))
+
+    def note_plugin_diag(self, body):
+        if not isinstance(body, dict):
+            return
+        clean = {}
+        for k in self._PLUGIN_DIAG_KEYS:
+            v = body.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                clean[k] = max(-1000, min(999999999, int(v)))
+        if not clean:
+            return
+        with self.cv:
+            self._plugin_diag.update(clean)
+            self._write_diag_locked(force=True)
 
     def _touch_changed(self):
         with self.cv:
@@ -508,13 +563,21 @@ class Controls:
         self.key_queue.clear()
         self.key_queue.append((self.session, set()))
 
-    def mode_changed(self, playing):
+    def mode_changed(self, playing, client_ready=True):
         mode = 'play' if playing else 'edit'
         with self.cv:
             if self.mode == mode:
+                if client_ready and self.probe_after:
+                    self.probe_after = 0.0
+                    self.cv.notify_all()
                 self._configure_touch()
                 return
             self.mode, self.layout, self.server_layout = mode, {}, {}
+            # The Client plugin pushes its layout over the bridge. Avoid launching
+            # StudioMCP against a client still loading. Bound the wait if the
+            # character-ready signal never arrives.
+            self.probe_after = time.monotonic() + 8 if playing and not client_ready else 0.0
+            self.client_layout_at = 0.0
             self.server_polled = 0.0
             self.session = '%s-%d-%d' % (mode, time.time(), self._plays)
             if playing:
@@ -539,7 +602,7 @@ class Controls:
                     threading.Thread(target=target, daemon=True, name=name).start()
             self.cv.notify_all()
 
-    def publish(self, body):
+    def publish(self, body, *, probe_started=None):
         is_server = body.get('mode') == 'server'
         if is_server:
             if self.mode != 'play':
@@ -573,11 +636,18 @@ class Controls:
         if not math.isfinite(layout['scale']):
             raise ValueError('invalid layout scale')
         with self.cv:
+            if probe_started is not None and (self.session != body.get('session') or
+                                              self.client_layout_at > probe_started):
+                return  # A newer plugin layout includes menus and tool grips the probe lacks.
             if is_server:
                 self.server_layout = layout
             else:
+                if self.mode == 'play' and probe_started is None and layout['camera']:
+                    self.client_layout_at = time.monotonic()
                 self.layout = layout
+            self._diag['layout_pub'] += 1
             self._report()
+            self._write_diag_locked()
             self.cv.notify_all()
 
     def _active_layout(self):
@@ -618,13 +688,20 @@ class Controls:
             if not isinstance(value, list) or len(value) != 3 or not isinstance(value[2], bool):
                 raise ValueError('invalid stick')
             stick = (numbers(value[:2], 2, 32768), value[2])
+        at = body.get('at')
+        if isinstance(at, (int, float)) and time.time() - at / 1000 > STALE_INPUT:
+            look = zoom = None
         with self.cv:
             if body.get('session') != self.session or not self.ready():
+                self._diag['submit_409'] += 1
+                self._write_diag_locked()
                 return False
+            self._diag['submit_ok'] += 1
             self.last_input = time.monotonic()
             if move is not None:
                 if move != self.move:
                     self.move_seq += 1
+                    self._diag['move_in'] += 1
                 self.move, self.move_at = move, self.last_input
                 self.jump = body.get('jump') is True and self.mode == 'play'
                 # The native PlayerModule actions are the primary path; keys remain a fallback for
@@ -646,8 +723,11 @@ class Controls:
                 self.look_at = time.monotonic()
                 self.dx += look[0]
                 self.dy += look[1]
+                if look[0] or look[1]:
+                    self._diag['look_in'] += 1
             if zoom is not None:
                 self.zoom = max(-4.0, min(4.0, self.zoom + zoom))
+            self._write_diag_locked()
             self.cv.notify_all()
             return True
 
@@ -657,6 +737,8 @@ class Controls:
             self.stick_active = False
             self.stick_seq += 1
         if any(self.move) and now - self.move_at > MOVE_EXPIRY:
+            self._diag['expiries'] += 1
+            self._write_diag_locked(force=True)
             self.move = [0.0, 0.0]
             self.move_seq += 1
             want = movement_keys(self.move, self.jump) if (self.wanted and not self.native_ready) else set()
@@ -664,6 +746,8 @@ class Controls:
                 self.wanted = want
                 self.key_queue.append((self.session, want))
         if self.last_input and now - self.last_input > 1:
+            if any(self.move) or self.dx or self.dy or self.zoom:
+                self._diag['expiries'] += 1
             if any(self.move):
                 self.move_seq += 1
             self.move, self.jump = [0.0, 0.0], False
@@ -679,6 +763,8 @@ class Controls:
         left it black where it had been, with no compositor to keep what was under the panel."""
         with self.cv:
             self.redraw_seq = getattr(self, 'redraw_seq', 0) + 1
+            self._diag['redraws'] += 1
+            self._write_diag_locked()
             self.cv.notify_all()
 
     def editor(self, wait=0.0):
@@ -708,6 +794,11 @@ class Controls:
             result = {'move': self.move, 'look': [self.dx, self.dy], 'zoom': self.zoom}
             if redraw:
                 result['redraw'] = True
+            if self.dx or self.dy:
+                self._diag['editor_look_out'] += 1
+            if self.dx or self.dy or self.zoom or redraw or any(self.move):
+                self._diag['editor_out'] += 1
+                self._write_diag_locked()
             self.dx = self.dy = self.zoom = 0.0
             return result
 
@@ -739,6 +830,11 @@ class Controls:
             result = {'move': list(self.move), 'look': [self.dx, self.dy], 'zoom': self.zoom}
             if redraw:
                 result['redraw'] = True
+            if self.dx or self.dy:
+                self._diag['editor_look_out'] += 1
+            if self.dx or self.dy or self.zoom or redraw or any(self.move):
+                self._diag['editor_out'] += 1
+                self._write_diag_locked()
             self.dx = self.dy = self.zoom = 0.0
             return result
 
@@ -746,11 +842,17 @@ class Controls:
         connection, probes = self.connection(), 0
         while True:
             with self.cv:
-                active, session = self.mode == 'play' and bool(self.session), self.session
-            if not active:
-                with self.cv:
-                    self.cv.wait(IDLE_WAIT)   # a play test starting notifies
-                continue
+                if self.mode != 'play' or not self.session:
+                    self.cv.wait(IDLE_WAIT)
+                    continue
+                session = self.session
+                # A fresh push already has the controls. Leave a periodic
+                # fallback for games where the plugin stops publishing.
+                deadline = max(self.probe_after, self.client_layout_at + 30 if self.client_layout_at else 0)
+                delay = deadline - time.monotonic()
+                if delay > 0:
+                    self.cv.wait(delay)
+                    continue
             try:
                 started = time.monotonic()
                 text = connection.luau(LAYOUT)
@@ -762,7 +864,7 @@ class Controls:
                     print('[studio-droid] controls: layout probe %.2fs' % took, flush=True)
                 self.publish(dict({'mode': 'play', 'session': session, 'screen': screen, 'scale': 1,
                                    'camera': True, 'stick': stick, 'jump': jump, 'blocks': blocks},
-                                  **({'rest': rest} if rest else {})))
+                                  **({'rest': rest} if rest else {})), probe_started=started)
                 with self.cv:
                     self.error = ''
                     self._report()

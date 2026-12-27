@@ -48,6 +48,45 @@ class PushLoopTests(unittest.TestCase):
             self.assertCountEqual([http.result().splitlines()[0], ws.result()[0]], ['undo', ''])
             self.assertEqual(read(), '')
 
+    def test_small_plugin_requests_are_answered_over_the_stream_in_order(self):
+        """Studio refuses HTTP to this device's own address, so the plugin sends them as "http <id> <path>"."""
+        asked = []
+
+        class Answer:
+            status = 200
+
+            def __init__(self, path):
+                self.path = path
+
+            def read(self):
+                return ('ok ' + self.path).encode()
+
+        class Conn:
+            def __init__(self, *_args, **_kw):
+                pass
+
+            def request(self, method, path, body):
+                asked.append((method, path, body))
+
+            def getresponse(self):
+                return Answer(asked[-1][1])
+
+            def close(self):
+                pass
+
+        client = fill.WSClient(None)
+        client.calls = fill.queue.Queue()
+        sent = []
+        client.send_json = lambda value: sent.append(value) or True
+        for payload in (b'http 1 /filemenu\n[{"item":"New"}]', b'http 2 /state?sel=Part&selscript=0\n',
+                        b'http 3 /plugincmd\n', b'http x /filemenu\n[]', None):
+            client.calls.put(payload)
+        with patch.object(fill.http.client, 'HTTPConnection', Conn):
+            client.call_loop()
+        self.assertEqual(asked, [('POST', '/filemenu', b'[{"item":"New"}]'),
+                                 ('GET', '/state?sel=Part&selscript=0', None)])
+        self.assertEqual([(m['id'], m['status']) for m in sent], [(1, 200), (2, 200), (3, 403)])
+
     def test_close_interrupts_a_stalled_sender(self):
         sender, peer = socket.socketpair()
         client = fill.WSClient(sender)

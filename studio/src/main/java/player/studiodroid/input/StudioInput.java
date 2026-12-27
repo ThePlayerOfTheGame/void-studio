@@ -76,11 +76,15 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     /** Whether the latest touch began inside docked Output (lets Output lift above the IME for Filter...). */
     private static volatile boolean lastTapOutput;
     private static volatile boolean lastTapLeftPane;
+    private static final java.util.concurrent.atomic.AtomicInteger post204 = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger post409 = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger postErr = new java.util.concurrent.atomic.AtomicInteger();
     /** Only routing flags, never the session identifier, native token or input contents. */
     public String playDiagnostics() {
         return " inputEnabled=" + enabled + " inputPlay=" + play + " nativeReady=" + !nativeToken.isEmpty()
                 + " route=" + (playRoute == PLAY_NATIVE ? "native" : playRoute == PLAY_LEGACY ? "legacy" : "idle")
                 + " held=" + nativeHeld + " stick=" + stickActive + " keys=" + keys.size()
+                + " posts=" + post204.get() + "/" + post409.get() + "/" + postErr.get()
                 + " inputCrop=" + java.util.Arrays.toString(crop);
     }
 
@@ -145,6 +149,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     private volatile int[] pluginArea;
     private volatile int pluginBar;
     private boolean pluginGesture, pluginDrag;
+    private float pluginDragX, pluginDragY;
     /** The 3D view drawn again while a panel is dragged over it: with no compositor, where the panel had been
      *  stayed black, a trail behind it. One request at a time, at most every 60 ms. */
     private final java.util.concurrent.atomic.AtomicBoolean redrawing = new java.util.concurrent.atomic.AtomicBoolean();
@@ -460,6 +465,9 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             if (onOut || onPane || onLeftPane || paneMap != null) handler.removeCallbacks(fling);
             lastTapOutput = onOut;
             lastTapLeftPane = onLeftPane;
+            if (onOut || onPane || onLeftPane) {
+                if (controls.active() || stickActive || pluginDrag) cancel();
+            }
             paneMap = onOut ? out : onPane ? pane : onLeftPane ? leftPane : null;
             paneGesture = onOut || onPane || onLeftPane;
             paneLuau = onOut ? player.studiodroid.overlay.MobileOverlay.outputLuau()
@@ -478,7 +486,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) paneGesture = false;
             return true;
         }
-        if (dialog) return player.studiodroid.overlay.DialogTaps.onTouch(activity, event);
+        if (dialog) {
+            if (action == MotionEvent.ACTION_DOWN && (controls.active() || stickActive || pluginDrag)) cancel();
+            return player.studiodroid.overlay.DialogTaps.onTouch(activity, event);
+        }
         if (action == MotionEvent.ACTION_DOWN) explorerActive = false;
         if (!enabled || crop == null) return false;
         if (action == MotionEvent.ACTION_CANCEL) { cancel(); return true; }
@@ -498,7 +509,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 player.studiodroid.overlay.MobileOverlay.closePluginFromTitleBar(activity);
                 return true;
             }
+            if (pluginGesture && (controls.active() || stickActive)) cancel();
             if (pluginDrag) {   // pressed on its title bar: Qtitan drags the window with the mouse
+                pluginDragX = p[0];
+                pluginDragY = p[1];
                 view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                 view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
                 return true;
@@ -506,6 +520,8 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         }
         if (pluginDrag) {
             float[] p = toX(event.getX(0), event.getY(0));
+            pluginDragX = p[0];
+            pluginDragY = p[1];
             if (action == MotionEvent.ACTION_MOVE) {
                 view.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
                 redrawStudio(false);
@@ -542,7 +558,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         }
         // A normal lift still owes the camera its final frame of motion.
         if (action == MotionEvent.ACTION_UP) finishGesture();
-        if (visuals != null) visuals.invalidate();
+        if (visuals != null) visuals.invalidateIfChanged();
         return true;
     }
 
@@ -700,7 +716,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             return;
         }
         scriptGesture = SELECT;
-        if (isOutputSurface())
+        if (isOutputSurface() || editorSurface)
             v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
         v.sendMouseEvent(p[0], p[1], InputStub.BUTTON_UNDEFINED, false, false);
         v.sendMouseEvent(p[0], p[1], InputStub.BUTTON_LEFT, true, false);
@@ -993,8 +1009,10 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                     rightClick(view, p[0], p[1], activate, true);
                 } else if (scriptGesture == SELECT) {
                     releaseSelect(view, event.getX(), event.getY());
-                    if (isOutputSurface())
-                        showOutputActionMode(activity, view, scriptDownX, scriptDownY, event.getX(), event.getY());
+                    if (editorSurface() && !isOutputSurface())
+                        showMenuAtCaret(activity, view, event.getX(), event.getY());
+                    else if (isOutputSurface())
+                        showTextActionMode(activity, view, scriptDownX, scriptDownY, event.getX(), event.getY());
                 } else if (scriptGesture == PINCH) {
                     commitZoom(activity);
                 } else if (scriptGesture == SCROLL && scrollVelocity != null) {
@@ -1067,6 +1085,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
 
     /** Dismisses the floating Android Copy/Paste ActionMode for Output, returning true if one was open. */
     public boolean dismissOutputMenu() {
+        caretMenu++;
         android.view.ActionMode mode = outputActionMode;
         if (mode == null) return false;
         outputActionMode = null;
@@ -1078,7 +1097,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         WHEEL.execute(() -> {
             JSONObject reply = PluginMenus.ask("textslot " + slot);
             if (reply != null && !reply.optBoolean("ok")) handler.post(() -> {
-                if (view.isAttachedToWindow() && isOutputSurface()) sendCtrlKey(view, scanCode, keyCode);
+                if (view.isAttachedToWindow() && (isOutputSurface() || editorSurface())) sendCtrlKey(view, scanCode, keyCode);
             });
         });
     }
@@ -1090,9 +1109,48 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         view.sendKeyEvent(29, android.view.KeyEvent.KEYCODE_CTRL_LEFT, false);
     }
 
-    /** Opens Android's native floating Copy / Paste / Select All ActionMode anchored to an Output selection. */
-    private void showOutputActionMode(MainActivity activity, LorieView view, float x1, float y1, float x2, float y2) {
+    /** The script editor's Cut / Copy / Paste menu, at Studio's text cursor: a hold on empty space or past a line's
+     *  end puts the cursor somewhere else than under the finger. At the finger when Studio is slow to say where. */
+    private void showMenuAtCaret(MainActivity activity, LorieView view, float x, float y) {
+        final int generation = ++caretMenu;
+        final float[] p = toX(x, y), o = toX(0, 0), far = toX(1000, 1000);
+        final float sx = (far[0] - o[0]) / 1000, sy = (far[1] - o[1]) / 1000;   // (X pixels to a view pixel)
+        if (sx <= 0 || sy <= 0) return;
+        final Runnable atFinger = () -> {
+            if (generation != caretMenu || !view.isAttachedToWindow() || !editorSurface()) return;
+            caretMenu++;
+            showTextActionMode(activity, view, x, y, x, y);
+        };
+        handler.postDelayed(atFinger, 700);
+        WHEEL.execute(() -> {
+            // Studio may not have taken the release yet: asked until two answers agree.
+            String last = "";
+            for (int i = 0; i < 5 && generation == caretMenu; i++) {
+                android.os.SystemClock.sleep(60);
+                JSONObject reply = PluginMenus.ask("caret " + Math.round(p[0]) + " " + Math.round(p[1]));
+                final JSONArray r = reply != null ? reply.optJSONArray("rect") : null;
+                if (r == null) return;   // (atFinger)
+                if (!r.toString().equals(last)) { last = r.toString(); continue; }
+                handler.post(() -> {
+                    if (generation != caretMenu || !view.isAttachedToWindow() || !editorSurface()) return;
+                    caretMenu++;
+                    handler.removeCallbacks(atFinger);
+                    float left = (r.optInt(0) - o[0]) / sx, top = (r.optInt(1) - o[1]) / sy;
+                    showTextActionMode(activity, view, left, top, left + r.optInt(2) / sx, top + r.optInt(3) / sy);
+                });
+                return;
+            }
+        });
+    }
+
+    /** Counts up when the menu asked for is shown, or no longer wanted (another touch). */
+    private volatile int caretMenu;
+
+    /** Opens Android's native floating Copy / Paste / Select All ActionMode anchored to a selection in Output or the
+     *  script editor (which also has Cut). A hold lifted where it began has put the caret there: Paste goes there. */
+    private void showTextActionMode(MainActivity activity, LorieView view, float x1, float y1, float x2, float y2) {
         dismissOutputMenu();
+        final boolean editor = !isOutputSurface();
         int maxW = Math.max(1, view.getWidth()), maxH = Math.max(1, view.getHeight());
         final int left = Math.max(0, Math.min(maxW - 1, Math.round(Math.min(x1, x2))));
         final int top = Math.max(0, Math.min(maxH - 1, Math.round(Math.min(y1, y2))));
@@ -1100,6 +1158,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         final int bottom = Math.max(top + 1, Math.min(maxH, Math.round(Math.max(y1, y2))));
         outputActionMode = view.startActionMode(new android.view.ActionMode.Callback2() {
             @Override public boolean onCreateActionMode(android.view.ActionMode mode, android.view.Menu menu) {
+                if (editor) menu.add(android.view.Menu.NONE, android.R.id.cut, 0, android.R.string.cut);
                 menu.add(android.view.Menu.NONE, android.R.id.copy, 0, android.R.string.copy);
                 android.content.ClipboardManager cm = (android.content.ClipboardManager)
                         activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
@@ -1115,6 +1174,11 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
 
             @Override public boolean onActionItemClicked(android.view.ActionMode mode, android.view.MenuItem item) {
                 int id = item.getItemId();
+                if (id == android.R.id.cut) {
+                    outputCommand(view, "cut", 45, android.view.KeyEvent.KEYCODE_X);
+                    mode.finish();
+                    return true;
+                }
                 if (id == android.R.id.copy) {
                     outputCommand(view, "copy", 46, android.view.KeyEvent.KEYCODE_C);
                     mode.finish();
@@ -1425,6 +1489,16 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             scriptGesture = NONE;
             handler.post(hideZoomLabel);
         }
+        if (pluginDrag) {
+            MainActivity activity = owner.get();
+            if (activity != null && !activity.isDestroyed()) {
+                LorieView view = activity.getLorieView();
+                if (view != null) view.sendMouseEvent(pluginDragX, pluginDragY, InputStub.BUTTON_LEFT, false, false);
+            }
+            pluginDrag = false;
+        }
+        pluginGesture = false;
+        paneGesture = false;
         controls.cancel();
         raw.cancel();
         nativeTouch.cancel();
@@ -1441,7 +1515,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         }
         handler.removeCallbacks(heartbeat);
         dismissOutputMenu();
-        if (visuals != null) visuals.invalidate();
+        if (visuals != null) visuals.invalidateIfChanged();
     }
 
     /** Release views and Activity-scoped objects when MainActivity is destroyed. */
@@ -1622,7 +1696,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
         camera.execute(() -> {
             try {
                 post(new JSONObject().put("session", targetSession).put("look", new JSONArray().put(x).put(y))
-                        .put("zoom", z).toString());
+                        .put("zoom", z).put("at", System.currentTimeMillis()).toString());
             } catch (JSONException error) {
                 Log.w("StudioDroid", "invalid camera input", error);
             } finally {
@@ -1642,9 +1716,13 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
             connection.setFixedLengthStreamingMode(body.length);
             try (OutputStream out = connection.getOutputStream()) { out.write(body); }
             int response = connection.getResponseCode();
+            if (response == 204) post204.incrementAndGet();
+            else if (response == 409) post409.incrementAndGet();
+            else postErr.incrementAndGet();
             if (response != 204 && response != 409) Log.w("StudioDroid", "control input rejected: " + response);
             return response < 500;
         } catch (java.io.IOException error) {
+            postErr.incrementAndGet();
             Log.w("StudioDroid", "control input unavailable", error);
             return false;
         } finally { if (connection != null) connection.disconnect(); }

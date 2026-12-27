@@ -28,8 +28,8 @@ local alive, unload, backup, failed = true, nil, nil, false
 local plugin = {GetSetting=function() end, Unloading={Connect=function(_, f) unload=f end}}
 local retry
 local task = {spawn=function(f) f() end, wait=function() end, delay=function(_,f) retry=f end}
-local http = {}
-function http:PostAsync(url, change)
+_G.__sdHelper = function(path, change)
+    assert(path == "/plugin/textsize")
     if failed then error("storage unavailable") end
     if change == "restored" then backup=nil else backup=change end
     return "ok"
@@ -259,3 +259,25 @@ class DraggerGridTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(settings.set_dragger_grids(Path(directory), True), {})
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_view_cube_off_until_turned_on(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for user, text in (('0', '{}'), ('12', '{ "Fill":{  "A":0.88081825202238472894 } }'),
+                               ('34', '{ "ViewSelector_Active":true }'), ('56', '{ broken'),
+                               ('90', '{ "ViewSelector_Active":false, "ViewSelector_Active_WithControls":true }')):
+                path = root / user / 'InstalledPlugins/0/settings.json'
+                path.parent.mkdir(parents=True)
+                path.write_text(text)
+            (root / '78').mkdir()
+            (root / 'Versions').mkdir()
+            read = lambda user: (root / user / 'InstalledPlugins/0/settings.json').read_text()
+            self.assertEqual(settings.view_cube_off(root), ['0', '12', '34', '78'])
+            off = {'ViewSelector_Active': False, 'ViewSelector_Active_WithControls': False}
+            self.assertEqual(json.loads(read('0')), off)
+            self.assertEqual(json.loads(read('78')), off)
+            self.assertIs(json.loads(read('90'))['ViewSelector_Active_WithControls'], True)
+            self.assertEqual(read('12'), '{ "ViewSelector_Active":false, "ViewSelector_Active_WithControls":false, "Fill":{  "A":0.88081825202238472894 } }')
+            self.assertEqual(json.loads(read('34')), {'ViewSelector_Active': True, 'ViewSelector_Active_WithControls': True})
+            self.assertEqual(read('56'), '{ broken')
+            self.assertEqual(settings.view_cube_off(root), [])

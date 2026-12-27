@@ -72,7 +72,7 @@ class StudioToMobileThemeSyncTests(unittest.TestCase):
         luau = (SCRIPTS / 'StudioDroidTouch.luau').read_text()
         self.assertIn('settings().Studio.Theme', luau)
         self.assertIn('on(studio.ThemeChanged, function()', luau)
-        self.assertIn('http://127.0.0.1:8791/studiotheme/', luau)
+        self.assertIn('_G.__sdHelper("/studiotheme/"', luau)
         self.assertIn('STUDIO_THEME_SYNC_TARGET', luau)
         # Critical invariant: never write settings().Studio.Theme from Luau (hard-asserts requireUIContext).
         self.assertIsNone(re.search(r'settings\(\)\.Studio\.Theme\s*=', luau))

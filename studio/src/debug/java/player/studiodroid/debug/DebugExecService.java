@@ -15,6 +15,12 @@ import java.io.IOException;
 public class DebugExecService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // --es clip BASE64: that text on Android's clipboard, as if copied in another app (adb has no command for it).
+        String clip = intent != null ? intent.getStringExtra("clip") : null;
+        if (clip != null)
+            ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(
+                    android.content.ClipData.newPlainText("test", new String(android.util.Base64.decode(clip, 0),
+                            java.nio.charset.StandardCharsets.UTF_8)));
         String name = intent != null ? intent.getStringExtra("script") : null;
         if (name == null || name.contains("/"))
             return START_NOT_STICKY;

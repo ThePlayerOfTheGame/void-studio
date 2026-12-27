@@ -6,6 +6,7 @@
 # when this script ends, and the installer exits right after it has launched Studio.
 # Its notes (FEX host features) on stderr: stdout is the PCM in "audio" (one 73-byte line put every sample off by
 # a byte: loud crunchy noise), and the log gets both either way.
+[ "${1:-}" = run ] && SD_STUDIO_RUN=1
 . /opt/studio-droid/scripts/env.sh >&2
 
 INSTALLER_URL=https://setup.rbxcdn.com/RobloxStudioInstaller.exe
@@ -206,11 +207,9 @@ if os.environ.get('SD_LOW_MEMORY') == '2':
     flags['DFIntLightstepHTTPReportCollectorEnablePercent2'] = 0
     flags['DFFlagBaseNetworkMetrics'] = False
     flags['FIntStudioResendTelemetryIntervalSeconds'] = 86400
-elif os.environ.get('SD_LVP_SYNC') == '1':
-    # Software Vulkan (Mali / PowerVR / x86_64 without Adreno Turnip) on 4 GB+ devices:
-    # bypass DXVK (talk straight to Vulkan via lvpsync's GPU spoof) and drop the heaviest
-    # CPU-rasterizer pixel passes (Future shadows, post-FX, MSAA, grass, wind). User Fast Flags
-    # applied below can still override any of these.
+elif os.environ.get('SD_LVP_SYNC') == '1' or os.environ.get('SD_PANVK_ACTIVE') == '1':
+    # Keep the lightweight native Vulkan profile on both Lavapipe and G57.
+    # Only Lavapipe needs the software renderer cap and the lvpsync layer.
     for _k in (
         'FIntMininumRequiredMemoryInMB', 'DFIntMininumRequiredMemoryInMB',
         'FIntMaxCloudAssetDimension',
@@ -239,7 +238,10 @@ elif os.environ.get('SD_LVP_SYNC') == '1':
     flags['FIntFRMMinGrassDistance'] = 0
     flags['FIntFRMMaxGrassDistance'] = 0
     flags['FIntRenderGrassDetailStrands'] = 0
-    flags['DFIntTaskSchedulerTargetFps'] = 30
+    if os.environ.get('SD_PANVK_ACTIVE') == '1':
+        flags.pop('DFIntTaskSchedulerTargetFps', None)
+    else:
+        flags['DFIntTaskSchedulerTargetFps'] = 30
 else:
     for _k in (
         'FIntMininumRequiredMemoryInMB', 'DFIntMininumRequiredMemoryInMB',
@@ -910,6 +912,14 @@ install_classic() {
     printf '%s' "$key" > "$out/.stamp"
 }
 
+# The assistants' logos, which the app draws there (AiAvatars.java): rbxasset://studio_droid_ai/... for the touch plugin.
+link_ai_icons() {
+    local at
+    at="$(studio_dir)/content/studio_droid_ai"
+    mkdir -p /tmp/studio_droid_ai
+    [ -L "$at" ] || ln -sfn /tmp/studio_droid_ai "$at" || true
+}
+
 # A Studio session can outlive the app process that started it: Android's low-memory killer ends the
 # app but not always every PRoot child. Such a session has no display left and only competes for
 # memory (two RobloxStudioBeta at ~2 GB each thrash the phone), so end it before starting.
@@ -926,6 +936,7 @@ cleanup_studio() {
 
 # Desktop mode: keep Studio's main window filling the screen (see fill.py).
 start_fill() {
+    link_ai_icons
     rm -f /tmp/studio-droid-crop   # mobile mode's crop is worked out again for this Studio
     # Helpers are latency-tolerant; putting them behind Studio/FEX keeps frame-time outliers down.
     local helper=(python3)
@@ -1128,13 +1139,15 @@ run)
     mark "cache"
     # Only one Studio startup may touch the reversible plugin stash at a time. Cleanup runs before the
     # lock so a requested place can terminate a stale warm Studio that is still holding the lock.
+    # Close fd 9 right after so background helpers and Wine never inherit the lock across restarts.
     exec 9>/tmp/studio-droid-studio.lock
-    flock 9
+    flock -w 15 9 || true
     case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in
         mobile\ *) trim_mobile_plugins "$dir" ;;
         *) restore_mobile_plugins "$dir" ;;
     esac
     lean_plugins "$dir"
+    exec 9>&-
     mark "plugins"
     remember_recent "$2"
     arg=$2
@@ -1214,11 +1227,15 @@ run)
     [ -f "$dir/RobloxCrashHandler.exe.studio-droid-off" ] && [ ! -f "$dir/RobloxCrashHandler.exe" ] \
         && mv -f "$dir/RobloxCrashHandler.exe.studio-droid-off" "$dir/RobloxCrashHandler.exe"
     # Only after Studio is well past its start-up handshake with the handler.
-    ( sleep 30
-      for i in $(seq 1 24); do
-          if pkill -f '[R]obloxCrashHandler.exe'; then break; fi
-          sleep 5
-      done ) >/dev/null 2>&1 &
+    # Keep the handler alive for the whole selected PanVK session: the fixed
+    # timer can otherwise race its initialization on slow FEX start-up.
+    if [ "${SD_PANVK_ACTIVE:-0}" != 1 ]; then
+        ( sleep 30
+          for i in $(seq 1 24); do
+              if pkill -f '[R]obloxCrashHandler.exe'; then break; fi
+              sleep 5
+          done ) >/dev/null 2>&1 &
+    fi
     install_classic "$dir"
     mark "classic icons"
     install_touch "$dir"
@@ -1239,8 +1256,57 @@ run)
     nice -n 10 find "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs" -maxdepth 1 -type f -name '*.log' \
         -mtime +7 -delete >/dev/null 2>&1 &
     rm -f /tmp/studio-droid-exit /tmp/studio-droid-exiting /tmp/studio-droid-command /tmp/studio-droid-lvpsync.log
-    cd "$dir" && $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
+    if [ "${SD_PANVK_ACTIVE:-0}" = 1 ]; then
+        # Only Studio gets this path. The startup probe must never overwrite
+        # the last session's GPU counters during software recovery.
+        export VOID_MALI_INIT_PATH=/root/.studio-droid-panvk-init
+        export VOID_MALI_DIAG_PATH=/root/.studio-droid-panvk-runtime
+        rm -f "$VOID_MALI_DIAG_PATH"
+        printf 'running\n' > /root/.studio-droid-panvk-session
+        # Keep the start boundary after the running marker is cleared on stop.
+        touch /root/.studio-droid-panvk-start /root/.studio-droid-panvk-running
+        printf 'wine_launch=1\n' >> "$VOID_MALI_INIT_PATH" || true
+    fi
+    # Bind PanVK early only in the ARM64EC Wine command. Leave helpers,
+    # sign-in, software recovery and the separate probe on their usual paths.
+    wine_wrapper=()
+    if [ "${SD_PANVK_ACTIVE:-0}" = 1 ] && [ -r /opt/studio-droid/scripts/panvk-seh.sh ]; then
+        . /opt/studio-droid/scripts/panvk-seh.sh && wine_wrapper=(panvk_run_wine)
+    fi
+    panvk_boot=/opt/studio-droid/scripts/wine-panvk-aarch64.so
+    if [ "${SD_PANVK_ACTIVE:-0}" = 1 ] && [ "${SD_ENGINE:-}" = fex ] &&
+       [ -r "$panvk_boot" ] && [ -z "${LD_PRELOAD:-}" ]; then
+        printf 'early_bind=1\n' >> "$VOID_MALI_INIT_PATH" || true
+        cd "$dir" && LD_PRELOAD="$panvk_boot" "${wine_wrapper[@]}" $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
+    else
+        cd "$dir" && "${wine_wrapper[@]}" $WINE RobloxStudioBeta.exe ${arg:+"$arg"}
+    fi
     rc=$?
+    if [ "${SD_PANVK_ACTIVE:-0}" = 1 ] && [ -f /root/.studio-droid-panvk-running ]; then
+        printf 'wine_exit=%d\n' "$rc" >> "$VOID_MALI_INIT_PATH" || true
+        # A nonzero Wine status alone doesn't identify a GPU fault. Keep the
+        # original exit status and check for Studio's own normal shutdown line.
+        outcome=exit-$rc
+        if [ "$rc" = 0 ] || [ -f /tmp/studio-droid-exiting ]; then
+            outcome=clean
+        else
+            logs="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/logs"
+            latest=$(ls -t "$logs"/*_Studio_*_last.log 2>/dev/null | head -n 1)
+            if [ -n "$latest" ] && [ "$latest" -nt /root/.studio-droid-panvk-running ] &&
+               tail -c 262144 "$latest" | grep -Fq 'About to normally exit the main event loop.'; then
+                outcome=normal-shutdown
+            fi
+        fi
+        printf '%s\n' "$outcome" > /root/.studio-droid-panvk-session
+        case "$outcome" in
+            clean|normal-shutdown) rm -f /root/.studio-droid-panvk-running ;;
+        esac
+        panvk_history_end "$outcome"
+    elif [ "$rc" = 0 ] || [ -f /tmp/studio-droid-exiting ]; then
+        panvk_history_end clean
+    else
+        panvk_history_end "exit-$rc"
+    fi
     if [ -f /tmp/studio-droid-exiting ]; then
         rm -f /tmp/studio-droid-exiting
         rc=0
@@ -1266,7 +1332,7 @@ run)
     fi
     # Keep the mobile plugin profile stashed for the next mobile launch; desktop mode restores it.
     case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in
-        desktop) restore_mobile_plugins "$dir" ;;
+        desktop) ( exec 9>/tmp/studio-droid-studio.lock; flock -w 5 9 && restore_mobile_plugins "$dir" ) ;;
     esac
     ;;
 link)
@@ -1314,6 +1380,13 @@ stop)
     # Studio did not close when asked (its save prompt, which nobody sees from Home, or a hang): the whole Wine
     # session ends. Killing only the app's process for "run" left RobloxStudioBeta.exe running (1+ GB) while the
     # app said Studio was closed (emulator, 2026-11-28).
+    # RuntimeService explicitly ends the temporary sign-in session or the
+    # user chose Force close. A cancellable "close" request never comes here.
+    if [ -f /root/.studio-droid-panvk-running ]; then
+        printf 'requested-stop\n' > /root/.studio-droid-panvk-session
+        rm -f /root/.studio-droid-panvk-running
+    fi
+    panvk_history_end requested-stop
     $WINESERVER -k 2>/dev/null
     exit 0
     ;;

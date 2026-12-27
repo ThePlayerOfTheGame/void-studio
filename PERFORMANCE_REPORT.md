@@ -465,3 +465,231 @@ All ten FEX binaries, the original 547 MB disk cache, `env.sh` and `runtime.xml`
 and hash-verified after the follow-up; temporary places and device harness files were removed.
 Raw sessions, logs and the built artifacts are in `/tmp/opencode/fex-followup/` (evidence
 under `evidence/`, artifacts under `fex2612/`).
+
+### FEX-2610 file-backed disk-cache data-mask elimination (v0.0.9 build 62)
+
+Live `simpleperf` profiling on the POCO F1 (Void Studio 0.0.9, `versionCode=62`, 40% render scale
+`432 × 644`, DXVK 2-Direct3D11, unmodified `schedutil` governors) showed that `[anon:FEXMemJIT]`
+accounted for **70.8%** of Studio CPU cycles at **0.36 IPC** (33% frontend stalls, 43% backend
+stalls, 20.6M L1-I misses/s, 5.5M iTLB misses/s). Inspecting 35 hot `FEXMemJIT` clusters from
+`/proc/<pid>/mem` showed **10.5%** of valid ARM64 instructions were non-TSO `NOP`s, including 45
+16-bit `mov + 3× nop` sequences (for example, `mov x6, #376; nop; nop; nop; add x6, x23, x6;
+str x20, [x6]` in the Luau VM).
+
+Root cause in FEX-2610 (`Frontend.cpp`): with `FEX_DISKCACHE=1`, `WantsDataMasks` ran
+`DetectDataMasks()` unconditionally even for file-backed PE executables (`RobloxStudioBeta.exe`),
+turning `disp32` memory operands, `cmp *, imm8`, and `imm32`/`imm64` literals into 4-instruction
+`PadType::DOPAD` patchable constants and blocking ARM64 immediate and addressing-mode folding.
+A 4-file FEX-2610 patch (`Core.cpp`, `Frontend.h`, `Frontend.cpp`, `DiskCache.h`) passed
+`Region && Region->FileStartVA` (`IsFileBacked`) to `Decoder::SetupDecodeInstructionsAtEntry()`,
+restricted `DetectDataMasks()` to non-file-backed / anonymous guest-JIT blocks, and bumped
+`DiskCache::FormatVersion` from `30` to `31`. File-backed blocks retain relative RIP relocations,
+full 128-bit `GuestHash` validation on cache load, full TSO ordering, and exact numerical semantics.
+`libarm64ecfex.dll` and `libwow64fex.dll` were built with the same llvm-mingw 20261006 Release
+recipe (`ENABLE_LTO=False`, `TUNE_CPU=none`) and hash-verified across all six on-device DLL paths.
+
+Verification on a cold-cache launch (`104.4 s`, `432 × 644`, DXVK 2-Direct3D11, zero Crashpad files
+and zero app logcat fatals) confirmed the change loaded and eliminated the bloated pattern in live
+`FEXMemJIT` hot clusters: non-TSO `NOP`s dropped from **10.5% to 1.9%**, and 16-bit `mov + 3× nop`
+sequences dropped from **45 to 0**.
+
+Warm-cache comparison ran interleaved sessions on fresh Baseplate copies at 40% (`432 × 644`) with
+12 s warmup and three 18 s 60 Hz `touchdrag` windows per session. Screenshot and telemetry audit
+showed that the first pair (`A1`, `B1`, drag at `x=450..950, y=1000`) intersected the View Selector
+cube (`HttpClient*` 3.0–3.7%, GPU 30–32% busy), so `A1`/`B1` are excluded from camera-orbit FPS
+claims. Two counterbalanced clean-orbit pairs (`B2 → A2` at `y=1000`, `A3 → B3` at `y=1500` away
+from all overlays; 2 sessions / 6 × 18 s windows per build; matched `HttpClient*` 11.4–12.4% and
+GPU 38–39% busy at 257 MHz) gave:
+
+| Build (clean orbit, 40%) | Sessions / windows | FPS mean (range) | median / p95 / p99 / max ms | 1% low FPS | Jank >25 ms | Studio CPU | Battery / GPU °C |
+|---|---:|---:|---|---:|---:|---:|---|
+| Shipped FEX-2610 (`A2`, `A3`) | 2 / 6 | **54.44** (53.49–55.71) | 16.7 / 33.4 / 33.4 / 50.2 | 23.6 | 9.4% | 217.0% | 43.4 / 55.5 °C |
+| Patched FEX-2610 (`B2`, `B3`) | 2 / 6 | **54.19** (53.72–54.72) | 16.7 / 33.4 / 33.4 / 66.8 | 22.3 | 9.8% | 213.5% | 43.3 / 54.6 °C |
+
+Hardware PMU (`simpleperf stat`, 8 s clean 60 Hz orbit at `y=1500`, `A3` vs `B3`) confirmed lower
+translated work: **−12.6%** ARM64 instructions (`3.17B → 2.77B`), **−18.1%** frontend stall cycles
+(`3.11B → 2.55B`), **−8.9%** backend stall cycles (`3.94B → 3.59B`), **−5.2%** CPU cycles
+(`8.07B → 7.65B`), **−4.7%** L1-I misses, and **−3.0%** iTLB misses. Under `schedutil`, lower
+instruction pressure translated primarily into slightly lower CPU clock demand (`1.73` vs `1.91 GHz`
+effective PMU clock; −3.5% Studio CPU) rather than higher displayed FPS at 54–55 FPS, where backend
+stalls, branch mispredicts (~13.9%), Wine sync, and 39% GPU load co-limit frame delivery.
+
+Memory and cache footprint (separate from FPS, across all three warm session pairs `A1–A3` vs `B1–B3`):
+- `FEXMemJIT` post-launch RSS dropped consistently in every matched pair (**−10.9 MiB** mean,
+  `179.4 → 168.5 MiB`, −6.1%; cold launch `134–154 MiB`).
+- Warm allocated `DiskCache` size dropped **−45.3 MiB** (`318.8 → 273.5 MiB`, −14.2%).
+- Warm launch times tied (`88.8 s` shipped vs `88.7 s` patched across 3 warm launches each).
+
+Verdict: **null result for displayed FPS and frame-time tails** (−0.25 FPS, +0.4 pp jank, within
+session variance), despite verified instruction, frontend-stall, JIT-RSS, and disk-cache reductions.
+Because shipping a custom FEX-2610 build would require a `DiskCache` format bump (forcing a cold
+cache rebuild on user devices) without a reproducible FPS gain, FEX-2610 remains bundled unchanged.
+All 19 pre-test device hashes (APK, all 10 FEX files, original DiskCache, `runtime.xml`, user Fast
+Flags, recents, host-features cache, `env.sh`, and `Config.json`) were restored and verified 100%,
+governors remained `schedutil`, and disposable `FexOpt*` places and `/data/local/tmp/fex_opt_neon`
+were removed. Patch, built DLLs, and raw evidence are preserved in `/tmp/fex-opt-neon/`.
+
+### SurfaceFlinger latch pacing and idle touch-overlay gating (v0.0.9 + shipped FEX-2610)
+
+Critical-path profiling on the POCO F1 (`8f940a32`, unmodified shipped FEX-2610, DXVK 2-Direct3D11,
+unmodified `schedutil` governors, clean 60 Hz camera orbit at `x=450..950, y=1500` away from all
+overlays) isolated why displayed FPS lagged Studio's actual frame rate (`52–56 FPS` Lorie/Present
+throughput vs `47.9 FPS` displayed at 100%):
+
+- **4.0 ms SurfaceFlinger latch window**: `dumpsys SurfaceFlinger` showed `app phase = 2.0 ms` and
+  `SF phase = 6.0 ms` on the POCO F1 (60 Hz), leaving 4.0 ms from Choreographer tick to
+  `eglSwapBuffers()`.
+- **Synchronous Present copies and cache flush inside `lorieRedraw()`**: at 100% (`1072 × 1598`),
+  `loriePerformVblanks()` executed two CPU Present copies (3D viewport + hidden Explorer surface;
+  `0/520–537` GPU-offloaded on Turnip DMA-BUF) taking **3.11 ms**, plus `LorieBuffer_flushCpuCacheRect`
+  taking **1.04 ms**, plus `LorieRenderer` draw/swap **0.60 ms** (`4.75 ms > 4.0 ms`), causing **83%**
+  of 100% missed frames (`172–205` `late_latch` misses per 18 s window, median presentation lead
+  `25.9 ms`).
+- **`eglSwapBuffers` blocked behind `waitForFence`**: `renderer.cpp` waited for the GL root-read
+  fence before calling `eglSwapBuffers()` (`r1 − d1 = −0.07 ms`), delaying BufferQueue submission by
+  `0.7–1.0 ms`.
+- **60 Hz empty `MainActivity#0` redraws during camera orbit**: `StudioInput.onTouch()` and
+  `finishGesture()` called `visuals.invalidate()` unconditionally, causing `MainActivity#0` to submit
+  **127 frames / 6 s** (59.9 FPS) even when the thumbstick was faded and untouched, costing **8.1–9.0%
+  `RenderThread` CPU** and **4–8 pp GPU busy** via two-layer compositing.
+
+Retained changes (shipped FEX-2610 untouched, identical rendering quality, resolution, memory
+ordering, and input responsiveness):
+
+1. `lorie/src/main/cpp/lorie/renderer.cpp`: submit `eglSwapBuffers()` before `waitForFence()` while
+   keeping `state->lock` held until `waitForFence()` completes so Android attaches the native GL
+   acquire fence for timely latching without risking root-buffer races.
+2. `lorie/src/main/cpp/lorie/InitOutput.c`: move `current_msc++`, queued `loriePerformVblanks()`, and
+   damaged-rect root cache maintenance (`mode 2`) to a mid-frame pre-tick timer (`lorieVblankAdvance`,
+   `periodMs − 7` = 9 ms on 60 Hz when active and `!choreoSlow`; opt-out via `LORIE_PRETICK_VBLANK=0`,
+   cancelled/freed on resize and close), and release `state->lock` before signalling `rendererCond`.
+3. `studio/src/main/java/player/studiodroid/overlay/TouchVisuals.java` and `input/StudioInput.java`:
+   add `TouchVisuals.invalidateIfChanged()` so touch events invalidate `MainActivity#0` only when
+   thumbstick, jump-button, or fade animation state can change.
+
+Counterbalanced warm ABBA benchmarks on fresh Baseplate copies (12 s warmup + three 18 s 60 Hz orbit
+windows per session; `432 × 644` and `1072 × 1598` render targets verified pre- and post-window on
+every session; an earlier 100% screen run that booted at `1008 × 1503` was excluded; zero logcat
+fatals or Crashpad dumps):
+
+| Scale / session (order) | Build | FPS mean (range, SD) | 1% low | Jank >25 ms | p50 / p95 / p99 / max ms | Lead / late_latch | RT CPU / GPU busy (clk) | Batt / GPU °C |
+|---|---|---:|---:|---:|---|---:|---:|---:|
+| **40%** `A1_40` (1st) | Shipped | 54.93 (54.54–55.33, 0.39) | 23.4 | 8.4% | 16.7 / 33.4 / 33.4 / 66.8 | 11.8 ms / 1.7 | 8.1% / 36% (257 MHz) | 44.1 / 55.1 |
+| **40%** `B1_40` (2nd) | Patched | 56.54 (56.43–56.60, 0.10) | 25.3 | 5.5% | 16.7 / 33.4 / 33.4 / 66.8 | 13.5 ms / 1.0 | 0.0% / 27% (257 MHz) | 43.9 / 54.4 |
+| **40%** `B2_40` (3rd) | Patched | 56.98 (56.09–57.42, 0.77) | 27.1 | 4.8% | 16.7 / 16.7 / 33.4 / 50.1 | 13.5 ms / 0.7 | 0.0% / 27% (257 MHz) | 43.8 / 54.4 |
+| **40%** `A2_40` (4th) | Shipped | 54.65 (54.21–55.32, 0.59) | 24.0 | 9.0% | 16.7 / 33.4 / 33.4 / 50.1 | 11.9 ms / 3.0 | 8.2% / 35% (257 MHz) | 43.9 / 54.1 |
+| **40% Aggregate (n=6)** | **Shipped → Patched** | **54.79 → 56.76 (+1.97)** | **23.7 → 26.2** | **8.7% → 5.1%** | p99 33.4 → 33.4 ms | −1.5 late/win | **−8.2% RT / −8.3 pp GPU** | **44.0 vs 43.9** |
+| **100%** `B1_100` (1st) | Patched | 55.64 (54.77–56.09, 0.75) | 27.0 | 7.4% | 16.7 / 33.4 / 33.4 / 50.1 | 13.3 ms / 10.3 | 0.0% / 64% (331 MHz) | 45.1 / 59.3 |
+| **100%** `A1_100` (2nd) | Shipped | 47.79 (47.59–47.91, 0.17) | 19.7 | 23.2% | 16.7 / 33.4 / 50.1 / 66.8 | 25.5 ms / 180.7 | 8.9% / 68% (341 MHz) | 45.7 / 60.2 |
+| **100%** `A2_100` (3rd) | Shipped | 47.94 (47.63–48.22, 0.30) | 19.3 | 22.5% | 16.7 / 33.4 / 50.1 / 66.8 | 26.3 ms / 192.0 | 9.0% / 67% (337 MHz) | 45.7 / 60.3 |
+| **100%** `B2_100` (4th) | Patched | 54.84 (54.43–55.20, 0.39) | 26.9 | 8.9% | 16.7 / 33.4 / 33.4 / 50.1 | 13.3 ms / 15.7 | 0.0% / 64% (327 MHz) | 45.8 / 60.0 |
+| **100% Aggregate (n=6)** | **Shipped → Patched** | **47.86 → 55.24 (+7.38)** | **19.5 → 26.9** | **22.9% → 8.1%** | **p99 50.1 → 33.4 ms** | **−12.6 ms / −93%** | **−8.9% RT / −3.9 pp GPU** | **45.7 vs 45.4** |
+
+Fresh-frame and input verification:
+- Zero window overlap at both scales: 40% (`56.09–57.42` vs `54.21–55.33 FPS`), 100% (`54.43–56.09`
+  vs `47.59–48.22 FPS`). Equivalent camera motion confirmed via `HttpClient*` (`11.7–12.6%`) and
+  before/after warmup screenshots (`MAD 0.00–0.01` across all four 100% sessions).
+- At 100%, actual Studio Present copy throughput rose slightly (`535.5` vs `520.3` copies / 5 s,
+  `+2.9%`) and side-by-side 4 s `screenrecord` captures during identical 3 s drags (`rec_B1_100.mp4`
+  vs `rec_A1_100.mp4`) confirmed higher distinct visual FPS (**43.41** vs **41.76** distinct FPS at
+  `MAD > 0.3`, `78.7%` vs `69.7%` of composited frames), 3.7× fewer top/bottom half motion mismatches
+  (`4/164` vs `15/175`), and clean frame-to-frame orbit progression with no tearing or stale bands.
+- `MainActivity#0` dropped from `127` to **`0` frames / 6 s** during 3D camera orbit, and immediately
+  woke to **`118` frames / 2 s** (59 FPS) during a 2 s thumbstick touch sanity check on `B1_100`.
+
+Tests & restoration: added `tests/test_frame_pacing.py` (833 tests OK), verified clean release APK
+build, and restored POCO F1 to its exact pre-test state with all **17/17** backed-up device SHA-256
+hashes (APK, `runtime.xml` at 40%, Fast Flags, recents, hostfeatures, scripts, and all 6 FEX
+binaries) verified 100% identical, `schedutil` governors untouched, and disposable `FpsR2*` places
+and `/data/local/tmp/fps_r2_bench` removed. Raw evidence and patch preserved in
+`/tmp/fps-round2-neon/`.
+
+### Round 3: profiling remaining missed refreshes and static frames toward sustained 60 FPS (100% `1072 × 1598`)
+
+Starting from the Round 2 baseline (`a8f7cb98b253`, **55.24 displayed FPS**, **7.93%** missed
+refreshes, **8.1%** intervals >25 ms, **43.41** distinct visual FPS at `MAD > 0.3`), microsecond
+instrumentation (`prof_trace.txt`, 1,672 Lorie events + 226 `StudioInput` camera sends during live
+100% camera orbit on POCO F1 `8f940a32`, shipped FEX-2610, unmodified `schedutil`) separated the
+remaining ~4.8 FPS gap to 60 Hz and the ~12 FPS gap between displayed and distinct visual FPS:
+
+- **Unavailable Studio frames dominate remaining misses**: 87% (`90.2/win`) of remaining missed
+  refreshes at 100% are `no_frame` (vs `13.0/win` `late_latch`), and even dropping render scale
+  6.2× to 40% (`432 × 644`) only reaches `56.76 FPS`. All 528/528 profiled DXVK Presents target
+  Wine Composite-redirected child pixmaps (`LORIEBUFFER_FD -> LORIEBUFFER_REGULAR`, `root=0`) for
+  both the 3D viewport (`1072 × 1598`) and the hidden Explorer panel (`477 × 737`), costing two CPU
+  copies per surface (~16.5 MB/frame + 8.3 MB `dc civac`, `Thread-2 = 29.5%` on big cores) on top
+  of FEX-translated Studio (`Main 59–61%`, `RBX Workers A–F 97–110%`, `dxvk 26%`, `HttpClient* 12%`),
+  `libproot.so` (`22%`), `wineserver` (`14.6%`), and silent audio (`13%`), saturating all four little
+  cores at `1760 MHz` and thermally capping the big cores to `2.37–2.55 GHz` at `45–46 °C`.
+- **Two sources of static visual frames during orbit**: (1) off-crop `477 × 737` Explorer updates
+  trigger `SurfaceView#0` redraws even when the 3D viewport did not change (36/55 static frames in
+  `r3c3` were followed by a normal 1× step rather than a 2× jump), and (2) Wine/Studio `HttpClient*`
+  WebSocket receive pacing introduces occasional 1-frame delivery jitter (remaining `STATIC -> 2X`
+  pairs).
+
+Three distinct, reversible candidates were built and screened against the Round 2 baseline at
+strictly matched `1072 × 1598` (3 × 18 s warm windows + 6 s layer check + 5 s `screenrecord` + 2 s
+thumbstick wake check; zero fatals or Crashpad dumps):
+
+| Build (100% `1072 × 1598`) | Windows | Displayed FPS (range) | Missed refreshes | >25 ms | 1% low | p95 / p99 / max ms | Distinct FPS (`>0.3` / `>0.1`) | Present copies / 5 s | Batt / GPU °C |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| Round 2 baseline (`a8f7cb98`) | 6 | **55.24** (54.43–56.09) | 7.93% | 8.1% | 26.9 | 33.4 / 33.4 / 50.1 | **43.41** / **46.77** | 535.5 | 45.4 / 59.6 |
+| **C1**: Event-driven early pre-tick vblank + pre-flush + HTTP keep-alive + `RenderStepped` look | 3 | 53.68 (50.01–55.60) | 10.53% | 10.6% | 23.0 | 33.4 / 33.4 / 66.9 | 41.96 / 44.19 | 552.2 | 44.4 / 59.5 |
+| **C2**: `dxgi.maxFrameLatency=2` (non-low-memory) | 3 | 54.54 (53.59–55.37) | 9.10% | 9.4% | 25.3 | 33.4 / 33.4 / 66.8 | 40.21 / 42.66 | 532.9 | 45.4 / 59.7 |
+| **C3**: Persistent `TCP_NODELAY` `/controls/stream` + direct inline WS push + 10× fewer `inotify` polls + `RenderStepped` look | 3 | 54.93 (54.72–55.32) | 8.44% | 8.6% | 26.0 | 33.4 / 33.4 / 50.1 | 38.38 / 41.40 | 529.7 | 45.6 / 59.8 |
+
+Candidate notes & verdict:
+- **C1** increased Studio Present copy throughput (`552.2` vs `535.5 / 5 s`, peaking at `574 / 5 s`
+  and `58.2` Lorie FPS) and improved `hit_lead` (`13.55 vs 13.28 ms`), but steady displayed FPS
+  (`55.43–55.60`) did not exceed Round 2 and late pre-tick triggers caused a `late_latch = 62` dip on
+  `w0` (`50.01 FPS`).
+- **C2** (`dxgi.maxFrameLatency=2`) was neutral (`54.54 FPS`), ruling out DXVK 1-frame CPU/GPU
+  serialization as the cap.
+- **C3** cut Android `StudioInput` camera-thread CPU by **−74%** (`3.8% -> 1.0%`) and removed the
+  `WSClient.push_loop` thread hop (`3.4% -> 0.0%`), but displayed FPS (`54.93`) and distinct visual
+  FPS (`38.38 / 41.40`) remained neutral, confirming the remaining static-frame and missed-refresh
+  ceiling sits inside Wine/Studio (`Main`/`RBX Workers`/`HttpClient*`/Wine `Composite` double-copy)
+  rather than Android-to-`fill.py` transport.
+- Verdict: **null result against Round 2 baseline — no Round 3 production code retained** (repo
+  remains cleanly at Round 2 winning baseline; 833 unit tests pass; release APK builds cleanly).
+  POCO F1 was restored to its exact pre-test state with all **17/17** device SHA-256 hashes verified
+  identical, `schedutil` governors untouched, and disposable `FpsR3*` places and
+  `/data/local/tmp/fps_r3_bench` removed. Profile traces, all three candidate patches/APKs, and raw
+  evidence are preserved in `/tmp/fps-round3-neon/`.
+
+## Lavapipe Auto resolution check on the Android emulator
+
+A Mali-G57 MC2 report showed software rendering and a mobile crop up to 882 × 1145.
+Studio had closed before export, so the report could not establish live FPS or the
+selected resolution. On the x86_64 Android emulator with the same display dimensions
+(1080 × 2340 at 450 dpi), Auto requested 486 × 634 for the visible editor. Studio
+rendered 877 × 1145 because the window helper only bounded manually scaled windows.
+Using the same sizing path for Lavapipe Auto brought the target to 486 × 634,
+69% fewer pixels. The X screen stayed at 3088 × 1300 for the panels.
+
+In the same debug build with only `fill.py` swapped, two 21-second back-and-forth
+camera drags per configuration on fresh offline Baseplates yielded **26.3 → 32.1
+renderer FPS** (original → fixed). The fixed configuration ran first. Each average
+uses the seven complete five-second LorieNative samples inside the gestures.
+These counts measure renderer activity. Distinct frames and performance on physical
+MediaTek hardware remain unverified.
+
+## December 20 follow-up on Mali-G57 MC2
+
+The phone reported a 486 × 631 mobile target and a last logged Vulkan target of
+486 × 762. Those observations can come from different modes. The Play trace
+shows a 486 × 762 client. The GPU probe failed at enumeration (11) and the
+Studio process used llvmpipe. There was no live FPS sample.
+
+In the newest trace, Play took 29.33 s from the command to the cover disappearing.
+After Stop, the plugin confirmed Edit at +1.40 s, Android changed state at
++8.52 s and the next bridge layout appeared at +9.46 s. The new path publishes
+the confirmed mode before checking windows and keeps the previous picture until
+the next measurement. It also gives the Client plugin time to supply touch
+geometry before starting fallback queries, and ignores stale query replies.
+The six slow queries in the export ran on a background thread. Their durations
+cannot be counted as time saved on the critical path.
+
+The Mali probe now reports individual startup stages and skips unrelated DRM
+devices in kbase-only mode. Verify on the phone with the same scene, Auto
+resolution and a live FPS sample. No hardware speedup is established yet.

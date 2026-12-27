@@ -1,0 +1,1086 @@
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -3,11 +3,16 @@
+ 
+ libpankmod_lib_args = [no_override_init_args]
+ libpankmod_lib_link_with = []
+-libpankmod_lib_inc = []
++libpankmod_lib_inc = [include_directories('void_kbase')]
+ libpankmod_lib_code = [
+   'pan_kmod.c',
+   'panfrost_kmod.c',
+   'panthor_kmod.c',
++  'void_kbase/void_kbase_props.c',
++  'void_kbase/void_kbase_sync.c',
++  'void_kbase/void_kbase_jm.c',
++  'void_kbase/void_kbase_mem.c',
++  'void_kbase/void_kbase_kmod.c',
+ ]
+ 
+ if with_panfrost_vdrm
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -14,6 +14,7 @@
+ 
+ extern const struct pan_kmod_ops panfrost_kmod_ops;
+ extern const struct pan_kmod_ops panthor_kmod_ops;
++extern const struct pan_kmod_ops void_kbase_kmod_ops;
+ #ifdef HAVE_PANFROST_VDRM
+ extern const struct pan_kmod_ops panfrost_virtio_gpu_ops;
+ extern const struct pan_kmod_ops panfrost_vpipe_ops;
+@@ -31,6 +32,10 @@
+       "panthor",
+       &panthor_kmod_ops,
+    },
++   {
++      "void_kbase",
++      &void_kbase_kmod_ops,
++   },
+ #ifdef HAVE_PANFROST_VDRM
+    {
+       "panfrost_virtio_gpu",
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -631,4 +631,107 @@
+    atomic_fetch_min(min_ptr, local_min);
+    atomic_fetch_max(max_ptr, local_max);
+ }
++#elif PAN_ARCH == 9
++
++KERNEL(1)
++panlib_v9_indirect_draw(
++   constant uint32_t *cmd,
++   uint32_t indexed,
++   uint64_t index_buffer,
++   uint32_t index_size,
++   global uint8_t *malloc_vertex_job,
++   global struct mali_attribute_packed *vs_attribs,
++   constant uint32_t *attrib_base_offsets,
++   uint32_t per_instance_mask,
++   global int32_t *first_vertex_sysval,
++   global int32_t *base_instance_sysval)
++{
++   uint32_t vertex_count;
++   uint32_t instance_count;
++   uint32_t first_index = 0;
++   int32_t base_vertex;
++   uint32_t first_instance;
++
++   if (indexed) {
++      /* VkDrawIndexedIndirectCommand:
++       * indexCount, instanceCount, firstIndex, vertexOffset, firstInstance */
++      vertex_count = cmd[0];
++      instance_count = cmd[1];
++      first_index = cmd[2];
++      base_vertex = (int32_t)cmd[3];
++      first_instance = cmd[4];
++   } else {
++      /* VkDrawIndirectCommand:
++       * vertexCount, instanceCount, firstVertex, firstInstance */
++      vertex_count = cmd[0];
++      instance_count = cmd[1];
++      base_vertex = (int32_t)cmd[2];
++      first_instance = cmd[3];
++   }
++
++   const bool is_no_op = (vertex_count == 0 || instance_count == 0);
++   global struct mali_job_header_packed *hdr =
++      (global struct mali_job_header_packed *)malloc_vertex_job;
++   pan_unpack(hdr, JOB_HEADER, unpacked_hdr)
++      ;
++   pan_pack(hdr, JOB_HEADER, cfg) {
++      memcpy(&cfg, &unpacked_hdr, sizeof(cfg));
++      cfg.type = is_no_op ? MALI_JOB_TYPE_NULL : MALI_JOB_TYPE_MALLOC_VERTEX;
++   }
++
++   if (is_no_op)
++      return;
++
++   global struct mali_primitive_packed *prim =
++      (global struct mali_primitive_packed *)(malloc_vertex_job +
++                                              pan_section_offset(
++                                                 MALLOC_VERTEX_JOB, PRIMITIVE));
++   pan_unpack(prim, PRIMITIVE, unpacked_prim)
++      ;
++   pan_pack(prim, PRIMITIVE, cfg) {
++      memcpy(&cfg, &unpacked_prim, sizeof(cfg));
++      cfg.index_count = vertex_count;
++      cfg.base_vertex_offset = base_vertex;
++      cfg.instance_offset = first_instance;
++   }
++
++   global struct mali_count_packed *inst_cnt =
++      (global struct mali_count_packed *)(malloc_vertex_job +
++                                          pan_section_offset(
++                                             MALLOC_VERTEX_JOB, INSTANCE_COUNT));
++   pan_pack(inst_cnt, COUNT, cfg) {
++      cfg.count = instance_count;
++   }
++
++   if (indexed && index_size > 0) {
++      global struct mali_indices_packed *indices =
++         (global struct mali_indices_packed *)(malloc_vertex_job +
++                                               pan_section_offset(
++                                                  MALLOC_VERTEX_JOB, INDICES));
++      pan_pack(indices, INDICES, cfg) {
++         cfg.address = index_buffer + (uint64_t)first_index * index_size;
++      }
++   }
++
++   if (vs_attribs != NULL && attrib_base_offsets != NULL &&
++       per_instance_mask != 0) {
++      uint32_t mask = per_instance_mask;
++      while (mask != 0) {
++         uint32_t idx = __builtin_ctz(mask);
++         mask &= ~(1u << idx);
++         pan_unpack(&vs_attribs[idx], ATTRIBUTE, unpacked_attr)
++            ;
++         pan_pack(&vs_attribs[idx], ATTRIBUTE, cfg) {
++            memcpy(&cfg, &unpacked_attr, sizeof(cfg));
++            cfg.offset = attrib_base_offsets[idx] +
++                         first_instance * unpacked_attr.stride;
++         }
++      }
++   }
++
++   if (first_vertex_sysval != NULL)
++      *first_vertex_sysval = base_vertex;
++   if (base_instance_sysval != NULL)
++      *base_instance_sysval = (int32_t)first_instance;
++}
+ #endif
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -181,7 +181,9 @@
+ 
+          fbd_info.layer = layer_id;
+          fbd_info.frame_shaders = fs;
++#if PAN_ARCH < 9
+          fbd_info.frame_shaders.dcd_pointer += layer_id * 3 * pan_size(DRAW);
++#endif
+ 
+          const struct pan_fb_descs fb_descs = {
+             .fbd = fbd.cpu,
+@@ -293,6 +295,10 @@
+       cfg.fb_height = fb->height_px;
+       cfg.heap = batch->tiler.heap_desc.gpu;
+       cfg.sample_pattern = pan_sample_pattern(fb->sample_count);
++#if PAN_ARCH >= 9
++      cfg.first_provoking_vertex =
++         cmdbuf->state.gfx.render.first_provoking_vertex != U_TRISTATE_NO;
++#endif
+    }
+ 
+    memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
+@@ -309,10 +315,12 @@
+    }
+ 
+ out_set_layer_ctx:
+-   if (PAN_ARCH >= 9)
++   if (PAN_ARCH >= 9) {
+       batch->tiler.ctx.valhall.desc = tiler_desc;
+-   else
++      batch->tiler.ctx.valhall.layer_offset = layer_idx;
++   } else {
+       batch->tiler.ctx.bifrost.desc = tiler_desc;
++   }
+ 
+    return VK_SUCCESS;
+ }
+--- a/src/panfrost/vulkan/jm/panvk_vX_event.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_event.c
+@@ -6,6 +6,7 @@
+ #include "panvk_device.h"
+ #include "panvk_entrypoints.h"
+ #include "panvk_event.h"
++#include "kmod/void_kbase/void_kbase_internal.h"
+ 
+ #include "vk_log.h"
+ 
+@@ -25,8 +26,11 @@
+       .flags = 0,
+    };
+ 
+-   int ret = pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_CREATE,
+-                            &create);
++   int ret = pan_kmod_dev_is_void_kbase(device->kmod.dev)
++                ? void_kbase_syncobj_ioctl(device->kmod.dev,
++                                           DRM_IOCTL_SYNCOBJ_CREATE, &create)
++                : pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_CREATE,
++                                 &create);
+    if (ret)
+       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+@@ -47,7 +51,11 @@
+       return;
+ 
+    struct drm_syncobj_destroy destroy = {.handle = event->syncobj};
+-   pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
++   if (pan_kmod_dev_is_void_kbase(device->kmod.dev))
++      void_kbase_syncobj_ioctl(device->kmod.dev, DRM_IOCTL_SYNCOBJ_DESTROY,
++                               &destroy);
++   else
++      pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+ 
+    vk_object_free(&device->vk, pAllocator, event);
+ }
+@@ -66,7 +74,10 @@
+       .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+    };
+ 
+-   int ret = pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
++   int ret = pan_kmod_dev_is_void_kbase(device->kmod.dev)
++                ? void_kbase_syncobj_ioctl(device->kmod.dev,
++                                           DRM_IOCTL_SYNCOBJ_WAIT, &wait)
++                : pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait);
+    if (ret) {
+       if (errno == ETIME)
+          signaled = false;
+@@ -96,7 +107,10 @@
+     * command executes.
+     * https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#commandbuffers-submission-progress
+     */
+-   if (pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &objs))
++   if (pan_kmod_dev_is_void_kbase(device->kmod.dev)
++          ? void_kbase_syncobj_ioctl(device->kmod.dev,
++                                     DRM_IOCTL_SYNCOBJ_SIGNAL, &objs)
++          : pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &objs))
+       return VK_ERROR_DEVICE_LOST;
+ 
+    return VK_SUCCESS;
+@@ -112,7 +126,10 @@
+       .handles = (uint64_t)(uintptr_t)&event->syncobj,
+       .count_handles = 1};
+ 
+-   if (pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_RESET, &objs))
++   if (pan_kmod_dev_is_void_kbase(device->kmod.dev)
++          ? void_kbase_syncobj_ioctl(device->kmod.dev,
++                                     DRM_IOCTL_SYNCOBJ_RESET, &objs)
++          : pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_SYNCOBJ_RESET, &objs))
+       return VK_ERROR_DEVICE_LOST;
+ 
+    return VK_SUCCESS;
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -24,14 +24,16 @@
+ #include "panvk_priv_bo.h"
+ #include "panvk_queue.h"
+ 
++#include "vk_common_entrypoints.h"
+ #include "vk_drm_syncobj.h"
+ #include "vk_framebuffer.h"
+ 
+ #include "kmod/pan_kmod.h"
++#include "kmod/void_kbase/void_kbase_internal.h"
+ 
+ #include "drm-uapi/panfrost_drm.h"
+ 
+-static void
++static VkResult
+ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                          struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_batch *batch, uint32_t *bos,
+@@ -78,8 +80,14 @@
+          .jc = batch->vtc_jc.first_job,
+       };
+ 
+-      ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+-      assert(!ret);
++      ret = pan_kmod_dev_is_void_kbase(dev->kmod.dev)
++               ? void_kbase_panfrost_submit(dev->kmod.dev, &submit)
++               : pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
++      if (ret != 0) {
++         int saved = errno;
++         return vk_device_set_lost(&dev->vk,
++                                   "JM vtc submit failed (errno=%d)", saved);
++      }
+ 
+       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+          ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
+@@ -122,8 +130,14 @@
+          submit.in_sync_count = nr_in_fences;
+       }
+ 
+-      ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+-      assert(!ret);
++      ret = pan_kmod_dev_is_void_kbase(dev->kmod.dev)
++               ? void_kbase_panfrost_submit(dev->kmod.dev, &submit)
++               : pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
++      if (ret != 0) {
++         int saved = errno;
++         return vk_device_set_lost(&dev->vk,
++                                   "JM frag submit failed (errno=%d)", saved);
++      }
+       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+          ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
+                                   INT64_MAX, 0, NULL);
+@@ -151,6 +165,7 @@
+       pandecode_next_frame(dev->debug.decode_ctx);
+ 
+    batch->issued = true;
++   return VK_SUCCESS;
+ }
+ 
+ static void
+@@ -159,6 +174,13 @@
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    ASSERTED int ret;
+ 
++   if (pan_kmod_dev_is_void_kbase(dev->kmod.dev)) {
++      ret = dev->kmod.dev->sync_ops->transfer(dev->kmod.dev->sync_ops, syncobj,
++                                              0, queue->sync, 0, 0);
++      assert(!ret);
++      return;
++   }
++
+    struct drm_syncobj_handle handle = {
+       .handle = queue->sync,
+       .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+@@ -216,8 +238,11 @@
+             .handles = (uint64_t)(uintptr_t)&event->syncobj,
+             .count_handles = 1};
+ 
+-         ASSERTED int ret = pan_kmod_ioctl(dev->drm_fd,
+-                                  DRM_IOCTL_SYNCOBJ_RESET, &objs);
++         ASSERTED int ret =
++            pan_kmod_dev_is_void_kbase(dev->kmod.dev)
++               ? void_kbase_syncobj_ioctl(dev->kmod.dev,
++                                          DRM_IOCTL_SYNCOBJ_RESET, &objs)
++               : pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_RESET, &objs);
+          assert(!ret);
+          break;
+       }
+@@ -306,8 +331,11 @@
+ 
+          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
+ 
+-         panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
+-                                  nr_in_fences);
++         VkResult res = panvk_queue_submit_batch(queue, cmdbuf, batch, bos,
++                                                 nr_bos, in_fences,
++                                                 nr_in_fences);
++         if (res != VK_SUCCESS)
++            return res;
+ 
+          panvk_signal_event_syncobjs(queue, batch);
+       }
+@@ -383,6 +411,19 @@
+ VkResult
+ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
+ {
++   struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++   if (pan_kmod_dev_is_void_kbase(dev->kmod.dev)) {
++      struct void_kbase_dev *kdev =
++         container_of(dev->kmod.dev, struct void_kbase_dev, base);
++      uint32_t fault = 0;
++      if (void_kbase_jm_has_fault(&kdev->jm, &fault)) {
++         return vk_device_set_lost(&dev->vk,
++                                   "void_kbase GPU job fault (0x%x)", fault);
++      }
++   }
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -392,8 +433,8 @@
+    VK_FROM_HANDLE(panvk_gpu_queue, queue, _queue);
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+ 
+-   /* we need to use vk_common_QueueWaitIdle if we ever go threaded */
+-   assert(queue->vk.submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED);
++   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
++      return vk_common_QueueWaitIdle(_queue);
+ 
+    if (vk_device_is_lost(&dev->vk)) {
+       /* Check printf buffer one more time before exiting */
+@@ -401,10 +442,10 @@
+       return VK_ERROR_DEVICE_LOST;
+    }
+ 
+-   ASSERTED int ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1,
+-                                         INT64_MAX,
+-                                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+-   assert(!ret);
++   int ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1, INT64_MAX,
++                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++   if (ret != 0)
++      return vk_device_set_lost(&dev->vk, "JM QueueWaitIdle sync wait failed");
+ 
+-   return VK_SUCCESS;
++   return panvk_per_arch(gpu_queue_check_status)(&queue->vk);
+ }
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -86,7 +86,7 @@
+ fifthgen_inc_dir = ['fifthgen']
+ fifthgen_files = []
+ 
+-jm_archs = [6, 7]
++jm_archs = [6, 7, 9]
+ jm_inc_dir = ['jm']
+ jm_files = [
+   'jm/panvk_vX_cmd_buffer.c',
+@@ -98,6 +98,16 @@
+   'jm/panvk_vX_event.c',
+   'jm/panvk_vX_gpu_queue.c',
+ ]
++jm_v9_files = [
++  'jm/panvk_vX_cmd_buffer.c',
++  'jm/panvk_v9_jm_dispatch.c',
++  'jm/panvk_v9_jm_draw.c',
++  'jm/panvk_vX_cmd_event.c',
++  'jm/panvk_vX_cmd_query.c',
++  'jm/panvk_v9_jm_precomp.c',
++  'jm/panvk_vX_event.c',
++  'jm/panvk_vX_gpu_queue.c',
++]
+ 
+ csf_archs = [10, 11, 12, 13, 14]
+ csf_inc_dir = ['csf']
+@@ -142,7 +152,7 @@
+   sha1_h,
+ ]
+ 
+-foreach arch : [6, 7, 10, 11, 12, 13, 14]
++foreach arch : [6, 7, 9, 10, 11, 12, 13, 14]
+   per_arch_files = common_per_arch_files
+   inc_panvk_per_arch = []
+ 
+@@ -159,7 +169,11 @@
+ 
+   if arch in jm_archs
+     inc_panvk_per_arch += jm_inc_dir
+-    per_arch_files += jm_files
++    if arch == 9
++      per_arch_files += jm_v9_files
++    else
++      per_arch_files += jm_files
++    endif
+   elif arch in csf_archs
+     inc_panvk_per_arch += csf_inc_dir
+     per_arch_files += csf_files
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -94,7 +94,7 @@
+       /* nr_samples to be used before framebuffer / tiler descriptor are emitted */
+       uint32_t nr_samples;
+ 
+-#if PAN_ARCH < 9
++#if PAN_ARCH < 10
+       uint32_t bo_count;
+       struct pan_kmod_bo *bos[(MAX_RTS * PANVK_MAX_PLANES) + 2];
+       bool needs_load;
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -156,6 +156,51 @@
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++panvk_enumerate_physical_devices(struct vk_instance *vk_instance)
++{
++   struct vk_physical_device *kbase_dev = NULL;
++   VkResult result =
++      panvk_physical_device_try_create(vk_instance, NULL, &kbase_dev);
++   if (result == VK_SUCCESS && kbase_dev) {
++      list_addtail(&kbase_dev->link, &vk_instance->physical_devices.list);
++   } else if (result != VK_ERROR_INCOMPATIBLE_DRIVER) {
++      return result;
++   }
++
++   const char *backends = os_get_option("PAN_KMOD_RESTRICT_TO_BACKENDS");
++   if (backends && !strcmp(backends, "void_kbase"))
++      return VK_SUCCESS;
++
++   int max_devices = drmGetDevices2(0, NULL, 0);
++   if (max_devices <= 0)
++      return VK_SUCCESS;
++
++   drmDevicePtr *devices = calloc(max_devices, sizeof(*devices));
++   if (!devices)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   int num_devices = drmGetDevices2(0, devices, max_devices);
++   for (int i = 0; i < num_devices; i++) {
++      if (!(devices[i]->available_nodes & (1 << DRM_NODE_RENDER)))
++         continue;
++      struct vk_physical_device *drm_pdev = NULL;
++      result = panvk_physical_device_try_create(vk_instance, devices[i],
++                                                &drm_pdev);
++      if (result == VK_SUCCESS && drm_pdev) {
++         list_addtail(&drm_pdev->link, &vk_instance->physical_devices.list);
++      } else if (result != VK_ERROR_INCOMPATIBLE_DRIVER) {
++         drmFreeDevices(devices, num_devices);
++         free(devices);
++         return result;
++      }
++   }
++
++   drmFreeDevices(devices, num_devices);
++   free(devices);
++   return VK_SUCCESS;
++}
++
+ static void
+ panvk_destroy_physical_device(struct vk_physical_device *device)
+ {
+@@ -255,6 +300,7 @@
+       .priv = &instance->vk.alloc,
+    };
+ 
++   instance->vk.physical_devices.enumerate = panvk_enumerate_physical_devices;
+    instance->vk.physical_devices.try_create_for_drm =
+       panvk_physical_device_try_create;
+    instance->vk.physical_devices.destroy = panvk_destroy_physical_device;
+--- a/src/panfrost/vulkan/panvk_macros.h
++++ b/src/panfrost/vulkan/panvk_macros.h
+@@ -52,6 +52,9 @@
+       case 7:                                                                  \
+          panvk_arch_name(name, v7)(__VA_ARGS__);                               \
+          break;                                                                \
++      case 9:                                                                  \
++         panvk_arch_name(name, v9)(__VA_ARGS__);                               \
++         break;                                                                \
+       case 10:                                                                 \
+          panvk_arch_name(name, v10)(__VA_ARGS__);                              \
+          break;                                                                \
+@@ -81,6 +84,9 @@
+       case 7:                                                                  \
+          ret = panvk_arch_name(name, v7)(__VA_ARGS__);                         \
+          break;                                                                \
++      case 9:                                                                  \
++         ret = panvk_arch_name(name, v9)(__VA_ARGS__);                         \
++         break;                                                                \
+       case 10:                                                                 \
+          ret = panvk_arch_name(name, v10)(__VA_ARGS__);                        \
+          break;                                                                \
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -39,6 +39,7 @@
+ #include "pan_props.h"
+ 
+ #include "genxml/gen_macros.h"
++#include "kmod/void_kbase/void_kbase_internal.h"
+ 
+ #define PER_ARCH_FUNCS(_ver)                                                   \
+    void panvk_v##_ver##_get_physical_device_extensions(                        \
+@@ -66,6 +67,7 @@
+ 
+ PER_ARCH_FUNCS(6);
+ PER_ARCH_FUNCS(7);
++PER_ARCH_FUNCS(9);
+ PER_ARCH_FUNCS(10);
+ PER_ARCH_FUNCS(11);
+ PER_ARCH_FUNCS(12);
+@@ -76,9 +78,11 @@
+ create_kmod_dev(struct panvk_physical_device *device,
+                 const struct panvk_instance *instance, drmDevicePtr drm_device)
+ {
+-   const char *path = drm_device->nodes[DRM_NODE_RENDER];
+-   int fd = open(path, O_RDWR | O_CLOEXEC);
++   const char *path = drm_device ? drm_device->nodes[DRM_NODE_RENDER] : "/dev/mali0";
++   int fd = drm_device ? open(path, O_RDWR | O_CLOEXEC) : void_kbase_open_device();
+    if (fd < 0) {
++      if (!drm_device)
++         return VK_ERROR_INCOMPATIBLE_DRIVER;
+       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                           "failed to open device '%s'", path);
+    }
+@@ -90,9 +94,10 @@
+ 
+    device->kmod.dev = pan_kmod_dev_create(fd, flags, &instance->kmod.allocator);
+    if (!device->kmod.dev) {
++      int saved_err = errno;
+       close(fd);
+ 
+-      if (errno != -ENOMEM)
++      if (saved_err != ENOMEM && saved_err != -ENOMEM)
+          return VK_ERROR_INCOMPATIBLE_DRIVER;
+ 
+       return panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+@@ -112,6 +117,15 @@
+ {
+    struct stat st;
+ 
++   if (!drm_device) {
++      if (fstat(device->kmod.dev->fd, &st) == 0)
++         device->drm.render_rdev = st.st_rdev;
++      else
++         device->drm.render_rdev = 0;
++      device->drm.primary_rdev = 0;
++      return VK_SUCCESS;
++   }
++
+    if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
+       return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                        "failed to query render node stat");
+@@ -429,6 +443,7 @@
+                            drmDevicePtr drm_device)
+ {
+    VkResult result;
++   unsigned fail_stage = 0;
+ 
+    result = create_kmod_dev(device, instance, drm_device);
+    if (result != VK_SUCCESS)
+@@ -444,6 +459,7 @@
+    unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
+ 
+    if (!device->model) {
++      fail_stage = 1;
+       result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                             "Unknown gpu_id (%#" PRIx64 ") or variant (%#x)",
+                             device->kmod.dev->props.gpu_id,
+@@ -451,12 +467,24 @@
+       goto fail;
+    }
+ 
++   const bool void_kbase_supported_gpu =
++      pan_kmod_dev_is_void_kbase(device->kmod.dev) &&
++      (device->model->gpu_prod_id == PAN_PROD_ID(7, 2, 1) ||
++       device->model->gpu_prod_id == PAN_PROD_ID(7, 2, 2) ||
++       device->model->gpu_prod_id == PAN_PROD_ID(7, 4, 2) ||
++       device->model->gpu_prod_id == PAN_PROD_ID(9, 0, 1) ||
++       device->model->gpu_prod_id == PAN_PROD_ID(9, 0, 3) ||
++       device->model->gpu_prod_id == PAN_PROD_ID(9, 2, 4));
++
+    switch (arch) {
+    case 6:
+    case 7:
++   case 9:
+    case 11:
+    case 14:
+-      if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
++      if (!void_kbase_supported_gpu &&
++          !os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
++         fail_stage = 2;
+          result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                                "WARNING: panvk is not well-tested on v%d, "
+                                "pass PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 "
+@@ -471,14 +499,17 @@
+       break;
+ 
+    default:
++      fail_stage = 2;
+       result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                             "%s not supported", device->model->name);
+       goto fail;
+    }
+ 
+    result = get_drm_device_ids(device, instance, drm_device);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fail_stage = 3;
+       goto fail;
++   }
+ 
+    device->formats.all = pan_format_table(arch);
+    device->formats.blendable = pan_blendable_format_table(arch);
+@@ -486,16 +517,22 @@
+    pan_model_device_name(device->name, sizeof(device->name), device->model, core_count, "");
+ 
+    result = get_core_masks(device, instance);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fail_stage = 4;
+       goto fail;
++   }
+ 
+    result = get_device_heaps(device, instance);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fail_stage = 5;
+       goto fail;
++   }
+ 
+    result = get_device_sync_types(device, instance);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fail_stage = 6;
+       goto fail;
++   }
+ 
+    if (arch >= 10) {
+       /* XXX: Make dri options for thoses */
+@@ -525,8 +562,10 @@
+       vk_physical_device_init(&device->vk, &instance->vk, &supported_extensions,
+                               &supported_features, NULL, &dispatch_table);
+ 
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fail_stage = 7;
+       goto fail;
++   }
+ 
+    /* initialize disk cache after vk_physical_device_init */
+    init_shader_caches(device, instance);
+@@ -538,12 +577,17 @@
+    device->vk.supported_sync_types = device->sync_types;
+ 
+    result = panvk_wsi_init(device);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      fail_stage = 8;
+       goto fail;
++   }
+ 
+    return VK_SUCCESS;
+ 
+ fail:
++   if (fail_stage && pan_kmod_dev_is_void_kbase(device->kmod.dev))
++      void_kbase_probe_event("physdev_stage", fail_stage);
++
+    free_disk_cache(device);
+ 
+    if (device->memory.budget)
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -165,12 +165,13 @@
+ 
+    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
+ 
+-#if PAN_ARCH < 9
+-   /* gl_Layer on Bifrost is a bit of hack. We have to issue one draw per
+-    * layer, and filter primitives at the VS level.
+-    */
++#if PAN_ARCH <= 9
++   /* On JM (Bifrost v6/v7 and Valhall v9), multiview/layered draws are issued
++    * per layer/view and VS reads layer_id from graphics sysvals. */
+    int32_t layer_id;
++#endif
+ 
++#if PAN_ARCH < 9
+    struct {
+       aligned_u64 sets[PANVK_DESC_TABLE_GFX_COUNT];
+    } desc;
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -169,7 +169,7 @@
+    render->color_attachments.fmts[index] = fmt;
+    render->color_attachments.samples[index] = img->vk.samples;
+ 
+-#if PAN_ARCH < 9
++#if PAN_ARCH < 10
+    for (uint8_t p = 0; p < ARRAY_SIZE(iview->pview.planes); p++) {
+       struct pan_image_plane_ref pref =
+          pan_image_view_get_plane(&iview->pview, p);
+@@ -361,7 +361,7 @@
+          MAX2(render->fb.nr_samples,
+               pan_image_view_get_nr_samples(&z_iview->pview));
+ 
+-#if PAN_ARCH < 9
++#if PAN_ARCH < 10
+       /* Depth plane always comes first. */
+       render->fb.bos[render->fb.bo_count++] = z_img->planes[0].mem->bo;
+ #endif
+@@ -385,7 +385,7 @@
+          MAX2(render->fb.nr_samples,
+               pan_image_view_get_nr_samples(&s_iview->pview));
+ 
+-#if PAN_ARCH < 9
++#if PAN_ARCH < 10
+       /* The stencil plane is always last. */
+       render->fb.bos[render->fb.bo_count++] =
+          s_img->planes[s_img->plane_count - 1].mem->bo;
+--- a/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
+@@ -757,12 +757,18 @@
+       cfg.maximum_z = 1.0;
+       cfg.shader.resources = res_table.gpu | res_table_size;
+       cfg.shader.shader = panvk_priv_mem_dev_addr(shader->spd);
++#if PAN_ARCH >= 10
+       cfg.shader.thread_storage = cmdbuf->state.gfx.tsd;
++#else
++      cfg.shader.thread_storage = cmdbuf->cur_batch ? cmdbuf->cur_batch->tls.gpu : 0;
++#endif
+       cfg.shader.fau_count = sizeof(struct panvk_fb_sysvals) / FAU_WORD_SIZE;
+       cfg.shader.fau = faus.gpu;
+ #endif
++#if PAN_ARCH >= 10
+       cfg.flags_2.write_mask = rt_written;
+       cfg.flags_2.read_mask = rt_read;
++#endif
+ #if PAN_ARCH >= 11
+       cfg.flags_2.no_shader_depth_read =
+          !(locations_read & BITFIELD_BIT(FRAG_RESULT_DEPTH));
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -35,6 +35,7 @@
+ #include "genxml/gen_macros.h"
+ 
+ #include "kmod/pan_kmod.h"
++#include "kmod/void_kbase/void_kbase_internal.h"
+ #include "util/os_file.h"
+ #include "util/u_printf.h"
+ #include "pan_props.h"
+@@ -513,9 +514,18 @@
+       .free = panvk_kmod_free,
+       .priv = &device->vk.alloc,
+    };
++   int dev_fd = pan_kmod_dev_is_void_kbase(physical_device->kmod.dev)
++                   ? void_kbase_open_device()
++                   : os_dupfd_cloexec(physical_device->kmod.dev->fd);
++   if (dev_fd < 0) {
++      result = panvk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                            "cannot open device fd");
++      goto err_finish_dev;
++   }
+    device->kmod.dev = pan_kmod_dev_create(
+-      os_dupfd_cloexec(physical_device->kmod.dev->fd),
+-      physical_device->kmod.dev->flags, &device->kmod.allocator);
++      dev_fd, physical_device->kmod.dev->flags, &device->kmod.allocator);
++   if (!device->kmod.dev)
++      close(dev_fd);
+ 
+    if (!device->kmod.dev) {
+       result = panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -119,13 +119,17 @@
+          val = nir_imm_zero(b, 1, 32);
+          break;
+       } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+-         /* On v14+ we have real multiview and view_index comes from a preload
+-          * in the vertex stage.  On earlier generations, view_index in vertex
+-          * shaders gets lowered away by nir_lower_multiview() so we should
+-          * never see it here.
+-          */
++         /* On v9 JM we emit one MALLOC_VERTEX_JOB per active view and supply
++          * view_index through the graphics layer_id sysval. On v10..v13 CSF,
++          * view_index in vertex shaders is lowered away by
++          * nir_lower_multiview(). On v14+ it comes from a hardware preload. */
++#if PAN_ARCH == 9
++         val = load_sysval(b, graphics, bit_size, layer_id);
++         break;
++#else
+          assert(PAN_ARCH >= 14);
+          return false;
++#endif
+       }
+ 
+       /* For fragment shaders, it's the same as layer_id */
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -15,6 +15,7 @@
+ 
+ #include "vk_util.h"
+ #include "wsi_common.h"
++#include "kmod/void_kbase/void_kbase_internal.h"
+ 
+ static VKAPI_PTR PFN_vkVoidFunction
+ panvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -28,6 +29,10 @@
+ static bool
+ panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
+ {
++   VK_FROM_HANDLE(panvk_physical_device, phys_dev, pdevice);
++   if (pan_kmod_dev_is_void_kbase(phys_dev->kmod.dev))
++      return true;
++
+    drmDevicePtr device;
+    if (drmGetDevice2(fd, 0, &device) != 0)
+       return false;
+--- a/src/util/u_sync_provider.h
++++ b/src/util/u_sync_provider.h
+@@ -35,6 +35,7 @@
+ 
+    void (*finalize)(struct util_sync_provider *p);
+    struct util_sync_provider * (*clone)(struct util_sync_provider *p);
++   uint32_t binary_wait_available;
+ };
+ 
+ #if HAVE_LIBDRM
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -286,6 +286,7 @@
+                          uint64_t abs_timeout_ns)
+ {
+    if ((wait_flags & VK_SYNC_WAIT_PENDING) &&
++       !device->sync->binary_wait_available &&
+        !(waits[0].sync->type->features & VK_SYNC_FEATURE_TIMELINE)) {
+       /* Sadly, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE was never implemented
+        * for drivers that don't support timelines.  Instead, we have to spin
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -23,6 +23,7 @@
+ 
+ #include "wsi_common_private.h"
+ #include "wsi_common_entrypoints.h"
++#include "panfrost/lib/kmod/void_kbase/void_kbase_hooks.h"
+ #include "util/u_debug.h"
+ #include "util/macros.h"
+ #include "util/os_file.h"
+@@ -1463,8 +1464,10 @@
+    VkResult result = iface->create_swapchain(surface, _device, wsi_device,
+                                              &info, alloc,
+                                              &swapchain);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      void_kbase_note_x11_swapchain_error(result);
+       return result;
++   }
+ 
+    swapchain->fences = vk_zalloc(alloc,
+                                  sizeof (*swapchain->fences) * swapchain->image_count,
+@@ -2853,8 +2856,12 @@
+       struct wsi_image *image =
+          swapchain->get_wsi_image(swapchain, image_index);
+ 
+-      if (results[i] != VK_SUCCESS)
++      if (results[i] != VK_SUCCESS) {
++         if (results[i] < 0)
++            void_kbase_note_x11_present(false, results[i],
++                                        VOID_KBASE_PRESENT_STAGE_PRE_SUBMIT);
+          continue;
++      }
+ 
+       /* Update the present mode for this present and any subsequent present.
+        * Only update the present mode when MESA_VK_WSI_PRESENT_MODE is not used.
+@@ -2878,8 +2885,12 @@
+ #ifdef HAVE_LIBDRM
+          assert(!swapchain->image_info.explicit_sync);
+          results[i] = wsi_signal_dma_buf_from_semaphore(swapchain, image);
+-         if (results[i] != VK_SUCCESS)
++         if (results[i] != VK_SUCCESS) {
++            if (results[i] < 0)
++               void_kbase_note_x11_present(false, results[i],
++                                           VOID_KBASE_PRESENT_STAGE_PRE_SUBMIT);
+             continue;
++         }
+ #else
+          UNREACHABLE("We shouldn't have a dma-buf semaphore without libdrm");
+ #endif
+@@ -2897,8 +2908,12 @@
+       results[i] = swapchain->queue_present(swapchain, image_index,
+                                             image_signal_infos[i].present_id,
+                                             region);
+-      if (results[i] != VK_SUCCESS && results[i] != VK_SUBOPTIMAL_KHR)
++      if (results[i] != VK_SUCCESS && results[i] != VK_SUBOPTIMAL_KHR) {
++         if (results[i] < 0)
++            void_kbase_note_x11_present(false, results[i],
++                                        VOID_KBASE_PRESENT_STAGE_QUEUE_PRESENT);
+          continue;
++      }
+ 
+       if (wsi->set_memory_ownership) {
+          VkDeviceMemory mem = swapchain->get_wsi_image(swapchain, image_index)->memory;
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -204,8 +204,10 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   result = wsi_dma_buf_import_sync_file(image->dma_buf_fd, sync_file_fd);
+-   close(sync_file_fd);
++   result = wsi_dma_buf_import_sync_file_for_present(
++      image->dma_buf_fd, sync_file_fd, wsi_dma_buf_import_sync_file);
++   if (sync_file_fd >= 0)
++      close(sync_file_fd);
+    return result;
+ }
+ 
+--- a/src/vulkan/wsi/wsi_common_drm.h
++++ b/src/vulkan/wsi/wsi_common_drm.h
+@@ -24,10 +24,27 @@
+ #ifndef WSI_COMMON_DRM_H
+ #define WSI_COMMON_DRM_H
+ 
++#include <stdbool.h>
++#include <vulkan/vulkan.h>
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
++typedef VkResult (*wsi_dma_buf_import_sync_file_fn)(int dma_buf_fd, int sync_file_fd);
++
++static inline VkResult
++wsi_dma_buf_import_sync_file_for_present(
++   int dma_buf_fd, int sync_file_fd, wsi_dma_buf_import_sync_file_fn import_fn)
++{
++   /* A completed binary semaphore may export SYNC_FD as -1. There is no
++    * pending fence to attach to the dma-buf in that case. */
++   if (sync_file_fd < 0)
++      return VK_SUCCESS;
++
++   return import_fn(dma_buf_fd, sync_file_fd);
++}
++
+ bool
+ wsi_common_drm_devices_equal(int fd_a, int fd_b);
+ 
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -65,6 +65,7 @@
+ #include "wsi_common_private.h"
+ #include "wsi_common_queue.h"
+ #include "loader/loader_dri_helper_screen.h"
++#include "panfrost/lib/kmod/void_kbase/void_kbase_hooks.h"
+ 
+ #ifdef HAVE_SYS_SHM_H
+ #include <sys/ipc.h>
+@@ -1555,6 +1556,7 @@
+ 
+    /* If we have a new error, mark it as permanent on the chain and return. */
+    if (result < 0) {
++      void_kbase_note_x11_swapchain_error(result);
+ #ifndef NDEBUG
+       mesa_logd("%s:%d: Swapchain status changed to %s\n",
+                 file, line, vk_Result_to_str(result));
+@@ -2112,6 +2114,8 @@
+    else
+       x11_notify_pending_present(chain, &chain->images[image_index]);
+ 
++   void_kbase_note_x11_present(result >= 0, result,
++                               VOID_KBASE_PRESENT_STAGE_X11_SUBMIT);
+    return result;
+ }
+ 
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -24,6 +24,7 @@
+ #include "panvk_descriptor_set_layout.h"
+ #include "panvk_physical_device.h"
+ #include "panvk_wsi.h"
++#include "kmod/void_kbase/void_kbase_internal.h"
+ 
+ #include "pan_format.h"
+ #include "pan_props.h"
+@@ -40,6 +41,7 @@
+    struct vk_device_extension_table *ext)
+ {
+    bool has_gralloc = vk_android_get_ugralloc() != NULL;
++   const bool is_void_kbase = pan_kmod_dev_is_void_kbase(device->kmod.dev);
+ 
+    *ext = (struct vk_device_extension_table){
+       .KHR_8bit_storage = true,
+@@ -185,7 +187,7 @@
+       .EXT_legacy_dithering = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = !is_void_kbase,
+       .EXT_nested_command_buffer = PAN_ARCH >= 10,
+       .EXT_memory_budget = true,
+       .EXT_non_seamless_cube_map = true,
+@@ -303,6 +305,7 @@
+ {
+    const bool has_gralloc = vk_android_get_ugralloc() != NULL;
+    bool has_sparse = PAN_ARCH >= 10;
++   const bool is_void_kbase = pan_kmod_dev_is_void_kbase(device->kmod.dev);
+ 
+    *features = (struct vk_features){
+       /* Vulkan 1.0 */
+@@ -719,9 +722,9 @@
+       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
+ 
+       /* VK_EXT_map_memory_placed */
+-      .memoryMapPlaced = true,
++      .memoryMapPlaced = !is_void_kbase,
+       .memoryMapRangePlaced = false,
+-      .memoryUnmapReserve = true,
++      .memoryUnmapReserve = !is_void_kbase,
+ 
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,

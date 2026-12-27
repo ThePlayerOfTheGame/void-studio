@@ -93,6 +93,15 @@ class ControlBridgeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.parse_layout(bad)
 
+    def test_camera_moves_made_during_a_stall_are_not_played_back(self):
+        import time
+        self.controls.publish({'mode': 'edit', 'screen': [400, 300], 'camera': True})
+        session, now = self.controls.session, time.time() * 1000
+        self.assertTrue(self.controls.submit({'session': session, 'look': [90, 5], 'zoom': 1, 'at': now - 5000}))
+        self.assertEqual((self.controls.dx, self.controls.dy, self.controls.zoom), (0, 0, 0))
+        self.assertTrue(self.controls.submit({'session': session, 'look': [3, 4], 'zoom': 1, 'at': now}))
+        self.assertEqual((self.controls.dx, self.controls.dy, self.controls.zoom), (3, 4, 1))
+
     def test_input_needs_the_current_ready_session(self):
         self.assertFalse(self.controls.submit({'session': 's1', 'look': [1, 2]}))
         self.layout()

@@ -10,6 +10,10 @@
     <!-- In-app self-update from GitHub Releases (prompts Android's package installer). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Voice messages to an AI assistant, only while its button is on. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
     <application
         android:icon="@mipmap/void_studio"
         android:label="@string/lorie_app_name"
@@ -102,6 +106,22 @@
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <!-- AI > Install AI Assistants (Claude Code, Codex, OpenCode, OMP, Pi) & embedded runner. -->
+        <activity
+            android:name=".settings.AiAssistantsActivity"
+            android:exported="false"
+            android:taskAffinity=".MainActivity"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <activity
+            android:name=".settings.AiAttachActivity"
+            android:exported="false"
+            android:taskAffinity=".MainActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- Roblox's own links: after a browser sign-in the site opens roblox-studio-auth:. -->
         <activity

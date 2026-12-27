@@ -54,6 +54,18 @@ class TracerSchedulingTests(unittest.TestCase):
 
 
 class PlayDiagnosticsTests(unittest.TestCase):
+    def test_edit_ready_releases_play_without_reusing_client_as_edit_size(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(fill, 'CROP', d + '/crop'), \
+                patch.object(fill, 'play_trace'), patch.object(fill, '_last_play_crop', None), \
+                patch.object(fill, 'note_edit_view') as remember:
+            crop = 'screen 3120 1829\ncrop 258 50 486 762\npage place\nui 1\n'
+            Path(fill.CROP).write_text(crop + 'play 1\ntesting 1\ncaption My place\n')
+            fill.publish_edit_ready()
+            self.assertEqual(Path(fill.CROP).read_text(), crop + 'play 0\ntesting 0\ncaption My place\n')
+            remember.assert_not_called()
+            fill.publish_edit_ready()
+            fill.play_trace.assert_called_once()
+
     def test_only_layout_changes_are_traced_without_titles_or_scripting_content(self):
         with tempfile.TemporaryDirectory() as d, patch.object(fill, 'CROP', d + '/crop'), \
                 patch.object(fill, 'PLAY_LOG', d + '/trace'), patch.object(fill, '_last_play_crop', None), \
@@ -122,10 +134,31 @@ class RenderWindowTests(unittest.TestCase):
                 writer.assert_not_called()
 
 
+    def test_lavapipe_auto_uses_scaled_mobile_viewport(self):
+        mode = 'mobile 486 634 1080 1409 158 34 158 1837 158'.split()
+        size = (3088, 1300)
+        with patch.dict(os.environ, SD_RES_SCALE='0', SD_DPI='96',
+                        VK_ICD_FILENAMES='/usr/share/vulkan/icd.d/lvp_icd.aarch64.json'), \
+                patch.object(fill, 'TOOL_WINDOW', fill.TOOL_WINDOW.copy()), \
+                patch.object(fill, 'SIDE', 0), patch.object(fill, 'RENDER_SIZES', []), \
+                patch.object(fill, 'screen') as screen:
+            fill.update_tool_geometry(mode, size, place=True)
+            screen.assert_called_with((3088, 800))
+            self.assertEqual(fill.RENDER_SIZES, [(486, 634)])
+            fill.update_tool_geometry(mode, size, place=False)
+            screen.assert_called_with(size)
+            self.assertEqual(fill.RENDER_SIZES, [])
+            os.environ['VK_ICD_FILENAMES'] = 'panfrost_icd.aarch64.json'
+            self.assertEqual(fill.studio_window_size(mode, size, True), (3088, 800))
+            os.environ['SD_RES_SCALE'] = '100'
+            self.assertEqual(fill.studio_window_size(mode, size, True), size)
+            os.environ.update(SD_RES_SCALE='0', VK_ICD_FILENAMES='freedreno_icd.aarch64.json')
+            self.assertEqual(fill.studio_window_size(mode, size, True), size)
+
     def test_manual_resolution_bounds_window_only(self):
         size = (3776, 1560)
         mode = 'mobile 108 161 1080 1610'.split()
-        with patch.dict(os.environ, SD_RES_SCALE='10', SD_DPI='96'):
+        with patch.dict(os.environ, SD_RES_SCALE='10', SD_DPI='96', VK_ICD_FILENAMES='freedreno_icd.aarch64.json'):
             self.assertEqual(fill.studio_window_size(mode, size, True), (3776, 327))
             self.assertEqual(fill.studio_window_size(mode, size, False), size)
             self.assertEqual(fill.studio_window_size(mode[:3], size, True), size)

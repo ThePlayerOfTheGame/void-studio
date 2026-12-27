@@ -247,6 +247,8 @@ static const void *qt_widget_meta;                 /* QWidget::staticMetaObject 
 /* Pixel scrolling of a dialog's list under a finger ("scrollby"). */
 static SetIntFn qt_plain_zoom, qt_text_zoom;
 static int *(*qt_cursor_rect)(const void *, int *);
+static void *(*qt_viewport)(const void *);
+static int *(*qt_map_to_global)(const void *, int *, const int *);
 static void *(*qt_hscrollbar)(const void *);
 static void *(*qt_vscrollbar)(const void *);       /* QAbstractScrollArea::verticalScrollBar() const */
 static int (*qt_slider_value)(const void *);       /* QAbstractSlider::value() const */
@@ -2905,7 +2907,7 @@ static void plain_scroll(void *plain, void *bar, int dy)
 /* Commands that need no list of Studio's windows (only main_window, a window they are given, or none). */
 static int needs_windows(const char *cmd)
 {
-    static const char *const without[] = {"idle ", "framecap ", "imfocus", "scriptpan ", "scriptzoom ", "scrollby ", "moveto ", "closewin ",
+    static const char *const without[] = {"idle ", "framecap ", "imfocus", "scriptpan ", "scriptzoom ", "caret ", "scrollby ", "moveto ", "closewin ",
                                           "assistsize ", "popupat ", "tabfit ", "modeless ", "qchecked ", "hide 0",
                                           "wheel ", "settheme "};
     if (!strncmp(cmd, "hide 1", 6) && hide_menus) return 0;   /* already on: nothing to look for */
@@ -4675,6 +4677,16 @@ static void run(const char *cmd)
             }
         }
         emit("{\"ok\":%s,\"moved\":%d,\"plain\":%d}\n", ok ? "true" : "false", moved, plain != NULL);
+    } else if (!strncmp(cmd, "caret ", 6)) {
+        /* caret X Y: the text cursor of the script editor at screen point X,Y, on the screen: {"rect":[X,Y,W,H]}, or {}. */
+        int x, y, r[4] = {0}, at[2] = {0};
+        void *plain = sscanf(cmd + 6, "%d %d", &x, &y) == 2 ? qt_metacast_obj(script_editor_at(x, y), "QPlainTextEdit") : NULL;
+        void *port = plain && qt_cursor_rect && qt_viewport && qt_map_to_global ? qt_viewport(plain) : NULL;
+        if (port) {
+            qt_cursor_rect(plain, r);
+            qt_map_to_global(port, at, r);   /* (a QRect starts with its top left QPoint) */
+            emit("{\"rect\":[%d,%d,%d,%d]}\n", at[0], at[1], r[2] - r[0] + 1, r[3] - r[1] + 1);
+        } else emit("{}\n");
     } else if (!strncmp(cmd, "scrollby ", 9)) {
         /* scrollby X Y DY: the scroll area under screen point X,Y (a dialog's list: Beta Features, Studio Settings)
            scrolled by DY pixels, as a finger dragging its content DY down. A wheel notch moved it a whole line at a
@@ -5146,6 +5158,9 @@ static int resolve(void)
     qt_plain_zoom = (SetIntFn)(void *)GetProcAddress(widgets, "?zoomIn@QPlainTextEdit@@QEAAXH@Z");
     qt_text_zoom = (SetIntFn)(void *)GetProcAddress(widgets, "?zoomIn@QTextEdit@@QEAAXH@Z");
     qt_cursor_rect = (int *(*)(const void *, int *))(void *)GetProcAddress(widgets, "?cursorRect@QPlainTextEdit@@QEBA?AVQRect@@XZ");
+    qt_viewport = (void *(*)(const void *))(void *)GetProcAddress(widgets, "?viewport@QAbstractScrollArea@@QEBAPEAVQWidget@@XZ");
+    qt_map_to_global = (int *(*)(const void *, int *, const int *))(void *)GetProcAddress(widgets,
+        "?mapToGlobal@QWidget@@QEBA?AVQPoint@@AEBV2@@Z");
     qt_hscrollbar = (void *(*)(const void *))(void *)GetProcAddress(widgets,
         "?horizontalScrollBar@QAbstractScrollArea@@QEBAPEAVQScrollBar@@XZ");
     qt_vscrollbar = (void *(*)(const void *))(void *)GetProcAddress(widgets,

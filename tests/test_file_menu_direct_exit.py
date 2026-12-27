@@ -21,7 +21,7 @@ class FileMenuDirectExitTests(unittest.TestCase):
         body = OVERLAY[start:end]
         for label in ('"Exit"', '"Close Place"', '"Desktop mode"', '"New"',
                       '"Open from File"', '"Open from Roblox"', '"Recent"',
-                      '"Import"', '"Import Roblox Model"', '"Open Auto Saves"'):
+                      '"Import"', '"Import Model or Script"', '"Open Auto Saves"'):
             self.assertIn(label, body)
         self.assertIn('return "closeplace";', body)
 

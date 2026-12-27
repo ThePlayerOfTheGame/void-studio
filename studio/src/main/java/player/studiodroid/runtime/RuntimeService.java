@@ -515,7 +515,7 @@ public class RuntimeService extends Service {
                     "[studio-droid] ram=%.1f/%.1f GB freeStorage=%d MB arch=%s engine=%s (chosen=%s, lse=%s) gpu=%s lowMem=%d",
                     mem.availMem / 1073741824.0, mem.totalMem / 1073741824.0, freeMb,
                     Runtime.arch(), Runtime.engine(this), chosen == null ? "auto" : chosen,
-                    Runtime.lseAtomics(), turnip ? "turnip" : "lavapipe", lowMem));
+                    Runtime.lseAtomics(), turnip ? "turnip" : Runtime.panVkEnabled(this) ? "panvk-requested" : "lavapipe", lowMem));
             out.println("[studio-droid] state: rootfs=" + new File(root, "opt/studio-droid/.rootfs").exists()
                     + " prevEngine=" + prevEngine
                     + " soda=" + (sodaList == null ? "none" : String.join(",", sodaList))
@@ -702,6 +702,7 @@ public class RuntimeService extends Service {
         startForegroundService(new Intent(this, XServerService.class));
         try {
             installAssets(this, Runtime.rootfs(this));
+            AppExits.write(this);   // for a report exported from the Terminal
             studio = (arg == null ? Runtime.script(this, false, "studio.sh", "run")
                     : Runtime.script(this, false, "studio.sh", "run", arg))
                     .redirectOutput(Runtime.logFile(this, "studio")).start();

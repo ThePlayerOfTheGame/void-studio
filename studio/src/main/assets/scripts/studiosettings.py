@@ -315,9 +315,46 @@ def set_script_font(root, mobile, default_mobile=SCRIPT_FONT_MOBILE):
     return want
 
 
+# The View Cube (the orientation cube over the 3D view): Studio's plugin shows it until it was put away once, which it
+# saves among the built-in plugins' settings. Off here until the user turns it on (the ribbon's View Cube button).
+# 0.751 has a second name for it, and takes this file over into a store of its own (rbx-storage/p36) on its first
+# start: both have to be here before that. Afterwards only Studio changes it.
+VIEW_CUBE = ('ViewSelector_Active', 'ViewSelector_Active_WithControls')
+
+
+def view_cube_off(root):
+    """Saves the cube as put away for every account with nothing saved about it. Returns the accounts changed."""
+    changed = []
+    root = Path(root)
+    users = sorted(p for p in root.iterdir() if p.is_dir() and p.name.isdigit()) if root.is_dir() else []
+    for user in users:
+        path = user / 'InstalledPlugins' / '0' / 'settings.json'
+        try:
+            text = path.read_text(encoding='utf-8') if path.exists() else '{}'
+            if all('"%s"' % name in text for name in VIEW_CUBE):
+                continue
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError('unexpected settings structure')
+            # (Put in front, the rest left as Studio wrote it.)
+            rest = text.lstrip()[1:]
+            shown = 'true' if data.get(VIEW_CUBE[0]) is True else 'false'
+            added = ', '.join('"%s":%s' % (name, shown) for name in VIEW_CUBE if name not in data)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            part = path.with_suffix('.json.part')
+            part.write_text('{ %s%s%s' % (added, ',' if data else '', rest), encoding='utf-8')
+            os.replace(part, path)
+        except (OSError, ValueError) as error:
+            print('[studio-droid] cannot turn the View Cube off in %s: %s' % (path, error), file=sys.stderr)
+            continue
+        changed.append(user.name)
+    return changed
+
+
 if __name__ == '__main__':
     recover_text_size(sys.argv[1])
     enable_mcp(sys.argv[1])
+    view_cube_off(sys.argv[1])
     try:
         mobile = open('/tmp/studio-droid-mode').read().startswith('mobile ')
     except OSError:

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Our own drawing: the maker of Grok does not let others use its logo. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12.2 3.2l6.1 6.1l1.2 -.3l2.600 2.600l-4.300 4.300l-2.600 -2.600l.3 -1.200l-1.500 -1.500l-8.900 10a1.900 1.900 0 0 1 -2.700 0a1.900 1.900 0 0 1 0 -2.700l10 -8.900l-1.600 -1.600c-1.300 -1.300 -3 -1.900 -4.700 -1.800c1.900 -2.200 4.500 -3.700 6.100 -2.400z" />
+</vector>

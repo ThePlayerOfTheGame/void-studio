@@ -101,6 +101,41 @@
           "complies": "Credited here anyway."
         },
         {
+          "name": "Termux terminal-view and terminal-emulator 0.118.3",
+          "url": "https://github.com/termux/termux-app",
+          "use": "The terminal the AI assistants run on.",
+          "license": "Apache-2.0",
+          "how": "compiled",
+          "licenses": [
+            "apache-2.0.txt"
+          ],
+          "requires": "Include the Apache License and any NOTICE text with copies; state changes made to their files (none are made).",
+          "complies": "The Apache License ships inside the app. Used unmodified, from JitPack."
+        },
+        {
+          "name": "Markwon 4.6.2",
+          "url": "https://github.com/noties/Markwon",
+          "use": "Formatting in the AI assistants' chat (with commonmark-java, BSD-2-Clause, which reads the Markdown).",
+          "license": "Apache-2.0",
+          "how": "compiled",
+          "licenses": [
+            "apache-2.0.txt",
+            "commonmark-java.txt"
+          ],
+          "requires": "Include the Apache License and any NOTICE text with copies, and commonmark-java's copyright notice.",
+          "complies": "Both licenses ship inside the app. Used unmodified, from Maven Central."
+        },
+        {
+          "name": "Simple Icons",
+          "url": "https://simpleicons.org",
+          "use": "The Claude, OpenAI and OpenCode logos on the AI Assistants screen. The logos are their owners' trademarks, as are GitHub Copilot's and Kimi's, from the Agent Client Protocol registry, and Pi's and Oh My Pi's, taken from those projects. They only say which assistant is meant: none of their owners is behind this app or endorses it.",
+          "license": "CC0-1.0",
+          "how": "compiled",
+          "licenses": [],
+          "requires": "Nothing.",
+          "complies": "Credited here anyway."
+        },
+        {
           "name": "AndroidX (AppCompat, Preference, Lifecycle) and the Kotlin standard library",
           "url": "https://developer.android.com/jetpack/androidx",
           "use": "Android support libraries used by Termux:X11 and the app.",
@@ -177,6 +212,18 @@
           ],
           "requires": "Keep FEX's notice and those of the libraries built into it (vixl, SoftFloat, xxHash, Zydis, fmt, range-v3, cephes, tiny-json, unordered_dense, rpmalloc).",
           "complies": "Built with FEX's own Wine recipe (docs/BUILDING.md); all of those notices are in one file shipped inside the app."
+        },
+        {
+          "name": "Mesa 26.3.2 (PanVK Vulkan driver)",
+          "url": "https://mesa3d.org",
+          "use": "Experimental hardware rendering on Mali-G52, Mali-G57, Mali-G68 and Mali-G76.",
+          "license": "MIT",
+          "how": "bundled",
+          "licenses": [
+            "mesa.txt"
+          ],
+          "requires": "Keep the copyright and permission notice.",
+          "complies": "Built from Mesa with Void Studio's Mali changes in tools/mali. The app includes the Mesa notice."
         },
         {
           "name": "Mesa 26.2.5 (Turnip Vulkan driver)",

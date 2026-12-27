@@ -6,5 +6,10 @@
         <service
             android:name=".debug.DebugExecService"
             android:exported="true" />
+        <!-- Every state of the voice button; with the boolean extra "avatars", every avatar. -->
+        <activity
+            android:name=".settings.AiPreviewActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
     </application>
 </manifest>

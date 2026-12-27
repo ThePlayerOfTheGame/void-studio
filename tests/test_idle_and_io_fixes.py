@@ -42,6 +42,32 @@ cpufeatures = load('cpufeatures_idle_test', 'cpufeatures.py')
 
 
 class LayoutProbePaceTests(unittest.TestCase):
+    def test_loading_and_fresh_pushes_suppress_mcp_but_missing_layout_wakes_it(self):
+        called = threading.Event()
+
+        class Studio:
+            timeout = 20
+
+            def luau(self, code):
+                called.set()
+                raise StudioError('test')
+
+        with tempfile.TemporaryDirectory() as directory:
+            controls = bridge.Controls(Path(directory) / 'input', factory=Studio, threads=False)
+            controls.mode_changed(True, client_ready=False)
+            threading.Thread(target=controls._probe, daemon=True).start()
+            self.assertFalse(called.wait(0.1))
+            controls.publish(dict(mode='play', screen=[486, 762], camera=True, tool='move'))
+            controls.mode_changed(True)
+            self.assertFalse(called.wait(0.1))
+            controls.publish(dict(mode='play', session=controls.session, screen=[100, 100]),
+                             probe_started=controls.client_layout_at - 1)
+            self.assertEqual(controls.layout['tool'], 'move')
+            controls.mode_changed(False)
+            controls.mode_changed(True)
+            self.assertTrue(called.wait(1))
+            controls.mode_changed(False)
+
     def test_notifications_do_not_make_the_probe_run_again_early(self):
         calls = []
 

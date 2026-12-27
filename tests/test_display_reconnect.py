@@ -57,8 +57,21 @@ class DisplayReconnectTests(unittest.TestCase):
         self.assertIn('android.R.id.copy', inp)
         self.assertIn('android.R.id.paste', inp)
         self.assertIn('android.R.id.selectAll', inp)
-        self.assertIn('showOutputActionMode(activity, view, scriptDownX, scriptDownY, event.getX(), event.getY())', inp)
+        self.assertIn('showTextActionMode(activity, view, scriptDownX, scriptDownY, event.getX(), event.getY())', inp)
         self.assertIn('if (controls.dismissOutputMenu()) return true;', MOBILE_OVERLAY.read_text(encoding='utf-8'))
+
+    def test_script_editor_has_the_cut_copy_paste_menu_too(self):
+        inp = (ROOT / 'studio/src/main/java/player/studiodroid/input/StudioInput.java').read_text(encoding='utf-8')
+        self.assertIn('showMenuAtCaret(activity, view, event.getX(), event.getY());', inp)
+        self.assertIn('PluginMenus.ask("caret "', inp)
+        self.assertIn('android.R.id.cut', inp)
+
+    def test_unanswered_rest_request_is_sent_again(self):
+        # Studio can carry it out after the app gave up on it: with nothing sent after, it never drew again.
+        idle = MOBILE_OVERLAY.with_name('StudioIdle.java').read_text(encoding='utf-8')
+        self.assertIn('unsure = answer == null || !answer.optBoolean("ok");', idle)
+        self.assertIn('if (sending || (!unsure && sent != null', idle)
+        self.assertIn('if (!edit && front && !unsure && !Boolean.TRUE.equals(sent)) return;', idle)
 
     def test_docked_output_preserves_toolbar_and_bottom_lines_when_short(self):
         src = MOBILE_OVERLAY.read_text(encoding='utf-8')
