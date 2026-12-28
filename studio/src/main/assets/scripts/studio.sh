@@ -759,6 +759,9 @@ install_touch() {
             | python3 /opt/studio-droid/scripts/classindex.py "$sdir/ReflectionMetadata.xml" \
             > "$base.part" && mv "$base.part" "$base" || { rm -f "$base.part"; return; }
         printf '%s' "$basekey" > "$basestamp"
+        # The File menu's rows from the plugin before this one (an app update): the app showed its old names until
+        # the new plugin had loaded and posted its own. Without the file it opens the plugin's own menu.
+        rm -f /tmp/studio-droid-filemenu.json
     fi
     # The app's light/dark theme (StudioTheme) to start in; the plugin follows changes itself.
     local theme=

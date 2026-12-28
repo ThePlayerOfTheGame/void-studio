@@ -103,5 +103,31 @@ lean_plugins "{vdir}"
             self.assertIn('2 built-in plugins set aside', res.stdout)
 
 
+class TouchPluginInstallTests(unittest.TestCase):
+    def test_a_new_plugin_drops_the_old_ones_file_menu_rows(self):
+        # After an app update FILE showed the old version's names until the new plugin had loaded.
+        text = STUDIO_SH.read_text()
+        func = 'install_touch() {' + text.split('\ninstall_touch() {', 1)[1].split('\n}\n', 1)[0] + '\n}'
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / 'scripts').mkdir()
+            (t / 'version-1').mkdir()
+            (t / 'scripts/classindex.py').write_text('import sys; sys.stdout.write(sys.stdin.read())')
+            plugin, rows = t / 'scripts/StudioDroidTouch.luau', t / 'studio-droid-filemenu.json'
+            func = (func.replace('/opt/studio-droid/scripts', str(t / 'scripts'))
+                    .replace('/opt/webstudio', str(t / 'none')).replace('/tmp/studio-droid', str(t / 'studio-droid')))
+
+            def start(source):
+                plugin.write_text(source)
+                rows.write_text('[]')
+                res = subprocess.run(['bash', '-c', f'set -u\nWINEPREFIX={t}/prefix\nUSER=user\n{func}\n'
+                                      f'install_touch "{t}/version-1"'], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return rows.exists()
+            self.assertFalse(start('return 1'))
+            self.assertTrue(start('return 1'))    # the same plugin: its rows still hold
+            self.assertFalse(start('return 12'))
+
+
 if __name__ == '__main__':
     unittest.main()

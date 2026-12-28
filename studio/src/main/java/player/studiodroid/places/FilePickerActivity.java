@@ -233,6 +233,17 @@ public class FilePickerActivity extends Activity {
             post.run();
     }
 
+    /** Studio's command for a picked file: its type decides, not which of the two menu items was tapped. Studio's 3D
+     *  importer only lists a script with an error, and Import Roblox Model can't read a mesh. */
+    static String importItem(String action, String path) {
+        String name = path == null ? "" : path.toLowerCase(Locale.ROOT);
+        if (name.matches(".*\\.(luau?|rbxmx?)"))
+            return "Import Roblox Model";
+        if (name.matches(".*\\.(fbx|obj|gltf|glb)"))
+            return "Import";
+        return "import".equals(action) ? "Import" : "Import Roblox Model";
+    }
+
     /** Sends File > Import / Import Roblox Model over HTTP so backToStudio() cannot overwrite the command file. */
     private static void postFileImport(android.content.Context context, String item, String path) {
         byte[] body = (item + "|" + path).getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -366,9 +377,9 @@ public class FilePickerActivity extends Activity {
             return;
         }
         if ("import".equals(action) || "importmodel".equals(action)) {
-            String item = "import".equals(action) ? "Import" : "Import Roblox Model";
             copier.execute(() -> {
                 String path = importFile(uri);
+                String item = importItem(action, path);
                 if (path != null)
                     postFileImport(getApplicationContext(), item, path);
                 runOnUiThread(() -> {

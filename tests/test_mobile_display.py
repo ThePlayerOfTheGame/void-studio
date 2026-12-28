@@ -1,6 +1,7 @@
 """Regression coverage for memory bounds and readiness during mode transitions."""
 import importlib.util
 import io
+import re
 import json
 import os
 from pathlib import Path
@@ -1433,6 +1434,24 @@ class PlayToEditTransitionTests(unittest.TestCase):
         self.assertIn('http://127.0.0.1:8791/fileimport', picker)
         self.assertIn('postFileImport(getApplicationContext(), item, path);', picker)
         self.assertIn("if self.path == '/fileimport':", SCRIPT.read_text())
+
+    def test_an_imported_files_type_picks_studios_importer(self):
+        # A script picked from File > Import went to the 3D importer, which only shows an error for it.
+        picker = (Path(__file__).resolve().parents[1]
+                  / 'studio/src/main/java/player/studiodroid/places/FilePickerActivity.java').read_text()
+        self.assertIn('String item = importItem(action, path);', picker)
+        body = picker.split('static String importItem(', 1)[1].split('\n    }\n', 1)[0]
+        rules = re.findall(r'name\.matches\("(.*?)"\)\)\s*return "(.*?)";', body)
+        rules = [(rule.replace('\\\\', '\\'), item) for rule, item in rules]
+
+        def item(name):
+            return next((i for rule, i in rules if re.fullmatch(rule, name)), None)
+        for name in ('a.lua', 'a.luau', 'a.client.lua', 'a.rbxm', 'a.rbxmx'):
+            self.assertEqual(item(name), 'Import Roblox Model', name)
+        for name in ('a.fbx', 'a.obj', 'a.gltf', 'a.glb'):
+            self.assertEqual(item(name), 'Import', name)
+        for name in ('a.png', 'lua', 'a.lua.txt'):   # (the menu item tapped decides)
+            self.assertIsNone(item(name), name)
 
     def test_bottom_docked_import_queue_strip_does_not_hijack_3d_view(self):
         view = window(432, 330, x=241, y=50, name=None, depth=2, id=8)
