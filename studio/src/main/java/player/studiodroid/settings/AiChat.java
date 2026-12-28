@@ -823,7 +823,10 @@ final class AiChat {
             }
             String why = retryWhy;
             retryWhy = null;
-            if (r == null) add(Kind.ERROR).text.append(message(e));
+            if (r == null && AiRefusal.is(assistant.id, message(e))) {
+                AiLog.add(app, assistant.id + " chat", message(e));
+                add(Kind.ERROR).text.append(AiRefusal.COPILOT + "\n" + AiRefusal.COPILOT_HELP + "\n" + AiRefusal.COPILOT_SETTINGS);
+            } else if (r == null) add(Kind.ERROR).text.append(message(e));
             else if (why != null)
                 add(Kind.ERROR).text.append(assistant.chatName).append(" got no answer from this model: ").append(why)
                         .append("\nYou can pick another model.");

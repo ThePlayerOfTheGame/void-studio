@@ -288,7 +288,7 @@ final class AiModelPicker extends FrameLayout {
             say = "Sign in to see its models.";
             button = "Sign in";
         } else if (side.state == AiChat.State.FAILED) {
-            say = side.error;
+            say = AiRefusal.is(side.assistant.id, side.error) ? AiRefusal.COPILOT : side.error;
             button = "Open";
         } else {
             say = "It chooses the model itself.";

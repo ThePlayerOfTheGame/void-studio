@@ -533,6 +533,28 @@ public class VoiceProbe {
             'move it true false'])
 
 
+class Refusal(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'JDK required')
+    def test_an_account_github_turns_away_is_told_apart_from_other_errors(self):
+        turned_away = ['403 "unauthorized: not authorized to use this Copilot feature\\n"',
+                       'You are not authorized to use this Copilot feature, it requires an enterprise or organization policy to be enabled.',
+                       'Execution failed: Error: Failed to list models: 403', 'unauthorized: not licensed to use Copilot',
+                       'Failed to load models: access denied by Copilot policy.']
+        others = ['401 unauthorized', 'fetch failed', 'Failed to list models: 500', '']
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / 'Probe.java'
+            probe.write_text('package player.studiodroid.settings; public class Probe { public static void main(String[] a) {'
+                             ' for (int i = 1; i < a.length; i++) System.out.print(AiRefusal.is(a[0], a[i]) ? 1 : 0); } }')
+            subprocess.run(['javac', '-encoding', 'UTF-8', '-d', tmp, str(CATALOG.with_name('AiRefusal.java')), str(probe)],
+                           check=True, timeout=60)
+
+            def ask(assistant):
+                return subprocess.run(['java', '-cp', tmp, 'player.studiodroid.settings.Probe', assistant, *turned_away, *others],
+                                      capture_output=True, text=True, check=True, timeout=60).stdout
+            self.assertEqual(ask('copilot'), '1' * len(turned_away) + '0' * len(others))
+            self.assertNotIn('1', ask('codex'))
+
+
 class Avatars(unittest.TestCase):
     """The figures in the 3D view must never get into the place (StudioDroidTouch.luau, fill.py)."""
     SCRIPTS = SCRIPT.parent

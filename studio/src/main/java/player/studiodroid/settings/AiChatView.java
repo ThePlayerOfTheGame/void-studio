@@ -788,7 +788,36 @@ final class AiChatView extends LinearLayout {
         cardFor = now;
     }
 
+    /** Signed in, but the account may not use it: what to check, instead of only GitHub's 403. */
+    private void refused(LinearLayout box) {
+        box.addView(ui.text(AiRefusal.COPILOT, 17, ui.text, true));
+        box.addView(ui.text(AiRefusal.COPILOT_HELP, 14, ui.dim, false), below(6));
+        LinearLayout row = new LinearLayout(activity);
+        row.addView(ui.primary("Copilot settings", v -> {
+            try {
+                activity.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse(AiRefusal.COPILOT_SETTINGS)));
+            } catch (android.content.ActivityNotFoundException e) {
+                android.widget.Toast.makeText(activity, AiRefusal.COPILOT_SETTINGS, android.widget.Toast.LENGTH_LONG).show();
+            }
+        }));
+        LayoutParams p = new LayoutParams(-2, -2);
+        p.leftMargin = ui.px(8);
+        row.addView(ui.button("Try again", ui.text, ui.raise, v -> chat.start()), p);
+        box.addView(row, below(12));
+        LayoutParams wide = below(8);
+        wide.width = -2;
+        box.addView(ui.button("Use another account", ui.text, ui.raise, v -> login.run()), wide);
+        TextView said = ui.text("GitHub's answer: " + chat.error.trim(), 12, ui.dim, false);
+        said.setTextIsSelectable(true);
+        box.addView(said, below(12));
+    }
+
     private void failed(LinearLayout box) {
+        if (AiRefusal.is(chat.assistant.id, chat.error)) {
+            refused(box);
+            return;
+        }
         TextView t = ui.text(chat.error, 14, ui.bad, false);
         t.setTextIsSelectable(true);
         box.addView(t);
