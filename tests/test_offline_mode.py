@@ -195,6 +195,7 @@ class OfflineCaAndCredentialsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / 'studio-droid-signin'
             marker.write_text('')
+            size = (1920, 1080)
             fill.SIDE = 1088
             fill.SIGNIN_READY_AT = 1.0
             fill.SIGNED_IN = False
@@ -212,16 +213,35 @@ class OfflineCaAndCredentialsTests(unittest.TestCase):
                 size_file = Path(tmp) / 'studio-droid-screen'
                 fill.LAST_SCREEN = ((1920, 1080), 0)
                 with mock.patch.object(fill, 'SCREEN', str(size_file)):
-                    self.assertEqual(fill.signin_card(None, narrow), 'signin loading\n')
+                    self.assertEqual(fill.signin_card(None, narrow, size), 'signin loading\n')
                     self.assertEqual(size_file.read_text(), '1920 1081\n')
                     size_file.unlink()
-                    fill.signin_card(None, narrow)
+                    fill.signin_card(None, narrow, size)
                     self.assertFalse(size_file.exists())
                     fill.REFILL[0] -= 5.0
-                    fill.signin_card(None, narrow)
+                    fill.signin_card(None, narrow, size)
                     self.assertEqual(size_file.read_text(), '1920 1080\n')
                 full = types.SimpleNamespace(id=1, x=0, y=0, w=1920, h=1080, geometry=lambda: (0, 0, 1920, 1080))
-                self.assertEqual(fill.signin_card(None, full), 'signin 520 306 880 494\n')
+                self.assertEqual(fill.signin_card(None, full, size), 'signin 520 306 880 494\n')
+
+                # On a compact screen the logo fits but the button and QR code
+                # are below the bottom edge. Even a previously painted card must wait.
+                tall = types.SimpleNamespace(id=1, geometry=lambda: (0, 0, 1200, 1280))
+                fitted = types.SimpleNamespace(id=1, geometry=lambda: (0, 0, 1200, 600))
+                with mock.patch.object(fill, 'refill_window') as refit:
+                    self.assertEqual(fill.signin_card(None, tall, (1200, 600)), 'signin loading\n')
+                    refit.assert_called_once()
+                    self.assertFalse(fill.SIGNIN_PAINTED)
+                    self.assertEqual(fill.signin_card(None, fitted, (1200, 600)), 'signin 160 66 880 494\n')
+                    refit.assert_called_once()
+
+                # Refit hides the title bar above the screen. Clipping the surface
+                # before centering loses the top of the portrait heading.
+                refitted = types.SimpleNamespace(id=1, name='Roblox Studio', geometry=lambda: (-4, -24, 1208, 612))
+                surface = types.SimpleNamespace(id=2, depth=2, viewable=True, name=None, cls='',
+                                                x=1, y=1, w=1206, h=610, geometry=lambda: (1, 1, 1206, 610))
+                self.assertEqual(fill.signin_card([refitted, surface], refitted, (1200, 600)),
+                                 'signin 160 35 880 494\n')
 
                 # When a docked panel (e.g. Collection Debugger) shrinks the central login surface,
                 # centre the 880x494 card inside that surface and lower 100x100 black fallback windows.
@@ -240,14 +260,14 @@ class OfflineCaAndCredentialsTests(unittest.TestCase):
                 fake_dpy = mock.MagicMock()
                 with mock.patch.object(fill, 'display', return_value=fake_dpy):
                     self.assertEqual(
-                        fill.signin_card([junk, main, login_surf, dock_surf], main),
+                        fill.signin_card([junk, main, login_surf, dock_surf], main, size),
                         'signin 431 280 880 494\n',
                     )
                     fake_dpy.lower.assert_called_once_with(20)
                     fake_dpy.lower.reset_mock()
                     # Once lowered below main, do not issue redundant XLowerWindow calls.
                     self.assertEqual(
-                        fill.signin_card([main, login_surf, dock_surf, junk], main),
+                        fill.signin_card([main, login_surf, dock_surf, junk], main, size),
                         'signin 431 280 880 494\n',
                     )
                     fake_dpy.lower.assert_not_called()
@@ -257,21 +277,21 @@ class OfflineCaAndCredentialsTests(unittest.TestCase):
                     # The sign-in page loaded before "Sign in" was tapped (Studio started early): still shown, once
                     # the app asks, after its first frames.
                     fill.SIGNIN_PAGE, fill.SIGNIN_READY_AT = True, 0.0
-                    self.assertEqual(fill.signin_card([main, login_surf, dock_surf, junk], main), 'signin loading\n')
+                    self.assertEqual(fill.signin_card([main, login_surf, dock_surf, junk], main, size), 'signin loading\n')
                     self.assertGreater(fill.SIGNIN_READY_AT, fill.time.monotonic())
                     fill.SIGNIN_READY_AT = fill.time.monotonic() - 1.0
                     self.assertEqual(
-                        fill.signin_card([main, login_surf, dock_surf, junk], main),
+                        fill.signin_card([main, login_surf, dock_surf, junk], main, size),
                         'signin 431 280 880 494\n',
                     )
 
                     fill.SIGNIN_PAINTED = False
                     fill.SIGNIN_READY_AT = fill.time.monotonic() - 1.0
                     fake_dpy.pixels.return_value = [[(25, 26, 31)] * 60 for _ in range(10)]
-                    self.assertEqual(fill.signin_card([main, login_surf, dock_surf, junk], main), 'signin loading\n')
+                    self.assertEqual(fill.signin_card([main, login_surf, dock_surf, junk], main, size), 'signin loading\n')
                     fake_dpy.pixels.return_value = [[(240, 240, 240)] * 60 for _ in range(10)]
                     self.assertEqual(
-                        fill.signin_card([main, login_surf, dock_surf, junk], main),
+                        fill.signin_card([main, login_surf, dock_surf, junk], main, size),
                         'signin 431 280 880 494\n',
                     )
 

@@ -1443,7 +1443,7 @@ def signin_painted(cx, cy, scale):
     return bright >= 50
 
 
-def signin_card(tree, win):
+def signin_card(tree, win, size):
     """Studio's sign-in page is one fixed-size card (880 x 494 at 96 DPI) centred in Studio's login
     surface (or main window below its 26-pixel top strip before the surface maps). The app shows its
     pieces stacked."""
@@ -1472,10 +1472,20 @@ def signin_card(tree, win):
         return 'signin loading\n'
     surf = signin_surface(tree, cw, ch)
     if surf is not None:
-        sx, sy, sw, sh = picture_rect(surf, win)
-        cx, cy = sx + (sw - cw) // 2, sy + (sh - ch) // 2
+        # After a refit Wine puts the title bar above the screen. Studio
+        # centres the card on the full surface, before picture_rect clips it.
+        sx, sy, sw, sh = surf.geometry()
+        cx, cy = x + sx + (sw - cw) // 2, y + sy + (sh - ch) // 2
     else:
         cx, cy = x + (w - cw) // 2, y + strip + (h - strip - ch) // 2
+    # Studio can keep a tall startup window on the compact 1200x600 X screen.
+    # Its logo still paints, but the renderer clips the card or falls back to
+    # the desktop when the button starts below the framebuffer. Refit the
+    # window and wait for fresh geometry so taps match the visible controls.
+    if cx < 0 or cy < 0 or cx + cw > size[0] or cy + ch > size[1]:
+        SIGNIN_PAINTED = False
+        refill_window()
+        return 'signin loading\n'
     if not SIGNIN_PAINTED:
         if time.monotonic() - SIGNIN_READY_AT < 25.0 and not signin_painted(cx, cy, scale):
             return 'signin loading\n'
@@ -5150,7 +5160,7 @@ def main():
             maybe_end_hung_shutdown(shutdown_state, running, exiting_now, log.path, wine_cmd)
             if m[0] == 'mobile':
                 check_audience_window()
-            SIGNIN_CARD = signin_card(tree, win)
+            SIGNIN_CARD = signin_card(tree, win, size)
             # The app reads Studio's menus straight from studiomenu.dll (127.0.0.1:8793); load it into this Studio.
             if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0] \
                     and not (MENUS_CHECK[1] is not None and MENUS_CHECK[1].is_alive()):
