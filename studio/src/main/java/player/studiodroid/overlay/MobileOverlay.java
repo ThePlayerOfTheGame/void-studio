@@ -1748,6 +1748,7 @@ public final class MobileOverlay {
         // Android updates Configuration before measuring the rotated surface. sizeWatch
         // runs applyCrop again after layout, with the correct insets and aspect ratio.
         LorieView surface = activity.getLorieView();
+        syncVoiceButton(activity);
         if (settingsFront() && pairTab(chromeTab)) return;
         if (surface != null && surface.isLayoutRequested() && surface.getHeight() > 0
                 && (surface.getWidth() > surface.getHeight()) != wideBars(activity)) return;
@@ -1756,7 +1757,6 @@ public final class MobileOverlay {
         syncAddonsPanel(activity);
         syncAgentPanel(activity);
         syncRobloxBar(activity);
-        syncVoiceButton(activity);
         if (nativePanel(chromeTab)) {
             if (toolWanted != null || toolCrop != null) {
                 toolWanted = null;
@@ -4953,11 +4953,12 @@ public final class MobileOverlay {
         };
     }
 
-    /** The assistants' floating voice button (AiVoiceButton), over everything but their own chat. */
+    /** Keep the voice button clear of the Upload footer and its modal prompts. */
     private static void syncVoiceButton(MainActivity activity) {
         FrameLayout frame = chromeRoot(activity);
         boolean chat = AGENTS.equals(chromeTab);
-        if (frame == null || chat && !player.studiodroid.settings.AiAssistantViews.talking(voiceView) || playStarting && !playReady
+        if (frame == null || (settingsOpen() && "Upload".equals(settingsKind))
+                || chat && !player.studiodroid.settings.AiAssistantViews.talking(voiceView) || playStarting && !playReady
                 || !player.studiodroid.settings.AiAssistantViews.voiceOn(activity)) {
             if (voiceView != null) voiceView.setVisibility(View.GONE);
             return;
@@ -6395,6 +6396,15 @@ public final class MobileOverlay {
         return min > 0 ? Math.max(w, min) : w;
     }
 
+    // The surface can still report the folded ribbon inset after a turn.
+    // Both the panel crop and its touch mapping must start below the visible ribbon.
+    private static int paneContentTop(MainActivity activity, FrameLayout frame, int surfaceTop) {
+        if (railsShown(activity)) return Math.max(surfaceTop, pictureTop(activity));
+        if (tabStrip != null && tabStrip.getParent() == frame && tabStrip.getHeight() > 0)
+            return tabStrip.getTop();
+        return surfaceTop;
+    }
+
     /**
      * The narrowest the left pane can be without leaving a black bar at the bottom (chrome root pixels; 0: no extra
      * limit). The panel's X window is capped at one strip row (or two on tablets) in height and >= 260 X px wide, so
@@ -6410,7 +6420,7 @@ public final class MobileOverlay {
         view.getLocationInWindow(viewAt);
         frame.getLocationInWindow(base);
         int top = viewAt[1] - base[1] + area.top;
-        if (tabStrip != null && tabStrip.getParent() == frame && tabStrip.getHeight() > 0) top = tabStrip.getTop();
+        top = paneContentTop(activity, frame, top);
         int bottom = viewAt[1] - base[1] + area.bottom + toolsBand(activity);
         int dstH = bottom - top - paneHeadH(activity);
         if (dstH <= 50) return 0;
@@ -6433,7 +6443,7 @@ public final class MobileOverlay {
         view.getLocationInWindow(viewAt);
         frame.getLocationInWindow(base);
         int top = viewAt[1] - base[1] + area.top;
-        if (tabStrip != null && tabStrip.getParent() == frame && tabStrip.getHeight() > 0) top = tabStrip.getTop();
+        top = paneContentTop(activity, frame, top);
         int bottom = viewAt[1] - base[1] + area.bottom + toolsBand(activity);
         int rail = railW(activity);
         return new int[] {rail, top, rail + leftPaneWidth(activity), bottom};
@@ -7298,7 +7308,7 @@ public final class MobileOverlay {
         // (Over the tab strip's row too: the pane's own tabs lie there, level with the main ones.)
         // (From the strip's own top, not the higher of the two: the ribbon shown again before the strip moved down
         // kept the pane up behind the ribbon, its tabs a black bar.)
-        if (tabStrip != null && tabStrip.getParent() == frame && tabStrip.getHeight() > 0) top = tabStrip.getTop();
+        top = paneContentTop(activity, frame, top);
         int bottom = viewAt[1] - base[1] + area.bottom + toolsBand(activity);
         int right = frame.getWidth() - railW(activity);
         return new int[] {right - paneWidth(activity), top, right, bottom};

@@ -49,7 +49,7 @@ final class UploadTab {
         int previewLeft = wide ? room.left : room.centerX() - previewW / 2;
         regions = new int[] {
             x + PREVIEW, y + Math.round(offset), formW, shown,
-            left, top, room.right - left, Math.round(shown * scale),
+            left, top, room.right - left, Math.min(bottom - top, Math.round(shown * scale)),
             x, y, PREVIEW, previewSrcH,
             previewLeft, room.top, previewW, Math.round(previewSrcH * (float) previewW / PREVIEW),
             x, y + h - FOOTER, groupW, FOOTER,

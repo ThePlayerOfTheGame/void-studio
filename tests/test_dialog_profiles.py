@@ -82,13 +82,22 @@ class DialogProfilesTests(unittest.TestCase):
             self.assertNotIn('sidebar_width', prof)
             # Portrait caps the full window at the available X screen height.
             port = studiodialogs.scale_command(info, 900, 700, (3776, 1190), room=(714, 1104, 21), profile=prof)
-            self.assertEqual(port, 'dialogscale 77 21 924 1138 924 1138')
+            self.assertEqual(port, 'dialogscale 77 21 1080 1138 1080 1138')
             land = studiodialogs.scale_command(info, 900, 700, (3776, 1190), room=(1786, 884, 29), profile=prof)
-            self.assertEqual(land, 'dialogscale 77 29 924 500 924 500')
+            self.assertEqual(land, 'dialogscale 77 29 1080 535 1080 535')
         with patch.dict('os.environ', {'SD_DENSITY': '320', 'SD_TABLET': '1'}):
             # Tablet landscape (2400x1250 room): keeps full side-by-side preview without sidebar crop.
             tab = studiodialogs.scale_command(info, 900, 700, (3776, 1600), room=(2400, 1250, 22), profile=prof)
             self.assertEqual(tab, 'dialogscale 77 22 1080 562 1080 562')
+
+    def test_avatar_validation_prompt_fits_its_close_button(self):
+        profile = studiodialogs.match_profile('Avatar Item Category Errors', 'QDialog')
+        self.assertEqual(profile['mode'], 'dialog')
+        info = {'hwnd': 77, 'qclass': 'QDialog', 'text': [], 'buttons': []}
+        for height in (213, 269):
+            self.assertEqual(studiodialogs.scale_command(info, 342, height, (2848, 1300),
+                             room=(1080, 1500, 21), profile=profile),
+                             'dialogscale 77 12 420 300 420 300')
 
     def test_small_luau_prompt_skips_qt_dialogscale(self):
         # Discard confirmation over Asset Configuration: small Luau QDialog (no Qt buttons/text),

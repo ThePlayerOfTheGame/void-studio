@@ -23,12 +23,20 @@
       "fill_room": true
     },
     {
+      "id": "avatar_item_errors",
+      "match": ["Avatar Item Category Errors"],
+      "mode": "dialog",
+      "width": 420,
+      "height": 300,
+      "font_px": 12
+    },
+    {
       "id": "asset_config",
       "match": ["Asset Configuration", "Publish Model", "Publish Package", "Convert to Package", "Publish Animation", "Upload to Roblox", "Save Selection to Roblox"],
       "mode": "tab",
       "tab_title": "Upload",
       "fill_room": true,
-      "min_width": 924,
+      "min_width": 1080,
       "min_height": 500,
       "x_per_dp": 0.90
     },

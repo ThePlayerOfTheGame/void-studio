@@ -80,7 +80,9 @@ class ChromeTests(unittest.TestCase):
         # Off the rails never below PANE_X_MIN_H; under them the pane's shape (its column caps the width).
         self.assertIn('final int pairMinH = railPane ? PANE_RAIL_MIN_H : PANE_X_MIN_H;', OVERLAY)
         self.assertIn('int next = Math.max(pairMinH, railPane ? Math.min(maxH, askH + off) : askH + off);', OVERLAY)
-        self.assertIn('top = tabStrip.getTop();', OVERLAY)
+        self.assertIn('return tabStrip.getTop();', OVERLAY)
+        self.assertIn('if (railsShown(activity)) return Math.max(surfaceTop, pictureTop(activity));', OVERLAY)
+        self.assertEqual(OVERLAY.count('top = paneContentTop(activity, frame, top);'), 3)
         self.assertIn('frame.isInLayout()', OVERLAY)
 
     def test_light_theme_icons(self):
