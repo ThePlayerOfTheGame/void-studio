@@ -25,8 +25,8 @@ def dpi_helper_source():
         "public static void main(String[] args) {",
         "    if (studioDpiFor(420, true) != 96) throw new AssertionError(\"420 compact\");",
         "    if (studioDpiFor(450, true) != 96) throw new AssertionError(\"450 compact\");",
-        "    if (studioDpiFor(600, true) != 120) throw new AssertionError(\"600 compact\");",
-        "    if (studioDpiFor(640, true) != 120) throw new AssertionError(\"640 compact cap\");",
+        "    if (studioDpiFor(600, true) != 96) throw new AssertionError(\"600 compact\");",
+        "    if (studioDpiFor(640, true) != 96) throw new AssertionError(\"640 compact cap\");",
         "    if (studioDpiFor(450, false) != 168) throw new AssertionError(\"450 tablet\");",
         "    System.out.println(\"OK\");",
         "}",
@@ -51,7 +51,7 @@ class DpiPanelScalingTests(unittest.TestCase):
             with patch.dict(fill.TOOL_WINDOW, size=size, row=1160):
                 self.assertTrue(fill.tool_surface(w))
 
-    def test_runtime_compact_dpi_caps_at_120_even_at_640_density(self):
+    def test_compact_qt_coordinates_match_x_pixels_even_at_high_density(self):
         text = RUNTIME.read_text(encoding="utf-8")
         self.assertIn("lowMemoryDevice(ctx) || !isTablet(ctx)", text)
         home = os.environ.get("JAVA_HOME")

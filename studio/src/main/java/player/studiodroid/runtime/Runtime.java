@@ -396,15 +396,14 @@ public final class Runtime {
     }
 
     static int studioDpiFor(int density, boolean compact) {
-        int dpi = Math.max(96, Math.min(240, Math.round(96f * density / 160 * 0.6f / 24) * 24));
-        return compact ? Math.min(120, Math.max(96, Math.round(dpi * 0.60f / 24) * 24)) : dpi;
+        // Compact layouts scale panels on Android. At 120 DPI Qt reports logical
+        // coordinates but Wine draws at 125%, shifting the crop and touch targets.
+        if (compact) return 96;
+        return Math.max(96, Math.min(240, Math.round(96f * density / 160 * 0.6f / 24) * 24));
     }
 
     public static int studioDpi(Context ctx) {
         int density = ctx.getResources().getDisplayMetrics().densityDpi;
-        // Keep phones and low-memory devices at compact Windows DPI (96-120): at 144+ DPI on 12 GB+
-        // phones (e.g. S24 Ultra), Qt's dock panels exceed half the screen height and fight fill.py's
-        // two-row strip, while panel_scale and StudioDroidTouch.luau already scale controls for phones.
         return studioDpiFor(density, lowMemoryDevice(ctx) || !isTablet(ctx));
     }
 
