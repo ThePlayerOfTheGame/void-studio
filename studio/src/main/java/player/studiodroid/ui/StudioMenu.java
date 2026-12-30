@@ -149,7 +149,8 @@ public final class StudioMenu {
         int[] at = new int[2];
         anchor.getLocationOnScreen(at);
         int screen = ctx.getResources().getDisplayMetrics().heightPixels;
-        int room = screen - (at[1] + anchor.getHeight()) - dp(24);
+        // (An anchor low on the screen, the Command Bar's: the menu opens above it instead.)
+        int room = Math.max(screen - (at[1] + anchor.getHeight()), at[1]) - dp(24);
         rows.measure(View.MeasureSpec.makeMeasureSpec(dp(widthDp), View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
         int height = Math.min(rows.getMeasuredHeight(), Math.max(dp(160), room));

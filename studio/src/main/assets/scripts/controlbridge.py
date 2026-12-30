@@ -320,6 +320,7 @@ def panel_call(cmd):
     # (view FX FY FW FH: the part of the Server view's surface the app shows, fill.py server_visible; act:NAME, parts
     # and insertobject: the app's Home ribbon, on the side on screen; tapat/addselect: Server viewport selection)
     if not re.fullmatch(r'(showui|hideui|parts|insertobject|tab:[a-z]+|tool:[a-z]+|act:[a-z0-9]+( [a-z]+ [-+a-z]+)?'
+                        r'|act:pick [a-z]+( [A-Za-z0-9%]{1,600})?'
                         r'|view( [0-9]+\.[0-9]+){4}|(tapat|addselect)( [0-9]+(\.[0-9]+)?){2}'
                         r'|hdrag( [0-9]+(\.[0-9]+)?){2}( -?[0-9]+(\.[0-9]+)?){2} (begin|move|end))', cmd):
         raise ValueError('invalid panel command')

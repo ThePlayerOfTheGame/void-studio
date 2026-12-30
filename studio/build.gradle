@@ -28,8 +28,8 @@ android {
         // which the bundled Wine runtime needs.
         //noinspection ExpiredTargetSdkVersion
         targetSdkVersion 28
-        versionCode 68
-        versionName "0.0.14"
+        versionCode 69
+        versionName "0.0.15"
     }
 
     buildFeatures.buildConfig true

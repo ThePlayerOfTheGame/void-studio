@@ -92,6 +92,10 @@ TAB_ROOM = '/tmp/studio-droid-tabroom'
 THEME = '/tmp/studio-droid-theme'
 FILE_MENU = '/tmp/studio-droid-filemenu.json'       # the place's File menu rows, from the touch plugin, for the app
 SCRIPT_DOC = '/tmp/studio-droid-script.json'        # the open script, from the touch plugin, for the app's editor
+# What the touch plugin posts whole for the app to read: the path it posts to, and the file. (/menus: what the app's own
+# Part, Insert Object, Material and Color menus list; /menustate: what is selected, as one opens; /notice: a toast.)
+POSTED = {'/scriptdoc': SCRIPT_DOC, '/filemenu': FILE_MENU, '/menus': '/tmp/studio-droid-menus.json',
+          '/menustate': '/tmp/studio-droid-menustate.json', '/notice': '/tmp/studio-droid-notice.json'}
 SCRIPT_EDIT = '/tmp/studio-droid-script-edit.json'  # the app editor's latest edit, for the touch plugin
 CROP = '/tmp/studio-droid-crop'
 PLAY_LOG = '/tmp/void-play-bridge.log'
@@ -200,6 +204,22 @@ def main_window(tree):
             if not best or key > best_key:
                 best, best_key = w, key
     return best
+
+
+# Roblox turns old Studio builds away as they start: only this message box, over the splash screen, and never a main
+# window. It is titled "Roblox Studio" too, so main_window took it for the start page, and the app's loading cover
+# stayed up over it for good (0.749, 2026-12-29). [told to the app, when the box is asked again]
+OUTDATED = [False, 0.0]
+
+
+def check_outdated(win, now):
+    """Reads a small "Roblox Studio" window that stands in for the main one, once a second, until it is known to be
+    Roblox's "The version of Roblox Studio is out of date"."""
+    if OUTDATED[0] or now < OUTDATED[1] or win.name != 'Roblox Studio' or win.w > 1000 or win.h > 400:
+        return
+    OUTDATED[1] = now + 1.0
+    info = MENUS.ask('dialog %d %d %d' % (win.w, win.h, win.id), 2)
+    OUTDATED[0] = bool(info) and 'out of date' in json.dumps(info).lower()
 
 
 def tab_windows():
@@ -1525,6 +1545,7 @@ def report_page(screen, crop, page, ui, dialog=None, reading=False, behind=None)
             + ('loading 1\n' if (panels_pending(page) or time.monotonic() - PLUGIN_LOAD[0] < PLUGIN_QUIET)
                and not PLAY and not TESTING else '')
             + ('reopening 1\n' if reopening(page) else '')
+            + ('outdated 1\n' if OUTDATED[0] else '')
             # The place's name as Studio's title has it: the app's title follows a Publish As (the new experience's name)
             # and the Team Create reload after it, where it had kept the local "Place51" (2026-11-29).
             + ('caption %s\n' % PLACE_CAPTION[0] if page == 'place' and PLACE_CAPTION[0] else '')
@@ -1756,10 +1777,10 @@ class MobileFit:
                         return
                 else:
                     reading = bool(other) and DIALOG.reading()
-                    # Wine briefly exposes unclassified floating docks while turning.
+                    # Wine briefly exposes unclassified floating docks while turning or opening a place.
                     # Keep the last frame until Qt identifies the window, with a
                     # bounded fallback for real dialogs that cannot be read.
-                    if reading and other.name == 'RobloxStudio' and self.quick and SIDE:
+                    if reading and other.name == 'RobloxStudio' and (SIDE or panels_pending(page) or not ui):
                         self.await_dialog(other, True)
                         if now - self.awaited[1] < 1.5:
                             return
@@ -2257,6 +2278,12 @@ def plugin_wait(wait, have):
 
 
 CAMERA_ZOOM_LOCK = threading.Lock()  # requests are served in parallel (the editor poll waits)
+PASTE_SCRIPT_LOCK = threading.Lock()
+PASTE_SCRIPT = ['']
+CMDBAR_LOCK = threading.Lock()
+CMDBAR_CODE = ['']
+CMDBAR_RESULT = [None]
+CMDBAR_DONE = threading.Event()
 CONTROLS = Controls()
 
 # Studio's HttpService under Wine spends several ms of CPU on every request (HttpClient and its
@@ -2267,7 +2294,7 @@ CONTROLS = Controls()
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 WS_LOCK = threading.Lock()
 WS_CLIENT = [None]
-WS_CALLS = re.compile(r'/(state\?\S*|filemenu|plugin/textsize|key/ctrl/(down|up)|keyboard/(show|hide)|'
+WS_CALLS = re.compile(r'/(state\?\S*|filemenu|menus|menustate|notice|cmdbar|cmdbar/result|pastescript|plugin/textsize|key/ctrl/(down|up)|keyboard/(show|hide)|'
                       r'(theme|studiotheme)/[a-z]+)')
 
 
@@ -2678,6 +2705,14 @@ def take_plugin_update():
             cmd = 'tab:view'
     else:
         cmd = ''
+    if not cmd:
+        with CMDBAR_LOCK:
+            if CMDBAR_CODE[0]:
+                cmd = 'cmdbar'
+    if not cmd:
+        with PASTE_SCRIPT_LOCK:
+            if PASTE_SCRIPT[0]:
+                cmd = 'pastescript'
     with CAMERA_ZOOM_LOCK:
         zoom, CAMERA_ZOOM = CAMERA_ZOOM, 0.0
     now = time.monotonic()
@@ -2711,6 +2746,14 @@ class ModeHandler(BaseHTTPRequestHandler):
             except ValueError:
                 wait = 0.0
             body = '\n'.join(server_commands(wait)).encode()
+        elif self.path == '/cmdbar':
+            with CMDBAR_LOCK:
+                body = CMDBAR_CODE[0].encode('utf-8')
+                CMDBAR_CODE[0] = ''
+        elif self.path == '/pastescript':
+            with PASTE_SCRIPT_LOCK:
+                body = PASTE_SCRIPT[0].encode('utf-8')
+                PASTE_SCRIPT[0] = ''
         elif self.path == '/plugincmd' or self.path.startswith('/plugincmd?'):
             # "/plugincmd?wait=S&have=T,C": a long poll (the plugin asked four times a second, forever).
             q = parse_qs(self.path[11:]) if '?' in self.path else {}
@@ -2861,9 +2904,9 @@ class ModeHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path in ('/scriptdoc', '/filemenu'):
-            # The open script ({} when none) for the app's editor; the File menu's rows for the app's own menu.
-            target = SCRIPT_DOC if self.path == '/scriptdoc' else FILE_MENU
+        if self.path in POSTED:
+            # (The open script is {} when there is none.)
+            target = POSTED[self.path]
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if not 0 < length <= 16 << 20:
@@ -2906,6 +2949,66 @@ class ModeHandler(BaseHTTPRequestHandler):
                     raise ValueError('invalid length')
                 if not file_dialog_answer(self.rfile.read(length).decode('utf-8').strip()):
                     raise ValueError('not an answer')
+            except (OSError, ValueError, UnicodeDecodeError):
+                self.send_error(400)
+                return
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/cmdbar':
+            # Command Bar Luau execution: stage code, wake the touch plugin, wait briefly for result.
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 256 * 1024:
+                    raise ValueError('invalid length')
+                code = self.rfile.read(length).decode('utf-8')
+            except (OSError, ValueError, UnicodeDecodeError):
+                self.send_error(400)
+                return
+            with CMDBAR_LOCK:
+                CMDBAR_CODE[0] = code
+                CMDBAR_RESULT[0] = None
+                CMDBAR_DONE.clear()
+            write_command('cmdbar')
+            wake_plugin()
+            CMDBAR_DONE.wait(5.0)
+            with CMDBAR_LOCK:
+                res = CMDBAR_RESULT[0]
+            body = json.dumps(res if res is not None else {'ok': True, 'pending': True}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == '/cmdbar/result':
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 65536:
+                    raise ValueError('invalid length')
+                res = json.loads(self.rfile.read(length).decode('utf-8'))
+            except (OSError, ValueError, UnicodeDecodeError):
+                self.send_error(400)
+                return
+            with CMDBAR_LOCK:
+                CMDBAR_RESULT[0] = res if isinstance(res, dict) else {'ok': True}
+                CMDBAR_DONE.set()
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/pastescript':
+            # File > Import into Script from FilePickerActivity: stage the picked script text and wake the plugin.
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 4 * 1024 * 1024:
+                    raise ValueError('invalid length')
+                text = self.rfile.read(length).decode('utf-8')
+                with PASTE_SCRIPT_LOCK:
+                    PASTE_SCRIPT[0] = text
+                write_command('pastescript')
+                wake_plugin()
             except (OSError, ValueError, UnicodeDecodeError):
                 self.send_error(400)
                 return
@@ -5066,6 +5169,8 @@ def main():
                 events.append(PLUGIN_SIGNALS.popleft())
             if log.path != log_path:
                 log_path, ui = log.path, False
+                OUTDATED[:] = [False, 0.0]
+                PANELS_PLACED[:] = [False, 0.0]   # a new Studio process: hold cover until its starting panels are parked
                 PANEL_TAB[0] = False   # a new Studio: no panel tab of the last one's (its popups were asked every second)
                 MENUS_CHECK_OK[0], MENUS_CHECK[0] = False, 0.0   # its DLL is loaded afresh
                 PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
@@ -5158,6 +5263,8 @@ def main():
                 else:
                     studio_key(what.decode(errors='replace'))   # File > Save / Publish (STUDIO_KEYS)
             maybe_end_hung_shutdown(shutdown_state, running, exiting_now, log.path, wine_cmd)
+            if m[0] == 'mobile' and not ui:
+                check_outdated(win, time.monotonic())
             if m[0] == 'mobile':
                 check_audience_window()
             SIGNIN_CARD = signin_card(tree, win, size)

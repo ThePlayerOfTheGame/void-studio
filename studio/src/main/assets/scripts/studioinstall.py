@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
@@ -101,8 +102,10 @@ def package_dirs(installer):
     return dict(PACKAGE_DIRS)
 
 
-def download(url, path, md5, attempts=3):
+def download(url, path, md5, attempts=3, arrived=lambda count: None):
+    """ARRIVED gets the bytes as they come in, and takes them back (a negative count) when a try fails."""
     for attempt in range(1, attempts + 1):
+        got = 0
         try:
             digest = hashlib.md5()
             request = urllib.request.Request(url, headers={'User-Agent': 'Void Studio'})
@@ -113,10 +116,13 @@ def download(url, path, md5, attempts=3):
                         break
                     out.write(chunk)
                     digest.update(chunk)
+                    got += len(chunk)
+                    arrived(len(chunk))
             if digest.hexdigest() == md5:
                 return
             raise ValueError('checksum mismatch')
         except (OSError, ValueError) as error:
+            arrived(-got)
             if attempt == attempts:
                 raise RuntimeError('%s: %s' % (os.path.basename(path), error))
             time.sleep(2 * attempt)
@@ -138,6 +144,7 @@ def unpack(archive, target):
                 shutil.copyfileobj(src, out, 1 << 20)
 
 
+PROGRESS_STEP = 4 << 20
 PENDING = '.studio-droid-pending'   # in a version folder: downloaded, not yet checked (studioupdate.py); never started
 
 
@@ -164,7 +171,15 @@ def install(roblox, version, installer, pending=False):
     if free < need:
         raise RuntimeError('not enough storage for Roblox Studio: it needs about %d MB and the phone '
                            'has %d MB free. Free up space, then run setup again' % (need >> 20, free >> 20))
-    done = [0]
+    done, told, lock = [0], [0], threading.Lock()
+
+    def arrived(count):
+        # Every few MB, not once per package: the bar stood still for minutes on the largest ones.
+        with lock:
+            done[0] += count
+            if done[0] - told[0] >= PROGRESS_STEP or count > 0 and done[0] == total:
+                told[0] = done[0]
+                say('  %d / %d MB' % (done[0] >> 20, total >> 20))
 
     def one(package):
         name = package['name']
@@ -172,11 +187,9 @@ def install(roblox, version, installer, pending=False):
             say('skipping unknown package ' + name)
             return
         path = os.path.join(downloads, name)
-        download(SETUP + version + '-' + name, path, package['md5'])
+        download(SETUP + version + '-' + name, path, package['md5'], arrived=arrived)
         unpack(path, os.path.join(work, dirs[name]))
         os.remove(path)
-        done[0] += package['zip_size']
-        say('  %d / %d MB' % (done[0] >> 20, total >> 20))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         for future in [pool.submit(one, p) for p in packages]:

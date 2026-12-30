@@ -1063,7 +1063,7 @@ public final class PluginMenus {
                     io.execute(() -> {
                         closeAndWait(activity, depth);
                         busy = false;
-                        ui.post(() -> MobileOverlay.sendCommand(activity, "insertobject"));
+                        ui.post(() -> MobileOverlay.openMenu(activity, "insertobject", null));
                     });
                     return;
                 }

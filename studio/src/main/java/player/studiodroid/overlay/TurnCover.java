@@ -28,7 +28,7 @@ final class TurnCover {
     private static final long MOST_MS = 5000;         // shown anyway (no new size came, or a place really is black)
     private static final long AGAIN_MS = 60;
 
-    private static LorieView view;    // being covered
+    private static volatile LorieView view;    // being covered
     private static Handler handler;
     private static Rect area;         // where the 3D view is drawn (null: it is not shown)
     private static Rect room;         // and the room it has: all of it covered
@@ -61,6 +61,11 @@ final class TurnCover {
     }
 
     private TurnCover() { }
+
+    /** Whether Studio's picture is still being waited for (any thread: the recording leaves those frames out). */
+    static boolean up() {
+        return view != null;
+    }
 
     /** The 3D view (SHOWN) was just drawn in DST, within ROOM_NOW. (A tablet held upright is shown Studio's old wide
      *  picture across the top of its room until the new one is in: dark below it.) */

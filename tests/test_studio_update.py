@@ -105,5 +105,59 @@ class StudioUpdateTests(unittest.TestCase):
         self.assertIn('.studio-droid-pending', (SCRIPTS / 'env.sh').read_text())
 
 
+class DownloadProgress(unittest.TestCase):
+    """The progress moves while a package comes in, and a failed try isn't counted twice."""
+
+    def install(self, packages, broken=()):
+        import hashlib, http.server, io, re, threading, zipfile
+        files, manifest, tries = {}, ['v0'], {}
+        for name, size in packages:
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, 'w') as z:
+                z.writestr('RobloxStudioBeta.exe' if name == 'RobloxStudio.zip' else 'a', os.urandom(size))
+            files[name] = data.getvalue()
+            manifest += [name, hashlib.md5(files[name]).hexdigest(), str(len(files[name])), str(size)]
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                name = self.path.split('version-x-', 1)[1]
+                body = '\n'.join(manifest).encode() if name == 'rbxPkgManifest.txt' else files[name]
+                tries[name] = tries.get(name, 0) + 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body[:len(body) * 3 // 4] if name in broken and tries[name] == 1 else body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Server)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        said = []
+        with tempfile.TemporaryDirectory() as roblox, \
+                mock.patch.object(studioinstall, 'SETUP', 'http://127.0.0.1:%d/' % server.server_port), \
+                mock.patch.object(studioinstall, 'say', side_effect=said.append), \
+                mock.patch.object(studioinstall.time, 'sleep'):
+            studioinstall.install(roblox, 'version-x', '/nonexistent', pending=True)
+            self.assertTrue(os.path.isfile(os.path.join(roblox, 'Versions', 'version-x', 'RobloxStudioBeta.exe')))
+        found = [re.fullmatch(r'  (\d+) / (\d+) MB', line) for line in said]
+        return [int(m.group(1)) for m in found if m], [int(m.group(2)) for m in found if m][0], tries
+
+    def test_moves_inside_one_package(self):
+        done, total, _ = self.install([('RobloxStudio.zip', 40 << 20)])
+        self.assertGreater(len(done), 5)
+        self.assertEqual(done, sorted(done))
+        self.assertEqual(done[-1], total)
+
+    def test_failed_try_is_taken_back(self):
+        done, total, tries = self.install([('RobloxStudio.zip', 24 << 20), ('content-fonts.zip', 8 << 20)],
+                                          broken=('RobloxStudio.zip',))
+        self.assertEqual(tries['RobloxStudio.zip'], 2)
+        self.assertEqual(max(done), total)
+        self.assertEqual(done[-1], total)
+        self.assertEqual(done, sorted(done))
+
+
 if __name__ == '__main__':
     unittest.main()

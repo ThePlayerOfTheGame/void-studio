@@ -1624,7 +1624,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
     @Override public void doubleTap(float x, float y) {
         // Edit only (Studio's right-click Insert Object); in a game a double tap is the game's.
         MainActivity activity = owner.get();
-        if (!play && activity != null) MobileOverlay.sendCommand(activity, "insertobject");
+        if (!play && activity != null) activity.runOnUiThread(() -> MobileOverlay.openMenu(activity, "insertobject", null));
     }
 
     @Override public void tap(float x, float y) {

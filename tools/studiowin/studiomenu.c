@@ -4367,13 +4367,15 @@ static void run(const char *cmd)
         if (sscanf(cmd + 7, "%d %d %lu", &w, &h, &want_xid) >= 2)
             for (int i = 0; i < nwindows; i++) {
                 RECT r;
-                if (windows[i] == main_window || !GetWindowRect(windows[i], &r)) continue;
+                if (!GetWindowRect(windows[i], &r)) continue;
                 /* By its X window when the caller knows it: by size alone a floating panel of about the
-                   dialog's size was read in its place. */
+                   dialog's size was read in its place. (Also what stands in for the main window: Roblox's "out of
+                   date" message comes up before there is one.) */
                 if (want_xid && (unsigned long)(uintptr_t)GetPropA(windows[i], "__wine_x11_whole_window") == want_xid) {
                     best = windows[i];
                     break;
                 }
+                if (windows[i] == main_window) continue;
                 long score = labs((r.right - r.left) - w) + labs((r.bottom - r.top) - h);
                 if (best_score < 0 || score < best_score) { best = windows[i]; best_score = score; }
             }

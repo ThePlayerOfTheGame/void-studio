@@ -69,7 +69,7 @@ class ChromeTests(unittest.TestCase):
     def test_dividers_hide_with_the_keyboard(self):
         self.assertIn('private static boolean imeShown(View view)', OVERLAY)
         self.assertIn('&& !imeShown(frame);', OVERLAY)
-        loader = OVERLAY[OVERLAY.index('private static void showPanelLoading'):OVERLAY.index('private static int belowStrip')]
+        loader = OVERLAY[OVERLAY.index('private static void showPanelLoading'):OVERLAY.index('static int belowStrip')]
         self.assertEqual(loader.count('updateSplitHandle(activity);'), 2)
 
     def test_tab_strip_scrolls_active_script_and_settings_tabs_into_view(self):

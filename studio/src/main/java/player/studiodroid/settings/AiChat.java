@@ -787,6 +787,7 @@ final class AiChat {
             if (n != looking || state != State.WORKING || !in.equals(session)) return;   // (stopped, or another conversation)
             looking++;
             if (!view.isEmpty()) parts.put(aside(view));
+            if (AiAvatars.on(app)) parts.put(aside(AiAvatars.promptContext()));
             if (voice) parts.put(aside(AiVoiceText.INSTRUCTIONS));
             sent = true;
             send(in, parts, said, text, files, voice);

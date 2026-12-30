@@ -425,6 +425,9 @@ if not RunService:IsEdit() then
 				end)
 			elseif kind == "signal" and type(payload) == "string" then
 				serverSignal(payload)
+			elseif kind == "post" and type(payload) == "string"
+				and (payload:sub(1, 11) == "/menustate\n" or payload:sub(1, 8) == "/notice\n") then
+				sendPlayWs("http 1 " .. payload)
 			end
 		end)
 		bridge.Parent = ReplicatedStorage
@@ -957,10 +960,31 @@ toastText.Size, toastText.AutomaticSize = UDim2.fromOffset(0, 20), Enum.Automati
 toastText.ZIndex, toastText.TextWrapped, toastText.Parent = 21, true, toast
 make("UISizeConstraint", { MaxSize = Vector2.new(300, 200), Parent = toastText })
 local toastSeq = 0
+-- On the phone the app draws the toast and the notice itself (overlay/PlaceNotice.java, posted to /notice): in here
+-- they are part of the 3D view, blurred with it when the resolution scale is below 100. False: drawn here after all.
+function tellApp(what)
+	return appMobile and postToApp("/notice", what)
+end
+-- WHAT posted to fill.py for the app: over the editor's stream, the play server's, or from a play client through the
+-- server. False when there is no way there.
+function postToApp(path, what)
+	local ok, body = pcall(function() return game:GetService("HttpService"):JSONEncode(what) end)
+	if not ok then return false end
+	if not PLAY_DM then
+		if not _G.__sdHelper then return false end
+		task.spawn(function() pcall(function() _G.__sdHelper(path, body) end) end)
+		return true
+	elseif RunService:IsServer() then
+		return _G.__sdPlayWsSend ~= nil and _G.__sdPlayWsSend("http 1 " .. path .. "\n" .. body)
+	end
+	local bridge = game:GetService("ReplicatedStorage"):FindFirstChild("StudioDroidClientBridge")
+	return bridge ~= nil and pcall(function() bridge:FireServer("post", path .. "\n" .. body) end)
+end
 function say(message, kind)
 	if hideNotice then hideNotice() end
 	toastSeq += 1
 	local n = toastSeq
+	if tellApp({ text = message, kind = kind or "alert" }) then return end
 	-- Wrapped only when long: a wrapped label sized itself to the full 200 px for one line (a tall empty box).
 	toastText.TextWrapped = #message > 42
 	toastText.Text = message
@@ -1022,6 +1046,7 @@ do
 		local n = seq
 		waypoint = exact or ("Touch: " .. action)
 		made = objects
+		if tellApp({ text = heading .. " " .. line, kind = accent, icon = iconName, undo = true }) then return end
 		label.Text = heading .. " " .. line
 		-- Measured: a label sizing itself inside the pill, which also sizes itself, came out 0 wide.
 		local measure = Instance.new("GetTextBoundsParams")
@@ -1042,7 +1067,7 @@ do
 		tween(card, 0.22, { Position = UDim2.fromOffset(0, 0) })
 		task.delay(SHOW_FOR, function() if seq == n then hideNotice() end end)
 	end
-	onTap(undo, function()
+	function undoNotice()   -- (also the app's own Undo: "act:pick undo")
 		local can, last = CHS:GetCanUndo()
 		if can and last == waypoint then
 			CHS:Undo()
@@ -1067,7 +1092,8 @@ do
 		else
 			say("Something else changed since, use the Undo button", "info")
 		end
-	end)
+	end
+	onTap(undo, undoNotice)
 end
 
 ---------------------------------------------------------------- changes
@@ -1787,6 +1813,7 @@ function fileMenuItems()
 	-- Importing and exporting work on local files too, not only on places saved to Roblox.
 	fileItem("Import", "import")
 	fileItem("Import Model or Script", "importmodel")
+	fileItem("Import into Script", "importscript")
 	-- Studio's own commands through its menu (fill.py STUDIO_EXPORTS / STUDIO_MENU): an export is written
 	-- to the runtime's /tmp and then saved where the user picks on the phone.
 	for _, item in { "Export as .obj", "Export as glTF" } do
@@ -1950,15 +1977,21 @@ for k, item in PARTS do
 	if not (CLASSIC and item[4]) then classIcon(img, item[2]) end
 	local l = text({ text = item[1], size = 15, color = "text", order = 2 })
 	l.ZIndex, l.Parent = 42, b
-	onTap(b, function()
-		local part = Instance.new(item[2])
-		if item[3] then item[3](part) end
-		part.Anchored = true
-		placeAhead(part)
-		record("Insert " .. item[1], function() part.Parent = workspace end)
-		selectInserted(part)
-		partMenu.Visible = false
-	end)
+	onTap(b, function() insertPart(item[1]) end)
+end
+function insertPart(name)
+	partMenu.Visible = false
+	for _, item in PARTS do
+		if item[1] == name then
+			local part = Instance.new(item[2])
+			if item[3] then item[3](part) end
+			part.Anchored = true
+			placeAhead(part)
+			record("Insert " .. name, function() part.Parent = workspace end)
+			selectInserted(part)
+			return
+		end
+	end
 end
 
 -- Insert Object: every class this plugin may create (ReflectionService Permits.New), filtered by name.
@@ -2024,6 +2057,7 @@ do
 			"AlignOrientation", "LinearVelocity", "AngularVelocity" } },
 		{ "Sound and interaction", { "Sound", "SoundGroup", "ProximityPrompt", "ClickDetector", "Tool", "Humanoid", "Animation" } },
 	}
+	OBJECT_PAGE = { common = COMMON, groups = GROUPS }   -- (the app's own Insert Object: menuLists)
 	local RESULTS = 60
 	local home, results
 	local function page(order)
@@ -2211,6 +2245,7 @@ do
 	end
 	hexBounds = { minX, minY, maxX - minX, maxY - minY }
 end
+HEX_PAGE = { hexes = hexes, bottom = HEX_BOTTOM }   -- (the app's own Color menu: menuLists)
 local function hexImage(color, z, parent)
 	return make("ImageLabel", { BackgroundTransparency = 1, Image = HEX_IMAGE, ImageRectOffset = HEX_RECT,
 		ImageRectSize = HEX_RECT_SIZE, ImageColor3 = color, AnchorPoint = Vector2.new(0.5, 0.5), ZIndex = z, Parent = parent })
@@ -2296,7 +2331,15 @@ onTap(hexPill, function() if hexPending then paint("Color " .. hexPending.brick.
 -- The part's colour ringed (Studio rings the selected colour); nil clears it.
 function ringHex(color)
 	if hexSelected then hexSelected.image.ZIndex = 43 end
-	hexSelected = nil
+	hexSelected = findHex(color)
+	hexRing.Visible = hexSelected ~= nil
+	if hexSelected then
+		hexRing.Parent = hexSelected.image.Parent
+		hexSelected.image.ZIndex = 45
+	end
+	layoutHexes()
+end
+function findHex(color)
 	if color then
 		-- By BrickColor number with small channel tolerance (exact colours drift by a float), the greys in the pill too.
 		local number = BrickColor.new(color).Number
@@ -2305,19 +2348,12 @@ function ringHex(color)
 				local c = h.brick.Color
 				if h.brick.Number == number and math.abs(c.R - color.R) < 0.006
 						and math.abs(c.G - color.G) < 0.006 and math.abs(c.B - color.B) < 0.006 then
-					hexSelected = h
-					break
+					return h
 				end
 			end
-			if hexSelected then break end
 		end
 	end
-	hexRing.Visible = hexSelected ~= nil
-	if hexSelected then
-		hexRing.Parent = hexSelected.image.Parent
-		hexSelected.image.ZIndex = 45
-	end
-	layoutHexes()
+	return nil
 end
 
 -- Custom page: hue/saturation wheel + value bar, then the fields.
@@ -2508,10 +2544,107 @@ function fitMenu(menu, size)
 	end)
 end
 
+---------------------------------------------------------------- the app's own menus (overlay/ViewportMenus.java)
+-- Part, Insert Object, Material and Color are drawn by the app: drawn in here they are part of the 3D view, so below
+-- 100 % resolution scale their text came out blurred. The lists they show are posted once; a pick comes back as
+-- "act:pick KIND ARG" (ARG percent-encoded). The menus above stay for whatever cannot reach the app's.
+MATERIALS = {
+	"CorrodedMetal", "SmoothPlastic", "Plastic", "Snow", "Brick", "Cobblestone",
+	"Concrete", "DiamondPlate", "Fabric", "Foil", "Glass", "Granite",
+	"Grass", "Ice", "Marble", "Metal", "Neon", "Pebble",
+	"Sand", "Slate", "Wood", "WoodPlanks", "ForceField", "Asphalt",
+	"Basalt", "CrackedLava", "Glacier", "Ground", "LeafyGrass", "Limestone",
+	"Mud", "Rock",
+}
+function menuLists()
+	local lists = { parts = {}, common = OBJECT_PAGE.common, groups = OBJECT_PAGE.groups, classes = creatableClasses(),
+		materials = MATERIALS, hexes = {}, greys = {} }
+	for _, item in PARTS do table.insert(lists.parts, item[1]) end
+	for _, h in HEX_PAGE.hexes do
+		table.insert(lists.hexes, { h.brick.Number, h.brick.Name, h.brick.Color:ToHex(), h.x, h.y })
+	end
+	for _, id in HEX_PAGE.bottom do
+		local brick = BrickColor.new(id)
+		table.insert(lists.greys, { brick.Number, brick.Name, brick.Color:ToHex() })
+	end
+	return lists
+end
+-- What is selected, for a menu as it opens (ID says which one asked).
+function menuState(id)
+	local list, first = selectedParts(), nil
+	for _, p in list do if not p:IsA("Terrain") then first = p; break end end
+	local state = { id = id, parts = #list, applied = {}, custom = {} }
+	if first then
+		local hex = findHex(first.Color)
+		state.color, state.name = first.Color:ToHex(), first.BrickColor.Name
+		state.brick = hex and hex.brick.Number or nil
+		state.material, state.variant = first.Material.Name, first.MaterialVariant
+	else
+		list = {}
+		for _, d in workspace:GetDescendants() do
+			if d:IsA("BasePart") then table.insert(list, d) end
+			if #list >= 200 then break end
+		end
+	end
+	local seen = {}
+	for _, p in list do
+		local key = p.Material.Name .. "|" .. p.MaterialVariant
+		if not seen[key] and not p:IsA("Terrain") then
+			seen[key] = true
+			table.insert(state.applied, { p.Material.Name, p.MaterialVariant })
+		end
+	end
+	for _, d in game:GetService("MaterialService"):GetDescendants() do
+		if d:IsA("MaterialVariant") then table.insert(state.custom, { d.BaseMaterial.Name, d.Name }) end
+	end
+	return state
+end
+function applyMaterial(material, variant)
+	local list = {}
+	for _, p in selectedParts() do if not p:IsA("Terrain") then table.insert(list, p) end end
+	if #list == 0 then say("Select a part first"); return end
+	record("Material", function()
+		for _, p in list do
+			p.Material = (Enum.Material :: any)[material]
+			p.MaterialVariant = variant or ""
+		end
+	end)
+end
+function menuPick(what)
+	local kind, arg = what:match("^(%a+) ?(.*)$")
+	arg = (arg or ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+	if kind == "part" then insertPart(arg)
+	elseif kind == "insert" then insertObject(arg)
+	elseif kind == "brick" then
+		local brick = BrickColor.new(tonumber(arg) or 194)
+		paint("Color " .. brick.Name, brick)
+	elseif kind == "color" then
+		local ok, color = pcall(Color3.fromHex, arg)
+		if ok then paint("Color #" .. arg, color) end
+	elseif kind == "material" then
+		local material, variant = arg:match("^(%w+)|(.*)$")
+		if material then applyMaterial(material, variant) end
+	elseif kind == "manager" then
+		Selection:Set({ game:GetService("MaterialService") })
+		say("MaterialService selected", "ok")
+	elseif kind == "undo" then undoNotice()
+	elseif kind == "state" then postToApp("/menustate", menuState(arg))
+	end
+end
+if not PLAY_DM then task.delay(1, function()
+	local ok, body = pcall(function() return game:GetService("HttpService"):JSONEncode(menuLists()) end)
+	if not ok then return end
+	for _ = 1, 30 do   -- (the helper may still be starting)
+		if pcall(function() _G.__sdHelper("/menus", body) end) then break end
+		task.wait(1)
+	end
+end) end
+
 ---------------------------------------------------------------- ribbon actions (the app's merged Tools tab and bottom actions)
 -- "act:NAME" from the app's ribbon. One global function with its own locals: the top level is at Luau's local limit.
 function ribbonAct(name)
 	if name:sub(1, 5) == "snap " then snapCommand(name:sub(6)); return end
+	if name:sub(1, 5) == "pick " then menuPick(name:sub(6)); return end
 	-- The phone's Back: an open menu closes; with none open, the selection is let go (as Escape-like as Android
 	-- expects). Before, Back brought up the keyboard over the 3D view.
 	if name == "dismissmenus" then
@@ -2628,14 +2761,6 @@ function ribbonAct(name)
 		-- and a 3-column grid of real 3D Roblox ViewportFrame material spheres.
 		local menu = root:FindFirstChild("MaterialMenu")
 		if not menu then
-			local ALL_MATERIALS = {
-				"CorrodedMetal", "SmoothPlastic", "Plastic", "Snow", "Brick", "Cobblestone",
-				"Concrete", "DiamondPlate", "Fabric", "Foil", "Glass", "Granite",
-				"Grass", "Ice", "Marble", "Metal", "Neon", "Pebble",
-				"Sand", "Slate", "Wood", "WoodPlanks", "ForceField", "Asphalt",
-				"Basalt", "CrackedLava", "Glacier", "Ground", "LeafyGrass", "Limestone",
-				"Mud", "Rock",
-			}
 			local recentMats = {}
 			local activeFilter = "Default"
 			local listMode = false
@@ -2761,14 +2886,8 @@ function ribbonAct(name)
 
 				onTap(card, function()
 					menu.Visible = false
-					local list = parts()
-					if #list == 0 then say("Select a part first"); return end
-					record("Material", function()
-						for _, p in list do
-							p.Material = Enum.Material[matName]
-							p.MaterialVariant = variantName or ""
-						end
-					end)
+					if #parts() == 0 then say("Select a part first"); return end
+					applyMaterial(matName, variantName)
 					-- Push to front of Recents
 					for idx = #recentMats, 1, -1 do
 						if recentMats[idx].mat == matName and recentMats[idx].variant == (variantName or "") then
@@ -2829,7 +2948,7 @@ function ribbonAct(name)
 						end
 					end
 				else
-					for _, m in ALL_MATERIALS do
+					for _, m in MATERIALS do
 						table.insert(items, { mat = m, variant = "" })
 					end
 				end
@@ -2921,6 +3040,7 @@ end
 -- so they do not compile 32 PBR shaders and allocate 32 offscreen render targets during place load.
 if not PLAY_DM and SD_LOW_MEM ~= 2 then
 	task.delay(15, function()
+		if appMobile then return end   -- (the app draws its own, without 32 3D previews kept in memory)
 		if not root:FindFirstChild("MaterialMenu") then pcall(ribbonAct, "materialprep") end
 	end)
 end
@@ -7294,6 +7414,103 @@ elseif plugin then
 						if w and h and tonumber(w) > 0 and tonumber(h) > 0 then
 							task.spawn(play, Vector2.new(tonumber(w), tonumber(h)))
 						end
+					elseif cmd == "cmdbar" then
+						task.spawn(function()
+							local http = game:GetService("HttpService")
+							local helper = _G.__sdHelper
+							local okGet, code = pcall(function()
+								if helper then return helper("/cmdbar") end
+								return http:GetAsync("http://127.0.0.1:8791/cmdbar", true)
+							end)
+							if not okGet or type(code) ~= "string" or code == "" then return end
+							local function postResult(payload)
+								pcall(function()
+									local encoded = http:JSONEncode(payload)
+									if helper then helper("/cmdbar/result", encoded)
+									else http:PostAsync("http://127.0.0.1:8791/cmdbar/result",
+										encoded, Enum.HttpContentType.ApplicationJson) end
+								end)
+							end
+							local fn, compileErr = loadstring(code, "=CommandBar")
+							if not fn then
+								warn("[CommandBar] " .. tostring(compileErr))
+								postResult({ ok = false, error = tostring(compileErr) })
+								return
+							end
+							local rec = nil
+							if not testing then
+								pcall(function() rec = CHS:TryBeginRecording("Command Bar") end)
+							end
+							local okRun, ret = pcall(fn)
+							if rec then
+								pcall(function()
+									CHS:FinishRecording(rec, okRun and Enum.FinishRecordingOperation.Commit or Enum.FinishRecordingOperation.Cancel)
+								end)
+							end
+							if not okRun then
+								warn("[CommandBar] " .. tostring(ret))
+								postResult({ ok = false, error = tostring(ret) })
+							else
+								local out = ret ~= nil and tostring(ret) or ""
+								if out ~= "" then print(out) end
+								postResult({ ok = true, output = out })
+							end
+						end)
+					elseif cmd == "pastescript" then
+						task.spawn(function()
+							local http = game:GetService("HttpService")
+							local helper = _G.__sdHelper
+							local okGet, text = pcall(function()
+								if helper then return helper("/pastescript") end
+								return http:GetAsync("http://127.0.0.1:8791/pastescript", true)
+							end)
+							if not okGet or type(text) ~= "string" or text == "" then
+								say("Couldn't read imported script", "error")
+								return
+							end
+							local target = StudioService.ActiveScript
+							if not target then
+								local sel = Selection:Get()
+								if #sel == 1 and sel[1]:IsA("LuaSourceContainer") then
+									target = sel[1]
+								end
+							end
+							if not target then
+								say("Open or select a script first", "info")
+								return
+							end
+							local SES = game:GetService("ScriptEditorService")
+							local pasted = false
+							local doc = SES:FindScriptDocument(target)
+							if doc and StudioService.ActiveScript == target then
+								local okSel, sl, sc, el, ec = pcall(function() return doc:GetSelection() end)
+								if okSel and sl and sc and el and ec then
+									if sl > el or (sl == el and sc > ec) then
+										sl, sc, el, ec = el, ec, sl, sc
+									end
+									local okEdit = pcall(function()
+										doc:EditTextAsync(text, sl, sc, el, ec)
+									end)
+									pasted = okEdit
+								end
+							end
+							if not pasted then
+								local okUpd = pcall(function()
+									SES:UpdateSourceAsync(target, function() return text end)
+								end)
+								if okUpd then
+									pasted = true
+									if StudioService.ActiveScript ~= target then
+										pcall(function() SES:OpenScriptDocumentAsync(target) end)
+									end
+								end
+							end
+							if pasted then
+								say("Pasted into " .. target.Name, "info")
+							else
+								say("Couldn't paste into " .. target.Name, "error")
+							end
+						end)
 					elseif cmd:sub(1, 5) == "tool:" then
 						selectTool(cmd:sub(6), true)
 					elseif cmd:sub(1, 4) == "tab:" then gui.Enabled = true; setTab(cmd:sub(5))

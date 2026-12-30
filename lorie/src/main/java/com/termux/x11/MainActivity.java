@@ -102,6 +102,7 @@ public class MainActivity extends AppCompatActivity {
     /** Called (on the UI thread) when the soft keyboard's height changes, 0 when it goes away: Void Studio fits its
      * picture of a Studio panel above it, so a text field being typed in stays in sight. */
     public static java.util.function.IntConsumer imeHeightHook;
+    public static java.util.function.Predicate<KeyEvent> keyHook;
     public static java.util.function.BooleanSupplier keepKeyboardOnTurn;
     /** Told when the activity comes to the front (true) or leaves it (false). */
     public static java.util.function.Consumer<Boolean> foregroundHook;
@@ -1182,6 +1183,8 @@ public class MainActivity extends AppCompatActivity {
     @SuppressLint("WrongConstant")
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (keyHook != null && keyHook.test(event))
+            return true;
         if (prefs != null && prefs.pointerCapture.get()) {
             LorieView lv = getLorieView();
             View focused = getCurrentFocus();
@@ -1542,10 +1545,17 @@ public class MainActivity extends AppCompatActivity {
 
     public boolean shouldInterceptKeys() {
         View textInput = findViewById(R.id.terminal_toolbar_text_input);
-        if (mInputHandler == null || !hasWindowFocus() || (textInput != null && textInput.isFocused()))
+        View focused = getCurrentFocus();
+        if (mInputHandler == null || !hasWindowFocus()
+                || (textInput != null && textInput.isFocused())
+                || focused instanceof EditText)
             return false;
 
         return mInputHandler.shouldInterceptKeys();
+    }
+
+    public boolean isExternalKeyboardConnected() {
+        return externalKeyboardConnected;
     }
 
     public void setExternalKeyboardConnected(boolean connected) {

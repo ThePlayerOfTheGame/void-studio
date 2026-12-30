@@ -268,6 +268,37 @@ public class FilePickerActivity extends Activity {
         MobileOverlay.sendCommand(context, "fileimport " + item + "|" + path);
     }
 
+    /** A script file's text with plain line ends and no byte order mark; refuses what is not UTF-8 text (an .rbxm). */
+    private static String scriptText(byte[] data) throws java.nio.charset.CharacterCodingException {
+        String text = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                .decode(java.nio.ByteBuffer.wrap(data)).toString();
+        if (text.indexOf('\0') >= 0) throw new java.nio.charset.CharacterCodingException();
+        if (text.startsWith("\uFEFF")) text = text.substring(1);
+        return text.replace("\r\n", "\n").replace('\r', '\n');
+    }
+
+    private static boolean postPasteScript(byte[] body) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:8791/pastescript").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(3000);
+            c.setDoOutput(true);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
+            c.setFixedLengthStreamingMode(body.length);
+            try (java.io.OutputStream out = c.getOutputStream()) {
+                out.write(body);
+            }
+            return c.getResponseCode() == 204;
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "paste script over HTTP failed", e);
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     /** Back to the open place: the display is in its own task, so finishing alone shows the place list. */
     private void backToStudio() {
         startActivity(new Intent(this, com.termux.x11.MainActivity.class)
@@ -281,8 +312,8 @@ public class FilePickerActivity extends Activity {
         String action = getIntent().getStringExtra(EXTRA_ACTION);
         boolean returnOnly = getIntent().getBooleanExtra(EXTRA_RETURN_ONLY, false);
         boolean inPlace = !returnOnly && ("export".equals(action) || "import".equals(action) || "importmodel".equals(action)
-                || "autosaves".equals(action) || "dialogfile".equals(action) || "addplugin".equals(action)
-                || "addaddon".equals(action)   // (cancelled from the open place: back to it)
+                || "importscript".equals(action) || "autosaves".equals(action) || "dialogfile".equals(action)
+                || "addplugin".equals(action) || "addaddon".equals(action)   // (cancelled from the open place: back to it)
                 || getIntent().getBooleanExtra(EXTRA_FROM_PLACE, false));
         String dialog = getIntent().getStringExtra(EXTRA_DIALOG);
         boolean dialogFile = "dialogfile".equals(action) && dialog != null && dialog.matches("\\d{1,20}");
@@ -368,6 +399,50 @@ public class FilePickerActivity extends Activity {
                     android.widget.Toast.makeText(getApplicationContext(), added != null ? "Added " + added
                             + ". Studio loads it in a few seconds." : "That isn't a plugin file (.rbxm, .rbxmx or .lua)",
                             android.widget.Toast.LENGTH_LONG).show();
+                    if (!isDestroyed()) {
+                        if (returnOnly) finish();
+                        else backToStudio();
+                    }
+                });
+            });
+            return;
+        }
+        if ("importcommand".equals(action)) {   // the Command Bar's import button
+            copier.execute(() -> {
+                String text = null, error = null;
+                try {
+                    text = scriptText(readUriBytes(uri, player.studiodroid.overlay.CommandBar.MAX_BYTES));
+                    if (text.isEmpty()) error = "Selected script file is empty";
+                } catch (java.nio.charset.CharacterCodingException ex) {
+                    error = "That isn't a text script";
+                } catch (Exception ex) {
+                    error = "Couldn't read script: " + ex.getMessage();
+                }
+                final String script = text, errMsg = error;
+                runOnUiThread(() -> {
+                    if (errMsg != null)
+                        android.widget.Toast.makeText(getApplicationContext(), errMsg, android.widget.Toast.LENGTH_LONG).show();
+                    else
+                        player.studiodroid.overlay.CommandBar.importText(script);
+                    if (!isDestroyed()) backToStudio();
+                });
+            });
+            return;
+        }
+        if ("importscript".equals(action)) {
+            copier.execute(() -> {
+                String error = null;
+                try {
+                    byte[] data = readUriBytes(uri, 4 * 1024 * 1024);
+                    if (data.length == 0) error = "Selected script file is empty";
+                    else if (!postPasteScript(data)) error = "Couldn't send script to Studio";
+                } catch (Exception ex) {
+                    error = "Couldn't read script: " + ex.getMessage();
+                }
+                final String errMsg = error;
+                runOnUiThread(() -> {
+                    if (errMsg != null)
+                        android.widget.Toast.makeText(getApplicationContext(), errMsg, android.widget.Toast.LENGTH_LONG).show();
                     if (!isDestroyed()) {
                         if (returnOnly) finish();
                         else backToStudio();

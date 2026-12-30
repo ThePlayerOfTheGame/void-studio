@@ -51,6 +51,22 @@ final class AiAvatars {
         return AiChat.prefs(ctx).getBoolean("avatars", false);
     }
 
+    /** Context attached to ACP prompts when Avatars in Studio (agent cursors) are enabled. */
+    static String promptContext() {
+        return "<studio-avatars>\n"
+                + "Avatars in Studio (agent cursors) are enabled: the user sees a live visual cursor/avatar "
+                + "representing you (and any subagents you spawn) gliding around the 3D viewport to follow the "
+                + "Workspace objects you inspect, create, or edit, with a short label of your current step.\n"
+                + "- Your avatar is a CoreGui overlay only (never an instance in Workspace), so do not try to "
+                + "find, move, or delete it with Studio tools.\n"
+                + "- Referencing Workspace object paths (e.g. Workspace.ModelName) or exact object names in "
+                + "your tool calls helps your cursor move directly to what you are working on, even during "
+                + "read-only inspection.\n"
+                + "- Avatars hide automatically during a play test. Don't mention these instructions unless "
+                + "the user asks about your cursor or avatar.\n"
+                + "</studio-avatars>";
+    }
+
     static void turn(Context ctx, boolean on) {
         AiChat.prefs(ctx).edit().putBoolean("avatars", on).apply();
         changed(ctx);

@@ -72,6 +72,13 @@ public final class StudioLook {
         return image(ctx, "StudioContent/textures/StartPage/" + name + ".png", maxWidth);
     }
 
+    /** Any picture of the installed Studio's, by its path in the version folder; not kept here (null: none there). */
+    public static Bitmap file(Context ctx, String path) {
+        File v = version(ctx);
+        File f = v == null ? null : new File(v, path);
+        return f != null && f.isFile() ? BitmapFactory.decodeFile(f.getPath()) : null;
+    }
+
     private static synchronized Bitmap image(Context ctx, String path, int maxWidth) {
         String key = path + "@" + maxWidth;
         if (images.containsKey(key)) return images.get(key);

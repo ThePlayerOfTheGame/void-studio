@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 final class AiVoiceText {
     private static final String OPEN = "<voice-response>", CLOSE = "</voice-response>";
     private static final Pattern TAG = Pattern.compile("(?i)<(/?)voice-response>");
-    private static final Pattern MODE = Pattern.compile("(?s)\\s*<(voice-mode|studio-view)>.*?(</\\1>\\s*|$)");
+    private static final Pattern MODE = Pattern.compile("(?s)\\s*<(voice-mode|studio-view|studio-avatars)>.*?(</\\1>\\s*|$)");
     private static final Pattern SENTENCE = Pattern.compile("(?s).*?[.!?…]+[\"')\\]*_]*(?=\\s)|.+$");
 
     static final String INSTRUCTIONS = "<voice-mode>\n"
@@ -28,12 +28,15 @@ final class AiVoiceText {
 
     /** What the user said, of a message that is sent back with the instructions in it (an earlier chat). */
     static String asked(String s) {
-        return s.contains("<voice-mode>") || s.contains("<studio-view>") ? MODE.matcher(s).replaceAll("").trim() : s;
+        return s.contains("<voice-mode>") || s.contains("<studio-view>") || s.contains("<studio-avatars>")
+                ? MODE.matcher(s).replaceAll("").trim() : s;
     }
 
     /** What goes with the message has arrived whole (it can come in pieces). */
     static boolean whole(String s) {
-        return s.contains("</voice-mode>") == s.contains("<voice-mode>") && s.contains("</studio-view>") == s.contains("<studio-view>");
+        return s.contains("</voice-mode>") == s.contains("<voice-mode>")
+                && s.contains("</studio-view>") == s.contains("<studio-view>")
+                && s.contains("</studio-avatars>") == s.contains("<studio-avatars>");
     }
 
     /** An answer for reading: without the tags, or the beginning of one that is still arriving. */

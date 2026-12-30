@@ -507,8 +507,9 @@ public class VoiceProbe {
         out(AiVoiceText.shown("a < b and Vector3<T>") + " " + AiVoiceText.tagged("no <b>"));
         out("[" + AiVoiceText.asked("make it red" + AiVoiceText.INSTRUCTIONS) + "]");
         out(AiVoiceText.spoken(AiVoiceText.asked("hi" + AiVoiceText.INSTRUCTIONS), true));
-        String v = "move it<studio-view>\\nSelected\\n</studio-view>" + AiVoiceText.INSTRUCTIONS;
+        String v = "move it<studio-view>\\nSelected\\n</studio-view><studio-avatars>\\nCursor\\n</studio-avatars>" + AiVoiceText.INSTRUCTIONS;
         out(AiVoiceText.asked(v) + " " + AiVoiceText.whole(v) + " " + AiVoiceText.whole(v.substring(0, 30)));
+        out(AiVoiceText.whole("hi<studio-avatars>\\nCursor") + " " + AiVoiceText.asked("hi<studio-avatars>\\nCursor\\n</studio-avatars>"));
     }
 }"""
 
@@ -530,7 +531,8 @@ public class VoiceProbe {
             'a < b and Vector3<T> false',
             '[make it red]',
             '[]',
-            'move it true false'])
+            'move it true false',
+            'false hi'])
 
 
 class Refusal(unittest.TestCase):

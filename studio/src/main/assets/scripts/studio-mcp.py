@@ -21,7 +21,9 @@ INSTRUCTIONS = (
     'tools to read and change the open place: its scripts and instances live in Studio, not in files on disk. '
     'When the user says "this", "the part", "here", "forward", "left" and the like, and their message has no <studio-view> '
     'with it, call get_user_view first: it says what they have selected, what they look at and which way that is. studio_id '
-    'can be left out. While a play test runs, the Edit data model cannot be changed.')
+    'can be left out. While a play test runs, the Edit data model cannot be changed. '
+    'If the user has Avatars in Studio (agent cursors) enabled, Void Studio shows a CoreGui visual cursor/avatar '
+    'following the Workspace objects you inspect or edit; it is an overlay only and never an instance in Workspace.')
 NOT_CONNECTED = (
     'Roblox Studio is running but has not connected yet. Wait a few seconds and try again. If it stays like this, ask the '
     'user to open a place, and to check in Roblox\'s Assistant, under Manage MCP Servers, that Studio\'s own MCP server '

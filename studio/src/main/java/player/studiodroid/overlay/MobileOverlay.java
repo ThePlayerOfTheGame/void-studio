@@ -642,7 +642,7 @@ public final class MobileOverlay {
     /** Light or dark (StudioTheme), set by applyTheme: Foundation's tokens, as the plugin uses. */
     private static int NAV, TEXT, TEXT2, DIM, RAISE, LINE, RIPPLE;
     /** Classic Studio (2019-2021) bars, from that era's DarkTheme.json / LightTheme.json (Ribbon/Colors). */
-    private static int C_TITLEBAR, C_MAIN, C_TABBAR, C_TAB_SELECTED, C_TAB_TOPBAR, C_TAB_TEXT,
+    static int C_TITLEBAR, C_MAIN, C_TABBAR, C_TAB_SELECTED, C_TAB_TOPBAR, C_TAB_TEXT,
             C_TAB_TEXT_SELECTED, C_BUTTON_SELECTED, C_BUTTON_BORDER, C_BUTTON_TEXT, C_TEXT, C_TITLE_TEXT, C_BORDER;
     /** The theme the colours above are for; null before the first attach. */
     private static Boolean themeDark;
@@ -824,7 +824,9 @@ public final class MobileOverlay {
         };
         MainActivity.fingersHook = StudioIdle::fingers;
         // The keyboard up or down: a panel's picture is fitted above it (applyCrop, imeVisibleBottom).
-        MainActivity.keepKeyboardOnTurn = () -> editingField != null && enabled && !signingIn;
+        MainActivity.keepKeyboardOnTurn = () -> (editingField != null || CommandBar.hasFocus()) && enabled && !signingIn;
+        MainActivity.keyHook = event -> enabled && !signingIn && !atHome && themeActivity != null
+                && CommandBar.handleGlobalKey(themeActivity, event);
         MainActivity.imeHeightHook = height -> {
             MainActivity a = MainActivity.getFocusedOrAnyInstance();
             if (a != null && enabled) {
@@ -838,6 +840,8 @@ public final class MobileOverlay {
                             finishField();
                     }, 400);
                 }
+                updateCommandBarPosition(a);
+                ViewportMenus.keyboardMoved();
                 applyCrop(a);
             }
         };
@@ -918,6 +922,7 @@ public final class MobileOverlay {
         PlacesActivity.clearIconCache();
         player.studiodroid.ui.StudioLook.clearCache();
         PluginMenus.clearCache();
+        handler.post(ViewportMenus::trimMemory);
         TeamPresence.clearCache();
         parsedDialog = null;
         parsedDialogJson = null;
@@ -954,6 +959,7 @@ public final class MobileOverlay {
             coverLine = null;
         }
         stopCoverLogWatch();
+        ViewportCapture.detach(activity);
         removeChrome();
         tabStrip = null;
         tabStripKey = null;
@@ -1007,6 +1013,7 @@ public final class MobileOverlay {
         if (syncAutoStudioTheme && StudioTheme.AUTO.equals(StudioTheme.choice(activity)))
             StudioTheme.syncStudioTheme(activity);
         if (addonsPanelView != null) addonsPanelView.retheme();
+        CommandBar.applyTheme(activity);
         dropAgentView();   // (made again in the new colours)
         StudioTheme.systemBars(activity, C_TITLEBAR);
         boolean dark = Boolean.TRUE.equals(themeDark);
@@ -1055,6 +1062,7 @@ public final class MobileOverlay {
             goHome(activity);
             return true;
         }
+        if (ViewportMenus.dismiss()) return true;
         if (ColorPicker.back()) return true;   // picking a screen colour: left without one
         if (player.studiodroid.input.ExplorerMultiSelect.active()) {   // selecting several in Explorer: done
             player.studiodroid.input.ExplorerMultiSelect.stop(activity);
@@ -1229,6 +1237,12 @@ public final class MobileOverlay {
                         handler.post(() -> applyCrop(activity));
                     else if (REQUEST.equals(path))
                         handler.post(() -> handleRequest(activity, tmp));
+                    else if (ViewportMenus.STATE.equals(path))
+                        handler.post(() -> ViewportMenus.stateArrived(activity));
+                    else if (PlaceNotice.FILE.equals(path))
+                        handler.post(() -> {
+                            if (enabled && !signingIn && !atHome) PlaceNotice.arrived(activity, chromeRoot(activity));
+                        });
                 }
             };
             cropWatch.startWatching();
@@ -1268,6 +1282,7 @@ public final class MobileOverlay {
         if (enabled && !signingIn)
             updateChrome(activity);
         else {
+            ViewportCapture.detach(activity);   // (desktop mode, the sign-in page: no button to stop it with)
             removeChrome();
             setLorieMargins(activity, 0, 0);
         }
@@ -1312,7 +1327,7 @@ public final class MobileOverlay {
     private static void openBrickColor(MainActivity activity) {
         if (!enabled || playReady || playStarting) return;
         if (!"view".equals(chromeTab)) selectTab(activity, "view");
-        sendCommand(activity, "act:color");
+        openMenu(activity, "act:color", null);
     }
 
     /** Routes touch-plugin file actions to Android's native picker. */
@@ -1400,7 +1415,7 @@ public final class MobileOverlay {
                     .putExtra(FilePickerActivity.EXTRA_DIALOG, words[1])
                     .putExtra(FilePickerActivity.EXTRA_TYPES, words[2]));
         } else if ("openfile".equals(action) || "autosaves".equals(action) || "import".equals(action)
-                || "importmodel".equals(action)) {
+                || "importmodel".equals(action) || "importscript".equals(action)) {
             activity.startActivity(new Intent(activity, FilePickerActivity.class)
                     .putExtra(FilePickerActivity.EXTRA_ACTION, action)
                     .putExtra(FilePickerActivity.EXTRA_FROM_PLACE, true));
@@ -2604,6 +2619,47 @@ public final class MobileOverlay {
         }
     }
 
+    private static android.app.AlertDialog outdatedNotice;
+
+    /** Studio is too old for Roblox and will never open anything: said over the loading cover, which otherwise stayed up
+     *  with no word why. Either answer closes that Studio. */
+    private static void showOutdated(MainActivity activity) {
+        if (outdatedNotice != null && outdatedNotice.isShowing() || activity.isFinishing() || activity.isDestroyed())
+            return;
+        Log.i(TAG, "Studio is out of date; Roblox refused it");
+        outdatedNotice = new android.app.AlertDialog.Builder(activity, android.app.AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Roblox Studio is out of date")
+                .setMessage("Roblox no longer accepts the version you have, so "
+                        + (signingIn ? "you can't sign in" : "places can't open")
+                        + " until it's updated. Your places aren't affected.")
+                .setPositiveButton("Update now", (d, w) -> leaveOutdated(activity, true))
+                .setNegativeButton("Not now", (d, w) -> leaveOutdated(activity, false))
+                .setCancelable(false)
+                .show();
+    }
+
+    private static void leaveOutdated(MainActivity activity, boolean update) {
+        outdatedNotice = null;
+        signingIn = false;
+        uiReady = false;
+        playReady = false;
+        opening = null;
+        openingSince = 0;
+        stopSignInWatch();
+        File tmp = XServerService.tmpDir(activity);
+        //noinspection ResultOfMethodCallIgnored
+        new File(tmp, SIGNIN).delete();
+        //noinspection ResultOfMethodCallIgnored
+        new File(tmp, CROP).delete();   // (its "outdated" is not the next Studio's)
+        cropStale = true;
+        activity.startForegroundService(new Intent(activity, RuntimeService.class)
+                .setAction(RuntimeService.ACTION_CLOSE).putExtra("immediate", true));
+        if (update) player.studiodroid.home.HomeActivity.updateWhenShown();
+        activity.startActivity(new Intent(activity, update ? player.studiodroid.home.HomeActivity.class : PlacesActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        activity.finish();
+    }
+
     private static void leaveSignIn(MainActivity activity) {
         signingIn = false;
         uiReady = false;
@@ -3097,7 +3153,16 @@ public final class MobileOverlay {
         int aeBorder = 0;
         int[] tipBox = null;
         boolean settingsReading = false, settingsBehind = false, settingsOver = false, pendingScript = false;
+        boolean dialogReading = false;
         for (String line : text.split("\n")) {
+            if (line.equals("outdated 1")) {   // Roblox turned this Studio build away (fill.py check_outdated)
+                if (opening != null || signingIn) showOutdated(activity);
+                return;   // (nothing else will come of this Studio)
+            }
+            if (line.equals("dialogread 1")) {   // an unclassified window still being read by Qt/UIA (fill.py)
+                dialogReading = true;
+                continue;
+            }
             if (line.startsWith("dialogread settings")) {   // a settings window being laid out for the phone (fill.py):
                 settingsReading = true;                      // "dialogread settings studio|assistant" names which
                 String kind = line.substring(19).trim();
@@ -3984,7 +4049,11 @@ public final class MobileOverlay {
         boolean pluginsHold = pluginsLoading && (pluginsWaitSince == 0 || System.currentTimeMillis() - pluginsWaitSince < PLUGINS_WAIT);
         if (dialog && pluginsHold && pluginsWaitSince == 0)
             pluginsWaitSince = System.currentTimeMillis();
-        if (dialog && uiReady && !home && behind != null && opening != null && !pluginsHold) {
+        if (dialog && dialogReading && opening != null) {
+            // Still classifying whether this window is a floating dock or a real dialog: keep the opening
+            // cover up instead of flashing the half-loaded place and then dropping the cover back down.
+            showCover(activity, true);
+        } else if (dialog && uiReady && !home && behind != null && opening != null && !pluginsHold) {
             // A dialog over a place that has opened (Auto Recovery comes once the place is drawn and the touch plugin
             // is up): the opening is over. Kept pending, the cover came back after Ignore and the place was waited
             // for again (OPENING_SETTLE), though it was already there under the dialog (2026-11-14).
@@ -4212,6 +4281,8 @@ public final class MobileOverlay {
                 return "import";
             case "Import Model or Script":
                 return "importmodel";
+            case "Import into Script":
+                return "importscript";
             case "Open Auto Saves":
                 return "autosaves";
             default:
@@ -4241,6 +4312,18 @@ public final class MobileOverlay {
             default:
                 return false;
         }
+    }
+
+    /** Part, Insert Object, Material or Color (ViewportMenus), under ANCHOR if it has a button: the app's own menu, or
+     *  the touch plugin's in the 3D view when the app cannot tell what is in it. */
+    public static void openMenu(MainActivity activity, String command, View anchor) {
+        // (Color with nothing selected: the plugin says so.)
+        boolean nothing = "act:color".equals(command) && !inputHasSel && (playReady || selName == null);
+        if (nothing || !ViewportMenus.open(activity, chromeRoot(activity), command, anchor)) sendCommand(activity, command);
+    }
+
+    static boolean darkTheme() {
+        return !Boolean.FALSE.equals(themeDark);
     }
 
     public static void sendCommand(Context activity, String command) {
@@ -4333,6 +4416,7 @@ public final class MobileOverlay {
     /** Puts the native bars around the picture (fitted into the space between them). */
     private static void updateChrome(MainActivity activity) {
         if (!enabled || signingIn) {
+            ViewportCapture.detach(activity);
             removeChrome();
             setLorieMargins(activity, 0, 0);
             return;
@@ -4352,6 +4436,14 @@ public final class MobileOverlay {
             frame.addView(chromeTop, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
             chromeTop.setElevation(dp(activity, 2));
             frame.addView(chromeBottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+            CommandBar.attach(activity, frame);
+            CommandBar.setLayoutCallback(() -> {
+                updateCommandBarPosition(activity);
+                applyToolsInset(activity);
+                refreshChrome(activity);
+                syncVoiceButton(activity);
+            });
+            ViewportCapture.setCallbacks(() -> refreshChrome(activity), () -> updateRecordCell(activity));
         }
         fitBottomBars(activity);
         refreshChrome(activity);
@@ -4360,10 +4452,19 @@ public final class MobileOverlay {
         boolean edit = !playReady && !playStarting;
         boolean bars = edit || playTabs();
         chromeBottom.setVisibility(bars ? View.VISIBLE : View.GONE);
+        updateCommandBarPosition(activity);
         // The tools' room is reserved inside the picture's view (an inset), not below it: hidden over Explorer,
         // Properties or a script, that picture is drawn over the room (toolsBand), the area stays the same.
         setLorieMargins(activity, dp(activity, TOP_DP + nameDp()), 0);
         applyToolsInset(activity);
+    }
+
+    private static void updateCommandBarPosition(MainActivity activity) {
+        if (activity == null) return;
+        boolean bars = (!playReady && !playStarting) || playTabs();
+        boolean visible = enabled && !signingIn && !atHome && !dialogUp && bars;
+        int bottomTools = bars && toolsInBottom(activity) ? dp(activity, TOOLS_DP) : 0;
+        CommandBar.updatePosition(activity, bottomTools, activity.getImeHeight(), railW(activity), visible);
     }
 
     /** The phone is on its side: height is what there is least of. */
@@ -4443,7 +4544,8 @@ public final class MobileOverlay {
         applyPaneInset(activity);
         boolean bars = (!playReady && !playStarting) || playTabs();
         boolean clientTest = (playReady || playStarting) && chromeClient;   // (no tools row over the game's controls)
-        int bottomInset = bars && toolsInBottom(activity) ? dp(activity, TOOLS_DP) : 0;
+        int bottomInset = (bars && toolsInBottom(activity) ? dp(activity, TOOLS_DP) : 0)
+                + (bars ? CommandBar.heightPx(activity) : 0);
         int ribbonH = ribbonShown() ? dp(activity, TOOLS_DP) : 0;
         // In Play Client, unfolding Home/Plugins also shows the document tab strip right below the ribbon; include
         // both in the top inset so the simulated-phone viewport readjusts cleanly below them (never covering Roblox's top bar).
@@ -4971,7 +5073,16 @@ public final class MobileOverlay {
         }
         float[] room = panelRoom(activity);
         player.studiodroid.settings.AiAssistantViews.chatBeside(voiceView, chat);
-        if (room != null) placeNativePanel(activity, frame, voiceView, room);
+        if (room == null) return;
+        // Over the Command Bar, all its lines: the button lay on Run once it had more than one. (Next to no room
+        // left, on a phone held sideways with the keyboard up: where it was.)
+        int bar = CommandBar.top(Math.round(room[3]));
+        if (bar < room[3] && bar - room[1] > dp(activity, 72)) room[3] = bar;
+        placeNativePanel(activity, frame, voiceView, room);
+    }
+
+    static void commandBarMoved(MainActivity activity) {
+        if (themeActivity == activity && chromeTop != null) syncVoiceButton(activity);
     }
 
     private static void syncAgentPanel(MainActivity activity) {
@@ -8410,7 +8521,7 @@ public final class MobileOverlay {
     private static boolean outputRegion, outputDockMade, outputDragging;
     /** Output's text size the app set (X pixels; 0: fill.py's or Studio's own). */
     private static volatile int outputFontPx;
-    private static final float OUTPUT_DP = 12f;
+    static final float OUTPUT_DP = 12f;
     /** The top tabs' label size (documentTab), and Explorer's own text size in Studio's (X) pixels. */
     private static final float TAB_TEXT_SP = 12.5f, EXPLORER_TEXT_X = 18f;
     /** Phones: the middle's panels' X pixels per dp of their room (the Assistant, Manage Plugins). */
@@ -8971,8 +9082,31 @@ public final class MobileOverlay {
         return src;
     }
 
+    /** The Command Bar's code as large as Output's text beside it. Output is a picture of Studio's, enlarged to its
+     *  band or side pane, and Qt gives each character of its Fira Mono (0.6 em) a whole number of Studio's pixels. */
+    private static void matchCommandBar(MainActivity activity) {
+        int px = outputFontPx;
+        String wanted = outputWanted;
+        int[] src = null;
+        Rect dst = null;
+        if (px > 0 && outputDst != null && wanted != null && wanted.startsWith(panelName("output") + " ")) {
+            src = outputSrc;
+            dst = outputDst;
+        } else if (px > 0 && paneOn(activity) && "output".equals(paneTab)) {
+            src = paneSrc;
+            dst = paneDst;
+        } else {
+            CommandBar.matchOutput(0, 0);
+            return;
+        }
+        if (src == null || src[2] <= 0 || dst == null || dst.width() <= 0) return;   // (on its way: the size it had)
+        float scale = dst.width() / (float) src[2];
+        CommandBar.matchOutput(px * scale, Math.round(px * 0.6f) * scale);
+    }
+
     private static void updateOutputHandle(MainActivity activity) {
         activity.runOnUiThread(() -> {
+            matchCommandBar(activity);
             FrameLayout frame = chromeRoot(activity);
             LorieView view = activity.getLorieView();
             if (frame != null) watchIme(activity, frame);
@@ -9702,6 +9836,8 @@ public final class MobileOverlay {
 
     private static void removeChrome() {
         AssistantSettingsNavigation.hide();
+        ViewportMenus.dismiss();
+        PlaceNotice.hide(false);
         removeRails();
         if (themeActivity != null) closeMoreSheet(themeActivity);
         PluginMenus.detachRibbon();
@@ -9716,6 +9852,8 @@ public final class MobileOverlay {
                 ((ViewGroup) addonsPanelView.getParent()).removeView(addonsPanelView);
             addonsPanelView = null;
         }
+        CommandBar.detach();
+        ViewportCapture.chromeRemoved();
         dropAgentView();
         chromeTop = chromeBottom = null;
         chromePluginsRibbon = chromeZoom = null;
@@ -10305,7 +10443,8 @@ public final class MobileOverlay {
                     updateTabStrip(activity);
                     applyCrop(activity);
                 }
-                sendCommand(activity, cmd);
+                if (ViewportMenus.is(cmd)) openMenu(activity, cmd, null);
+                else sendCommand(activity, cmd);
         }
     }
 
@@ -10520,7 +10659,7 @@ public final class MobileOverlay {
 
     /** The tab strip's bottom edge in the picture view's coordinates (where it is laid out now), or FALLBACK while
      *  there is no strip or it has not been laid out yet. */
-    private static int belowStrip(View view, int fallback) {
+    static int belowStrip(View view, int fallback) {
         View strip = tabStrip;
         if (strip == null || strip.getHeight() <= 0 || strip.getVisibility() != View.VISIBLE || view == null) return fallback;
         int[] at = new int[2], base = new int[2];
@@ -11075,7 +11214,9 @@ public final class MobileOverlay {
         ribbonCell(activity, row, icon, label, "act", v -> {
             if (playStarting && !playReady) return;   // (the Client side: dimmed)
             viewForPlayAction(activity);
-            sendCommand(activity, "parts".equals(act) ? act : "act:" + act);
+            String command = "parts".equals(act) ? act : "act:" + act;
+            if (ViewportMenus.is(command)) openMenu(activity, command, v);
+            else sendCommand(activity, command);
         });
     }
 
@@ -11181,6 +11322,7 @@ public final class MobileOverlay {
             addInsertCell(activity, row);
             ribbonLine(activity, row);
             ribbonCell(activity, row, "output", "Output", "panel:output", v -> onPanelButton(activity, "output"));
+            ribbonCell(activity, row, "commandbar", "Cmd Bar", "cmdbar", v -> CommandBar.showOrHide(activity));
             ribbonCell(activity, row, "explorer", "Explorer", "panel:explorer", v -> onPanelButton(activity, "explorer"));
             ribbonCell(activity, row, "properties", "Properties", "panel:properties", v -> onPanelButton(activity, "properties"));
             ribbonLine(activity, row);
@@ -11227,11 +11369,15 @@ public final class MobileOverlay {
             ribbonCell(activity, row, "terrain", "Terrain", "panel:terrain", v -> onPanelButton(activity, "terrain"));
             ribbonCell(activity, row, "assets", "Assets", "panel:assets", v -> onPanelButton(activity, "assets"));
             ribbonCell(activity, row, "output", "Output", "panel:output", v -> onPanelButton(activity, "output"));
+            ribbonCell(activity, row, "commandbar", "Cmd Bar", "cmdbar", v -> CommandBar.showOrHide(activity));
             ribbonCell(activity, row, "comments", "Comments", "panel:comments", v -> onPanelButton(activity, "comments"));
             ribbonCell(activity, row, "zoom", "Zoom To", "zoom", v -> zoomTo(activity));
             chromeZoom = row.getChildAt(row.getChildCount() - 1);
             ribbonCell(activity, row, "viewselector", "View Cube", "viewselector", v -> toggleViewSelector(activity));
             readViewSelector(activity);
+            ribbonLine(activity, row);
+            ribbonCell(activity, row, "screenshot", "Capture", "screenshot", v -> ViewportCapture.screenshot(activity));
+            ribbonCell(activity, row, "record", "Record", "record", v -> ViewportCapture.toggleRecording(activity));
             ribbonLine(activity, row);
             ribbonCell(activity, row, "assistant", "AI", "panel:assistant", v -> onAiButton(activity));
         }
@@ -11271,6 +11417,23 @@ public final class MobileOverlay {
             }
         }
         return classicFont;
+    }
+
+    private static Typeface codeFont;
+
+    /** Studio's code font (its CommandBarFont and script editor's "Fira Mono"), from the installed Studio. */
+    static Typeface codeFont(Context ctx) {
+        if (codeFont == null) {
+            codeFont = Typeface.MONOSPACE;
+            for (File dir : studioVersions(ctx)) {
+                File font = new File(dir, "StudioFonts/FiraMono-Regular.ttf");
+                if (font.isFile()) {
+                    try { codeFont = Typeface.createFromFile(font); } catch (RuntimeException ignored) { }
+                    break;
+                }
+            }
+        }
+        return codeFont;
     }
 
     /** The bars' font, for PluginMenus' copies of Studio's menus. */
@@ -11430,16 +11593,16 @@ public final class MobileOverlay {
         lp.topMargin = dp(activity, 2);
         cell.addView(label, lp);
         // It opens over whichever tab is showing, so a child can be added to what Explorer has selected.
-        cell.setOnClickListener(v -> insertObject(activity));
+        cell.setOnClickListener(v -> insertObject(activity, v));
         return cell;
     }
 
-    private static void insertObject(MainActivity activity) {
+    private static void insertObject(MainActivity activity, View anchor) {
         if (playStarting && !playReady) return;
-        // The picker is drawn in the viewport, behind panel tabs and the script editor.
+        // What it inserts shows in the 3D view, behind panel tabs and the script editor.
         if (!playReady && (isPanelTab(chromeTab) || scriptOpen)) selectTab(activity, "view");
         viewForPlayAction(activity);
-        sendCommand(activity, "insertobject");
+        openMenu(activity, "insertobject", anchor);
     }
 
     /** A ribbon button (32 px icon over its label) or, as a tab, a ribbon tab with its View-tab icon. */
@@ -11531,6 +11694,15 @@ public final class MobileOverlay {
     private static Bitmap studioIcon(Context ctx, String name) {
         if ("addons".equals(name)) {
             return player.studiodroid.ui.AddonIcon.bitmap(ctx, dp(ctx, 20), !Boolean.FALSE.equals(themeDark));
+        }
+        if ("commandbar".equals(name)) {
+            return CommandBar.iconBitmap(ctx, dp(ctx, 24), !Boolean.FALSE.equals(themeDark));
+        }
+        if ("screenshot".equals(name)) {
+            return ViewportCapture.screenshotIcon(ctx, dp(ctx, 24), !Boolean.FALSE.equals(themeDark));
+        }
+        if ("record".equals(name)) {
+            return ViewportCapture.recordIcon(ctx, dp(ctx, 24), !Boolean.FALSE.equals(themeDark), ViewportCapture.isRecording());
         }
         if (AGENTS.equals(name)) name = "assistant";
         if (studioIcons.containsKey(name))
@@ -11747,6 +11919,14 @@ public final class MobileOverlay {
                 if (viewSelectorOn == null && uiReady) readViewSelector(activity);
                 cellStyle(cell, Boolean.TRUE.equals(viewSelectorOn), activity);
                 cell.setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
+            } else if ("cmdbar".equals(key)) {
+                cellStyle(cell, CommandBar.isOpen(), activity);
+                cell.setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
+            } else if ("screenshot".equals(key)) {
+                cell.setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
+            } else if ("record".equals(key)) {
+                recordCell(activity, cell);
+                cell.setAlpha(playStarting && !playReady ? C_DISABLED : 1f);
             } else if ("openscript".equals(key)) {
                 if ("script".equals(ribbonTab)) {
                     if (cell.getVisibility() != View.VISIBLE) cell.setVisibility(View.VISIBLE);
@@ -11796,6 +11976,23 @@ public final class MobileOverlay {
     /** Whether VIEW still needs styling as ON (and remembers that it now is). */
     private static boolean restyle(View view, boolean on) {
         return !Boolean.valueOf(on).equals(styled.put(view, on));
+    }
+
+    /** The Record button. While recording it is the stop button, with the time recorded so far. */
+    private static void recordCell(MainActivity activity, LinearLayout cell) {
+        boolean rec = ViewportCapture.isRecording();
+        cellStyle(cell, rec, activity);
+        ((ImageView) cell.getChildAt(0)).setImageBitmap(ViewportCapture.recordIcon(activity, dp(activity, 24),
+                !Boolean.FALSE.equals(themeDark), rec));
+        TextView label = (TextView) cell.getChildAt(1);
+        setTextIfChanged(label, rec ? "Stop " + ViewportCapture.elapsed() : "Record");
+        label.setTextSize(rec ? 11 : 13);   // (the time fits the button's width)
+        cell.setContentDescription(rec ? "Stop recording" : "Record");
+    }
+
+    private static void updateRecordCell(MainActivity activity) {
+        for (Object[] c : ribbonCells)
+            if ("record".equals(c[1])) recordCell(activity, (LinearLayout) c[0]);
     }
 
     static void cellStyle(LinearLayout cell, boolean on, MainActivity activity) {

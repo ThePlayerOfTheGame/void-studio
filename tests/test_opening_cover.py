@@ -121,6 +121,25 @@ class Cover(unittest.TestCase):
         made = java[java.index('public TouchVisuals('):java.index('private void sprite(')]
         self.assertNotIn('fadeFrame(', made)
 
+    def test_unclassified_dock_does_not_drop_opening_cover(self):
+        main = window(1, 1288, 747, -4, -34, 'Place - Roblox Studio')
+        dock = window(2, 420, 600, 100, 100, 'RobloxStudio')
+        reports = []
+        dialogs = types.SimpleNamespace(read=lambda *a: None, reading=lambda: True, tabs={}, invoke=lambda *a: None)
+        with patch.object(fill.time, 'monotonic', lambda: 1000.0), patch.object(fill, 'DIALOG', dialogs), \
+                patch.object(fill, 'dialog_settled', lambda *a: True), patch.object(fill, 'SIDE', 360), \
+                patch.object(fill, 'PANELS_PLACED', [False, 999.0]), \
+                patch.object(fill, 'report_page', lambda *r: reports.append(r)):
+            fit = fill.MobileFit()
+            self.assertFalse(fit.quick)
+            fit.step([main, dock], (648, 874), (1872, 1014), main, 'place', True)
+        self.assertEqual(reports, [])
+
+    def test_dialogread_keeps_opening_cover_up(self):
+        java = (JAVA / 'MobileOverlay.java').read_text()
+        self.assertIn('line.equals("dialogread 1")', java)
+        self.assertIn('if (dialog && dialogReading && opening != null)', java)
+
 
 if __name__ == '__main__':
     unittest.main()

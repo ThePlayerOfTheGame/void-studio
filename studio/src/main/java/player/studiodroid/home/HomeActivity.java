@@ -1373,6 +1373,13 @@ public class HomeActivity extends Activity {
         new Thread(() -> runUpdateScript("update-check", version), "studio update check").start();
     }
 
+    private static boolean updateWanted, refused;   // (refused: Roblox no longer lets the installed build in)
+
+    /** "Update now" on the open place's out-of-date notice: the update starts as this screen comes up. */
+    public static void updateWhenShown() {
+        updateWanted = refused = true;
+    }
+
     private void startUpdate() {
         Update.state = "updating";
         Update.progress = "";
@@ -1425,6 +1432,7 @@ public class HomeActivity extends Activity {
             Update.state = state.equals("updated") || state.equals("failed") ? state
                     : state.equals("current") ? "idle" : "error";
             if (state.equals("busy")) Update.state = before;
+            if (state.equals("updated")) refused = false;
         }
         handler.post(this::showUpdateCard);
     }
@@ -1445,7 +1453,8 @@ public class HomeActivity extends Activity {
             // 1I Minimalist Zen hairline pill chip under the subtitle; tapping explains the safe build & confirms.
             updateCard.setBackground(null);
             updateCard.setPadding(0, 0, 0, 0);
-            TextView chip = text("Update to " + next + "  →", 13, LIGHT, true);
+            boolean patch = next.equals(have);   // Roblox also ships newer builds under the same number
+            TextView chip = text((patch ? "Update Roblox Studio" : "Update to " + next) + "  →", 13, LIGHT, true);
             chip.setGravity(Gravity.CENTER);
             chip.setPadding(dp(20), dp(9), dp(20), dp(9));
             GradientDrawable bg = rounded(CHIP_BG, dp(20), CHIP_EDGE);
@@ -1456,9 +1465,11 @@ public class HomeActivity extends Activity {
             chip.setClickable(true);
             chip.setFocusable(true);
             chip.setOnClickListener(v -> new AlertDialog.Builder(this)
-                    .setTitle("Update Roblox Studio to " + next + "?")
-                    .setMessage("Roblox Studio " + next + " is out (you have " + have + "). Void Studio builds it first: "
-                            + "if multi-touch can't be wired into it, you stay on " + have + ".")
+                    .setTitle(patch ? "Update Roblox Studio?" : "Update Roblox Studio to " + next + "?")
+                    .setMessage((patch ? "A newer build of Roblox Studio " + next + " is out."
+                            : "Roblox Studio " + next + " is out (you have " + have + ").")
+                            + " Void Studio builds it first: if multi-touch can't be wired into it, you stay on "
+                            + (patch ? "the one you have." : have + "."))
                     .setPositiveButton("Update", (d, w) -> startUpdate())
                     .setNegativeButton("Not now", null)
                     .show());
@@ -1473,7 +1484,7 @@ public class HomeActivity extends Activity {
             case "updating":
                 title = "Downloading Roblox Studio " + next;
                 body = Update.progress.isEmpty() ? "Starting the download…" : Update.progress
-                        + ". Studio " + have + " keeps working meanwhile.";
+                        + (refused ? "" : ". Studio " + have + " keeps working meanwhile.");
                 break;
             case "building":
                 title = "Building Roblox Studio " + next;
@@ -1486,7 +1497,8 @@ public class HomeActivity extends Activity {
             case "failed":
                 title = "Build failed";
                 body = "Roblox Studio " + next + " changed too much for Void Studio to wire up multi-touch, so it"
-                        + " wasn't installed. You're still on " + have + ", which keeps working. Wait for a Void"
+                        + " wasn't installed. You're still on " + have
+                        + (refused ? ", which Roblox no longer accepts" : ", which keeps working") + ". Wait for a Void"
                         + " Studio update.";
                 break;
             default:
@@ -1546,6 +1558,10 @@ public class HomeActivity extends Activity {
         resetSplash();
         handler.post(tick);
         showUpdateCard();
+        if (updateWanted) {
+            updateWanted = false;
+            if (!Update.state.equals("updating") && !Update.state.equals("building")) startUpdate();
+        }
         maybeCheckForUpdate();
         AppUpdater.addListener(appUpdateListener);
         AppUpdater.cleanupCache(this);
