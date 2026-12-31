@@ -2143,6 +2143,96 @@ static int manage_audience(HWND hwnd)
     return GetWindowTextW(hwnd, title, 32) > 0 && !lstrcmpW(title, L"Manage Audience");
 }
 
+/* Desktop mode: Studio's own title bar (its logo, File, Edit..., the place's name) on the screen. studiowin.exe gives
+   the window the screen's rectangle with that bar above its top edge; here, inside Studio, each such request is
+   shifted down by the bar's height and made as much shorter. The window is the app's screen: it cannot be dragged or
+   resized by its edges, and the minimize, maximize and close buttons (a child window of their own) are hidden. */
+static int bar_on, bar_w, bar_h;   /* the screen's size, from studiowin's last request */
+
+static void bar_frame(RECT *f)   /* the frame around the client area: left and top negative */
+{
+    SetRectEmpty(f);
+    AdjustWindowRectEx(f, GetWindowLongW(main_window, GWL_STYLE), FALSE, GetWindowLongW(main_window, GWL_EXSTYLE));
+}
+
+static int is_caption_buttons(HWND hwnd)
+{
+    char cls[32];
+    return hwnd && GetClassNameA(hwnd, cls, sizeof cls) > 0 && !strcmp(cls, "RBXCaptionButtonOverlay");
+}
+
+static void bar_place(WINDOWPOS *p)
+{
+    RECT f;
+    bar_frame(&f);
+    int moves = !(p->flags & SWP_NOMOVE), sizes = !(p->flags & SWP_NOSIZE);
+    if (moves && sizes && p->x == f.left && p->y == f.top) {
+        bar_w = p->cx - (f.right - f.left);
+        bar_h = p->cy - (f.bottom - f.top);
+    }
+    if (bar_w <= 0 || bar_h <= 0) return;
+    int w = bar_w + f.right - f.left, h = bar_h + 2 * f.bottom;
+    if (moves) {
+        p->x = f.left;
+        p->y = -f.bottom;
+    }
+    /* (Larger is Studio's own doing: its docked panels need the room.) */
+    if (sizes) {
+        if (p->cx < w || moves) p->cx = w;
+        if (p->cy < h || moves) p->cy = h;
+    }
+}
+
+/* A press on the bar's empty part, its logo (the window menu) or an edge: not the menus, which are client area. */
+static int bar_press(UINT msg, WPARAM part)
+{
+    if (msg != WM_NCLBUTTONDOWN && msg != WM_NCLBUTTONDBLCLK && msg != WM_NCRBUTTONDOWN && msg != WM_NCRBUTTONUP) return 0;
+    return part == HTCAPTION || part == HTSYSMENU || part == HTMINBUTTON || part == HTMAXBUTTON || part == HTCLOSE
+        || (part >= HTSIZEFIRST && part <= HTSIZELAST);
+}
+
+/* In front of Studio's own window procedure. (Not in the hooks: Wine gives them a copy of the WINDOWPOS.) */
+static HWND bar_window;
+static WNDPROC bar_next;
+static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (bar_on && hwnd == main_window) {
+        if (msg == WM_WINDOWPOSCHANGING && lp && !IsIconic(hwnd)) bar_place((WINDOWPOS *)lp);
+        if (bar_press(msg, wp)) return 0;
+    }
+    return CallWindowProcW(bar_next, hwnd, msg, wp, lp);
+}
+
+/* W and H: the screen, from fill.py. (Not from the window: with the bar above the screen Wine cut it short.) */
+static int bar_show(int on, int w, int h)
+{
+    RECT f;
+    HWND buttons = FindWindowExW(main_window, NULL, L"RBXCaptionButtonOverlay", NULL);
+    bar_frame(&f);
+    if (on) {
+        int changed = !bar_on || w != bar_w || h != bar_h;
+        if (bar_window != main_window) {
+            bar_next = (WNDPROC)GetWindowLongPtrW(main_window, GWLP_WNDPROC);
+            bar_window = main_window;
+            SetWindowLongPtrW(main_window, GWLP_WNDPROC, (LONG_PTR)bar_proc);
+        }
+        bar_on = 1;
+        bar_w = w;
+        bar_h = h;
+        if (buttons && IsWindowVisible(buttons)) ShowWindow(buttons, SW_HIDE);
+        if (changed)   /* (as studiowin asks; bar_place shifts it) */
+            SetWindowPos(main_window, NULL, f.left, f.top, w + f.right - f.left, h + f.bottom - f.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+    } else if (bar_on) {
+        bar_on = 0;
+        if (buttons) ShowWindow(buttons, SW_SHOWNA);
+        if (bar_w > 0 && bar_h > 0)
+            SetWindowPos(main_window, NULL, f.left, f.top, bar_w + f.right - f.left, bar_h + f.bottom - f.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    return bar_on;
+}
+
 static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
 {
     CWPSTRUCT *m = (CWPSTRUCT *)lp;
@@ -2208,6 +2298,9 @@ static LRESULT CALLBACK on_window_pre(int code, WPARAM wp, LPARAM lp)
 static LRESULT CALLBACK on_window(int code, WPARAM wp, LPARAM lp)
 {
     CWPRETSTRUCT *m = (CWPRETSTRUCT *)lp;
+    if (code == HC_ACTION && bar_on && (m->message == WM_SHOWWINDOW || m->message == WM_WINDOWPOSCHANGED)
+            && is_caption_buttons(m->hwnd) && IsWindowVisible(m->hwnd))
+        ShowWindow(m->hwnd, SW_HIDE);
     if (code == HC_ACTION && m->hwnd != main_window
             && (m->message == WM_SHOWWINDOW || m->message == WM_WINDOWPOSCHANGED)
             && is_glow_window(m->hwnd)) {
@@ -4858,6 +4951,14 @@ static void run(const char *cmd)
             }
         }
         emit("{\"ok\":%s}\n", ok ? "true" : "false");
+    } else if (!strncmp(cmd, "titlebar ", 9)) {
+        /* titlebar W H | titlebar 0: Studio's own title bar and menus on the screen (desktop mode), or above it (mobile mode). */
+        RECT r = {0};
+        int w = 0, h = 0, given = sscanf(cmd + 9, "%d %d", &w, &h) == 2 && w >= 200 && h >= 200;
+        int on = given || !strcmp(cmd + 9, "0") ? bar_show(given, w, h) : bar_on;
+        GetWindowRect(main_window, &r);
+        emit("{\"ok\":true,\"on\":%s,\"rect\":[%ld,%ld,%ld,%ld]}\n", on ? "true" : "false", r.left, r.top,
+             r.right - r.left, r.bottom - r.top);
     } else if (!strncmp(cmd, "moveto ", 7)) {
         /* moveto HWND X Y: a window moved through Win32 (Studio Settings behind another tab and back, fill.py). Moved
            on the X screen alone, Wine put it back where Win32 had it, and Studio took the move only some 1.5 s later. */

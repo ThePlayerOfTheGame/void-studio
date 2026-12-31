@@ -222,6 +222,11 @@ public final class InputEventSender {
 
         if ((e.getFlags() & KeyEvent.FLAG_CANCELED) == KeyEvent.FLAG_CANCELED) {
             android.util.Log.d("KeyEvent", "We've got key event with FLAG_CANCELED, it will not be consumed. Details: " + e);
+            // Android lets go of the held keys this way when it drops an event or takes the focus away. Left out, a
+            // held key stayed down for the host: W went on flying the camera until it was pressed again.
+            mPressedTextKeys.remove(keyCode);
+            if (!pressed && mPressedKeys.remove(keyCode))
+                mInjector.sendKeyEvent(0, keyCode, false);
             return true;
         }
 
@@ -251,7 +256,9 @@ public final class InputEventSender {
         int scancode = (preferScancodes || !no_modifiers) ? e.getScanCode(): 0;
 
         if (!preferScancodes) {
-            if (pressed && unicode != 0 && no_modifiers) {
+            if (pressed && unicode != 0 && no_modifiers && !mPressedKeys.contains(keyCode)
+                    && !((e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) == 0
+                        && isHeldKey(keyCode, unicode, e.isShiftPressed()))) {
                 mPressedTextKeys.add(keyCode);
                 if ((e.getMetaState() & META_ALT_RIGHT_ON) != 0)
                     mInjector.sendKeyEvent(0, KEYCODE_ALT_RIGHT, false); // For layouts with AltGr
@@ -316,6 +323,26 @@ public final class InputEventSender {
 
         // We try to send all other key codes to the host directly.
         return mInjector.sendKeyEvent(scancode, keyCode, pressed);
+    }
+
+    /**
+     * Whether a keyboard's key goes to the host as a key, down for as long as it is held (WASD and Space move the
+     * camera and the character), not as text, which is pressed and let go at once. Only where the key alone (with
+     * Shift for a capital) makes that character: anything else a layout or Caps Lock makes of it stays text.
+     */
+    static boolean isHeldKey(int keyCode, char unicode, boolean shift) {
+        if (keyCode >= KEYCODE_A && keyCode <= KEYCODE_Z)
+            return unicode == (shift ? 'A' : 'a') + keyCode - KEYCODE_A;
+        if (keyCode >= KEYCODE_0 && keyCode <= KEYCODE_9)
+            return !shift && unicode == '0' + keyCode - KEYCODE_0;
+        return keyCode == KEYCODE_SPACE && unicode == ' ';
+    }
+
+    /** Releases every key sent as held. */
+    public void releaseKeys() {
+        for (int keyCode : new TreeSet<>(mPressedKeys))
+            mInjector.sendKeyEvent(0, keyCode, false);
+        mPressedKeys.clear();
     }
 
     // Some touchpanel/touchpad hardware occasionally reports spurious key

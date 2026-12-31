@@ -468,7 +468,7 @@ public class PlacesActivity extends Activity {
         LinearLayout trimText = new LinearLayout(this);
         trimText.setOrientation(LinearLayout.VERTICAL);
         trimText.addView(text("Trim optional built-in plugins", 14, TEXT, true));
-        TextView trimDesc = text("Skips 10 heavy optional plugins (Assistant, Clothing, Comments, etc.).", 11.5f, DIM, false);
+        TextView trimDesc = text("Mobile mode skips Assistant, Clothing, Comments and more; desktop mode skips Find All, Debugger, Material Manager and more.", 11.5f, DIM, false);
         trimDesc.setPadding(0, px(2), 0, 0);
         trimText.addView(trimDesc);
         trimRow.addView(trimText, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1830,9 +1830,11 @@ public class PlacesActivity extends Activity {
         int chosen = java.util.Arrays.asList(choices).indexOf(StudioTheme.choice(this));
         StudioMenu menu = new StudioMenu(this, c)
                 .item("Desktop mode", null, () -> {
-                    MobileOverlay.useDesktopMode(this);
-                    startForegroundService(new Intent(this, RuntimeService.class)
-                            .setAction(RuntimeService.ACTION_STUDIO));
+                    if (!MobileOverlay.restartInDesktop(this)) {
+                        MobileOverlay.useDesktopMode(this);
+                        startForegroundService(new Intent(this, RuntimeService.class)
+                                .setAction(RuntimeService.ACTION_STUDIO));
+                    }
                     startActivity(new Intent(this, com.termux.x11.MainActivity.class)
                             .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
                     finish();

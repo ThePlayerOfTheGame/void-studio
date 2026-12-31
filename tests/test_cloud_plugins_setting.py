@@ -137,7 +137,7 @@ class CloudPluginsSettingTests(unittest.TestCase):
         self.assertIn("public static void setAllMemoryOpts(Context ctx, boolean on)", rt)
         self.assertIn('"SD_CLOUD_PLUGINS=" + (cloudPlugins(ctx) ? "1" : "0")', rt)
         self.assertIn('"SD_OPT_DXVK_SLABS=" + (optDxvkSlabs(ctx) ? "1" : "0")', rt)
-        self.assertIn('"SD_OPT_TRIM_PLUGINS=" + (optTrimPlugins(ctx) ? "1" : "0")', rt)
+        self.assertIn('"SD_OPT_TRIM_PLUGINS=" + (optTrimPlugins(ctx) || desktopShort ? "1" : "0")', rt)
         self.assertIn('"SD_OPT_SMALL_SHADER_CACHE=" + (optSmallShaderCache(ctx) ? "1" : "0")', rt)
 
         home = HOME_JAVA.read_text()

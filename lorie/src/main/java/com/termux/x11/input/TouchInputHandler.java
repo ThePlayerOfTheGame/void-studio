@@ -312,7 +312,7 @@ public class TouchInputHandler {
         if (ignoreGamepadEvents && (event.isFromSource(InputDevice.SOURCE_GAMEPAD) || event.isFromSource(InputDevice.SOURCE_JOYSTICK)))
             return true;
 
-        if (event.getDeviceId() >= 0) {
+        if (event.getDeviceId() >= 0 && !isInjected(event)) {
             mInjector.releaseStuckModifiers(event.getMetaState());
             mInjector.syncLockKeysState(event.getMetaState());
         }
@@ -345,6 +345,10 @@ public class TouchInputHandler {
         if (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_STYLUS
                 || event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_ERASER)
             return mStylusListener.onTouch(event);
+
+        // (Mobile mode wants touches: there it stays one.)
+        if (!(mInputStrategy instanceof InputStrategyInterface.NullInputStrategy) && mHMListener.isLeftButton(event))
+            return mHMListener.onTouch(view, event);
 
         if (!isDexEvent(event) && (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_MOUSE
                 || (event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE)
@@ -470,6 +474,7 @@ public class TouchInputHandler {
 
     public void cancelTouchInputs() {
         mInjector.cancelTouches();
+        mHMListener.releaseButtons();
         if (MainActivity.touchControlsHook != null) MainActivity.touchControlsHook.cancel();
         if (mDirectCameraZoom || mDirectCameraPinch) {
             MotionEvent cancel = MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, 0, 0, 0);
@@ -493,8 +498,22 @@ public class TouchInputHandler {
         return true;
     }
 
+    /**
+     * Whether a program made this event (scrcpy, "adb shell input"), not one of the phone's own devices. scrcpy's
+     * mouse says it is device 0, always without modifiers, and gives positions even while the pointer is captured.
+     */
+    static boolean isInjected(MotionEvent event) {
+        InputDevice device = event.getDevice();
+        return device == null || !device.supportsSource(event.getSource());
+    }
+
     private static boolean hasPointerCapture(View view) {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && view.hasPointerCapture();
+    }
+
+    /** Lets go of every key still held: the window that would get its release has lost the focus. */
+    public void releaseKeys() {
+        mInjector.releaseKeys();
     }
 
     public void setCapturingEnabled(boolean enabled) {
@@ -1099,6 +1118,47 @@ public class TouchInputHandler {
     private class HardwareMouseListener {
         private int savedBS = 0;
         private int currentBS = 0;
+        /** The last position an injected mouse gave, in X pixels. */
+        private float injectedX, injectedY;
+        /** Where on the screen that was, and whether the left button is down as a touch (isLeftButton). */
+        private float hoverX = Float.NaN, hoverY = Float.NaN;
+        private boolean leftAsTouch = false;
+
+        /**
+         * Whether this touch is scrcpy's left mouse button: pressed alone it is sent as a finger. A finger's tap or drag
+         * is a gesture here, so Studio got clicks too short for its toolbar and no drags. It comes down right where the
+         * pointer is, which no finger (or "adb shell input tap") does.
+         */
+        boolean isLeftButton(MotionEvent e) {
+            if (!e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) || !isInjected(e))
+                return false;
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN)
+                leftAsTouch = Math.abs(e.getX() - hoverX) < 1 && Math.abs(e.getY() - hoverY) < 1;
+            return leftAsTouch;
+        }
+
+        private int buttonState(MotionEvent e) {
+            if (!e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN))
+                return e.getButtonState();
+            int action = e.getActionMasked();
+            boolean down = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
+            leftAsTouch = down;
+            return down ? savedBS | MotionEvent.BUTTON_PRIMARY : savedBS & ~MotionEvent.BUTTON_PRIMARY;
+        }
+
+        /** Android took the gesture away (or the window lost the focus): the releases will not come. */
+        void releaseButtons() {
+            leftAsTouch = false;
+            currentBS = 0;
+            sendButtons();
+        }
+
+        private void sendButtons() {
+            for (int[] button: buttons)
+                if (isMouseButtonChanged(button[0]))
+                    mInjector.sendMouseEvent(null, button[1], mouseButtonDown(button[0]), true);
+            savedBS = currentBS;
+        }
 
         boolean isMouseButtonChanged(int mask) {
             return (savedBS & mask) != (currentBS & mask);
@@ -1125,7 +1185,31 @@ public class TouchInputHandler {
                 return true;
             }
 
-            if (!hasPointerCapture(v)) {
+            // Mobile mode turns the camera itself: Studio ignores a right-drag there. (One that Studio got pressed, on
+            // a panel, stays Studio's to the end.)
+            if (mInputStrategy instanceof InputStrategyInterface.NullInputStrategy
+                    && (savedBS & MotionEvent.BUTTON_SECONDARY) == 0
+                    && (isInjected(e) || !hasPointerCapture(v))
+                    && MainActivity.touchControlsHook != null && MainActivity.touchControlsHook.onRightDrag(mActivity, e))
+                return true;
+
+            if (isInjected(e)) {
+                hoverX = e.getX();
+                hoverY = e.getY();
+                mRenderData.mapScreenPoint(e.getX(), e.getY(), mappedPoint);
+                float x = mappedPoint[0], y = mappedPoint[1];
+                // With the right or middle button held, Studio turns its camera and puts the pointer back after each
+                // move: a position would then count the whole way from there again. So how far it moved.
+                if ((savedBS & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0) {
+                    if (x != injectedX || y != injectedY)
+                        mInjector.sendCursorMove(x - injectedX, y - injectedY, true);
+                } else {
+                    mRenderData.setCursorPosition(x, y);
+                    mInjector.sendCursorMove(x, y, false);
+                }
+                injectedX = x;
+                injectedY = y;
+            } else if (!hasPointerCapture(v)) {
                 mRenderData.mapScreenPoint(e.getX(), e.getY(), mappedPoint);
                 if (mRenderData.setCursorPosition(mappedPoint[0], mappedPoint[1]))
                     mInjector.sendCursorMove(mappedPoint[0], mappedPoint[1], false);
@@ -1163,11 +1247,8 @@ public class TouchInputHandler {
                 }
             }
 
-            currentBS = e.getButtonState();
-            for (int[] button: buttons)
-                if (isMouseButtonChanged(button[0]))
-                    mInjector.sendMouseEvent(null, button[1], mouseButtonDown(button[0]), true);
-            savedBS = currentBS;
+            currentBS = e.getActionMasked() == MotionEvent.ACTION_CANCEL ? 0 : buttonState(e);
+            sendButtons();
             return true;
         }
     }

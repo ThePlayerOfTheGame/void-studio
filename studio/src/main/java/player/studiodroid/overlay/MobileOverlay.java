@@ -498,6 +498,11 @@ public final class MobileOverlay {
         StudioIdle.holdAwake(ms);
     }
 
+    /** One of Studio's dialogs (its save prompt) is up in mobile mode. */
+    public static boolean dialogShown() {
+        return enabled && dialogUp;
+    }
+
     public static void prepareClosePrompt() {
         if (enabled && themeActivity != null && !dialogUp)
             CloseBackdrop.capture(themeActivity.getLorieView(), handler);
@@ -916,6 +921,11 @@ public final class MobileOverlay {
         });
     }
 
+    /** A toast on the display Studio is on. */
+    public static void say(Context ctx, String text) {
+        android.widget.Toast.makeText(themeActivity != null ? themeActivity : ctx, text, android.widget.Toast.LENGTH_LONG).show();
+    }
+
     /** Release cached bitmaps and transient UI state when Android reports memory pressure. */
     private static void onTrimMemory(int level) {
         handler.post(player.studiodroid.settings.AiAssistantViews::memoryLow);
@@ -932,6 +942,10 @@ public final class MobileOverlay {
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             handler.post(studioIcons::clear);
         }
+        MainActivity activity = themeActivity;
+        if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && !enabled && activity != null
+                && RuntimeService.studioRunning())
+            player.studiodroid.runtime.Runtime.desktopRanShort(activity);
     }
 
     /** Release Activity-scoped views, observers and animators when MainActivity is destroyed. */
@@ -1347,6 +1361,7 @@ public final class MobileOverlay {
     /** Executes an app-side File/overlay request directly (from a plugin signal or native File menu). */
     private static void dispatchRequest(MainActivity activity, String action) {
         if ("desktop".equals(action)) {
+            if (restartInDesktop(activity)) return;
             setMobileMode(activity, false);
             uiReady = false;
             playReady = false;
@@ -2911,6 +2926,31 @@ public final class MobileOverlay {
         return out;
     }
 
+    /**
+     * Desktop mode for a Studio that was started in mobile mode: it is restarted with its place, since it has neither
+     * the ribbon nor docked panels. False when there is no such Studio and the caller switches by itself.
+     */
+    public static boolean restartInDesktop(Context ctx) {
+        if (signingIn || !RuntimeService.desktopNeedsRestart())
+            return false;
+        keepAwake(ctx, 5 * 60_000);
+        android.widget.Toast.makeText(ctx, "Restarting Studio in desktop mode\u2026", android.widget.Toast.LENGTH_LONG).show();
+        ctx.startForegroundService(new Intent(ctx, RuntimeService.class).setAction(RuntimeService.ACTION_DESKTOP)
+                .putExtra("target", hasActivePlace() ? RuntimeService.lastTarget() : null));
+        return true;
+    }
+
+    /** The display laid out again for a mode changed elsewhere (RuntimeService). */
+    public static void reattach() {
+        handler.post(() -> {
+            MainActivity activity = themeActivity;
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;   // (its onCreate does)
+            FrameLayout content = activity.findViewById(android.R.id.content);
+            if (content != null && content.getChildCount() > 0)
+                attach(activity, (FrameLayout) content.getChildAt(0));
+        });
+    }
+
     /** Desktop mode chosen before the display exists (the place picker starts Studio directly). */
     public static void useDesktopMode(Context ctx) {
         setMobileMode(ctx, false);
@@ -4028,7 +4068,7 @@ public final class MobileOverlay {
             openingReadySince = 0;
         }
         atHome = home;
-        if (stopped && !PlacesActivity.active) {
+        if (stopped && !PlacesActivity.active && !RuntimeService.desktopPending()) {
             signingIn = false;
             stopSignInWatch();
             //noinspection ResultOfMethodCallIgnored
@@ -4077,7 +4117,7 @@ public final class MobileOverlay {
             handler.postDelayed(() -> {
                 if (atHome && homeSince != 0 && System.currentTimeMillis() - homeSince >= 5000 && activity.hasWindowFocus()
                         && (opening == null || System.currentTimeMillis() - openingSince >= OPENING_TIMEOUT)
-                        && !PlacesActivity.active) {
+                        && !PlacesActivity.active && !RuntimeService.desktopPending()) {   // (closing to come back)
                     opening = null;
                     openingSince = 0;
                     activity.startActivity(new Intent(activity, PlacesActivity.class));
@@ -10424,6 +10464,7 @@ public final class MobileOverlay {
             case "app:desktop":
             case "app:pluginui":
                 if (cmd.equals("app:pluginui")) sendCommand(activity, "pluginui");
+                else if (restartInDesktop(activity)) return;
                 setMobileMode(activity, false);
                 uiReady = false;
                 playReady = false;
@@ -12011,8 +12052,15 @@ public final class MobileOverlay {
 
 
 
-    /** A custom X screen size (mobile mode), or scaled desktop mode (null) targeting ~720 px height so
-     *  desktop Studio's UI scales up cleanly for mouse and keyboard use on high-DPI phone screens. */
+    /** How much desktop mode is enlarged, in percent. The phone's own screen: to ~720 px of height. Another display
+     *  (a scrcpy window on a PC, a monitor) is seen from further away with larger pixels: by its density, Studio's own
+     *  size up to 200 dpi, whatever the window's size. */
+    static int desktopScale(int shortSide, int density, boolean phoneScreen) {
+        int scale = phoneScreen ? Math.max(130, Math.round(shortSide * 100f / 720f)) : Math.max(100, density / 2);
+        return Math.round(Math.min(220, scale) / 10f) * 10;
+    }
+
+    /** A custom X screen size (mobile mode), or scaled desktop mode (null), enlarged for the display it is on. */
     private static void setResolution(Context ctx, String size) {
         SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(ctx);
         if (size != null) {
@@ -12027,8 +12075,9 @@ public final class MobileOverlay {
             return;
         }
         android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-        int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
-        int scale = Math.round(Math.max(130, Math.min(220, Math.round(shortSide * 100f / 720f))) / 10f) * 10;
+        android.view.Display display = ((android.view.WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay();
+        int scale = desktopScale(Math.min(dm.widthPixels, dm.heightPixels), dm.densityDpi,
+                display.getDisplayId() == android.view.Display.DEFAULT_DISPLAY);
         if ("scaled".equals(prefs.getString("displayResolutionMode", "native"))
                 && prefs.getInt("displayScale", 100) == scale)
             return;
@@ -12064,6 +12113,7 @@ public final class MobileOverlay {
             return;
         } else if (enabled) {
             pill.addView(button(activity, "Desktop", v -> {
+                if (restartInDesktop(activity)) return;
                 setMobileMode(activity, false);
                 attach(activity, root);
             }));

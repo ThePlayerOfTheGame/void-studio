@@ -106,6 +106,9 @@ if [ "${SD_LOW_MEMORY:-0}" = 1 ]; then
     DXVK_CONFIG="$DXVK_CONFIG;dxvk.numCompilerThreads=$threads"
     dxgi_max_dev=1024
     dxgi_max_shr=512
+    # 64 MB blocks were left part empty. POCO F1 in desktop mode: Studio's GPU memory 754 -> 648 MB editing a
+    # Baseplate, 823 -> 707 in Play (2026-12-31).
+    dxvk_max_chunk=16
     export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--in-process-gpu --disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,NetworkServiceInProcess2 --disable-features=AudioServiceOutOfProcess,StorageServiceOutOfProcess --js-flags=--max-old-space-size=128"
 elif [ "${SD_LOW_MEMORY:-0}" = 2 ]; then
     # Under 6 GB (less than the POCO F1). A 3 GB Galaxy A20 filled its RAM and all 2 GB of swap at

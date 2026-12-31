@@ -70,6 +70,16 @@ class SetFlagsTests(unittest.TestCase):
         self.choices.unlink()
         self.assertNotIn("FIntDebugForceMSAASamples", self.run_set_flags())
 
+    def test_the_desktop_toolbox_makes_no_browser_on_phones_short_of_memory(self):
+        # Studio's default layout opens the Toolbox; its web view (~1.5 GB) got Studio killed on a 6 GB phone.
+        for low in ("1", "2"):
+            flags = self.run_set_flags(low=low)
+            self.assertIs(flags["FFlagDebugWebViewMockUnsupported"], True)
+            self.assertIs(flags["FFlagWebBrowserMultiPreload"], False)
+        flags = self.run_set_flags(low="0")       # and nothing is left behind where there is room for it
+        self.assertNotIn("FFlagDebugWebViewMockUnsupported", flags)
+        self.assertNotIn("FFlagWebBrowserMultiPreload", flags)
+
     def test_a_damaged_choices_file_is_ignored(self):
         self.choices.write_text("not json")
         self.assertEqual(self.run_set_flags()["FIntStudioLoginPageRolloutPercent4"], 100)
@@ -308,7 +318,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("editResolutionScale", settings)
         self.assertIn("MIN_RESOLUTION_SCALE = 10", runtime)
         self.assertIn("MAX_RESOLUTION_SCALE = 100", runtime)
-        self.assertIn('"SD_RES_SCALE=" + resolutionScale(ctx)', runtime)
+        self.assertIn('"SD_RES_SCALE=" + startResolutionScale(ctx)', runtime)
         self.assertIn("scale *= renderScale(area)", touch)
         self.assertNotIn("SetResolutionAsync", touch)
         self.assertIn("if 10 <= _res_scale < 100:", STUDIO_SH.read_text())

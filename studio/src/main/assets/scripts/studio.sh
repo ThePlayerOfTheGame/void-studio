@@ -331,6 +331,13 @@ else:
     for name in WEB_WARMUP + ('FFlagToolboxRemoveWebViewIxp', 'FFlagCreatorStoreWVEnableABTest2',
                               'FFlagDebugWebViewMockUnsupported'):
         flags.pop(name, None)
+    # Desktop mode's default layout has the Toolbox open, and its web view (above) ended Studio on the 6 GB POCO F1
+    # as each place appeared: Studio 2.9 GB + WebView2 1.6 GB filled the swap (2026-12-31). So phones short of memory
+    # get the built-in asset list here too; the rest keep Roblox's own Toolbox.
+    if os.environ.get('SD_LOW_MEMORY', '0') != '0':
+        for name in WEB_WARMUP + ('FFlagToolboxRemoveWebViewIxp', 'FFlagCreatorStoreWVEnableABTest2'):
+            flags[name] = False
+        flags['FFlagDebugWebViewMockUnsupported'] = True
 # Studio's render throttle (RBX::Studio::RenderThrottler) starts when it loses the focus, but only after
 # StudioRenderThrottleFocusLossDelaySeconds (120 in 0.746). The app takes the focus away itself after 20 s
 # without a touch (studiomenu.dll "idle 1", StudioIdle.java): throttle at once then. On the emulator an idle
@@ -656,29 +663,39 @@ trim_mobile_plugins() {
     printf '%s' "$profile" > "$marker"
 }
 
-# Desktop mode on phones under 6 GB (SD_LOW_MEMORY=2): only the built-in plugins the desktop needs
+# Desktop mode with Memory saver (SD_LOW_MEMORY=2) or "Trim optional built-in plugins" on: only the plugins it needs
 # (mobile mode trims further, see above). Every built-in plugin carries its own copy of Roblox's React
 # and UI packages; with all ~110 loaded, Studio ran a 6 GB phone out of memory (native-edit branch,
-# 2026-11-01). The rest wait in their own stash in the version folder and come back on other phones.
+# 2026-11-01). The rest wait in their own stash in the version folder and come back when both are off.
+# Play loads them again for its client and server: on the POCO F1 it took 3.4 GB so, 3.9 with all (2026-12-31).
+# Off by default, as Find All, the Debugger, Material Manager and the tag editor are among them; the app turns it on for
+# a desktop start when memory is short (Runtime.checkDesktopMemory).
 LEAN_KEEP='Ribbon StartPage ExplorerPlugin PropertiesPlugin Footer SystemMenu LoginPage Dialog
 CancellableDialog ModerationDialog Notifications ConnectionIndicator DeviceSimulatorToolbar
 HotModuleReplacement TransformDragger SelectDragger MoveDragger ScaleDragger RotateDragger
 StudioCameraUI ViewSelector DeviceEmulator Toolbox TerrainEditor Assistant PluginManagement AssetManager
 PlaceAnnotations AnimationClipEditor LayeredClothingEditor PlaceVersionHistory PublishPlaceAs ConvertToPackage ManageCollaborators
 GameSettings AvatarSettings CreatorConfig AssetExport'
+lean_restore() {
+    local dir="$1" stash="$1/.studio-droid-lean-plugins"
+    local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"
+    [ -d "$stash" ] || return 0
+    find "$stash" -type f -name '*.rbxm' | while IFS= read -r f; do
+        local rel="${f#"$stash"/}" dest parent
+        case "$rel" in OTA/*) dest="$ota/${rel#OTA/}" ;; *) dest="$dir/$rel" ;; esac
+        parent="${dest%/*}"
+        [ -d "$parent" ] || mkdir -p "$parent"
+        mv "$f" "$dest" 2>/dev/null || true
+    done
+    find "$stash" -depth -type d -empty -delete 2>/dev/null || true
+    # Mobile mode's own trim has to look at them again.
+    rm -f "$dir/.studio-droid-mobile-profile"
+}
 lean_plugins() {
     local dir="$1" stash="$1/.studio-droid-lean-plugins"
     local ota="$WINEPREFIX/drive_c/users/$USER/AppData/Local/Roblox/OTAPlugins/Deployed"
-    if [ "${SD_LOW_MEMORY:-0}" != 2 ]; then
-        [ -d "$stash" ] || return 0
-        find "$stash" -type f -name '*.rbxm' | while IFS= read -r f; do
-            local rel="${f#"$stash"/}" dest parent
-            case "$rel" in OTA/*) dest="$ota/${rel#OTA/}" ;; *) dest="$dir/$rel" ;; esac
-            parent="${dest%/*}"
-            [ -d "$parent" ] || mkdir -p "$parent"
-            mv "$f" "$dest" 2>/dev/null || true
-        done
-        find "$stash" -depth -type d -empty -delete 2>/dev/null || true
+    if [ "${SD_LOW_MEMORY:-0}" != 2 ] && [ "${SD_OPT_TRIM_PLUGINS:-0}" != 1 ]; then
+        lean_restore "$dir"
         return 0
     fi
     # No done-marker: a mobile -> desktop switch restores what mobile mode set aside, and those must
@@ -725,7 +742,7 @@ lean_plugins() {
             mv -t "$stash/OTA/$root" "${ota_out[@]}" 2>/dev/null && moved=$((moved + ${#ota_out[@]}))
         fi
     done
-    [ "$moved" = 0 ] || say "low memory: $moved built-in plugins set aside"
+    [ "$moved" = 0 ] || say "less memory: $moved built-in plugins set aside"
 }
 
 # The touch layout plugin (scripts/StudioDroidTouch.luau): written into the prefix's Plugins folder on
@@ -1146,10 +1163,10 @@ run)
     exec 9>/tmp/studio-droid-studio.lock
     flock -w 15 9 || true
     case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in
-        mobile\ *) trim_mobile_plugins "$dir" ;;
-        *) restore_mobile_plugins "$dir" ;;
+        # (What desktop mode set aside goes back first: mobile mode has its own list, and blocks their OTA copies.)
+        mobile\ *) lean_restore "$dir"; trim_mobile_plugins "$dir" ;;
+        *) restore_mobile_plugins "$dir"; lean_plugins "$dir" ;;
     esac
-    lean_plugins "$dir"
     exec 9>&-
     mark "plugins"
     remember_recent "$2"
@@ -1220,6 +1237,15 @@ run)
     # libraries live there): Studio's heap gets corrupted and it dies in Qt5Core within 15 s.
     # Interpreting that range lets Studio start; only for Studio, everything else stays fast.
     [ "$SD_ENGINE" = box64 ] && export BOX64_NODYNAREC=${BOX64_NODYNAREC-0x0-0x140000000}
+    # Each mode's own panel layout: mobile mode floats Studio's panels off screen, and desktop mode must not open so.
+    # (Before set_dpi, which may start the Wine server that then owns user.reg.)
+    case "$(cat /tmp/studio-droid-mode 2>/dev/null || true)" in
+        mobile\ *)
+            [ "$(cat "$WINEPREFIX/.studio-droid-layout" 2>/dev/null)" = mobile ] \
+                || python3 /opt/studio-droid/scripts/studiolayout.py mobile || true ;;
+        *) python3 /opt/studio-droid/scripts/studiolayout.py desktop || true ;;
+    esac
+    mark "layout"
     set_dpi
     mark "dpi"
     SD_OFFLINE_PROXY_PORT="$OFFLINE_PROXY_PORT" set_flags "$dir"

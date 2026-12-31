@@ -24,8 +24,11 @@
         android:hardwareAccelerated="true">
 
         <!-- The launcher entry is ours: setup, then Studio in desktop or mobile mode. -->
+        <!-- allowEmbedded, on every screen of the app: Android 11 and 12 open a new task on an untrusted virtual display
+             (scrcpy's new-display) only for activities that allow it, and move the others to the phone's screen. -->
         <activity
             android:name=".home.HomeActivity"
+            android:allowEmbedded="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true"
             android:theme="@android:style/Theme.Material.NoActionBar">
@@ -37,6 +40,7 @@
 
         <!-- The display keeps the app's own icon in Recents, not Termux:X11's. -->
         <activity android:name="com.termux.x11.MainActivity" tools:node="merge"
+            android:allowEmbedded="true"
             android:icon="@mipmap/void_studio" android:roundIcon="@mipmap/void_studio_round"
             tools:replace="android:icon,android:roundIcon">
             <intent-filter tools:node="removeAll" />
@@ -45,12 +49,14 @@
         <!-- Credits and licence texts (from third_party/, packed by build.gradle). -->
         <activity
             android:name=".home.CreditsActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- Void Linux terminal shell (PRoot into the rootfs). -->
         <activity
             android:name=".home.TerminalActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
             android:windowSoftInputMode="adjustResize"
@@ -59,11 +65,13 @@
         <!-- Mobile mode's place picker (instead of Studio's start page). -->
         <activity
             android:name=".places.PlacesActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:theme="@style/PlacesTheme" />
 
         <activity
             android:name=".places.FilePickerActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
@@ -71,12 +79,14 @@
         <!-- In Studio's task (MainActivity's affinity): closed, it went back to the home screen's task instead. -->
         <activity
             android:name=".settings.CreatorHubActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:taskAffinity=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar" />
         <activity
             android:name=".settings.ExperienceSettingsActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.Material.NoActionBar" />
@@ -84,6 +94,7 @@
         <!-- File > Studio Settings on the places screen: GlobalSettings_*.xml, edited natively. -->
         <activity
             android:name=".settings.StudioSettingsActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.Material.NoActionBar" />
@@ -92,6 +103,7 @@
         <!-- MainActivity's affinity, as CreatorHubActivity: closed from an open place, it goes back to Studio. -->
         <activity
             android:name=".settings.FastFlagsActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:taskAffinity=".MainActivity"
             android:windowSoftInputMode="adjustResize"
@@ -101,6 +113,7 @@
         <!-- Plugins > Community Add-ons (also in File menu and Places menu). -->
         <activity
             android:name=".settings.AddonsActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:taskAffinity=".MainActivity"
             android:windowSoftInputMode="adjustResize"
@@ -110,6 +123,7 @@
         <!-- AI > Install AI Assistants (Claude Code, Codex, OpenCode, OMP, Pi) & embedded runner. -->
         <activity
             android:name=".settings.AiAssistantsActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:taskAffinity=".MainActivity"
             android:windowSoftInputMode="adjustResize"
@@ -118,6 +132,7 @@
 
         <activity
             android:name=".settings.AiAttachActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:taskAffinity=".MainActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"

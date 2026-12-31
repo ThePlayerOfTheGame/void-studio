@@ -112,6 +112,7 @@ OWN_TEST = [False]   # the test now running was started by the touch plugin (its
 SIGNIN_CARD = ''
 MENUS = StudioMenus()
 MENUS_CHECK = [0.0, None]   # next check time, the running check
+MENUS_FOR = [None]          # the last check was for desktop mode (None: no check yet)
 MENUS_CHECK_OK = [False]    # the last check reached the DLL (reset for a new Studio)
 MENUS_CHECK_EVERY = (5, 120 if LOW_MEM_2 else 30)  # seconds between checks: until the DLL answers, then
 
@@ -121,7 +122,16 @@ def menus_check():
     caption in Builder Sans ("frame": system colours and caption metrics; nothing when they already are).
     Once that has worked for this Studio the check is rare (MENUS_CHECK_OK): every check was two asks on the DLL's
     single socket, every 5 s, in a play test too, where the app's own asks then waited behind them."""
+    desktop = mode().split(' ')[0] != 'mobile'
+    if desktop:
+        # Studio's own title bar and menus on the screen; asked again each time, should its buttons come back.
+        MENUS_CHECK_OK[0] = bool(LAST_SCREEN) and MENUS.ask('titlebar %d %d' % LAST_SCREEN[0]) is not None
+        MENUS_FOR[0] = desktop
+        return
     if MENUS.ask('menubar') is not None:
+        if MENUS_FOR[0]:
+            MENUS.ask('titlebar 0')
+        MENUS_FOR[0] = desktop
         MENUS.ask('frame')
         MENUS_CHECK_OK[0] = True
     else:
@@ -5172,7 +5182,7 @@ def main():
                 OUTDATED[:] = [False, 0.0]
                 PANELS_PLACED[:] = [False, 0.0]   # a new Studio process: hold cover until its starting panels are parked
                 PANEL_TAB[0] = False   # a new Studio: no panel tab of the last one's (its popups were asked every second)
-                MENUS_CHECK_OK[0], MENUS_CHECK[0] = False, 0.0   # its DLL is loaded afresh
+                MENUS_CHECK_OK[0], MENUS_CHECK[0], MENUS_FOR[0] = False, 0.0, None   # its DLL is loaded afresh
                 PLAY, TESTING, SIGNED_OUT, PLUGIN_UI = False, False, False, ''
                 OWN_TEST[0] = False
                 SIGNIN_PAGE, SIGNIN_READY_AT = False, 0.0
@@ -5269,7 +5279,10 @@ def main():
                 check_audience_window()
             SIGNIN_CARD = signin_card(tree, win, size)
             # The app reads Studio's menus straight from studiomenu.dll (127.0.0.1:8793); load it into this Studio.
-            if m[0] == 'mobile' and time.monotonic() >= MENUS_CHECK[0] \
+            # (In desktop mode for Studio's title bar.)
+            if MENUS_FOR[0] not in (None, m[0] != 'mobile'):
+                MENUS_CHECK[0] = 0.0
+            if time.monotonic() >= MENUS_CHECK[0] \
                     and not (MENUS_CHECK[1] is not None and MENUS_CHECK[1].is_alive()):
                 MENUS_CHECK[0] = time.monotonic() + MENUS_CHECK_EVERY[1 if MENUS_CHECK_OK[0] else 0]
                 # Loading takes a Wine process (seconds): never in this loop. One check at a time: in a play test

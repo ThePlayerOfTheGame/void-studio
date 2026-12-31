@@ -219,7 +219,11 @@ class AccountSwitchTests(unittest.TestCase):
         opening = service[service.index('private void open('):service.index('private void closeStudio(')]
         self.assertIn('RuntimeService.ACTION_OPEN', (runtime / 'LinkActivity.java').read_text())
         self.assertNotIn('stopSession(', opening)
-        self.assertIn('return;', opening[opening.index('if (!running.waitFor'):opening.index('studio = null')])
+        # Opening another place and restarting in desktop mode share one close; still open, neither goes on.
+        self.assertIn('return false;', opening[opening.index('if (!running.waitFor'):opening.index('studio = null')])
+        self.assertEqual(opening.count('if (!closedForAnother()) {'), 2)
+        for after in opening.split('if (!closedForAnother()) {')[1:]:
+            self.assertIn('return;', after[:after.index('startStudio(')])
         close = service[service.index('private void closeStudio('):service.index('private void stopSession(')]
         self.assertIn('stopSession(running)', close[close.index('if (immediate)'):close.index('} else')])
         normal = close[close.index('} else'):close.index('studio = null')]

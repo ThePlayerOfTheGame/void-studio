@@ -42,6 +42,7 @@ public class RuntimeService extends Service {
     static final String ACTION_LINK = "link";            // pass a roblox-studio(-auth): link to Studio
     public static final String ACTION_OPEN = "open";            // open a place (link or file) from the place picker
     public static final String ACTION_CLOSE = "close";          // close the current Studio session
+    public static final String ACTION_DESKTOP = "desktop";      // the running mobile Studio again, in desktop mode
     public static final String ACTION_CLOSE_PLACE = "close_place"; // ask Studio to close; never force unsaved work
     static final String ACTION_QUIT = "quit";                   // the notification's Close
     private static final String ACTION_FORCE_QUIT = "force_quit"; // its "Force close", once Studio stayed open
@@ -88,6 +89,14 @@ public class RuntimeService extends Service {
     private static volatile boolean studioStarting;
     /** Last place target handed to Studio (for Reopen after an unexpected exit / OOM kill). */
     private static volatile String lastTarget;
+
+    /** The running Studio was started for mobile mode: without the ribbon and most other built-in plugins (studio.sh
+     *  trim_mobile_plugins), its panels floated off screen. Desktop mode needs a Studio started for it. */
+    private static volatile boolean startedMobile;
+
+    public static boolean desktopNeedsRestart() {
+        return startedMobile && (studioRunning() || studioStarting);
+    }
 
     public static boolean studioStarting() {
         return studioStarting;
@@ -181,20 +190,10 @@ public class RuntimeService extends Service {
         Log.i(TAG, "open requested");
         new Thread(() -> {
             try {
-                Process running;
-                synchronized (RuntimeService.class) {
-                    running = studio;
-                }
-                if (running != null && running.isAlive()) {
-                    if (!running.waitFor(askToClose() ? 35 : 3, java.util.concurrent.TimeUnit.SECONDS)) {
-                        Log.i(TAG, "Studio is still open, cancelling the place switch");
-                        MobileOverlay.cancelPlaceSwitch();
-                        return;
-                    }
-                    synchronized (RuntimeService.class) {
-                        if (studio == running)
-                            studio = null;
-                    }
+                if (!closedForAnother()) {
+                    Log.i(TAG, "Studio is still open, cancelling the place switch");
+                    MobileOverlay.cancelPlaceSwitch();
+                    return;
                 }
                 if (!closePressed)
                     startStudio(target);
@@ -205,6 +204,86 @@ public class RuntimeService extends Service {
                 placeOpenPending = false;
             }
         }, "open place").start();
+    }
+
+    /** The running Studio asked to close so another can start; false when it stayed open (Cancel, a slow save). */
+    private boolean closedForAnother() throws IOException, InterruptedException {
+        Process running;
+        synchronized (RuntimeService.class) {
+            running = studio;
+        }
+        if (running == null || !running.isAlive())
+            return true;
+        if (!running.waitFor(askToClose() ? 35 : 3, java.util.concurrent.TimeUnit.SECONDS) && !closedByPrompt(running))
+            return false;
+        synchronized (RuntimeService.class) {
+            if (studio == running)
+                studio = null;
+        }
+        return true;
+    }
+
+    /** Studio's save prompt still up after the wait: its answer counts, however long the user takes over it. Studio
+     *  can then take half a minute to exit (a save, or a hung shutdown fill.py ends); the place back in view for a
+     *  while instead means Cancel. */
+    private static boolean closedByPrompt(Process running) throws InterruptedException {
+        if (!MobileOverlay.dialogShown())
+            return false;
+        long now = android.os.SystemClock.uptimeMillis(), answered = now, backSince = 0;
+        while (now - answered < 60_000 && (backSince == 0 || now - backSince < 15_000)) {
+            if (running.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS))
+                return true;
+            now = android.os.SystemClock.uptimeMillis();
+            if (MobileOverlay.dialogShown()) {
+                answered = now;
+                backSince = 0;
+            } else if (!MobileOverlay.uiReady)
+                backSince = 0;
+            else if (backSince == 0)
+                backSince = now;
+        }
+        return false;
+    }
+
+    /** restartInDesktop is waiting for Studio to close. */
+    private static volatile boolean desktopPending;
+
+    public static boolean desktopPending() {
+        return desktopPending;
+    }
+
+    /**
+     * Desktop mode for a Studio started in mobile mode: closed as its close button would (Studio asks about unsaved
+     * changes), then started again in desktop mode with the place it had open. The app stays in mobile mode until
+     * Studio has exited, so its save prompt shows as usual, and Cancel leaves everything as it was.
+     */
+    private void restartInDesktop(String target) {
+        if (desktopPending) {   // asked again after Cancel, while the first request still waits: the prompt again
+            closePlace();
+            return;
+        }
+        if (placeOpenPending || !ready(this))
+            return;
+        placeOpenPending = desktopPending = true;
+        starter.execute(() -> {   // (after a launch still under way)
+            try {
+                if (!closedForAnother()) {
+                    Log.i(TAG, "Studio is still open, staying in mobile mode");
+                    MobileOverlay.cancelPlaceSwitch();
+                    return;
+                }
+                if (closePressed)
+                    return;
+                MobileOverlay.useDesktopMode(this);
+                startStudio(target);
+                MobileOverlay.reattach();
+            } catch (IOException | InterruptedException e) {
+                Log.e(TAG, "cannot restart Studio in desktop mode", e);
+                MobileOverlay.cancelPlaceSwitch();
+            } finally {
+                placeOpenPending = desktopPending = false;
+            }
+        });
     }
 
     /** Close the current Studio session, e.g. the temporary start page used for sign-in. */
@@ -404,7 +483,8 @@ public class RuntimeService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
-        if (ACTION_STUDIO.equals(action) || ACTION_OPEN.equals(action) || ACTION_LINK.equals(action))
+        if (ACTION_STUDIO.equals(action) || ACTION_OPEN.equals(action) || ACTION_LINK.equals(action)
+                || ACTION_DESKTOP.equals(action))
             cancelQuit();
         if (ACTION_SETUP.equals(action))
             startSetup(true);
@@ -423,8 +503,14 @@ public class RuntimeService extends Service {
         }
         else if (ACTION_LINK.equals(action))
             passLink(intent.getStringExtra("uri"));
+        else if (ACTION_DESKTOP.equals(action)) {
+            closeRequestedAt = android.os.SystemClock.uptimeMillis();
+            MobileOverlay.prepareClosePrompt();
+            restartInDesktop(intent.getStringExtra("target"));
+        }
         else if (ACTION_CLOSE.equals(action)) {
             closeRequestedAt = android.os.SystemClock.uptimeMillis();
+            MobileOverlay.holdStudioAwake(60_000);   // (pressed at Home, Studio is off the screen: as in quit)
             closeStudio(intent.getBooleanExtra("immediate", false));
         } else if (ACTION_CLOSE_PLACE.equals(action)) {
             closeRequestedAt = android.os.SystemClock.uptimeMillis();
@@ -692,6 +778,16 @@ public class RuntimeService extends Service {
             throw new IOException(script + " " + String.join(" ", args) + " failed (" + rc + ")");
     }
 
+    /** Once: tools such as Find All are missing then, and where that is set. */
+    private void sayTrimmed() {
+        android.content.SharedPreferences p = getSharedPreferences("runtime", MODE_PRIVATE);
+        if (p.getBoolean("saidDesktopTrim", false)) return;
+        p.edit().putBoolean("saidDesktopTrim", true).apply();
+        // (Once Studio's screen is there: the service's own toasts go to the phone's screen, not to the app's window.)
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> MobileOverlay.say(this,
+                "Low memory: Find All, Debugger and more are off. See Settings > Memory optimizations."), 4000);
+    }
+
     private synchronized void startStudio(String arg) {
         if (studioRunning() || !ready(this))
             return;
@@ -703,10 +799,15 @@ public class RuntimeService extends Service {
         try {
             installAssets(this, Runtime.rootfs(this));
             AppExits.write(this);   // for a report exported from the Terminal
+            if (Runtime.checkDesktopMemory(this, MobileOverlay.enabled)) {
+                Log.i(TAG, "memory is short for desktop mode: starting without the optional plugins");
+                sayTrimmed();
+            }
             studio = (arg == null ? Runtime.script(this, false, "studio.sh", "run")
                     : Runtime.script(this, false, "studio.sh", "run", arg))
                     .redirectOutput(Runtime.logFile(this, "studio")).start();
             studioStarts++;
+            startedMobile = MobileOverlay.enabled;
             StudioAudio.start(this);
         } catch (IOException e) {
             Log.e(TAG, "cannot start Studio", e);

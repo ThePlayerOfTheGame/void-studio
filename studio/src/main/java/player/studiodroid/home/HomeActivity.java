@@ -524,11 +524,18 @@ public class HomeActivity extends Activity {
     }
 
     private void openDesktop() {
+        boolean pickFirst = Runtime.lowMemoryDevice(this) || Runtime.offlineMode(this);
+        // (With no place open where one is picked first, opening the picked one restarts Studio anyway.)
+        if ((MobileOverlay.hasActivePlace() || !pickFirst) && MobileOverlay.restartInDesktop(this)) {
+            openDisplay();
+            return;
+        }
+        boolean restart = RuntimeService.desktopNeedsRestart();
         MobileOverlay.useDesktopMode(this);
         MobileOverlay.keepAwake(this, 5 * 60_000);
         // On a constrained phone Studio's own start page (WebView2) spends most of the headroom before
         // a place is even chosen. Use the app's picker and start Studio with the selected place.
-        if ((Runtime.lowMemoryDevice(this) || Runtime.offlineMode(this)) && !RuntimeService.studioRunning()) {
+        if (pickFirst && (restart || !RuntimeService.studioRunning())) {
             toPlaces(new Intent(this, PlacesActivity.class).putExtra(PlacesActivity.EXTRA_DESKTOP, true), null);
             return;
         }

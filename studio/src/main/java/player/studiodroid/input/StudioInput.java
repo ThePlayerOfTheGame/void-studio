@@ -426,6 +426,60 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
                 (float) a.getDouble(2), (float) a.getDouble(3));
     }
 
+    /** A mouse's right button held over the 3D view (editing): where it was pressed and last seen, view units. */
+    private boolean rightDown, rightMoved;
+    private float rightStartX, rightStartY, rightX, rightY;
+
+    /** The camera turns as under a finger; pressed and let go on the spot, the right-click menu opens. */
+    @Override public boolean onRightDrag(MainActivity activity, MotionEvent event) {
+        int action = event.getActionMasked();
+        boolean down = (event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0
+                && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
+        if (!down && !rightDown) return false;
+        boolean usable = enabled && !play && !script && !carry && crop != null
+                && !player.studiodroid.overlay.DialogTaps.active();
+        if (!usable) {
+            boolean had = rightDown;
+            rightDown = false;
+            return had;
+        }
+        float ex = event.getX(), ey = event.getY();
+        float[] p = point(activity.getLorieView(), ex, ey);
+        if (!rightDown) {
+            // (Whatever the action: the hover's end already says the button is down, just before the press.)
+            float sx = crop[0] + p[0] * crop[2] / width, sy = crop[1] + p[1] * crop[3] / height;
+            if (p[0] < 0 || p[0] > width || p[1] < 0 || p[1] > height || onPlugin(new float[] {sx, sy})
+                    || inPane(player.studiodroid.overlay.MobileOverlay.outputInputAt(ex, ey), ex, ey)
+                    || inPane(player.studiodroid.overlay.MobileOverlay.paneInput(), ex, ey)
+                    || inPane(player.studiodroid.overlay.MobileOverlay.leftPaneInput(), ex, ey)) return false;
+            owner = new WeakReference<>(activity);
+            PluginMenus.clearRightClick();
+            lastRawX = Math.round(event.getRawX());
+            lastRawY = Math.round(event.getRawY());
+            rightDown = true;
+            rightMoved = false;
+            rightStartX = rightX = p[0];
+            rightStartY = rightY = p[1];
+            return true;
+        }
+        float unit = Math.max(0.01f, controls.unit());
+        if (!rightMoved && Math.hypot(p[0] - rightStartX, p[1] - rightStartY) > 4 * unit) rightMoved = true;
+        if (rightMoved) {
+            look((p[0] - rightX) / unit, (p[1] - rightY) / unit);
+            rightX = p[0];
+            rightY = p[1];
+        }
+        if (!down) {
+            rightDown = false;
+            if (!rightMoved && action != MotionEvent.ACTION_CANCEL) holdRelease(rightStartX, rightStartY);
+        }
+        return true;
+    }
+
+    private static boolean inPane(int[] pane, float x, float y) {
+        return pane != null && x >= pane[4] && x < pane[6] && y >= pane[5] && y < pane[7];
+    }
+
     private float[] point(LorieView view, float x, float y) {
         Rect viewport = view.getInputViewport();
         RectF source = view.getInputSourceRect();
@@ -1479,6 +1533,7 @@ public final class StudioInput implements MainActivity.TouchControlsHook, Studio
 
     @Override public void cancel() {
         lookX = lookY = zoom = 0;
+        rightDown = false;
         finishGesture();
     }
 

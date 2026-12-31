@@ -291,7 +291,9 @@ public class LorieView extends SurfaceView implements InputStub {
 
         @Override
         public boolean sendKeyEvent(KeyEvent event) {
-            boolean taken = LorieView.this.dispatchKeyEvent(event);
+            // (Marked as the on-screen keyboard's, which some leave out: its letters are text, InputEventSender.isHeldKey.)
+            boolean taken = LorieView.this.dispatchKeyEvent(
+                    KeyEvent.changeFlags(event, event.getFlags() | KeyEvent.FLAG_SOFT_KEYBOARD));
             Runnable hook = enterHook;
             if (hook != null && event.getAction() == KeyEvent.ACTION_UP && event.getKeyCode() == KeyEvent.KEYCODE_ENTER)
                 hook.run();
@@ -668,6 +670,11 @@ public class LorieView extends SurfaceView implements InputStub {
             if (action == KeyEvent.ACTION_UP)
                 keyReleaseHandler.sendEmptyMessageDelayed(event.getKeyCode(), 50);
         }
+
+        // Typed on a PC (scrcpy: no device): the on-screen keyboard has no part in it, so it isn't asked first. (The first
+        // key after a return to this window got lost on the POCO F1, 2026-12-31; its keyboard app is the likely cause.)
+        if (event.getDeviceId() < 0 && event.isPrintingKey() && (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) == 0)
+            return MainActivity.keyHook != null && MainActivity.keyHook.test(event) || activity.handleKey(event);
 
         if (hardwareKbdScancodesWorkaround)
             return false;

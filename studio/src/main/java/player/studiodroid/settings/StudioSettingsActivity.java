@@ -897,7 +897,7 @@ public class StudioSettingsActivity extends Activity {
             dropdown.setVisibility(memoryOptsExpanded ? View.VISIBLE : View.GONE);
 
             final boolean[] syncing = {false};
-            Switch[] childSwitches = new Switch[5];
+            Switch[] childSwitches = new Switch[6];
             Runnable updateSummary = () -> {
                 int count = (Runtime.memorySaver(this) ? 1 : 0)
                         + (Runtime.optDxvkSlabs(this) ? 1 : 0)
@@ -914,15 +914,18 @@ public class StudioSettingsActivity extends Activity {
                 if (childSwitches[2] != null) childSwitches[2].setChecked(Runtime.optTrimPlugins(this));
                 if (childSwitches[3] != null) childSwitches[3].setChecked(!Runtime.cloudPlugins(this));
                 if (childSwitches[4] != null) childSwitches[4].setChecked(Runtime.optSmallShaderCache(this));
+                if (childSwitches[5] != null) childSwitches[5].setChecked(Runtime.autoTrimDesktop(this));
                 syncing[0] = false;
             };
 
             String[][] items = {
                     {"Memory saver (low-VRAM mode)", "Tighter texture/VRAM budget, edit quality 3, and single malloc arena."},
                     {"Tight DXVK memory slabs (16 MB)", "Prevents 128 MB Vulkan slab over-allocation (192 MB cap)."},
-                    {"Trim optional built-in plugins", "Skips 10 heavy optional plugins (Assistant, Clothing, Comments, etc.)."},
+                    {"Trim optional built-in plugins", "Mobile mode skips Assistant, Clothing, Comments and more; desktop mode skips Find All, Debugger, Material Manager and more."},
                     {"Disable cloud plugins", "Stops auto-loading Roblox cloud plugins (~88\u2013139 MB saved)."},
                     {"Smaller shader cache (64 MB)", "Caps Mesa shader cache at 64 MB instead of 128 MB."},
+                    // (Not one of the five: it only acts when it has to.)
+                    {"Trim automatically in desktop mode", "Skips the optional built-in plugins when memory is low as desktop mode starts."},
             };
             for (int i = 0; i < items.length; i++) {
                 final int idx = i;
@@ -941,6 +944,7 @@ public class StudioSettingsActivity extends Activity {
                     else if (idx == 2) Runtime.setOptTrimPlugins(this, on);
                     else if (idx == 3) Runtime.setCloudPlugins(this, !on);
                     else if (idx == 4) Runtime.setOptSmallShaderCache(this, on);
+                    else if (idx == 5) Runtime.setAutoTrimDesktop(this, on);
                     updateSummary.run();
                     if (idx == 3) draw();
                     Toast.makeText(this, "Memory setting updated. Applies the next time Studio starts.", Toast.LENGTH_SHORT).show();

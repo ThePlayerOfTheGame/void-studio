@@ -169,7 +169,7 @@ public final class Runtime {
         ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("optDxvkSlabs", on).apply();
     }
 
-    /** Trim 10 heavy optional built-in React/Roact plugins in mobile mode. Default ON for <= 3 GB, optional for 4 GB+. */
+    /** Trim heavy optional built-in React/Roact plugins (studio.sh: 10 in mobile mode, ~75 in desktop mode). Default ON for <= 3 GB, optional for 4 GB+. */
     public static boolean optTrimPlugins(Context ctx) {
         android.content.SharedPreferences p = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE);
         if (p.contains("optTrimPlugins"))
@@ -179,6 +179,54 @@ public final class Runtime {
 
     public static void setOptTrimPlugins(Context ctx, boolean on) {
         ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("optTrimPlugins", on).apply();
+    }
+
+    /** Desktop mode trims them by itself when memory is short as it starts ("Trim automatically", on by default). */
+    public static boolean autoTrimDesktop(Context ctx) {
+        return ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).getBoolean("autoTrimDesktop", true);
+    }
+
+    public static void setAutoTrimDesktop(Context ctx, boolean on) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("autoTrimDesktop", on).apply();
+    }
+
+    /** Free RAM and swap desktop mode should start with: Play of a Baseplate takes about 4 GB of it with every
+     * built-in plugin (POCO F1, 2026-12-31), and a real place needs room on top. */
+    static final int DESKTOP_NEEDS_MB = 6000;
+    /** The Studio being started is a desktop one that memory is short for. */
+    static volatile boolean desktopShort;
+
+    /** MEMINFO: the lines of /proc/meminfo. RANSHORT: Android asked for memory back in the last desktop session. */
+    static boolean desktopShort(java.util.List<String> meminfo, boolean ranShort) {
+        long kb = 0;
+        boolean known = false;
+        for (String line : meminfo) {
+            if (!line.startsWith("MemAvailable:") && !line.startsWith("SwapFree:")) continue;
+            known |= line.startsWith("MemAvailable:");
+            kb += Long.parseLong(line.replaceAll("\\D", ""));
+        }
+        return ranShort || known && kb < DESKTOP_NEEDS_MB * 1024L;
+    }
+
+    /** Before Studio starts. True: a desktop Studio starts without the optional plugins because memory is short. */
+    static boolean checkDesktopMemory(Context ctx, boolean mobile) {
+        desktopShort = false;
+        if (mobile || !autoTrimDesktop(ctx) || optTrimPlugins(ctx) || memorySaver(ctx)) return false;
+        android.content.SharedPreferences p = ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE);
+        boolean ranShort = p.getBoolean("desktopRanShort", false);
+        if (ranShort) p.edit().remove("desktopRanShort").apply();
+        java.util.List<String> meminfo = new ArrayList<>();
+        try {
+            meminfo = java.nio.file.Files.readAllLines(new File("/proc/meminfo").toPath());
+        } catch (java.io.IOException e) {
+            android.util.Log.w("Runtime", "meminfo: " + e);
+        }
+        return desktopShort = desktopShort(meminfo, ranShort);
+    }
+
+    /** Android wants memory back while desktop mode runs: Studio can't unload plugins, so its next start leaves them out. */
+    public static void desktopRanShort(Context ctx) {
+        ctx.getSharedPreferences("runtime", Context.MODE_PRIVATE).edit().putBoolean("desktopRanShort", true).apply();
     }
 
     /** Cap Mesa shader cache at 64 MB instead of 128 MB. Default ON for <= 3 GB, optional for 4 GB+. */
@@ -341,7 +389,22 @@ public final class Runtime {
     /** Effective linear scale factor (0.10..1.00) applied to mobile viewport pixels. */
     public static float effectiveResolutionScale(Context ctx) {
         int chosen = resolutionScale(ctx);
-        return (chosen > 0 ? chosen : autoResolutionScalePercent(ctx)) / 100f;
+        return screenScale(chosen > 0 ? chosen : autoResolutionScalePercent(ctx),
+                android.util.DisplayMetrics.DENSITY_DEVICE_STABLE,
+                ctx.getResources().getDisplayMetrics().densityDpi) / 100f;
+    }
+
+    /** PERCENT is meant for the phone's own screen. A window on a PC (scrcpy) or a monitor has far larger pixels:
+     *  at 40% a game's buttons, sized in pixels, came out 2.5 times too big there and blurred. As many pixels an inch
+     *  as on the phone. (The phone's own "Display size" setting changes the density too, by less: no change for it.) */
+    static int screenScale(int percent, int phoneDensity, int density) {
+        if (density <= 0 || phoneDensity < density * 1.4f) return percent;
+        return Math.min(100, Math.round(percent * phoneDensity / (float) density));
+    }
+
+    /** What Studio is started with: 0 (Auto, no limit of its own) or the percent for the screen the app is on. */
+    static int startResolutionScale(Context ctx) {
+        return resolutionScale(ctx) == 0 ? 0 : Math.round(effectiveResolutionScale(ctx) * 100);
     }
 
     /** Internal X11 size for mobile mode; the renderer scales this back to the phone's full view. */
@@ -471,9 +534,9 @@ public final class Runtime {
                 "SD_LOW_MEMORY=" + (memorySaver(ctx) ? "2" : lowMemoryDevice(ctx) ? "1" : "0"),
                 "SD_CLOUD_PLUGINS=" + (cloudPlugins(ctx) ? "1" : "0"),
                 "SD_OPT_DXVK_SLABS=" + (optDxvkSlabs(ctx) ? "1" : "0"),
-                "SD_OPT_TRIM_PLUGINS=" + (optTrimPlugins(ctx) ? "1" : "0"),
+                "SD_OPT_TRIM_PLUGINS=" + (optTrimPlugins(ctx) || desktopShort ? "1" : "0"),
                 "SD_OPT_SMALL_SHADER_CACHE=" + (optSmallShaderCache(ctx) ? "1" : "0"),
-                "SD_RES_SCALE=" + resolutionScale(ctx),
+                "SD_RES_SCALE=" + startResolutionScale(ctx),
                 "SD_OFFLINE=" + (offlineMode(ctx) ? "1" : "0"),
                 "SD_TZ=" + java.util.TimeZone.getDefault().getID(),
                 "SD_DPI=" + studioDpi(ctx),

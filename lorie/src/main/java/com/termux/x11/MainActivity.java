@@ -123,10 +123,31 @@ public class MainActivity extends AppCompatActivity {
             fingers.accept(action == android.view.MotionEvent.ACTION_DOWN);
         return super.dispatchTouchEvent(event);
     }
+
+    private long lastPcInput;
+
+    /** A mouse moving or a key pressed is someone using Studio too, not only a finger. At most twice a second. */
+    private void pcInput() {
+        long now = android.os.SystemClock.uptimeMillis();
+        Runnable hook = userActivityHook;
+        if (hook == null || now - lastPcInput < 500)
+            return;
+        lastPcInput = now;
+        hook.run();
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE))
+            pcInput();
+        return super.dispatchGenericMotionEvent(event);
+    }
     public static java.util.function.BooleanSupplier cameraPinchMode;
     public static java.util.function.BiConsumer<MainActivity, Float> cameraZoomHook;
     public interface TouchControlsHook {
         boolean onTouch(MainActivity activity, android.view.MotionEvent event);
+        /** A mouse with its right button down over the 3D view, or just let go: true when it was the camera's. */
+        default boolean onRightDrag(MainActivity activity, android.view.MotionEvent event) { return false; }
         void cancel();
     }
     public static TouchControlsHook touchControlsHook;
@@ -1183,6 +1204,8 @@ public class MainActivity extends AppCompatActivity {
     @SuppressLint("WrongConstant")
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && !event.isSystem())
+            pcInput();
         if (keyHook != null && keyHook.test(event))
             return true;
         if (prefs != null && prefs.pointerCapture.get()) {
@@ -1200,8 +1223,10 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus && mInputHandler != null)
+        if (!hasFocus && mInputHandler != null) {
             mInputHandler.cancelTouchInputs();
+            mInputHandler.releaseKeys();
+        }
         KeyInterceptor.recheck();
 
         // The system bars come back when the window loses focus.

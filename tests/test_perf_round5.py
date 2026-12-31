@@ -102,6 +102,41 @@ lean_plugins "{vdir}"
             self.assertFalse((b1 / 'UnusedB.rbxm').exists())
             self.assertIn('2 built-in plugins set aside', res.stdout)
 
+    def test_desktop_trims_only_when_asked_and_mobile_mode_trims_again_after(self):
+        # Play loads every plugin again for its client and server: desktop mode filled the POCO F1's swap.
+        funcs = _extract_functions()
+        text = STUDIO_SH.read_text()
+        start_at = text.index('        # (What desktop mode set aside goes back first')
+        arms = text[start_at:text.index('    esac', start_at)]
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            roblox = t / 'prefix/drive_c/users/user/AppData/Local/Roblox'
+            vdir = roblox / 'Versions/version-1'
+            b1 = vdir / 'BuiltInPlugins/Optimized_Embedded_Signature'
+            ota = roblox / 'OTAPlugins/Deployed/BuiltInPlugins'
+            b1.mkdir(parents=True)
+            ota.mkdir(parents=True)
+            every = {'Ribbon', 'ExplorerPlugin', 'FindReplaceAll', 'Debugger'}
+            for name in every:
+                (b1 / f'{name}.rbxm').write_text(name)
+            (ota / 'Debugger_123.rbxm').write_text('ota')
+
+            def start(mode, trim, level=1):
+                res = subprocess.run(['bash', '-c', f'set -u\nWINEPREFIX={t}/prefix\nUSER=user\nSD_LOW_MEMORY={level}\n'
+                                      f'SD_OPT_TRIM_PLUGINS={trim}\nsay() {{ echo "$*"; }}\n{funcs}\ndir="{vdir}"\n'
+                                      f'case "{mode}" in\n{arms}\nesac\n'], capture_output=True, text=True)
+                self.assertEqual((res.returncode, res.stderr), (0, ''))
+                return {p.stem for p in b1.iterdir()}, len(list(ota.iterdir()))
+            self.assertEqual(start('desktop', 0), (every, 1))
+            self.assertEqual(start('desktop', 1), ({'Ribbon', 'ExplorerPlugin'}, 0))
+            self.assertEqual(start('mobile 1 1', 1)[0], {'ExplorerPlugin'})
+            self.assertEqual(start('desktop', 1), ({'Ribbon', 'ExplorerPlugin'}, 0))
+            self.assertEqual(start('mobile 1 1', 0)[0], {'ExplorerPlugin'})     # switched off: not all of them back
+            self.assertEqual(start('mobile 1 1', 0)[0], {'ExplorerPlugin'})
+            self.assertEqual(start('desktop', 0, 2), ({'Ribbon', 'ExplorerPlugin'}, 0))  # Memory saver
+            self.assertEqual(start('mobile 1 1', 0)[0], {'ExplorerPlugin'})
+            self.assertEqual(start('desktop', 0), (every, 1))
+
 
 class TouchPluginInstallTests(unittest.TestCase):
     def test_a_new_plugin_drops_the_old_ones_file_menu_rows(self):
