@@ -49,10 +49,15 @@ final class AiChat {
         final Kind kind;
         /** Tools: the call's ID. */
         String id, tool = "";
+        /** Answers: the message of Claude's that this ends with. */
+        private String message = "";
         /** Tools: the call that started the subagent this one belongs to, where the assistant says so. */
         String parent = "";
         /** Tools: starts a subagent, for this. */
         String helper;
+        /** That subagent goes on after the call, and counts as at work until then (uptime). */
+        private boolean background;
+        private long until;
         /** Uptime, 0: not known (an earlier chat). Thoughts, and for what the user said the work on it. */
         long began, ended;
         /** What the user said: they stopped the work on it. */
@@ -217,6 +222,27 @@ final class AiChat {
         for (int i = items.size() - 1; i >= 0 && items.get(i).kind != Kind.USER; i--)
             if (items.get(i).kind == Kind.TOOL && items.get(i).helper != null) found.add(0, items.get(i));
         return found;
+    }
+
+    /** For how many more ms the subagent that the call H started counts as at work; 0: it is done. */
+    static long helps(Item h) {
+        return !finished(h) ? Long.MAX_VALUE : h.background ? Math.max(0, h.until - SystemClock.elapsedRealtime()) : 0;
+    }
+
+    /** A sign of the subagent that the call ID started: it counts as at work for so much longer (ms). */
+    private void helped(String id, long lasts) {
+        for (int i = items.size() - 1; i >= 0 && items.get(i).kind != Kind.USER; i--) {
+            Item h = items.get(i);
+            if (h.kind != Kind.TOOL || !id.equals(h.id)) continue;
+            h.until = SystemClock.elapsedRealtime() + lasts;
+            return;
+        }
+    }
+
+    /** What Claude's side adds to an update, or empty. */
+    private static JSONObject claude(JSONObject update) {
+        JSONObject meta = update.optJSONObject("_meta"), claude = meta != null ? meta.optJSONObject("claudeCode") : null;
+        return claude != null ? claude : new JSONObject();
     }
 
     static boolean running(AiAssistantCatalog.Assistant a) {
@@ -589,7 +615,9 @@ final class AiChat {
         if (assistant.mcpOverChat)
             servers.put(json("name", "roblox-studio", "command", "/usr/bin/python3",
                     "args", new JSONArray().put("/opt/studio-droid/scripts/studio-mcp.py"), "env", new JSONArray()));
-        return json("cwd", "/root/studio-assistant", "mcpServers", servers);
+        // What Claude's subagents say, too. It isn't shown: it tells when one may be done (AiHelper).
+        return json("cwd", "/root/studio-assistant", "mcpServers", servers, "_meta", !"claude".equals(assistant.id) ? null
+                : json("claudeCode", json("options", json("forwardSubagentText", true))));
     }
 
     /** A new conversation (the one on screen goes; the assistant keeps its own copy, see past()). */
@@ -1039,6 +1067,10 @@ final class AiChat {
         if (text.isEmpty()) return;
         Item last = items.isEmpty() ? null : items.get(items.size() - 1);
         Item i = last != null && last.kind == kind ? last : add(kind);
+        String message = "claude".equals(assistant.id) && kind == Kind.AGENT ? u.optString("messageId") : "";
+        // (While its subagents work it says a few things, one after another.)
+        if (!message.equals(i.message) && !i.message.isEmpty() && !message.isEmpty()) i.text.append("\n\n");
+        i.message = message;
         i.text.append(text);
         if (kind == Kind.USER && AiVoiceText.whole(i.text.toString())) {   // (an earlier chat: what went with the words)
             String asked = AiVoiceText.asked(i.text.toString());
@@ -1102,6 +1134,11 @@ final class AiChat {
         String what = u.optString("sessionUpdate");
         heard = SystemClock.elapsedRealtime();
         if (what.startsWith("agent_") || what.startsWith("tool_call")) retryWhy = null;   // (it answers again)
+        String from = what.endsWith("_chunk") ? claude(u).optString("parentToolUseId") : "";
+        if (!from.isEmpty()) {   // (what a subagent says is for the one that asked it)
+            helped(from, "agent_message_chunk".equals(what) ? AiHelper.SAYS : AiHelper.WORKS);
+            return;
+        }
         switch (what) {
             case "session_info_update": retry(u); break;
             case "user_message_chunk":
@@ -1226,10 +1263,17 @@ final class AiChat {
         }
         if (!call.isNull("kind") && !call.optString("kind").isEmpty()) i.tool = call.optString("kind");
         if (!call.isNull("status")) i.status = call.optString("status", i.status);
-        JSONObject meta = call.optJSONObject("_meta"), claude = meta != null ? meta.optJSONObject("claudeCode") : null;
-        if (claude != null && !claude.optString("parentToolUseId").isEmpty()) i.parent = claude.optString("parentToolUseId");
-        JSONObject given = call.optJSONObject("rawInput");
-        if (given != null && given.has("subagent_type")) i.helper = given.optString("description", "Helping");
+        JSONObject claude = claude(call), did = claude.optJSONObject("toolResponse"), given = call.optJSONObject("rawInput");
+        if (!claude.optString("parentToolUseId").isEmpty()) i.parent = claude.optString("parentToolUseId");
+        if (!i.parent.isEmpty()) helped(i.parent, AiHelper.lasts(claude.optString("toolName")));
+        if (AiHelper.starts(claude.optString("toolName"), given != null && given.has("subagent_type"))) {
+            String what = given == null ? "" : given.optString("description");
+            if (!what.isEmpty() || i.helper == null) i.helper = what.isEmpty() ? "Helping" : what;
+        }
+        if (i.helper != null && did != null && did.optBoolean("isAsync")) {
+            i.background = true;
+            i.until = SystemClock.elapsedRealtime() + AiHelper.WORKS;
+        }
         // (OpenCode asks for permission with an empty one, after it has sent the real one)
         String input = input(call.opt("rawInput"));
         if (!input.isEmpty()) i.input = input;

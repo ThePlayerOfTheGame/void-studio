@@ -44,6 +44,8 @@ final class AiAvatars {
     private static final Set<String> CLASSES = new HashSet<>(Arrays.asList("Part", "Model", "Folder", "BasePart", "MeshPart", "Script", "Name"));
     private static String sent = "";
     private static boolean queued;
+    /** Looks again once a subagent counts as done: nothing tells that. */
+    private static Runnable again;
 
     private AiAvatars() {}
 
@@ -84,6 +86,8 @@ final class AiAvatars {
     }
 
     private static void send(Context app) {
+        if (again != null) MAIN.removeCallbacks(again);
+        again = null;
         String now = on(app) ? state(app) : "";
         if (now.equals(sent)) return;
         sent = now;
@@ -102,6 +106,7 @@ final class AiAvatars {
     private static String state(Context app) {
         JSONArray bots = new JSONArray();
         boolean stalled = false;
+        long next = Long.MAX_VALUE;
         try {
             for (AiChat c : AiChat.all()) {
                 if (c.state != AiChat.State.WORKING) continue;
@@ -119,7 +124,9 @@ final class AiAvatars {
                 for (AiChat.Item h : c.helpers()) {
                     AiChat.Item does = c.toolNow(h.id);
                     // (One in the background goes on after the call that started it.)
-                    if (AiChat.finished(h) && does == null) {
+                    long helps = AiChat.helps(h);
+                    if (helps > 0) next = Math.min(next, helps);
+                    if (helps == 0 && does == null) {
                         if ("failed".equals(h.status)) lost.put(c.assistant.id + "/" + h.id);
                     } else if (helpers.size() < HELPERS) {
                         JSONObject one = bot(app, c, c.assistant.id + "/" + h.id, does).put("parent", c.assistant.id)
@@ -136,6 +143,7 @@ final class AiAvatars {
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
+        if (next != Long.MAX_VALUE) MAIN.postDelayed(again = () -> send(app), next + 50);
         return bots.length() > 0 ? bots.toString() : !stalled && AiChat.endedWell ? "done" : "";
     }
 

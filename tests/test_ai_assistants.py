@@ -765,6 +765,51 @@ print(worker({ Name = "Part", Parent = fence }) == first)
         self.assertEqual(out.stdout.split(), ['Sign', 'a', 'Rocket', 'b', 'LaunchPad', 'c', 'Trees', 'c', 'HappyHome', 'd',
                                               'Noobs', 'e', 'Flag', 'f', 'true'], out.stderr)
 
+    @unittest.skipUnless(shutil.which('luau'), 'needs luau')
+    def test_each_goes_to_what_its_own_code_names(self):
+        """Several at work at once: not all to the one whose tool began last."""
+        text = (self.SCRIPTS / 'StudioDroidTouch.luau').read_text()
+        code = text[text.index('local function namer(o)'):text.index('-- Whose change it is otherwise')]
+        code = 'local workspace, bots = { Name = "Workspace" }, {}\n' + code + """
+local function thing(name, parent) return { Name = name, Parent = parent } end
+local hq = thing("HQ", workspace)
+local tower, hall, other = thing("Tower", hq), thing("Hall", hq), thing("House", workspace)
+local now = os.clock()
+bots.a = { id = "a", tool = "1", toolAt = now - 9, names = { [tower] = true } }
+bots.b = { id = "b", tool = "2", toolAt = now - 5, names = { [hall] = true } }
+bots.c = { id = "c", tool = "3", toolAt = now - 1, names = { [hq] = true } }
+local function who(o) local b = namer(o) return b and b.id or "-" end
+print(who(thing("Part", tower)), who(tower), who(thing("Part", hall)), who(thing("Part", hq)), who(thing("Part", other)))
+bots.b.tool, bots.b.toolAt = nil, now - 1   -- just done: what it set off still moves
+print(who(thing("Part", hall)))
+bots.b.toolAt = now - 9   -- long done: whoever names what is around it
+print(who(thing("Part", hall)))
+bots.a.leaving, bots.c.leaving = true, true
+print(who(thing("Part", tower)))
+"""
+        with tempfile.NamedTemporaryFile('w', suffix='.luau') as f:
+            f.write(code)
+            f.flush()
+            out = subprocess.run(['luau', f.name], capture_output=True, text=True)
+        self.assertEqual(out.stdout.split(), ['a', 'a', 'b', 'c', '-', 'b', 'c', '-'], out.stderr)
+
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'JDK required')
+    def test_which_calls_start_a_helper_and_when_it_is_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / 'Probe.java'
+            probe.write_text("""package player.studiodroid.settings;
+public class Probe { public static void main(String[] a) {
+    // Claude leaves out the kind of helper; others name no tool, only that.
+    for (String tool : new String[] {"Agent", "Task", "TaskCreate", "Bash", ""}) System.out.print(AiHelper.starts(tool, false) ? 1 : 0);
+    System.out.print(AiHelper.starts("", true) ? 1 : 0);
+    System.out.print(" " + AiHelper.lasts("SubagentHandback") + " " + (AiHelper.lasts("Bash") > AiHelper.SAYS) + " " + (AiHelper.lasts("") > AiHelper.SAYS));
+} }""")
+            subprocess.run(['javac', '-encoding', 'UTF-8', '-d', tmp, str(CATALOG.with_name('AiHelper.java')), str(probe)],
+                           check=True, timeout=60)
+            out = subprocess.run(['java', '-cp', tmp, 'player.studiodroid.settings.Probe'], check=True,
+                                 capture_output=True, text=True, timeout=60).stdout
+        self.assertEqual(out, '110001 0 true true')
+
     @unittest.skipUnless(shutil.which('lua'), 'needs lua')
     def test_they_leave_the_view_with_their_work(self):
         """The camera turns all the way round, at any height of what they are at."""

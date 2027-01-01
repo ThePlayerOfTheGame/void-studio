@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
 project(lorie)
 
+# The X server keeps its source files' names for its messages. Leave out the folder it was built in.
+get_filename_component(REPOSITORY "${CMAKE_SOURCE_DIR}/../../../.." ABSOLUTE)
+add_compile_options("-ffile-prefix-map=${REPOSITORY}/=")
+
 set(can_use_assembler TRUE)
 enable_language(ASM)
 

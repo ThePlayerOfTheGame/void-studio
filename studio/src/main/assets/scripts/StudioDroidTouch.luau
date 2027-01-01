@@ -4937,7 +4937,22 @@ if not PLAY_DM then (function()
 		return nil
 	end
 
-	-- Whose change it is: the one whose tool began last. Without a tool running it is the user's own. Of subagents that
+	-- Whose code names this, or the closest thing around it. Several at work at once each have their own part that way.
+	-- (What a tool set off can go on for a moment after it.)
+	local function namer(o)
+		local now = os.clock()
+		while o and o ~= workspace and o ~= game do
+			local best = nil
+			for _, b in bots do
+				if b.names and b.names[o] and not b.leaving and (b.tool or now - b.toolAt < 3) and (not best or b.toolAt > best.toolAt) then best = b end
+			end
+			if best then return best end
+			o = o.Parent
+		end
+		return nil
+	end
+
+	-- Whose change it is otherwise: the one whose tool began last. Without a tool running it is the user's own. Of subagents that
 	-- don't say what they do, the one whose job is called that, else the only one that was told of it (each may be told
 	-- what the others make), else the one that began on its model, else whoever has waited longest.
 	local owners = {}
@@ -4978,9 +4993,10 @@ if not PLAY_DM then (function()
 	end
 	local function touched(o)
 		if not (o:IsA("BasePart") or o:IsA("Model") or o:IsA("Attachment") or o:IsA("LuaSourceContainer")) then return end
-		local b = worker(o)
+		local now, last = os.clock(), made[o]
+		if last and now - last[2] < 0.2 and bots[last[1].id] == last[1] then last[1].busy = now; return end   -- (it moves)
+		local b = namer(o) or worker(o)
 		if not b then return end
-		local now = os.clock()
 		if now - (b.busy or -9) > 3 then b.busyFrom = now end
 		b.busy = now
 		made[o] = { b, now }
@@ -5792,9 +5808,11 @@ if not PLAY_DM then (function()
 			local key = e.at and table.concat(e.at, " ") or ""
 			if key ~= b.key then
 				b.key = key
+				if key ~= "" then b.names = {} end
 				for _, path in e.at or {} do
 					local o = find(path)
 					if o then
+						b.names[o] = true
 						visit(b, o)
 						if made[o] and made[o][1] ~= b and os.clock() - made[o][2] < 300 then b.checks = o end
 					end
