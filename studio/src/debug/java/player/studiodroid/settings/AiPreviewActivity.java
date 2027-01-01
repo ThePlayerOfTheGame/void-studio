@@ -22,6 +22,10 @@ public class AiPreviewActivity extends Activity {
             tts[0] = new android.speech.tts.TextToSpeech(this, ok -> tts[0].synthesizeToFile(say, null,
                     new java.io.File(getFilesDir(), "say.wav"), "say"));
         }
+        if (getIntent().getBooleanExtra("files", false)) {
+            files(ui);
+            return;
+        }
         boolean avatars = getIntent().getBooleanExtra("avatars", false);
         GridLayout grid = new GridLayout(this);
         int columns = 3, cell = getResources().getDisplayMetrics().widthPixels / columns;
@@ -62,6 +66,31 @@ public class AiPreviewActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(ui.panel);
         scroll.addView(grid);
+        setContentView(scroll);
+    }
+
+    /** "--ez files true": attachments, waiting and sent. */
+    private void files(AiUi ui) {
+        LinearLayout all = new LinearLayout(this);
+        all.setOrientation(LinearLayout.VERTICAL);
+        all.setBackgroundColor(ui.panel);
+        all.setPadding(ui.px(12), ui.px(40), ui.px(12), ui.px(12));
+        android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(400, 260, android.graphics.Bitmap.Config.ARGB_8888);
+        b.eraseColor(0xff7fb4d8);
+        new android.graphics.Canvas(b).drawCircle(200, 130, 80, new android.graphics.Paint());
+        String[][] kinds = {{"Main_Server.txt", "text/plain"}, {"Main_Client.luau", "text/plain"}, {"A file with a very long name, version 12.rbxmx", "text/xml"},
+                {"a", "application/octet-stream"}, {"Voice message · 0:07", "audio/wav"}, {"view.png", "image/png"}};
+        for (int sent = 0; sent < 2; sent++) for (int i = 0; i < kinds.length; i++) {
+            android.graphics.Bitmap thumb = i == kinds.length - 1 ? b : null;
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+            p.topMargin = ui.px(6);
+            p.gravity = sent == 1 ? Gravity.END : Gravity.START;
+            long size = 300L << (4 * i);
+            all.addView(sent == 1 ? AiFileCard.sent(ui, kinds[i][0], kinds[i][1], size, thumb)
+                    : AiFileCard.waiting(ui, kinds[i][0], kinds[i][1], size, thumb, () -> {}), p);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(all);
         setContentView(scroll);
     }
 }

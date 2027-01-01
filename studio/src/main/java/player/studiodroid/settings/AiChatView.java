@@ -311,39 +311,10 @@ final class AiChatView extends LinearLayout {
         for (AiFiles.Attached a : AiFiles.PENDING) {
             LayoutParams p = new LayoutParams(-2, -2);
             p.setMargins(ui.px(4), ui.px(6), ui.px(4), 0);
-            LinearLayout chip = file(a, ui.wash);
-            TextView x = ui.text("✕", 14, ui.dim, true);
-            x.setGravity(Gravity.CENTER);
-            x.setContentDescription("Remove " + a.name);
-            x.setOnClickListener(v -> AiFiles.drop(a));
-            chip.addView(x, new LayoutParams(ui.px(40), ui.px(44)));
+            View chip = AiFileCard.waiting(ui, a.name, a.mime, a.file.length(), a.thumb, () -> AiFiles.drop(a));
             files.addView(chip, p);
         }
         drawSend();
-    }
-
-    private LinearLayout file(AiFiles.Attached a, int color) {
-        LinearLayout chip = new LinearLayout(activity);
-        chip.setGravity(Gravity.CENTER_VERTICAL);
-        chip.setBackground(ui.round(color, 10));
-        chip.setMinimumHeight(ui.px(44));
-        if (a.thumb != null) {
-            ImageView v = new ImageView(activity);
-            v.setImageBitmap(a.thumb);
-            v.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            v.setBackground(ui.round(color, 8));
-            v.setClipToOutline(true);
-            LayoutParams vp = new LayoutParams(ui.px(36), ui.px(36));
-            vp.leftMargin = ui.px(4);
-            chip.addView(v, vp);
-        }
-        TextView t = ui.text(a.name, 13, ui.text, false);
-        t.setSingleLine(true);
-        t.setMaxWidth(ui.px(180));
-        t.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        t.setPadding(ui.px(10), 0, ui.px(10), 0);
-        chip.addView(t);
-        return chip;
     }
 
     // ---------------------------------------------------------------- drawing
@@ -649,24 +620,10 @@ final class AiChatView extends LinearLayout {
                 for (AiFiles.Attached a : item.files) {
                     LayoutParams fp = new LayoutParams(-2, -2);
                     fp.gravity = Gravity.END;
-                    fp.topMargin = ui.px(4);
-                    View f;
-                    if (a.thumb != null) {
-                        ImageView v = new ImageView(activity);
-                        v.setImageBitmap(a.thumb);
-                        v.setAdjustViewBounds(true);
-                        v.setMaxHeight(ui.px(200));
-                        v.setMaxWidth(ui.px(240));
-                        v.setBackground(ui.round(ui.raise, 12));
-                        v.setClipToOutline(true);
-                        v.setContentDescription(a.name);
-                        f = v;
-                    } else {
-                        f = file(a, ui.wash);
-                    }
-                    all.addView(f, fp);
+                    fp.topMargin = ui.px(6);
+                    all.addView(AiFileCard.sent(ui, a.name, a.mime, a.file.length(), a.thumb), fp);
                 }
-                p.topMargin = ui.px(4);
+                p.topMargin = ui.px(6);
                 if (item.text.length() > 0) all.addView(copyable(t, item));
                 return all;
             }

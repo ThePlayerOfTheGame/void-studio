@@ -72,6 +72,7 @@ final class AiSteps {
                 case "script search":
                 case "script grep": return "searched the scripts";
                 case "script read": return "read a script|read %d scripts";
+                case "import script": return "added a script|added %d scripts";
                 case "multi edit": return "edited a script|made %d script edits";
                 case "execute luau": return "ran code|ran code %d times";
                 case "get console output": return "read the output";

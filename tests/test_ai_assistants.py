@@ -365,11 +365,11 @@ class StudioTools(unittest.TestCase):
 
     def test_the_proxy_only_starts_for_a_tool_call_once_the_list_is_known(self):
         names = [t['name'] for t in self.new().handle({'method': 'tools/list'})['tools']]
-        self.assertEqual(names, ['execute_luau', 'list_roblox_studios', 'get_user_view'])   # (the last is ours)
+        self.assertEqual(names, ['execute_luau', 'list_roblox_studios', 'get_user_view', 'import_script'])   # (the last two are ours)
         self.assertEqual(len(self.starts), 1)
         server = self.new()
         self.assertEqual(server.handle({'method': 'tools/list'})['tools'][0]['inputSchema']['required'], ['code'])
-        self.assertEqual(len(server.handle({'method': 'tools/list'})['tools']), 3)
+        self.assertEqual(len(server.handle({'method': 'tools/list'})['tools']), 4)
         self.assertEqual(len(self.starts), 1)
         server.handle({'method': 'tools/call', 'params': {'name': 'execute_luau', 'arguments': {'code': 'x'}}})
         self.assertEqual(len(self.starts), 2)
@@ -402,6 +402,40 @@ class StudioTools(unittest.TestCase):
         self.assertIn('open a place in Void Studio', result['content'][0]['text'])
         self.running = True
         self.assertNotIn('isError', server.handle(call))
+
+    def test_a_script_file_is_copied_without_going_through_the_assistant(self):
+        work = self.module.WORK = self.cache.parent.parent / 'work dir'
+        (work / 'attachments').mkdir(parents=True)
+        (work / 'attachments/Main Server.txt').write_bytes(b'\xef\xbb\xbfprint("a\\n")\r\n-- \xc3\xa9]]')
+        (work / 'Gui.client.luau').write_text('return')
+        (self.cache.parent.parent / 'secret.txt').write_text('key')
+        (work / 'link.txt').symlink_to(self.cache.parent.parent / 'secret.txt')
+        (work / 'model.rbxm').write_bytes(b'\0\1')
+        (work / 'long.lua').write_text('x' * 200_000)
+        server = self.new()
+
+        def call(**arguments):
+            result = server.handle({'method': 'tools/call', 'params': {'name': 'import_script', 'arguments': arguments}})
+            return result['content'][0]['text'], result.get('isError', False)
+
+        for name in ('Main Server.txt', 'attachments/Main Server.txt', str(work / 'attachments/Main Server.txt'),
+                     'file://' + str(work / 'attachments/Main Server.txt').replace(' ', '%20')):
+            self.assertEqual(call(file=name, parent='ServerScriptService', class_name='Script'), ('ok (2 lines)', False))
+            sent = self.sent[-1][1]
+            self.assertEqual((sent['name'], sent['arguments']['datamodel_type']), ('execute_luau', 'Edit'))
+            self.assertIn('= "ServerScriptService", "Main Server", "Script", "print(\\"a\\\\n\\")\\n-- é]]"\n', sent['arguments']['code'])
+        call(file='Gui.client.luau', parent='StarterGui')
+        self.assertIn('"StarterGui", "Gui", "LocalScript", "return"', self.sent[-1][1]['arguments']['code'])
+        before = len(self.sent)
+        for name, why in (('link.txt', 'Only files in'), ('../secret.txt', 'Only files in'), ('none.lua', 'There is no file'),
+                          ('model.rbxm', 'not a text file'), ('long.lua', 'too long')):
+            text, failed = call(file=name, parent='Workspace', class_name='Script')
+            self.assertTrue(failed)
+            self.assertIn(why, text)
+        self.assertEqual(len(self.sent), before)
+        server.studio._request = lambda method, params=None: {'content': [{'type': 'text', 'text': (
+            '[{"id": "S1"}]' if params['name'] == 'list_roblox_studios' else 'FAILED: there is no Nowhere in Game')}]}
+        self.assertEqual(call(file='Gui.client.luau', parent='Nowhere'), ('there is no Nowhere in Game', True))
 
     def test_unknown_methods_are_refused_and_notifications_ignored(self):
         server = self.new()
