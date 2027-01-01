@@ -42,6 +42,7 @@ final class AiAssistantHubView extends LinearLayout {
     private AiModelPicker picker;
     private AiHistoryView history;
     private AiLocalModels local;
+    private AiAccountsView accounts;
     /** Null: the list. */
     private AiAssistantCatalog.Assistant open;
     private boolean terminal, queued;
@@ -127,7 +128,8 @@ final class AiAssistantHubView extends LinearLayout {
                 if (AiAssistantCatalog.isInstalled(activity, a)) show(a, false);
                 else showList();
             }
-        }) : new AiChatView(activity, a, () -> show(a, true), () -> signIn(a), this::openPicker));
+        }) : new AiChatView(activity, a, () -> show(a, true), () -> signIn(a), this::openPicker,
+                this::accounts));
     }
 
     /** The assistant's own sign-in, on a terminal until it is done; then the chat again. */
@@ -138,6 +140,7 @@ final class AiAssistantHubView extends LinearLayout {
         put(new AiAssistantTerminalView(activity, a, true, () -> {
             AiChat c = AiChat.of(activity, a);
             c.stop();   // (its process still is who it was)
+            AiAccounts.signedIn(activity, a);
             if (open == a && terminal && isAttachedToWindow()) show(a, false);
             else c.start();
         }));
@@ -146,13 +149,15 @@ final class AiAssistantHubView extends LinearLayout {
     private void put(View v) {
         closeHistory();
         closeLocal();
+        closeAccounts();
         body.removeAllViews();
         body.addView(v, new FrameLayout.LayoutParams(-1, -1));
     }
 
     /** True: handled here. */
     boolean goBack() {
-        if (picker != null || history != null || local != null) {
+        if (picker != null || history != null || local != null || accounts != null) {
+            closeAccounts();
             closePicker(null);
             closeHistory();
             closeLocal();
@@ -169,6 +174,7 @@ final class AiAssistantHubView extends LinearLayout {
         if (picker != null || open == null) return;
         closeHistory();
         closeLocal();
+        closeAccounts();
         if (body.getChildAt(0) instanceof AiChatView) AiUi.hideKeyboard(this);
         AiChat here = AiChat.of(activity, open);
         picker = new AiModelPicker(activity, here, studio, new AiModelPicker.Host() {
@@ -216,6 +222,7 @@ final class AiAssistantHubView extends LinearLayout {
         if (local != null || open == null || !AiLocalModels.takes(open)) return;
         closePicker(AiChat.of(activity, open));
         closeHistory();
+        closeAccounts();
         AiUi.hideKeyboard(this);
         local = new AiLocalModels(activity, AiChat.of(activity, open), this::closeLocal);
         body.addView(local, new FrameLayout.LayoutParams(-1, -1));
@@ -226,6 +233,60 @@ final class AiAssistantHubView extends LinearLayout {
         if (local.hasFocus()) AiUi.hideKeyboard(local);
         body.removeView(local);
         local = null;
+    }
+
+    // ---------------------------------------------------------------- the accounts
+    void accounts() {
+        if (accounts != null || open == null) return;
+        closePicker(AiChat.of(activity, open));
+        closeHistory();
+        closeLocal();
+        AiUi.hideKeyboard(this);
+        accounts = new AiAccountsView(activity, open, new AiAccountsView.Host() {
+            @Override
+            public void use(AiAssistantCatalog.Assistant a, AiAccounts.Account to) {
+                if (terminal && a == open) show(a, false);
+                else if (a == open) closeAccounts();
+                AiChat.of(activity, a).changeAccount(false, why -> Toast.makeText(activity, why != null ? why
+                        : a.chatName + " now uses " + to.title(), Toast.LENGTH_LONG).show(), "switch", a.binary, to.id);
+            }
+
+            @Override
+            public void add(AiAssistantCatalog.Assistant a) {
+                AiChat.makeRoom(activity, a, () -> {
+                    show(a, false);
+                    AiChat.of(activity, a).changeAccount(false, why -> {
+                        if (why != null) Toast.makeText(activity, why, Toast.LENGTH_LONG).show();
+                        else if (AiAccounts.inTerminal(a) && open == a && isAttachedToWindow()) show(a, true);
+                    }, "park", a.binary);
+                });
+            }
+
+            @Override
+            public void signIn(AiAssistantCatalog.Assistant a) {
+                AiChat.makeRoom(activity, a, () -> {
+                    if (AiAccounts.inTerminal(a)) {
+                        show(a, true);
+                        return;
+                    }
+                    if (open != a) show(a, false);
+                    if (AiAssistantCatalog.signInHow(a) != null || a.id.equals("claude")) AiAssistantHubView.this.signIn(a);
+                    else add(a);   // (it asks for it in the chat, once nobody is signed in)
+                });
+            }
+
+            @Override
+            public void close() {
+                closeAccounts();
+            }
+        });
+        body.addView(accounts, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void closeAccounts() {
+        if (accounts == null) return;
+        body.removeView(accounts);
+        accounts = null;
     }
 
     private void pick(AiChat here, AiAssistantCatalog.Assistant a, String value) {
@@ -287,6 +348,7 @@ final class AiAssistantHubView extends LinearLayout {
         closePicker(null);
         closeHistory();
         closeLocal();
+        closeAccounts();
         c.cancel();
         // (Nothing was said in it yet: it is new.)
         if (c.state != AiChat.State.STARTING && !(c.state == AiChat.State.READY && c.items.isEmpty())) c.newSession();
@@ -314,6 +376,8 @@ final class AiAssistantHubView extends LinearLayout {
         AiChat chat = AiChat.of(activity, a);
         AiMenu menu = new AiMenu(activity);
         AiBar.voice(menu, activity, studio, a);
+        AiAccounts.Account now = AiAccounts.current(a);
+        menu.choice(R.drawable.ic_ai_accounts, "Accounts", now == null ? "" : now.title(), false, this::accounts);
         menu.add(R.drawable.ic_ai_new, "Add or remove assistants", this::showList);
         if (!terminal && AiLocalModels.takes(a)) menu.add(R.drawable.ic_ai_server, AiLocalModels.label(activity), this::localModels);
         boolean running = terminal ? AiAssistantSessions.running(a) : AiChat.running(a);
@@ -343,6 +407,7 @@ final class AiAssistantHubView extends LinearLayout {
         }
         closePicker(null);
         closeLocal();
+        closeAccounts();
         AiUi.hideKeyboard(this);
         history = new AiHistoryView(activity, AiChat.of(activity, open), e -> {
             AiChat.makeRoom(activity, e.assistant, () -> {

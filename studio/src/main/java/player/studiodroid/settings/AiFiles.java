@@ -53,6 +53,12 @@ final class AiFiles {
         boolean voice;
         private String image, audio, text;
 
+        /** The picture as it is sent; null: it isn't one. */
+        Bitmap picture() {
+            byte[] b = image == null ? null : Base64.decode(image, Base64.NO_WRAP);
+            return b == null ? null : BitmapFactory.decodeByteArray(b, 0, b.length);
+        }
+
         private Attached(String name, String mime, File file) {
             this.name = name;
             this.mime = mime;
@@ -81,6 +87,8 @@ final class AiFiles {
     /** Waiting for the next message. */
     static final List<Attached> PENDING = new ArrayList<>();
     static Runnable changed = () -> {};
+    /** Being copied: the next message waits for them. */
+    static int coming;
 
     private AiFiles() {}
 
@@ -99,30 +107,51 @@ final class AiFiles {
     }
 
     static void add(Context ctx, Uri from) {
+        add(ctx, from, null, null);
+    }
+
+    /** On the main thread. MIME: if FROM's owner doesn't say. DONE: it was read, or can't be. */
+    static void add(Context ctx, Uri from, String mime, Runnable done) {
         Context app = ctx.getApplicationContext();
+        coming++;
+        changed.run();
         WORK.execute(() -> {
             try {
-                Attached a = copy(app, from);
+                Attached a = copy(app, from, mime);
                 MAIN.post(() -> {
+                    coming--;
                     PENDING.add(a);
                     changed.run();
                 });
-            } catch (IOException | RuntimeException e) {
+            } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 Log.w("StudioDroid", "attachment", e);
-                String why = e instanceof TooBig ? "That file is larger than 50 MB." : "Couldn't read that file.";
-                MAIN.post(() -> Toast.makeText(app, why, Toast.LENGTH_LONG).show());
+                String why = e instanceof TooBig ? "That file is larger than 50 MB."
+                        : mime != null ? "Couldn't get that picture. Copy it again, then paste." : "Couldn't read that file.";
+                MAIN.post(() -> {
+                    coming--;
+                    changed.run();
+                    Toast.makeText(app, why, Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                if (done != null) done.run();
             }
         });
     }
 
     private static final class TooBig extends IOException {}
 
-    private static Attached copy(Context ctx, Uri from) throws IOException {
+    private static Attached copy(Context ctx, Uri from, String said) throws IOException {
         String name = null, mime = ctx.getContentResolver().getType(from);
+        if (mime == null) mime = said;
         try (Cursor c = ctx.getContentResolver().query(from, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst()) name = c.getString(0);
         }
-        if (name == null) name = "file";
+        // (browsers name what they copy by numbers)
+        boolean pasted = said != null && (name == null || name.matches("(?i)[0-9a-f_-]{10,}(\\.[a-z0-9]+)?"));
+        if (name == null || pasted) {
+            String ext = mime == null ? null : MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+            name = (mime != null && mime.startsWith("image/") ? pasted ? "Pasted picture" : "Picture" : "file") + (ext == null ? "" : "." + ext);
+        }
         if (mime == null) {
             String ext = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
             mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);

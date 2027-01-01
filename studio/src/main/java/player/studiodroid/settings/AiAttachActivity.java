@@ -12,7 +12,7 @@ import android.widget.Toast;
 /** Android's photo or file picker, for the assistants' chat (AiFiles). Nothing of its own to see. */
 public class AiAttachActivity extends Activity {
     static final String PHOTOS = "photos";
-    private static final int MAX = 10;
+    static final int MAX = 10;
 
     @Override
     protected void onCreate(Bundle state) {

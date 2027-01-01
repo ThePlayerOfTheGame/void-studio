@@ -18,6 +18,17 @@ final class AiSteps {
         return s / 3600 + "h" + (s / 60 % 60 == 0 ? "" : " " + s / 60 % 60 + "m");
     }
 
+    /** An answer without the error it ends with, when that is the same words. An error can have its kind before them. */
+    static String before(String answer, String error) {
+        String a = answer.trim(), e = error.trim();
+        if (a.isEmpty() || e.isEmpty()) return answer;
+        if (a.equals(e) || e.endsWith("\n" + a) || e.endsWith(": " + a)) return "";
+        if (!a.endsWith("\n" + e)) return answer;
+        int end = answer.lastIndexOf(e);
+        while (end > 0 && Character.isWhitespace(answer.charAt(end - 1))) end--;
+        return answer.substring(0, end);
+    }
+
     /** The model gave no answer, and is asked again IN ms; 0: now. */
     static String retry(String why, long in) {
         return why + "\n" + (in <= 0 ? "Trying again" : "Trying again in " + time(in) + (in > 60000 ? ". You can stop and pick another model." : ""));

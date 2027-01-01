@@ -19,6 +19,8 @@ import player.studiodroid.ui.StudioTheme;
 /** The assistants' chat in the colours of Studio Settings. */
 final class AiUi {
     final Context ctx;
+    static final int WARN = 0xffe0a030;
+
     final int bar, panel, raise, line, text, dim, accent = 0xff335fff, wash, bad, good;
     private final float dp;
 
@@ -100,11 +102,15 @@ final class AiUi {
         box.addView(content, cp);
         android.widget.LinearLayout row = new android.widget.LinearLayout(ctx);
         row.setGravity(Gravity.END);
-        row.addView(button(ok == null ? "Close" : "Cancel", dim, Color.TRANSPARENT, v -> d.dismiss()));
+        row.addView(button(ok == null ? "Close" : "Cancel", dim, Color.TRANSPARENT, v -> {
+            hideKeyboard(box);   // (it would stay for what is behind)
+            d.dismiss();
+        }));
         if (ok != null) {
             android.widget.LinearLayout.LayoutParams op = new android.widget.LinearLayout.LayoutParams(-2, -2);
             op.leftMargin = px(8);
             row.addView(primary(ok, v -> {
+                hideKeyboard(box);
                 d.dismiss();
                 then.run();
             }), op);

@@ -1,5 +1,6 @@
 package player.studiodroid.settings;
 
+import android.app.Dialog;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.drawable.GradientDrawable;
@@ -10,6 +11,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.util.Arrays;
@@ -22,30 +24,34 @@ import player.studiodroid.R;
 final class AiFileCard {
     private static final List<String> CODE = Arrays.asList("lua", "luau", "json", "toml", "yaml", "yml", "xml", "js", "ts", "py", "html", "css");
 
+    /** Height of a picture above the text field, dp. */
+    private static final int TILE = 92;
+
     private AiFileCard() {}
 
     /** In a message that was sent. */
-    static View sent(AiUi ui, String name, String mime, long bytes, Bitmap thumb) {
-        if (thumb == null) return card(ui, name, mime, bytes);
+    static View sent(AiUi ui, AiFiles.Attached a) {
+        if (a.thumb == null) return card(ui, a.name, a.mime, a.file.length());
         ImageView v = new ImageView(ui.ctx);
-        v.setImageBitmap(thumb);
+        v.setImageBitmap(a.thumb);
         v.setAdjustViewBounds(true);
         v.setMaxHeight(ui.px(200));
         v.setMaxWidth(ui.px(240));
         v.setBackground(ui.round(ui.raise, 14));
         v.setClipToOutline(true);
-        v.setContentDescription(name);
+        v.setContentDescription("Look at " + a.name);
+        v.setOnClickListener(x -> look(ui, a, null));
         return v;
     }
 
     /** Waiting above the text field, with a button that takes it out again. */
-    static View waiting(AiUi ui, String name, String mime, long bytes, Bitmap thumb, Runnable drop) {
+    static View waiting(AiUi ui, AiFiles.Attached a, Runnable drop) {
         TextView x = ui.text("✕", 12, ui.text, true);
         x.setGravity(Gravity.CENTER);
-        x.setContentDescription("Remove " + name);
+        x.setContentDescription("Remove " + a.name);
         x.setOnClickListener(v -> drop.run());
-        if (thumb == null) {
-            LinearLayout card = card(ui, name, mime, bytes);
+        if (a.thumb == null) {
+            LinearLayout card = card(ui, a.name, a.mime, a.file.length());
             x.setTextColor(ui.dim);
             x.setTextSize(14);
             card.setPadding(card.getPaddingLeft(), card.getPaddingTop(), 0, card.getPaddingBottom());
@@ -54,12 +60,14 @@ final class AiFileCard {
         }
         FrameLayout tile = new FrameLayout(ui.ctx);
         ImageView v = new ImageView(ui.ctx);
-        v.setImageBitmap(thumb);
-        v.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        v.setBackground(ui.round(ui.raise, 14));
+        v.setImageBitmap(a.thumb);
+        v.setScaleType(ImageView.ScaleType.CENTER_CROP);   // (only very long or tall ones lose something)
+        v.setBackground(ui.round(ui.wash, 14));
         v.setClipToOutline(true);
-        v.setContentDescription(name);
-        tile.addView(v, new FrameLayout.LayoutParams(ui.px(60), ui.px(60)));
+        v.setContentDescription("Look at " + a.name);
+        v.setOnClickListener(y -> look(ui, a, drop));
+        int wide = Math.round(ui.px(TILE) * (float) a.thumb.getWidth() / a.thumb.getHeight());
+        tile.addView(v, new FrameLayout.LayoutParams(Math.max(ui.px(60), Math.min(ui.px(190), wide)), ui.px(TILE)));
         // (a small mark in a corner a finger can hit)
         GradientDrawable dot = ui.round(0xcc000000, 11);
         x.setTextColor(0xffffffff);
@@ -68,6 +76,57 @@ final class AiFileCard {
         x.setTextSize(11);
         tile.addView(x, new FrameLayout.LayoutParams(ui.px(40), ui.px(40), Gravity.TOP | Gravity.END));
         return tile;
+    }
+
+    /** One that is being copied. */
+    static View coming(AiUi ui) {
+        FrameLayout tile = new FrameLayout(ui.ctx);
+        tile.setBackground(ui.round(ui.wash, 14));
+        tile.setContentDescription("Getting the file");
+        ProgressBar p = new ProgressBar(ui.ctx);
+        p.setIndeterminateTintList(ColorStateList.valueOf(ui.dim));
+        tile.addView(p, new FrameLayout.LayoutParams(ui.px(24), ui.px(24), Gravity.CENTER));
+        tile.setMinimumWidth(ui.px(TILE));
+        tile.setMinimumHeight(ui.px(TILE));
+        return tile;
+    }
+
+    /** The picture as large as the screen allows. DROP: takes it out of the message; null: it was sent. */
+    private static void look(AiUi ui, AiFiles.Attached a, Runnable drop) {
+        Bitmap b = a.picture();
+        if (b == null) b = a.thumb;
+        Dialog d = new Dialog(ui.ctx, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        LinearLayout all = new LinearLayout(ui.ctx);
+        all.setOrientation(LinearLayout.VERTICAL);
+        all.setBackgroundColor(0xff101114);
+        all.setFitsSystemWindows(true);
+        LinearLayout bar = new LinearLayout(ui.ctx);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(ui.px(16), ui.px(8), ui.px(8), ui.px(8));
+        LinearLayout words = new LinearLayout(ui.ctx);
+        words.setOrientation(LinearLayout.VERTICAL);
+        TextView name = ui.text(a.name, 15, 0xffffffff, true);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        words.addView(name);
+        words.addView(ui.text(about(ext(a.name), a.file.length()), 12.5f, 0xffa2a4ab, false));
+        bar.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        if (drop != null) bar.addView(ui.button("Remove", 0xffff6b6b, 0, v -> {
+            d.dismiss();
+            drop.run();
+        }));
+        TextView close = ui.button("✕", 0xffffffff, 0, v -> d.dismiss());
+        close.setContentDescription("Close");
+        bar.addView(close);
+        all.addView(bar);
+        ImageView v = new ImageView(ui.ctx);
+        v.setImageBitmap(b);
+        v.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        v.setContentDescription(a.name);
+        v.setOnClickListener(x -> d.dismiss());
+        all.addView(v, new LinearLayout.LayoutParams(-1, 0, 1));
+        d.setContentView(all);
+        d.show();
     }
 
     private static LinearLayout card(AiUi ui, String name, String mime, long bytes) {

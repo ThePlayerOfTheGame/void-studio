@@ -82,6 +82,11 @@ final class AiAssistantSessions {
         return s != null && s.getEmulator() != null && s.isRunning();
     }
 
+    /** 0: it isn't running. */
+    static int pid(AiAssistantCatalog.Assistant a) {
+        return running(a) ? SESSIONS.get(a.id).getPid() : 0;
+    }
+
     /** The running session, or a new one: its process starts when a TerminalView gives it a size. */
     static TerminalSession open(Context ctx, AiAssistantCatalog.Assistant a, TerminalSessionClient client) {
         TerminalSession s = SESSIONS.get(a.id);

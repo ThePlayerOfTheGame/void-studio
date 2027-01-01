@@ -71,6 +71,8 @@ final class AiChat {
         /** Goes up with every change, for the view. */
         int revision;
         boolean open;
+        /** Errors: the account's plan is used up. */
+        boolean limit;
 
         Item(Kind kind) {
             this.kind = kind;
@@ -153,6 +155,16 @@ final class AiChat {
     private boolean signedOut;
     /** The conversation the sign-in ran out in. */
     private String resume;
+    /** It says what the account's plan still allows. */
+    private boolean quota;
+    /** Who is signed in has been looked up since it started. */
+    private boolean known;
+    /** Stopped while it gets another account. */
+    private boolean changing;
+    /** The message that waits is ours, for the conversation it continues. */
+    private boolean goingOn;
+    /** Uptime: when it last changed the account by itself. */
+    private static long movedAt;
 
     private void tell() {
         changed.run();
@@ -350,7 +362,12 @@ final class AiChat {
 
     // ---------------------------------------------------------------- the process
     void start() {
+        if (changing) {   // (it starts once that is done)
+            if (state != State.STARTING) set(State.STARTING);
+            return;
+        }
         if (process != null || state == State.STARTING) return;
+        known = false;
         error = "";
         signIns = new JSONArray();
         set(State.STARTING);
@@ -421,6 +438,7 @@ final class AiChat {
             audio = takes != null && takes.optBoolean("audio");
             embedded = takes != null && takes.optBoolean("embeddedContext");
             JSONObject sessions = can != null ? can.optJSONObject("sessionCapabilities") : null;
+            quota = can != null && can.has("quota");
             canDelete = sessions != null && sessions.has("delete");
             canList = canLoad && sessions != null && sessions.has("list");
             if (r.optJSONArray("authMethods") != null) signIns = r.optJSONArray("authMethods");
@@ -428,7 +446,7 @@ final class AiChat {
             JSONObject auth = can != null ? can.optJSONObject("auth") : null;
             if ("claude".equals(assistant.id) && auth != null && auth.has("status")) request("auth/status", new JSONObject(), (s, no) -> {
                 signedOut = s != null && "unauthenticated".equals(s.optString("state"));
-                if (signedOut && state == State.READY) set(State.SIGN_IN);
+                if (signedOut && state == State.READY) signInFirst();
             });
             String id = waitingChat != null ? waitingChat : resume;
             waitingChat = resume = null;
@@ -556,6 +574,8 @@ final class AiChat {
         if ("session/update".equals(method)) {
             JSONObject u = params.optJSONObject("update");
             if (u != null && params.optString("sessionId").equals(session)) update(u);
+        } else if ("quota/status_update".equals(method)) {
+            usage(params);
         } else if ("session/request_permission".equals(method)) {
             permission(m.opt("id"), params);
         } else if (m.has("id")) {
@@ -590,12 +610,16 @@ final class AiChat {
     private void opened(JSONObject r, JSONObject e, String id) {
         if (r == null) {
             if (e.optInt("code") != SIGN_IN_NEEDED) {
+                if (goingOn) waitingPrompt = null;
+                goingOn = false;
                 fail(message(e));
                 return;
             }
             JSONObject data = e.optJSONObject("data");
             if (data != null && data.optJSONArray("authMethods") != null) signIns = data.optJSONArray("authMethods");
             prefs(app).edit().remove("models." + assistant.id).apply();   // (maybe another account's next)
+            if (id != null) resume = id;
+            AiAccounts.lost(app, assistant);
             set(State.SIGN_IN);
             return;
         }
@@ -608,10 +632,16 @@ final class AiChat {
 
     private void ready() {
         if (signedOut) {
-            set(State.SIGN_IN);
+            signInFirst();
             return;
         }
+        goingOn = false;
         set(State.READY);
+        if (!known && AiAccounts.takes(assistant)) {
+            known = true;
+            AiAccounts.load(app, java.util.Collections.singletonList(assistant), this::tell);
+        }
+        askUsage();
         if (waitingPrompt != null) {
             String text = waitingPrompt;
             waitingPrompt = null;
@@ -619,6 +649,110 @@ final class AiChat {
             waitingFiles = new ArrayList<>();
             prompt(text, files, waitingVoice);
         }
+    }
+
+    private void signInFirst() {
+        AiAccounts.lost(app, assistant);
+        if (canLoad && !items.isEmpty()) resume = session;
+        set(State.SIGN_IN);
+    }
+
+    // ---------------------------------------------------------------- the account
+    private void askUsage() {
+        if (quota) request("quota/status", new JSONObject(), (r, e) -> {
+            if (r != null) usage(r);
+        });
+    }
+
+    private void usage(JSONObject status) {
+        AiAccounts.usage(app, assistant, status);
+        if (state == State.READY) moveEarly();
+    }
+
+    /** If the user wants that: to another account before this one's limit ends the work, between two messages. */
+    private void moveEarly() {
+        AiAccounts.Account now = AiAccounts.current(assistant);
+        if (!AiAccounts.auto(app) || now == null || waitingPrompt != null || !canLoad && !items.isEmpty()) return;
+        double used = now.used(System.currentTimeMillis());
+        if (used < AiLimits.NEARLY || movedAt > 0 && SystemClock.elapsedRealtime() - movedAt < 5 * 60_000) return;
+        AiAccounts.Account to = AiAccounts.next(assistant, used - AiLimits.EMPTIER);
+        if (to != null) move(to, false);
+    }
+
+    /** The plan of the account in use is used up. */
+    private void limited(JSONObject data) {
+        items.get(items.size() - 1).limit = true;
+        AiAccounts.full(app, assistant, data);
+        AiAccounts.Account to = AiAccounts.auto(app) && canLoad ? AiAccounts.next(assistant, 100) : null;
+        if (to != null) MAIN.post(() -> {
+            if (state == State.READY) move(to, true);
+        });
+    }
+
+    /** By itself. */
+    private void move(AiAccounts.Account to, boolean goOn) {
+        movedAt = SystemClock.elapsedRealtime();
+        Log.i("StudioDroid", assistant.id + " changes its account" + (goOn ? " at the limit" : " before the limit"));
+        changeAccount(goOn, why -> android.widget.Toast.makeText(app, why != null ? why
+                : assistant.chatName + " now uses " + to.title(), android.widget.Toast.LENGTH_LONG).show(), "switch", assistant.binary, to.id);
+    }
+
+    boolean canGoOn() {
+        return canLoad && !items.isEmpty();
+    }
+
+    boolean changing() {
+        return changing;
+    }
+
+    /**
+     * ai-accounts.py ARGS while the assistant is stopped: it would write its sign-in back. Then it goes on in the same
+     * conversation. GO_ON: also with the work a limit ended. THEN: with what went wrong, or null.
+     */
+    void changeAccount(boolean goOn, java.util.function.Consumer<String> then, String... args) {
+        if (changing) return;
+        // (Nothing on screen while it waits for a sign-in: RESUME has it.)
+        String in = !items.isEmpty() && canLoad && session != null ? session : resume;
+        boolean wasOn = process != null || state != State.OFF || shown;
+        Process p = process;
+        int terminal = AiAssistantSessions.pid(assistant);
+        stop();
+        AiAssistantSessions.stop(assistant);
+        resume = in;
+        changing = true;
+        if (wasOn) set(State.STARTING);
+        new Thread(() -> {
+            try {
+                if (p != null) {
+                    AiAssistantJobs.kill(p);
+                    p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS);
+                }
+                for (int i = 0; terminal > 0 && i < 50 && new File("/proc/" + terminal).exists(); i++) Thread.sleep(100);
+                Thread.sleep(200);   // (what it had started ends a moment later)
+            } catch (InterruptedException ignored) {
+            }
+            JSONObject r = AiAccounts.run(app, args);
+            MAIN.post(() -> {
+                changing = false;
+                String why = AiAccounts.took(app, r);
+                if (why == null) prefs(app).edit().remove("models." + assistant.id).apply();
+                if (!r.optBoolean("chats", true)) resume = null;   // (an API key's are kept apart)
+                if (state == State.STARTING) {
+                    state = State.OFF;
+                    items.clear();
+                    goingOn = goOn && why == null && resume != null && waitingPrompt == null;
+                    if (goingOn) {
+                        waitingPrompt = "Continue where you left off.";
+                        waitingFiles = new ArrayList<>();
+                        waitingVoice = false;
+                    }
+                    start();
+                } else {
+                    tell();
+                }
+                then.accept(why);
+            });
+        }).start();
     }
 
     boolean takesImages() {
@@ -740,6 +874,7 @@ final class AiChat {
         request("authenticate", params, (r, e) -> {
             signingIn = false;
             if (r != null) {
+                AiAccounts.signedIn(app, assistant);
                 String id = resume;
                 resume = null;
                 if (id != null) load(id);
@@ -819,15 +954,20 @@ final class AiChat {
                 waitingPrompt = text;
                 waitingFiles = files;
                 waitingVoice = voice;
+                AiAccounts.lost(app, assistant);
                 set(State.SIGN_IN);
                 return;
             }
             String why = retryWhy;
             retryWhy = null;
+            if (endedWell && why == null) AiAccounts.worked(app, assistant);
             if (r == null && AiRefusal.is(assistant.id, message(e))) {
                 AiLog.add(app, assistant.id + " chat", message(e));
                 add(Kind.ERROR).text.append(AiRefusal.COPILOT + "\n" + AiRefusal.COPILOT_HELP + "\n" + AiRefusal.COPILOT_SETTINGS);
-            } else if (r == null) add(Kind.ERROR).text.append(message(e));
+            } else if (r == null) {
+                failed(message(e));
+                if (AiLimits.is(e.optInt("code"), message(e))) limited(e.optJSONObject("data"));
+            }
             else if (why != null)
                 add(Kind.ERROR).text.append(assistant.chatName).append(" got no answer from this model: ").append(why)
                         .append("\nYou can pick another model.");
@@ -836,7 +976,22 @@ final class AiChat {
             else if ("refusal".equals(r.optString("stopReason")))
                 add(Kind.ERROR).text.append(assistant.chatName + " declined to answer this.");
             set(State.READY);
+            moveEarly();
         });
+    }
+
+    /** Claude says why it stops (a used up limit) as its answer and as the error: shown once, as the error. */
+    private void failed(String why) {
+        Item last = items.isEmpty() ? null : items.get(items.size() - 1);
+        if (last != null && last.kind == Kind.AGENT) {
+            String rest = AiSteps.before(last.text.toString(), why);
+            if (rest.isEmpty()) items.remove(last);
+            else if (rest.length() < last.text.length()) {
+                last.text.setLength(rest.length());
+                last.revision++;
+            }
+        }
+        add(Kind.ERROR).text.append(why);
     }
 
     void cancel() {

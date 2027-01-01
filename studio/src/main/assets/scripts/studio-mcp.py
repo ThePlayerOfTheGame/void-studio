@@ -26,6 +26,9 @@ INSTRUCTIONS = (
     'can be left out. While a play test runs, the Edit data model cannot be changed. '
     'To put a script file into the place (one the user attached, or one you wrote), use import_script: it copies the file '
     'by itself, whatever its size. Do not use HttpService for it, Studio blocks local addresses. '
+    'When the user wants the old code of a script back, look in /root/studio-assistant/replaced-scripts first, also in a new '
+    'chat: import_script saves the code it replaces there, in files named by time and script (newest time = last replaced). '
+    'Import that file to put it back. Studio\'s Undo does not bring replaced code back. '
     'If the user has Avatars in Studio (agent cursors) enabled, Void Studio shows a CoreGui visual cursor/avatar '
     'following the Workspace objects you inspect or edit; it is an overlay only and never an instance in Workspace.')
 NOT_CONNECTED = (

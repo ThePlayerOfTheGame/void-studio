@@ -43,7 +43,7 @@ final class AiChatView extends LinearLayout {
 
     private final Activity activity;
     private final AiChat chat;
-    private final Runnable terminal, login, models;
+    private final Runnable terminal, login, models, accounts;
     private final AiUi ui;
     private final Markwon markwon;
     private final ScrollView scroll;
@@ -73,13 +73,16 @@ final class AiChatView extends LinearLayout {
     private boolean toEnd = true;
     private final Runnable redraw = this::draw;
 
-    /** TERMINAL: opens the assistant's terminal instead. LOGIN: its own sign-in there. MODELS: the picker. */
-    AiChatView(Activity activity, AiAssistantCatalog.Assistant a, Runnable terminal, Runnable login, Runnable models) {
+    /** TERMINAL: opens the assistant's terminal instead. LOGIN: its own sign-in there. MODELS: the picker.
+     *  ACCOUNTS: the list of them. */
+    AiChatView(Activity activity, AiAssistantCatalog.Assistant a, Runnable terminal, Runnable login, Runnable models,
+               Runnable accounts) {
         super(activity);
         this.activity = activity;
         this.terminal = terminal;
         this.login = login;
         this.models = models;
+        this.accounts = accounts;
         chat = AiChat.of(activity, a);
         ui = new AiUi(activity);
         setOrientation(VERTICAL);
@@ -118,7 +121,9 @@ final class AiChatView extends LinearLayout {
         box.setPadding(ui.px(6), ui.px(4), ui.px(6), ui.px(6));
         LayoutParams xp = new LayoutParams(-1, -2);
         xp.setMargins(ui.px(10), ui.px(6), ui.px(10), ui.px(10));
-        input = new EditText(activity);
+        input = new AiMessageField(activity, () -> {   // (no room to show it above the text)
+            if (tight) Toast.makeText(activity, "Picture attached", Toast.LENGTH_SHORT).show();
+        });
         // (sideways, Android would otherwise cover the whole app with a text box of its own)
         input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN);
@@ -245,7 +250,7 @@ final class AiChatView extends LinearLayout {
     }
 
     private boolean canSend() {
-        return chat.state == AiChat.State.READY || chat.state == AiChat.State.OFF || chat.state == AiChat.State.FAILED;
+        return AiFiles.coming == 0 && (chat.state == AiChat.State.READY || chat.state == AiChat.State.OFF || chat.state == AiChat.State.FAILED);
     }
 
     private void drawSend() {
@@ -279,12 +284,15 @@ final class AiChatView extends LinearLayout {
 
     // ---------------------------------------------------------------- files and voice
     private void attach(View anchor) {
-        if (!chat.takesImages()) {   // (or not known yet: then a picture goes as a file)
+        boolean copied = AiMessageField.pictureCopied(activity);
+        if (!chat.takesImages() && !copied) {   // (or not known yet: then a picture goes as a file)
             pickFiles(false);
             return;
         }
-        new AiMenu(activity).add(R.drawable.ic_ai_photo, "Photos", () -> pickFiles(true))
-                .add(R.drawable.ic_ai_file, "Files", () -> pickFiles(false)).show(anchor);
+        AiMenu menu = new AiMenu(activity);
+        if (copied) menu.add(R.drawable.ic_ai_paste, "Paste picture", () -> AiMessageField.paste(activity));
+        if (chat.takesImages()) menu.add(R.drawable.ic_ai_photo, "Photos", () -> pickFiles(true));
+        menu.add(R.drawable.ic_ai_file, "Files", () -> pickFiles(false)).show(anchor);
     }
 
     private void pickFiles(boolean photos) {
@@ -311,8 +319,13 @@ final class AiChatView extends LinearLayout {
         for (AiFiles.Attached a : AiFiles.PENDING) {
             LayoutParams p = new LayoutParams(-2, -2);
             p.setMargins(ui.px(4), ui.px(6), ui.px(4), 0);
-            View chip = AiFileCard.waiting(ui, a.name, a.mime, a.file.length(), a.thumb, () -> AiFiles.drop(a));
+            View chip = AiFileCard.waiting(ui, a, () -> AiFiles.drop(a));
             files.addView(chip, p);
+        }
+        for (int i = 0; i < AiFiles.coming; i++) {
+            LayoutParams p = new LayoutParams(-2, -2);
+            p.setMargins(ui.px(4), ui.px(6), ui.px(4), 0);
+            files.addView(AiFileCard.coming(ui), p);
         }
         drawSend();
     }
@@ -429,6 +442,7 @@ final class AiChatView extends LinearLayout {
     }
 
     private Block message(AiChat.Item item) {
+        if (item.limit || item.kind == AiChat.Kind.AGENT && AiLimits.answer(item.text.toString())) return limit(item);
         return new Block(item, String.valueOf(item.revision), item, () -> view(item));
     }
 
@@ -621,7 +635,7 @@ final class AiChatView extends LinearLayout {
                     LayoutParams fp = new LayoutParams(-2, -2);
                     fp.gravity = Gravity.END;
                     fp.topMargin = ui.px(6);
-                    all.addView(AiFileCard.sent(ui, a.name, a.mime, a.file.length(), a.thumb), fp);
+                    all.addView(AiFileCard.sent(ui, a), fp);
                 }
                 p.topMargin = ui.px(6);
                 if (item.text.length() > 0) all.addView(copyable(t, item));
@@ -652,14 +666,90 @@ final class AiChatView extends LinearLayout {
         }
     }
 
+    /** The account's plan is used up. Said a while ago, or the last thing here: then also what to do about it. */
+    private Block limit(AiChat.Item item) {
+        List<AiChat.Item> all = chat.items;
+        AiAccounts.Account now = AiAccounts.current(chat.assistant);
+        boolean still = item == all.get(all.size() - 1) && chat.state == AiChat.State.READY && AiAccounts.takes(chat.assistant)
+                && AiAccounts.of(chat.assistant) != null && (item.limit || now != null && now.full > System.currentTimeMillis());
+        AiAccounts.Account to = still && chat.canGoOn() ? AiAccounts.next(chat.assistant, 100) : null;
+        return new Block(java.util.Arrays.asList(item, "limit"), item.revision + "|" + still + "|" + (to == null ? "" : to.id + to.title()), null,
+                () -> limit(item, still, to));
+    }
+
+    private View limit(AiChat.Item item, boolean still, AiAccounts.Account to) {
+        String[] says = AiLimits.notice(item.text.toString(), java.util.TimeZone.getDefault().getID());
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(VERTICAL);
+        box.setPadding(ui.px(12), ui.px(11), ui.px(12), ui.px(still ? 12 : 11));
+        box.setBackground(ui.round(ui.raise, 12));
+        box.setLayoutParams(below(10));
+        LinearLayout row = new LinearLayout(activity);
+        ImageView clock = new ImageView(activity);
+        clock.setImageResource(R.drawable.ic_ai_limit);
+        clock.setColorFilter(AiUi.WARN);
+        LayoutParams cp = new LayoutParams(ui.px(20), ui.px(20));
+        cp.rightMargin = ui.px(10);
+        row.addView(clock, cp);
+        LinearLayout words = new LinearLayout(activity);
+        words.setOrientation(VERTICAL);
+        words.addView(ui.text(says[0], 15, ui.text, true));
+        if (!says[1].isEmpty()) {
+            TextView more = ui.text(says[1], 13.5f, ui.dim, false);
+            more.setPadding(0, ui.px(2), 0, 0);
+            words.addView(more);
+        }
+        row.addView(words, new LayoutParams(0, -2, 1));
+        box.addView(row);
+        box.setOnLongClickListener(v -> copy(item));
+        if (!still) return box;
+        LinearLayout act = new LinearLayout(activity);
+        TextView all = ui.button("Accounts", ui.text, ui.wash, v -> accounts.run());
+        if (to != null) {
+            TextView go = ui.primary("Continue as " + brief(to), v -> {
+                if (chat.state == AiChat.State.READY) use(to, true);
+            });
+            go.setMaxLines(1);
+            go.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            all.measure(0, 0);
+            go.setMaxWidth(Math.max(ui.px(150), messages.getWidth() - messages.getPaddingLeft() - messages.getPaddingRight()
+                    - all.getMeasuredWidth() - ui.px(32)));
+            LayoutParams p = new LayoutParams(-2, -2);
+            p.rightMargin = ui.px(8);
+            act.addView(go, p);
+        }
+        act.addView(all);
+        LayoutParams ap = new LayoutParams(-1, -2);
+        ap.topMargin = ui.px(12);
+        box.addView(act, ap);
+        return box;
+    }
+
+    /** An address without what comes after the @, if that still says which one. */
+    private String brief(AiAccounts.Account to) {
+        String s = to.title();
+        int at = s.indexOf('@');
+        if (at <= 0) return s;
+        for (AiAccounts.Account x : AiAccounts.of(chat.assistant)) if (x != to && x.title().startsWith(s.substring(0, at + 1))) return s;
+        return s.substring(0, at);
+    }
+
+    private void use(AiAccounts.Account to, boolean goOn) {
+        chat.changeAccount(goOn, why -> {
+            if (why != null) Toast.makeText(activity, why, Toast.LENGTH_LONG).show();
+        }, "switch", chat.assistant.binary, to.id);
+    }
+
     private TextView copyable(TextView t, AiChat.Item item) {
-        t.setOnLongClickListener(v -> {
-            ClipboardManager c = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
-            if (c != null) c.setPrimaryClip(ClipData.newPlainText("message", AiVoiceText.shown(item.text.toString())));
-            Toast.makeText(activity, "Copied", Toast.LENGTH_SHORT).show();
-            return true;
-        });
+        t.setOnLongClickListener(v -> copy(item));
         return t;
+    }
+
+    private boolean copy(AiChat.Item item) {
+        ClipboardManager c = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (c != null) c.setPrimaryClip(ClipData.newPlainText("message", AiVoiceText.shown(item.text.toString())));
+        Toast.makeText(activity, "Copied", Toast.LENGTH_SHORT).show();
+        return true;
     }
 
     private TextView code(String s) {
@@ -724,7 +814,7 @@ final class AiChatView extends LinearLayout {
     /** Below the messages: what has to be done before the chat goes on. */
     private void drawCard() {
         boolean wanted = chat.state == AiChat.State.SIGN_IN || chat.state == AiChat.State.FAILED;
-        String now = !wanted ? "" : chat.state + "|" + chat.signingIn + "|" + chat.error + "|" + chat.signIns + "|" + chat.hasKey();
+        String now = !wanted ? "" : chat.state + "|" + chat.signingIn + "|" + chat.error + "|" + chat.signIns + "|" + chat.hasKey() + "|" + others().size();
         if (card != null && !now.equals(cardFor)) {
             messages.removeView(card);
             card = null;
@@ -738,11 +828,34 @@ final class AiChatView extends LinearLayout {
             box.setOrientation(VERTICAL);
             box.setLayoutParams(below(16));
             if (chat.state == AiChat.State.FAILED) failed(box);
-            else signIn(box);
+            else {
+                signIn(box);
+                if (!chat.signingIn) others(box);
+            }
             card = box;
             messages.addView(card);
         }
         cardFor = now;
+    }
+
+    /** Accounts to go back to instead of signing in. */
+    private List<AiAccounts.Account> others() {
+        List<AiAccounts.Account> found = new ArrayList<>();
+        if (AiAccounts.of(chat.assistant) != null)
+            for (AiAccounts.Account x : AiAccounts.of(chat.assistant)) if (x.ready && !x.current) found.add(x);
+        return found;
+    }
+
+    private void others(LinearLayout box) {
+        List<AiAccounts.Account> all = others();
+        if (all.isEmpty()) return;
+        box.addView(ui.text("Or go on with", 13, ui.dim, false), below(16));
+        for (AiAccounts.Account x : all) {
+            TextView b = ui.button(x.title(), ui.text, ui.raise, v -> use(x, false));
+            b.setMaxLines(1);
+            b.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            box.addView(b, below(8));
+        }
     }
 
     /** Signed in, but the account may not use it: what to check, instead of only GitHub's 403. */

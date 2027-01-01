@@ -477,6 +477,10 @@ class StudioTools(unittest.TestCase):
         self.assertFalse([p for _, p in self.sent if 'local old, source' in str(p)])
         self.assertFalse((work / 'replaced-scripts').exists())
 
+    def test_every_assistant_is_told_where_replaced_code_is(self):
+        # (Codex reads a tool's description only once it picks the tool, so the general instructions have to say it.)
+        self.assertIn(str(self.module.WORK / self.module.REPLACED), self.module.INSTRUCTIONS)
+
     def test_code_that_cannot_be_saved_is_not_replaced(self):
         work = self.module.WORK = self.cache.parent.parent / 'work'
         work.mkdir()
@@ -607,6 +611,10 @@ class Probe {
         System.out.println(AiSteps.summary(Arrays.asList("look it up"), Arrays.asList("")) + " " + AiSteps.summary(Arrays.asList("x", "y"), Arrays.asList("", "")));
         System.out.println(AiSteps.time(200) + " " + AiSteps.time(34000) + " " + AiSteps.time(125000) + " " + AiSteps.time(3720000));
         System.out.println((AiSteps.retry("Limit.", 0) + "|" + AiSteps.retry("Limit.", 9000) + "|" + AiSteps.retry("Limit.", 3600000)).replace("\\n", "/"));
+        String[][] both = {{"Limit hit · 2pm", "Limit hit · 2pm"}, {"Limit hit\\n", "Internal error: Limit hit"}, {"I added it.\\n\\nLimit hit", "Limit hit"},
+                {"The Limit hit", "Limit hit"}, {"Done.", "Limit hit"}, {"hit", "Limit hit"}, {"", "Limit hit"}, {"Done.", ""}};
+        for (String[] b : both) System.out.print("[" + AiSteps.before(b[0], b[1]) + "]");
+        System.out.println();
         System.out.println(AiModels.effortName("Thinking: high") + AiModels.effortName("Xhigh"));
         int[][] c = {{131072, 0, 16384}, {200000, 0, 0}, {400000, 272000, 128000}, {20000, 0, 0}};
         for (int[] x : c) System.out.print(AiContext.compactsAt("opencode", 5, x[0], x[1], x[2]) + " ");
@@ -634,6 +642,7 @@ class Probe {
             'Look it up Used 2 tools',
             '1s 34s 2m 5s 1h 2m',
             'Limit./Trying again|Limit./Trying again in 9s|Limit./Trying again in 1h. You can stop and pick another model.',
+            '[][][I added it.][The Limit hit][Done.][hit][][Done.]',
             'HighXHigh',
             '114688 168000 252000 0 167000 367000 967000 244800 208400 219640 0',
             '50 25 100 0',
@@ -1109,6 +1118,25 @@ class Wiring(unittest.TestCase):
         opens = text[text.index('public void openRoblox()'):text.index('public void focusStudio()')]
         self.assertIn('openPanels.remove(AGENTS)', opens)
         self.assertIn('closePanelTab(activity, "assistant")', opens)
+
+
+
+class Pictures(unittest.TestCase):
+    SETTINGS = Path(__file__).resolve().parents[1] / 'studio/src/main/java/player/studiodroid/settings'
+
+    def test_they_can_be_pasted_every_way(self):
+        field = (self.SETTINGS / 'AiMessageField.java').read_text()
+        for way in ('android.R.id.paste ', 'android.R.id.pasteAsPlainText', 'commitContent(', 'contentMimeTypes'):
+            self.assertIn(way, field)
+        chat = (self.SETTINGS / 'AiChatView.java').read_text()
+        self.assertIn('new AiMessageField(', chat)
+        self.assertIn('"Paste picture"', chat)
+
+    def test_a_message_waits_for_what_is_still_being_copied(self):
+        files = (self.SETTINGS / 'AiFiles.java').read_text()
+        self.assertEqual(files.count('coming++;'), 1)
+        self.assertEqual(files.count('coming--;'), 2)   # it came, it can't be read
+        self.assertIn('return AiFiles.coming == 0 && (', (self.SETTINGS / 'AiChatView.java').read_text())
 
 
 if __name__ == '__main__':

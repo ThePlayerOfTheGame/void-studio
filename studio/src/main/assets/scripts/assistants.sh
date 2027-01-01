@@ -7,6 +7,7 @@
 #   assistants.sh chat BINARY [PORT]          (as the app user) the assistant for the app's own chat: Agent Client
 #                                             Protocol on stdin and stdout, everything else on stderr. PORT: for
 #                                             OpenCode's own server, whose password is then the first line of stdin
+#   assistants.sh accounts ...                 (as the app user) which account an assistant uses: see ai-accounts.py
 #   assistants.sh local find|save|saved       (as the app user) the user's own model server: see local-models.py
 # Antigravity and Hermes Agent aren't on npm: "install MB agy" and the others without packages get their makers' builds.
 # Lines starting with "@step " are what the screen shows as progress; everything else goes to its log.
@@ -311,6 +312,7 @@ login)
     esac
     exec "$2"
     ;;
+accounts) shift; exec python3 /opt/studio-droid/scripts/ai-accounts.py "$@" ;;
 local) exec python3 /opt/studio-droid/scripts/local-models.py "$2" ;;
 chat)
     port=
