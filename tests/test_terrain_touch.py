@@ -44,6 +44,8 @@ def fake_mcp():
     return fake
 
 
+SIGNAL_PLUGIN = pathlib.Path(__file__).resolve().parents[1] / 'studio/src/main/assets/scripts/StudioDroidTouch.luau'
+
 class TerrainLayoutTests(unittest.TestCase):
     def test_bridge_passes_the_terrain_flag(self):
         # The bridge copies only known fields: "terrain" was dropped, and strokes kept turning the camera.
@@ -79,6 +81,45 @@ class TerrainLayoutTests(unittest.TestCase):
 
 
 class PluginSignalTests(unittest.TestCase):
+    def test_a_slow_start_keeps_the_requests_out_of_the_output(self):
+        import shutil
+        import subprocess
+        import tempfile
+        lua = next((n for n in ('lua', 'lua5.4', 'lua5.3', 'lua5.2') if shutil.which(n)), None)
+        if not lua:
+            self.skipTest('needs Lua')
+        with tempfile.NamedTemporaryFile('w', suffix='.lua') as f:
+            f.write(self.SIGNALS)
+            f.flush()
+            r = subprocess.run([lua, f.name, str(SIGNAL_PLUGIN)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.stderr, '')
+        said = dict(line.split('|', 1) for line in r.stdout.splitlines())
+        for name in ('fast', 'first try failed', 'slow'):
+            self.assertEqual(said[name], 'tabs [],ui,late|')
+        self.assertEqual(said['opens after giving up'], 'late|12.0 [StudioDroid] tabs []/12.0 [StudioDroid] ui')
+        self.assertEqual(said['never'].count('[StudioDroid]'), 3)   # (the app still gets them, from Studio's log)
+        self.assertEqual(said['old Studio'], 'http,http,http|')
+
+    SIGNALS = r'''
+local src=io.open(arg[1]):read("a")
+local body=src:match("(local signalQueue.-\nend\n)")
+local function case(name,openAt,unsupported,httpOk)
+  local now,out,sent=0,{},{}
+  local stream={open=false,unsupported=unsupported,send=function(m) sent[#sent+1]=m return true end}
+  local env={_G={__sdStream=stream},PLAY_DM=false,os={clock=function() return now end},table=table,pcall=pcall,print=function(m) out[#out+1]=("%.1f "):format(now)..m end,
+   Enum={HttpContentType={}},game={GetService=function() return {PostAsync=function() if not httpOk then error("blocked") end sent[#sent+1]="http" end} end}}
+  local threads={}
+  env.task={spawn=function(f) local c=coroutine.create(f) threads[#threads+1]=c assert(coroutine.resume(c)) end,wait=function() coroutine.yield() end}
+  assert(load(body,"s","t",env))()
+  env.signal("tabs []") env.signal("ui")
+  for i=1,1000 do now=now+0.05 if openAt and now>=openAt then stream.open=true end
+    if i==300 then env.signal("late") end
+    for _,t in ipairs(threads) do if coroutine.status(t)=="suspended" then assert(coroutine.resume(t)) end end end
+  print(name.."|"..table.concat(sent,",").."|"..table.concat(out,"/"))
+end
+case("fast",0.3) case("first try failed",2.3) case("slow",8) case("opens after giving up",13) case("never") case("old Studio",nil,true,true) case("old Studio, blocked",nil,true,false)
+'''
+
     def test_parse(self):
         studiolog = load('studiolog_signal', SCRIPTS / 'studiolog.py')
         self.assertEqual(studiolog.plugin_signal(b'ui'), b'ui')

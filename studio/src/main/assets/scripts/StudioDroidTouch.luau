@@ -54,7 +54,8 @@ local PLAY_DM = not RunService:IsEdit()
 -- 10 s after, so a dead bridge costs no timeouts) and in a play test, whose client can't make HTTP requests.
 local signalQueue, signalSending, signalPrintUntil = {}, false, 0
 function signal(msg)
-	if PLAY_DM or os.clock() < signalPrintUntil then
+	local open = _G.__sdStream and _G.__sdStream.open
+	if PLAY_DM or os.clock() < signalPrintUntil and not open then
 		print("[StudioDroid] " .. msg)
 		return
 	end
@@ -67,10 +68,11 @@ function signal(msg)
 			local m = table.remove(signalQueue, 1)
 			local streamRef = _G.__sdStream
 			if not (streamRef and streamRef.open) then
-				local deadline = os.clock() + 2.0
+				-- (A failed try is repeated every 2 s, and a slow start of Studio needs a few.)
+				local deadline = os.clock() + (os.clock() < signalPrintUntil and 0 or 12)
 				while os.clock() < deadline do
 					streamRef = _G.__sdStream
-					if streamRef and streamRef.open then break end
+					if streamRef and (streamRef.open or streamRef.unsupported) then break end
 					task.wait(0.05)
 				end
 			end
@@ -4157,6 +4159,7 @@ if not PLAY_DM then task.spawn(function()
 		end)
 		if not ok or not client then
 			wsSupported = false
+			stream.unsupported = true
 			return
 		end
 		ws = client

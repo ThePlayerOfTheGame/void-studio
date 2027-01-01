@@ -6,6 +6,7 @@ asked, and StudioMCP.exe only starts for the first tool call. It ends with Studi
 """
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import threading
@@ -43,14 +44,19 @@ VIEW_TOOL = {
     'annotations': {'title': 'User View', 'readOnlyHint': True}}
 WORK = Path('/root/studio-assistant')   # where the assistants work (assistants.sh); attachments are in a folder in it
 SCRIPTS = ('Script', 'LocalScript', 'ModuleScript')
-MAX_SCRIPT = 199_999   # characters a script can have in Studio
+MAX_SCRIPT = 1_000_000   # bytes. (UpdateSourceAsync takes more than the 200,000 Source can be set to.)
+REPLACED = 'replaced-scripts'   # in WORK: the code scripts had before import_script replaced it
+KEEP_REPLACED = 300
+CHUNK = 60_000   # characters of old code asked for at a time
 IMPORT_TOOL = {
     'name': 'import_script',
     'title': 'Import Script',
     'description': 'Copies a script file from this device into the open place, as a Script, LocalScript or ModuleScript. '
                    'Works for files the user attached (also .txt) and files in your working folder. Give the path only: '
                    'there is no need to read the file out or paste its code. A script with that name in that parent gets '
-                   'the new code; otherwise it is created. The user can undo it in Studio.',
+                   'the new code; otherwise it is created. Undo in Studio takes away a new script, but does not bring back '
+                   'replaced code. So replaced code is first saved to a file in ' + str(WORK / REPLACED) + ', named by time and '
+                   'script, and the answer says which: tell the user, and import that file to put the old code back. Ask before replacing a script the user did not mean to replace.',
     'inputSchema': {
         'type': 'object',
         'properties': {
@@ -62,8 +68,9 @@ IMPORT_TOOL = {
             'name': {'type': 'string', 'description': 'The script\'s name. Left out: the file\'s name without its ending.'}},
         'required': ['file', 'parent']},
     'annotations': {'title': 'Import Script'}}
-IMPORT_LUAU = '''
-local path, name, class, source = %s, %s, %s, %s
+# Finds the script (or that there is none yet) for both steps below. OLD is how it was found: 'none', or its length and sums.
+FIND_LUAU = '''
+local path, name, class = %s, %s, %s
 local parts = string.split((string.gsub(path, "/", ".")), ".")
 if parts[1] == "game" then table.remove(parts, 1) end
 local parent, i = game, 1
@@ -94,6 +101,30 @@ if target and class ~= "" and target.ClassName ~= class then
 end
 if not target and class == "" then return "FAILED: class_name is needed for a new script" end
 local editor = game:GetService("ScriptEditorService")
+local function sums(text)
+	local a, b = 7, 7
+	for i = 1, #text do
+		local byte = string.byte(text, i)
+		a, b = (a * 65599 + byte) %% 2147483647, (b * 31337 + byte) %% 2147483647
+	end
+	return string.format("%%d %%d %%d", #text, a, b)
+end
+-- (what the editor shows, which can be newer than Source)
+local before = target and editor:GetEditorSource(target)
+local was = before and sums(before) or "none"
+'''
+# The old code from a byte on, in characters no step on the way changes, and no more of them than Studio answers with.
+READ_LUAU = '''
+local from, most = %d, %d
+local part = string.gsub(string.sub(before or "", from, from + most - 1), "[^\\32-\\36\\38-\\123\\125\\126]", function(c)
+	return string.format("%%%%%%02X", string.byte(c))
+end)
+if #part > most then part = string.gsub(string.sub(part, 1, most), "%%%%%%x?$", "") end -- (no half character at the end)
+return "OLD " .. was .. "|" .. part .. "|" .. (target or parent):GetFullName() .. "|END"
+'''
+WRITE_LUAU = '''
+local old, source = %s, %s
+if was ~= old then return "FAILED: the script was changed just now, nothing was replaced. Try again" end
 local made = not target
 if made then
 	target = Instance.new(class)
@@ -105,7 +136,11 @@ local ok, problem = pcall(function()
 end)
 local same = ok and editor:GetEditorSource(target) == source
 if not same then
-	if made then target:Destroy() end
+	if made then
+		target:Destroy()
+	elseif editor:GetEditorSource(target) ~= before then
+		pcall(function() editor:UpdateSourceAsync(target, function() return before end) end)
+	end
 	return "FAILED: Studio did not take the code" .. (ok and "" or ": " .. tostring(problem))
 end
 return (made and "Created " or "Updated ") .. target.ClassName .. " " .. target:GetFullName()
@@ -137,8 +172,8 @@ def script_file(name):
 
 
 def script_source(path):
-    if path.stat().st_size > 4 * MAX_SCRIPT + 4:
-        raise ValueError('%s is too long for a script: Studio takes %d characters.' % (path.name, MAX_SCRIPT))
+    if path.stat().st_size > 2 * MAX_SCRIPT + 4:   # (UTF-16 is twice as long)
+        raise ValueError('%s is too long for a script: at most %d KB.' % (path.name, MAX_SCRIPT // 1000))
     data = path.read_bytes()
     try:
         text = data.decode('utf-16' if data[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig')
@@ -148,8 +183,47 @@ def script_source(path):
         raise ValueError('%s is not a text file.' % path.name)
     text = text.replace('\r\n', '\n').replace('\r', '\n')
     if len(text.encode()) > MAX_SCRIPT:
-        raise ValueError('%s is too long for a script: Studio takes %d characters.' % (path.name, MAX_SCRIPT))
+        raise ValueError('%s is too long for a script: at most %d KB.' % (path.name, MAX_SCRIPT // 1000))
     return text
+
+
+def sums(data):
+    """As in FIND_LUAU."""
+    a = b = 7
+    for byte in data:
+        a, b = (a * 65599 + byte) % 2147483647, (b * 31337 + byte) % 2147483647
+    return '%d %d %d' % (len(data), a, b)
+
+
+def keep_replaced(full_name, data):
+    """Saves a script's code before it is replaced. Returns the file, as import_script takes it."""
+    folder = WORK / REPLACED
+    folder.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r'[^\w. -]', '_', full_name)[-60:].strip(' .') or 'script'
+    stem = '%s %s' % (time.strftime('%Y-%m-%d %H.%M.%S'), safe)
+    for n in range(1, 1000):
+        path = folder / ('%s%s.luau' % (stem, '' if n == 1 else ' (%d)' % n))
+        try:
+            file = open(path, 'xb')
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise OSError('too many files called ' + stem)
+    try:
+        with file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        if path.read_bytes() != data:
+            raise OSError('it was not written completely')
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+    for old in sorted(folder.glob('*.luau'), key=lambda f: f.stat().st_mtime_ns)[:-KEEP_REPLACED]:
+        if old != path:
+            old.unlink(missing_ok=True)
+    return '%s/%s' % (REPLACED, path.name)
 
 
 class Server:
@@ -273,14 +347,61 @@ class Server:
                 name, kind = name[:-len(end)], kind or means
         if kind and kind not in SCRIPTS:
             raise ValueError('class_name is one of ' + ', '.join(SCRIPTS))
-        code = IMPORT_LUAU % tuple(luau_string(s) for s in (parent, str(arguments.get('name') or name), kind, source))
+        name = str(arguments.get('name') or name)
+        find = FIND_LUAU % tuple(luau_string(t) for t in (parent, name, kind))
+        with self.studio.lock:   # (nothing else of this assistant in between)
+            was, old, full_name = self.old_code(find)
+            if old == source.encode():
+                return self.said('%s already has exactly this code. Nothing was changed.' % full_name)
+            saved = ''
+            if old and len(old) > MAX_SCRIPT:
+                raise ValueError('The code %s has now is too long to be put back later, so it was not replaced.' % full_name)
+            if old and old.strip():
+                try:
+                    saved = keep_replaced(full_name, old)
+                except OSError as error:
+                    raise ValueError('The code %s has now could not be saved first (%s), so it was not replaced.' % (
+                        full_name, error.strerror or error))
+            text = self.edit_luau(find + WRITE_LUAU % (luau_string(was), luau_string(source)))
+        text = '%s (%d lines)' % (text.strip(), source.count('\n') + 1)
+        if saved:
+            text += ('. The code it had before is saved in %s/%s. To put it back, call import_script with file "%s", '
+                     'parent "%s" and name "%s".' % (WORK, saved, saved, parent, name))
+        return self.said(text)
+
+    @staticmethod
+    def said(text):
+        return {'content': [{'type': 'text', 'text': text}]}
+
+    def edit_luau(self, code):
         result = self.call_tool({'name': 'execute_luau', 'arguments': {'datamodel_type': 'Edit', 'code': code}})
         text = ''.join(c.get('text', '') for c in result.get('content', []))
-        if 'FAILED: ' in text:
-            raise ValueError(text[text.index('FAILED: ') + 8:])
+        if text.startswith('FAILED: '):
+            raise ValueError(text[8:])
         if result.get('isError'):
-            return result
-        return {'content': [{'type': 'text', 'text': '%s (%d lines)' % (text.strip(), source.count('\n') + 1)}]}
+            raise ValueError(text or 'Studio could not do this.')
+        return text
+
+    def old_code(self, find):
+        """How the script was found, its code (None: there is no such script yet) and its full name."""
+        data, first = b'', None
+        while True:
+            text = self.edit_luau(find + READ_LUAU % (len(data) + 1, CHUNK))
+            found = re.fullmatch(r'OLD (none|\d+ \d+ \d+)\|([^|]*)\|(.*)\|END', text.strip(), re.S)
+            if not found:
+                raise ValueError('The code the script has now could not be read, so nothing was replaced. Studio said: ' + text[:200])
+            was, part, full_name = found.groups()
+            if was == 'none':
+                return was, None, full_name
+            part = urllib.parse.unquote_to_bytes(part)
+            data += part
+            if (first or was) != was or not part and len(data) < int(was.split()[0]):
+                raise ValueError('The script was changed just now, nothing was replaced. Try again.')
+            first = was
+            if len(data) >= int(was.split()[0]):
+                if sums(data) != was:
+                    raise ValueError('The code the script has now could not be read completely, so nothing was replaced.')
+                return was, data, full_name
 
     @staticmethod
     def user_view():

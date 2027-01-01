@@ -403,6 +403,133 @@ class StudioTools(unittest.TestCase):
         self.running = True
         self.assertNotIn('isError', server.handle(call))
 
+    def importer(self):
+        """A server whose Studio has SCRIPTS (by parent and name) and answers import_script's two steps."""
+        import re
+        server, self.scripts, self.meanwhile, self.cut = self.new(), {}, lambda: None, None
+        ask = server.studio._request
+        sums = self.module.sums
+
+        def request(method, params=None):
+            code = (params or {}).get('arguments', {}).get('code', '')
+            if method != 'tools/call' or 'local path, name' not in code:
+                return ask(method, params)
+            self.sent.append((method, params))
+            head = re.search(r'local path, name, class = "([^"]*)", "([^"]*)", "[^"]*"', code)
+            key = head.groups()
+            have = self.scripts.get(key)
+            was = 'none' if have is None else sums(have)
+            read = re.search(r'local from, most = (\d+), (\d+)\n', code)
+            if read:
+                at, n = map(int, read.groups())
+                part = ''.join(chr(b) if 32 <= b < 127 and chr(b) not in '%|' else '%%%02X' % b for b in (have or b'')[at - 1:at - 1 + n])
+                part = re.sub('%.?$', '', part[:n]) if len(part) > n else part
+                text = 'OLD %s|%s|%s.%s|END' % (was, part, *key)
+                text = text[:self.cut]
+                self.meanwhile()
+            else:
+                old, source = re.search(r'local old, source = "([^"]*)", "((?:[^"\\]|\\.)*)"', code, re.S).groups()
+                if old != was:
+                    text = 'FAILED: the script was changed just now'
+                else:
+                    self.scripts[key] = re.sub(r'\\(\d{3}|.)', lambda m: {'n': '\n'}.get(m[1], chr(int(m[1])) if m[1].isdigit() else m[1]), source).encode()
+                    text = 'Created it' if have is None else 'Updated it'
+            return {'content': [{'type': 'text', 'text': text}]}
+
+        server.studio._request = request
+
+        def call(**arguments):
+            result = server.handle({'method': 'tools/call', 'params': {'name': 'import_script', 'arguments': arguments}})
+            return result['content'][0]['text'], result.get('isError', False)
+        return server, call
+
+    def test_replaced_code_is_saved_first_and_can_be_put_back(self):
+        work = self.module.WORK = self.cache.parent.parent / 'work'
+        work.mkdir()
+        server, call = self.importer()
+        key = ('ServerScriptService', 'Main')
+        new = dict(file='Main.lua', parent=key[0])
+        (work / 'Main.lua').write_text('print("new")')
+        for old in ('print("old")\n', 'é 日本 🎮 %d %% | END|END\n\t"\\', '\n\n  x  \n', 'y' * 199_999, '%|é' * 120_000):
+            self.scripts[key] = old.encode()
+            text, failed = call(**new)
+            self.assertFalse(failed, text)
+            self.assertEqual(self.scripts[key], b'print("new")')
+            saved = text.split('with file "')[1].split('"')[0]
+            self.assertEqual((work / saved).read_bytes(), old.encode())
+            self.assertFalse(call(file=saved, parent=key[0], name='Main')[1])   # as the answer says
+            self.assertEqual(self.scripts[key], old.encode())
+        files = list((work / 'replaced-scripts').iterdir())
+        self.assertEqual(len(files), 10)   # (in the same second too; what was put back over is saved as well)
+
+    def test_nothing_is_saved_when_nothing_is_lost(self):
+        work = self.module.WORK = self.cache.parent.parent / 'work'
+        work.mkdir()
+        server, call = self.importer()
+        (work / 'Main.lua').write_text('x')
+        for old in (None, b'', b' \n'):
+            self.scripts = {} if old is None else {('Workspace', 'Main'): old}
+            self.assertNotIn('saved', call(file='Main.lua', parent='Workspace', class_name='Script')[0])
+        self.sent.clear()
+        text, failed = call(file='Main.lua', parent='Workspace')
+        self.assertIn('already has exactly this code', text)
+        self.assertFalse(failed)
+        self.assertFalse([p for _, p in self.sent if 'local old, source' in str(p)])
+        self.assertFalse((work / 'replaced-scripts').exists())
+
+    def test_code_that_cannot_be_saved_is_not_replaced(self):
+        work = self.module.WORK = self.cache.parent.parent / 'work'
+        work.mkdir()
+        server, call = self.importer()
+        key, old = ('Workspace', 'Main'), b'old' * 30_000
+        (work / 'Main.lua').write_text('new')
+        new = dict(file='Main.lua', parent='Workspace')
+
+        def refused(why):
+            self.scripts[key] = old
+            text, failed = call(**new)
+            self.assertTrue(failed)
+            self.assertIn(why, text)
+            self.assertIn(self.scripts[key], (old, b'typed'))
+
+        for self.cut in (0, 3, 30, 1000, -1):   # an answer that isn't all there
+            refused('could not be read')
+        self.cut = None
+        self.meanwhile = lambda: self.scripts.update({key: b'typed'})   # by the user, between the steps
+        refused('changed just now')
+        self.meanwhile = lambda: self.scripts.pop(key, None)
+        self.scripts[key] = old[:100]
+        self.assertTrue(call(**new)[1])
+        self.assertNotIn(key, self.scripts)
+        self.meanwhile = lambda: None
+        self.scripts[key] = b'x' * 1_000_001
+        self.assertIn('too long to be put back', call(**new)[0])
+        self.assertEqual(len(self.scripts[key]), 1_000_001)
+        from unittest.mock import patch
+        before = set((work / 'replaced-scripts').glob('*'))
+        with patch.object(self.module.os, 'fsync', side_effect=OSError(28, 'No space left on device')):
+            refused('No space left on device')
+        self.assertEqual(set((work / 'replaced-scripts').glob('*')), before)   # no half file
+        for f in before:
+            f.unlink()
+        (work / 'replaced-scripts').rmdir()
+        (work / 'replaced-scripts').write_text('a file, not a folder')
+        refused('could not be saved first')
+
+    def test_saved_code_has_safe_names_and_the_oldest_goes(self):
+        work = self.module.WORK = self.cache.parent.parent / 'work'
+        keep = self.module.keep_replaced
+        for name in ('../../etc/passwd', 'a/b\\c:*?"<>|\n', '. . .', '脚本' * 100, 'x' * 500):
+            path = (work / keep(name, b'x')).resolve()
+            self.assertEqual(path.parent, (work / 'replaced-scripts').resolve())
+            self.assertLess(len(path.name.encode()), 255)
+        self.module.KEEP_REPLACED = 3
+        for i in range(5):
+            last = keep('same', b'%d' % i)
+        left = [f.read_bytes() for f in (work / 'replaced-scripts').iterdir()]
+        self.assertEqual(len(left), 3)
+        self.assertEqual((work / last).read_bytes(), b'4')
+
     def test_a_script_file_is_copied_without_going_through_the_assistant(self):
         work = self.module.WORK = self.cache.parent.parent / 'work dir'
         (work / 'attachments').mkdir(parents=True)
@@ -411,21 +538,18 @@ class StudioTools(unittest.TestCase):
         (self.cache.parent.parent / 'secret.txt').write_text('key')
         (work / 'link.txt').symlink_to(self.cache.parent.parent / 'secret.txt')
         (work / 'model.rbxm').write_bytes(b'\0\1')
-        (work / 'long.lua').write_text('x' * 200_000)
-        server = self.new()
-
-        def call(**arguments):
-            result = server.handle({'method': 'tools/call', 'params': {'name': 'import_script', 'arguments': arguments}})
-            return result['content'][0]['text'], result.get('isError', False)
-
+        (work / 'long.lua').write_text('x' * 1_000_001)
+        server, call = self.importer()
         for name in ('Main Server.txt', 'attachments/Main Server.txt', str(work / 'attachments/Main Server.txt'),
                      'file://' + str(work / 'attachments/Main Server.txt').replace(' ', '%20')):
-            self.assertEqual(call(file=name, parent='ServerScriptService', class_name='Script'), ('ok (2 lines)', False))
+            self.assertEqual(call(file=name, parent='ServerScriptService', class_name='Script'), ('Created it (2 lines)', False))
+            self.scripts.clear()
             sent = self.sent[-1][1]
             self.assertEqual((sent['name'], sent['arguments']['datamodel_type']), ('execute_luau', 'Edit'))
-            self.assertIn('= "ServerScriptService", "Main Server", "Script", "print(\\"a\\\\n\\")\\n-- é]]"\n', sent['arguments']['code'])
+            self.assertIn('= "ServerScriptService", "Main Server", "Script"\n', sent['arguments']['code'])
+            self.assertIn('= "none", "print(\\"a\\\\n\\")\\n-- é]]"\n', sent['arguments']['code'])
         call(file='Gui.client.luau', parent='StarterGui')
-        self.assertIn('"StarterGui", "Gui", "LocalScript", "return"', self.sent[-1][1]['arguments']['code'])
+        self.assertIn('"StarterGui", "Gui", "LocalScript"\n', self.sent[-1][1]['arguments']['code'])
         before = len(self.sent)
         for name, why in (('link.txt', 'Only files in'), ('../secret.txt', 'Only files in'), ('none.lua', 'There is no file'),
                           ('model.rbxm', 'not a text file'), ('long.lua', 'too long')):
